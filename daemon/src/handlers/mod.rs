@@ -8,6 +8,9 @@ pub(crate) mod nina_assistant;
 mod nina_assistant_spec_tests;
 pub(crate) mod stats;
 pub(crate) mod sub;
+pub(crate) mod suflyor_assistant;
+#[cfg(test)]
+mod suflyor_assistant_spec_tests;
 pub(crate) mod vpn_router;
 pub(crate) mod vpnrouter_assistant;
 #[cfg(test)]
