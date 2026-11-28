@@ -435,7 +435,8 @@ async fn diagnose(
     if contains_secret(&report) {
         return Err(ApiError::Unavailable);
     }
-    let request = gateway.chat_request_with_limit(PROMPT, &report, USER_AGENT, PROVIDER_MAX_TOKENS);
+    let request =
+        gateway.chat_request_with_options(PROMPT, &report, USER_AGENT, PROVIDER_MAX_TOKENS, None);
     let bytes = gateway.complete(request).await?;
     let payload: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::Gateway)?;
     let content = gateway.content(&payload, &account.presented)?;

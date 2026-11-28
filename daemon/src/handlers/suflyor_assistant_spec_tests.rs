@@ -1,15 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -22,11 +21,8 @@ use super::suflyor_assistant::router;
 const IDENTITY: &str = "x-vpnctl-identity";
 const PATH: &str = "/api/v1/assistant/suflyor";
 const DIAGNOSE_PATH: &str = "/api/v1/assistant/diagnose";
-const MODELS_PATH: &str = "/synthetic/models";
 const COMPLETIONS_PATH: &str = "/synthetic/chat/completions";
-const PREFERRED_MODEL: &str = "deepseek-v4.1-flash-free";
-const FALLBACK_MODEL: &str = "hy4-flash-free";
-const PAID_MODEL: &str = "deepseek-v4.1-flash";
+const GO_MODEL: &str = "deepseek-v4.1-flash";
 const GATEWAY_KEY: &str = "synthetic-suflyor-gateway-key";
 const UPSTREAM_RETRY_AFTER: &str = "16542";
 const OUTPUT_TOKENS: u32 = 2048;
@@ -91,121 +87,40 @@ impl Drop for Fixture {
     }
 }
 
-type ScriptedReplies = Arc<Mutex<VecDeque<(StatusCode, Value)>>>;
-
-#[derive(Clone)]
-enum Reply {
-    Fixed(StatusCode, Value),
-    Script(ScriptedReplies),
-}
-
-impl Reply {
-    fn fixed(reply: (StatusCode, Value)) -> Self {
-        Self::Fixed(reply.0, reply.1)
-    }
-
-    fn script(replies: Vec<(StatusCode, Value)>) -> Self {
-        Self::Script(Arc::new(Mutex::new(replies.into())))
-    }
-
-    fn next(&self) -> (StatusCode, Value) {
-        match self {
-            Self::Fixed(status, body) => (*status, body.clone()),
-            Self::Script(replies) => replies.lock().unwrap().pop_front().unwrap_or_else(|| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "exhausted"}),
-                )
-            }),
-        }
-    }
-}
-
 struct Upstream {
-    calls: mpsc::Receiver<Call>,
+    calls: mpsc::Receiver<(HeaderMap, Value)>,
     server: tokio::task::JoinHandle<()>,
 }
 
-enum Call {
-    Models(HeaderMap),
-    Completion(HeaderMap, Value),
-}
-
 impl Upstream {
-    async fn start(
-        models: (StatusCode, Value),
-        completion: (StatusCode, Value),
-    ) -> (Self, Gateway) {
-        Self::start_replies(models, Reply::fixed(completion), PREFERRED_MODEL).await
-    }
-
-    async fn start_script(
-        models: (StatusCode, Value),
-        completions: Vec<(StatusCode, Value)>,
-    ) -> (Self, Gateway) {
-        Self::start_replies(models, Reply::script(completions), PREFERRED_MODEL).await
-    }
-
-    async fn start_preferred(
-        preferred: &str,
-        models: (StatusCode, Value),
-        completion: (StatusCode, Value),
-    ) -> (Self, Gateway) {
-        Self::start_replies(models, Reply::fixed(completion), preferred).await
-    }
-
-    async fn start_replies(
-        models: (StatusCode, Value),
-        completion: Reply,
-        preferred: &str,
-    ) -> (Self, Gateway) {
+    async fn start((status, body): (StatusCode, Value)) -> (Self, Gateway) {
         let (record, calls) = mpsc::channel();
-        let models_record = record.clone();
-        let (models_status, models_body) = models;
-        let completion_record = record;
-        let app = Router::new()
-            .route(
-                MODELS_PATH,
-                get(move |headers: HeaderMap| {
-                    let record = models_record.clone();
-                    let body = models_body.clone();
-                    async move {
-                        record.send(Call::Models(headers)).unwrap();
-                        let mut response = (models_status, Json(body)).into_response();
-                        response
-                            .headers_mut()
-                            .insert(RETRY_AFTER, HeaderValue::from_static(UPSTREAM_RETRY_AFTER));
-                        response
-                    }
-                }),
-            )
-            .route(
-                COMPLETIONS_PATH,
-                post(move |headers: HeaderMap, Json(payload): Json<Value>| {
-                    let record = completion_record.clone();
-                    let completion = completion.clone();
-                    async move {
-                        record.send(Call::Completion(headers, payload)).unwrap();
-                        let (status, body) = completion.next();
-                        let mut response = (status, Json(body)).into_response();
-                        response
-                            .headers_mut()
-                            .insert(RETRY_AFTER, HeaderValue::from_static(UPSTREAM_RETRY_AFTER));
-                        response
-                    }
-                }),
-            );
+        let app = Router::new().route(
+            COMPLETIONS_PATH,
+            post(move |headers: HeaderMap, Json(payload): Json<Value>| {
+                let record = record.clone();
+                let body = body.clone();
+                async move {
+                    record.send((headers, payload)).unwrap();
+                    let mut response = (status, Json(body)).into_response();
+                    response
+                        .headers_mut()
+                        .insert(RETRY_AFTER, HeaderValue::from_static(UPSTREAM_RETRY_AFTER));
+                    response
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!(
             "http://{}{COMPLETIONS_PATH}",
             listener.local_addr().unwrap()
         );
-        let gateway = Gateway::new(&endpoint, preferred, GATEWAY_KEY).unwrap();
+        let gateway = Gateway::new(&endpoint, GO_MODEL, GATEWAY_KEY).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (Self { calls, server }, gateway)
     }
 
-    fn calls(&self) -> Vec<Call> {
+    fn calls(&self) -> Vec<(HeaderMap, Value)> {
         self.calls.try_iter().collect()
     }
 
@@ -222,43 +137,6 @@ impl Drop for Upstream {
 
 fn subscription_token(number: u32) -> String {
     format!("synthetic-suflyor-subscription_{number}")
-}
-
-fn model(id: &str, kind: &str, input: f64, output: f64) -> Value {
-    json!({
-        "id": id,
-        "object": "model",
-        "type": kind,
-        "cost": {
-            "text": {
-                "input": {"price": input},
-                "output": {"price": output},
-            }
-        }
-    })
-}
-
-fn free(id: &str) -> Value {
-    model(id, "chat", 0.0, 0.0)
-}
-
-fn paid(id: &str) -> Value {
-    model(id, "chat", 0.5, 0.0)
-}
-
-fn unpriced(id: &str) -> Value {
-    json!({"id": id, "object": "model", "type": "chat"})
-}
-
-fn catalog(entries: Vec<Value>) -> (StatusCode, Value) {
-    (
-        StatusCode::OK,
-        json!({"object": "list", "data": Value::Array(entries)}),
-    )
-}
-
-fn models(ids: &[&str]) -> (StatusCode, Value) {
-    catalog(ids.iter().copied().map(free).collect())
 }
 
 fn completion(content: &Value) -> (StatusCode, Value) {
@@ -354,37 +232,9 @@ async fn response_text(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-fn completion_calls(calls: &[Call]) -> Vec<(&HeaderMap, &Value)> {
-    calls
-        .iter()
-        .filter_map(|call| match call {
-            Call::Completion(headers, payload) => Some((headers, payload)),
-            Call::Models(_) => None,
-        })
-        .collect()
-}
-
-fn models_calls(calls: &[Call]) -> usize {
-    calls
-        .iter()
-        .filter(|call| matches!(call, Call::Models(_)))
-        .count()
-}
-
-fn models_headers(calls: &[Call]) -> Vec<&HeaderMap> {
-    calls
-        .iter()
-        .filter_map(|call| match call {
-            Call::Models(headers) => Some(headers),
-            Call::Completion(_, _) => None,
-        })
-        .collect()
-}
-
 fn assert_completion(
     headers: &HeaderMap,
     payload: &Value,
-    expected_model: &str,
     expected_fields: &[(&str, Value)],
     user: &User,
 ) {
@@ -392,22 +242,11 @@ fn assert_completion(
         headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
         format!("Bearer {GATEWAY_KEY}")
     );
-    assert_eq!(
-        headers.get(USER_AGENT).unwrap().to_str().unwrap(),
-        "Suflyor-Assistant/1.0"
-    );
-    assert_eq!(payload["model"], json!(expected_model));
+    assert_eq!(payload["model"], GO_MODEL);
     assert_eq!(payload["max_tokens"], json!(OUTPUT_TOKENS));
     assert_eq!(payload["temperature"], json!(0));
     assert_eq!(payload["stream"], json!(false));
     assert!(payload.get("enable_thinking").is_none());
-    if expected_model.starts_with("deepseek-") {
-        assert_eq!(payload["thinking"], json!({"type": "disabled"}));
-        assert!(payload.get("reasoning_effort").is_none());
-    } else if expected_model.starts_with("hy4-") {
-        assert_eq!(payload["reasoning_effort"], json!("none"));
-        assert!(payload.get("thinking").is_none());
-    }
     let messages = payload["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["role"], "system");
@@ -439,11 +278,7 @@ async fn assert_upstream_rejected_as_gateway_error(
     request_body: &Value,
     upstream_response: (StatusCode, Value),
 ) {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        upstream_response,
-    )
-    .await;
+    let (upstream, gateway) = Upstream::start(upstream_response).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
@@ -456,7 +291,8 @@ async fn assert_upstream_rejected_as_gateway_error(
     assert!(!text.contains(credential));
     assert!(!text.contains(GATEWAY_KEY));
     let calls = upstream.calls();
-    assert_eq!(completion_calls(&calls).len(), 2);
+    assert_eq!(calls.len(), 1);
+    assert!(!text.contains("synthetic-private-provider-error"));
 }
 
 #[tokio::test]
@@ -475,6 +311,24 @@ async fn unconfigured_provider_is_unavailable() {
         assert!(!text.contains(credential));
         assert!(!text.contains(GATEWAY_KEY));
     }
+}
+
+#[tokio::test]
+async fn legacy_zen_configuration_returns_service_unavailable() {
+    let old = Gateway::new(
+        "https://opencode.ai/zen/v1/chat/completions",
+        "deepseek-v4.1-flash-free",
+        GATEWAY_KEY,
+    )
+    .unwrap();
+    let fixture = Fixture::new(super::suflyor_assistant::go_gateway(Some(old))).await;
+    let user = fixture.user(USER_NUMBER, false).await;
+    let [(identity, credential), _] = credentials(&user);
+    let response = fixture
+        .send(request(identity, credential, setup_body().to_string()))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_no_store(&response);
 }
 
 #[tokio::test]
@@ -562,11 +416,8 @@ async fn authentication_denies_missing_malformed_unknown_and_disabled_credential
 
 #[tokio::test]
 async fn disabled_accounts_are_forbidden_for_both_identities() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(0xbc, true).await;
     let body = setup_body().to_string();
@@ -583,11 +434,8 @@ async fn disabled_accounts_are_forbidden_for_both_identities() {
 
 #[tokio::test]
 async fn both_identity_forms_share_the_six_request_account_quota() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let other_user = fixture.user(0xbc, false).await;
@@ -624,17 +472,13 @@ async fn both_identity_forms_share_the_six_request_account_quota() {
     );
 
     let calls = upstream.calls();
-    assert_eq!(completion_calls(&calls).len(), 7);
-    assert_eq!(models_calls(&calls), 1);
+    assert_eq!(calls.len(), 7);
 }
 
 #[tokio::test]
 async fn source_quota_limits_requests_by_peer_before_authentication() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let body = setup_body().to_string();
 
@@ -663,11 +507,8 @@ async fn source_quota_limits_requests_by_peer_before_authentication() {
 
 #[tokio::test]
 async fn body_limit_is_exactly_2048_bytes() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
@@ -687,17 +528,13 @@ async fn body_limit_is_exactly_2048_bytes() {
     }
 
     let calls = upstream.calls();
-    assert_eq!(completion_calls(&calls).len(), 1);
-    assert_eq!(models_calls(&calls), 1);
+    assert_eq!(calls.len(), 1);
 }
 
 #[tokio::test]
 async fn invalid_setup_requests_are_rejected_before_the_provider() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let valid = setup_body();
     let mut cases: Vec<(&str, Value)> = vec![
@@ -816,10 +653,9 @@ async fn invalid_setup_requests_are_rejected_before_the_provider() {
 
 #[tokio::test]
 async fn invalid_profile_requests_are_rejected_before_the_provider() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"name": "Guide", "context": "Synthetic context."})),
-    )
+    let (upstream, gateway) = Upstream::start(completion(
+        &json!({"name": "Guide", "context": "Synthetic context."}),
+    ))
     .await;
     let fixture = Fixture::new(Some(gateway)).await;
     let valid = profile_body("Install Suflyor.");
@@ -883,11 +719,8 @@ async fn invalid_profile_requests_are_rejected_before_the_provider() {
 
 #[tokio::test]
 async fn invalid_requests_do_not_consume_the_account_quota() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
@@ -902,15 +735,14 @@ async fn invalid_requests_do_not_consume_the_account_quota() {
         .send(request(identity, credential, setup_body().to_string()))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(completion_calls(&upstream.calls()).len(), 1);
+    assert_eq!(upstream.calls().len(), 1);
 }
 
 #[tokio::test]
 async fn sibling_credentials_are_rejected_in_profile_input_for_both_identities() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"name": "Guide", "context": "Synthetic context."})),
-    )
+    let (upstream, gateway) = Upstream::start(completion(
+        &json!({"name": "Guide", "context": "Synthetic context."}),
+    ))
     .await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
@@ -941,10 +773,9 @@ async fn sibling_credentials_in_model_output_are_gateway_errors() {
         } else {
             (device.as_str(), subscription.as_str())
         };
-        let (upstream, gateway) = Upstream::start(
-            models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-            completion(&json!({"name": "Guide", "context": format!("Use {sibling}.")})),
-        )
+        let (upstream, gateway) = Upstream::start(completion(
+            &json!({"name": "Guide", "context": format!("Use {sibling}.")}),
+        ))
         .await;
         let fixture = Fixture::new(Some(gateway)).await;
         let _user = fixture.user(USER_NUMBER, false).await;
@@ -961,17 +792,14 @@ async fn sibling_credentials_in_model_output_are_gateway_errors() {
         assert!(!text.contains(sibling));
         assert!(!text.contains(credential));
         assert!(!text.contains(GATEWAY_KEY));
-        assert_eq!(completion_calls(&upstream.calls()).len(), 1);
+        assert_eq!(upstream.calls().len(), 1);
     }
 }
 
 #[tokio::test]
 async fn setup_memory_values_accept_zero_and_the_maximum() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
@@ -999,27 +827,22 @@ async fn setup_memory_values_accept_zero_and_the_maximum() {
     }
 
     let calls = upstream.calls();
-    let sent = completion_calls(&calls);
+    let sent = &calls;
     assert_eq!(sent.len(), bodies.len());
-    for ((headers, payload), (_, ram_gib, vram_gib)) in sent.into_iter().zip(&bodies) {
+    for ((headers, payload), (_, ram_gib, vram_gib)) in sent.iter().zip(&bodies) {
         assert_completion(
             headers,
             payload,
-            PREFERRED_MODEL,
             &[("ram_gib", json!(ram_gib)), ("vram_gib", json!(vram_gib))],
             &user,
         );
     }
-    assert_eq!(models_calls(&calls), 1);
 }
 
 #[tokio::test]
 async fn both_identities_receive_a_typed_choice_that_was_offered() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "connect_server"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "connect_server"}))).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let body = setup_request_body(&["use_installed", "connect_server"]);
@@ -1043,12 +866,11 @@ async fn both_identities_receive_a_typed_choice_that_was_offered() {
     }
 
     let calls = upstream.calls();
-    let sent = completion_calls(&calls);
+    let sent = &calls;
     assert_eq!(sent.len(), 2);
     for (headers, payload) in sent {
-        assert_completion(headers, payload, PREFERRED_MODEL, &required, &user);
+        assert_completion(headers, payload, &required, &user);
     }
-    assert_eq!(models_calls(&calls), 1);
 }
 
 #[tokio::test]
@@ -1057,11 +879,7 @@ async fn both_identities_receive_a_typed_profile_from_the_trimmed_description() 
         "name": "Synthetic Setup Guide",
         "context": "Use the setup assistant.\nAsk about VRAM.",
     });
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&reply),
-    )
-    .await;
+    let (upstream, gateway) = Upstream::start(completion(&reply)).await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let body = profile_body("  Install\tSuflyor.\nAsk about VRAM.  ");
@@ -1081,12 +899,11 @@ async fn both_identities_receive_a_typed_profile_from_the_trimmed_description() 
     }
 
     let calls = upstream.calls();
-    let sent = completion_calls(&calls);
+    let sent = &calls;
     assert_eq!(sent.len(), 2);
     for (headers, payload) in sent {
-        assert_completion(headers, payload, PREFERRED_MODEL, &required, &user);
+        assert_completion(headers, payload, &required, &user);
     }
-    assert_eq!(models_calls(&calls), 1);
 }
 
 #[tokio::test]
@@ -1098,10 +915,9 @@ async fn profile_description_bounds_use_trimmed_utf8_bytes() {
         format!("  {max_ascii}  "),
         max_utf8.clone(),
     ] {
-        let (upstream, gateway) = Upstream::start(
-            models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-            completion(&json!({"name": "Guide", "context": "Synthetic context."})),
-        )
+        let (upstream, gateway) = Upstream::start(completion(
+            &json!({"name": "Guide", "context": "Synthetic context."}),
+        ))
         .await;
         let fixture = Fixture::new(Some(gateway)).await;
         let user = fixture.user(USER_NUMBER, false).await;
@@ -1117,15 +933,14 @@ async fn profile_description_bounds_use_trimmed_utf8_bytes() {
 
         let required = [("description", json!(description.trim()))];
         let calls = upstream.calls();
-        let sent = completion_calls(&calls);
+        let sent = &calls;
         assert_eq!(sent.len(), 1);
-        assert_completion(sent[0].0, sent[0].1, PREFERRED_MODEL, &required, &user);
+        assert_completion(&sent[0].0, &sent[0].1, &required, &user);
     }
 
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"name": "Guide", "context": "Synthetic context."})),
-    )
+    let (upstream, gateway) = Upstream::start(completion(
+        &json!({"name": "Guide", "context": "Synthetic context."}),
+    ))
     .await;
     let fixture = Fixture::new(Some(gateway)).await;
     for (index, description) in [
@@ -1189,16 +1004,32 @@ async fn invalid_profile_output_is_a_gateway_error() {
 }
 
 #[tokio::test]
+async fn escaped_credentials_in_the_typed_draft_are_rejected() {
+    for secret in [
+        subscription_token(USER_NUMBER),
+        format!("{USER_NUMBER:032x}"),
+        GATEWAY_KEY.to_owned(),
+    ] {
+        let escaped = format!(r"\u{:04x}{}", u32::from(secret.as_bytes()[0]), &secret[1..]);
+        let content = format!(r#"{{"name":"Guide","context":"{escaped}"}}"#);
+        assert_upstream_rejected_as_gateway_error(
+            &profile_body("Prepare a call."),
+            (
+                StatusCode::OK,
+                json!({"choices":[{"message":{"content":content}}]}),
+            ),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn profile_output_accepts_the_exact_utf8_limits() {
     for content in [
         json!({"name": "a".repeat(96), "context": "a".repeat(1536)}),
         json!({"name": "\u{e9}".repeat(48), "context": "\u{e9}".repeat(768)}),
     ] {
-        let (upstream, gateway) = Upstream::start(
-            models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-            completion(&content),
-        )
-        .await;
+        let (upstream, gateway) = Upstream::start(completion(&content)).await;
         let fixture = Fixture::new(Some(gateway)).await;
         let user = fixture.user(USER_NUMBER, false).await;
         let [(identity, credential), _] = credentials(&user);
@@ -1215,7 +1046,7 @@ async fn profile_output_accepts_the_exact_utf8_limits() {
             serde_json::from_str::<Value>(&text).unwrap(),
             json!({"schema": 1, "result": content})
         );
-        assert_eq!(completion_calls(&upstream.calls()).len(), 1);
+        assert_eq!(upstream.calls().len(), 1);
     }
 }
 
@@ -1240,11 +1071,7 @@ async fn output_crlf_is_normalized_and_trimmed_before_limits() {
             }),
         ),
     ] {
-        let (_upstream, gateway) = Upstream::start(
-            models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-            completion(&content),
-        )
-        .await;
+        let (_upstream, gateway) = Upstream::start(completion(&content)).await;
         let fixture = Fixture::new(Some(gateway)).await;
         let user = fixture.user(USER_NUMBER, false).await;
         let [(identity, credential), _] = credentials(&user);
@@ -1266,10 +1093,9 @@ async fn output_crlf_is_normalized_and_trimmed_before_limits() {
 
 #[tokio::test]
 async fn input_crlf_is_normalized_before_forwarding() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"name": "Guide", "context": "Synthetic context."})),
-    )
+    let (upstream, gateway) = Upstream::start(completion(
+        &json!({"name": "Guide", "context": "Synthetic context."}),
+    ))
     .await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
@@ -1283,316 +1109,14 @@ async fn input_crlf_is_normalized_before_forwarding() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let calls = upstream.calls();
-    let sent = completion_calls(&calls);
+    let sent = &calls;
     assert_eq!(sent.len(), 1);
     assert_completion(
-        sent[0].0,
-        sent[0].1,
-        PREFERRED_MODEL,
+        &sent[0].0,
+        &sent[0].1,
         &[("description", json!("Line one.\nLine two."))],
         &user,
     );
-}
-
-#[tokio::test]
-async fn successful_catalog_discovery_is_cached_briefly() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
-    let fixture = Fixture::new(Some(gateway)).await;
-    let user = fixture.user(USER_NUMBER, false).await;
-    let [(identity, credential), _] = credentials(&user);
-    let body = setup_request_body(&["use_installed"]).to_string();
-
-    for _ in 0..3 {
-        assert_eq!(
-            fixture
-                .send(request(identity, credential, body.clone()))
-                .await
-                .status(),
-            StatusCode::OK
-        );
-    }
-    let calls = upstream.calls();
-    assert_eq!(models_calls(&calls), 1);
-    assert_eq!(completion_calls(&calls).len(), 3);
-    let headers = models_headers(&calls);
-    assert_eq!(
-        headers[0].get(AUTHORIZATION).unwrap().to_str().unwrap(),
-        format!("Bearer {GATEWAY_KEY}")
-    );
-    assert_eq!(
-        headers[0].get(USER_AGENT).unwrap().to_str().unwrap(),
-        "Suflyor-Assistant/1.0"
-    );
-}
-
-#[tokio::test]
-async fn catalog_rejects_paid_non_chat_and_unpriced_allowlisted_models() {
-    for (case, listed) in [
-        (
-            "paid preferred",
-            catalog(vec![paid(PREFERRED_MODEL), free(FALLBACK_MODEL)]),
-        ),
-        (
-            "non-chat preferred",
-            catalog(vec![
-                model(PREFERRED_MODEL, "decision", 0.0, 0.0),
-                free(FALLBACK_MODEL),
-            ]),
-        ),
-        (
-            "unpriced preferred",
-            catalog(vec![unpriced(PREFERRED_MODEL), free(FALLBACK_MODEL)]),
-        ),
-    ] {
-        let (upstream, gateway) =
-            Upstream::start(listed, completion(&json!({"choice": "use_installed"}))).await;
-        let fixture = Fixture::new(Some(gateway)).await;
-        let user = fixture.user(USER_NUMBER, false).await;
-        let [(identity, credential), _] = credentials(&user);
-        let response = fixture
-            .send(request(
-                identity,
-                credential,
-                setup_request_body(&["use_installed"]).to_string(),
-            ))
-            .await;
-        assert_eq!(response.status(), StatusCode::OK, "{case}");
-        let calls = upstream.calls();
-        let sent = completion_calls(&calls);
-        assert_eq!(sent.len(), 1, "{case}");
-        assert_completion(
-            sent[0].0,
-            sent[0].1,
-            FALLBACK_MODEL,
-            &[("choices", json!(["use_installed"]))],
-            &user,
-        );
-    }
-}
-
-#[tokio::test]
-async fn the_preferred_free_model_is_selected_when_available() {
-    for listed in [
-        vec![PREFERRED_MODEL, FALLBACK_MODEL],
-        vec![FALLBACK_MODEL, PREFERRED_MODEL],
-    ] {
-        let (upstream, gateway) = Upstream::start(
-            models(&listed),
-            completion(&json!({"choice": "use_installed"})),
-        )
-        .await;
-        let fixture = Fixture::new(Some(gateway)).await;
-        let user = fixture.user(USER_NUMBER, false).await;
-        let [(identity, credential), _] = credentials(&user);
-        let response = fixture
-            .send(request(
-                identity,
-                credential,
-                setup_request_body(&["use_installed"]).to_string(),
-            ))
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let calls = upstream.calls();
-        let sent = completion_calls(&calls);
-        assert!(!sent.is_empty());
-        for (headers, payload) in sent {
-            assert_completion(
-                headers,
-                payload,
-                PREFERRED_MODEL,
-                &[("choices", json!(["use_installed"]))],
-                &user,
-            );
-        }
-        assert_eq!(models_calls(&calls), 1);
-    }
-}
-
-#[tokio::test]
-async fn configured_allowlisted_model_is_preferred_but_paid_configuration_is_ignored() {
-    let (upstream, gateway) = Upstream::start_preferred(
-        FALLBACK_MODEL,
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
-    let fixture = Fixture::new(Some(gateway)).await;
-    let user = fixture.user(USER_NUMBER, false).await;
-    let [(identity, credential), _] = credentials(&user);
-    let response = fixture
-        .send(request(
-            identity,
-            credential,
-            setup_request_body(&["use_installed"]).to_string(),
-        ))
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let calls = upstream.calls();
-    let sent = completion_calls(&calls);
-    assert_eq!(sent.len(), 1);
-    assert_completion(
-        sent[0].0,
-        sent[0].1,
-        FALLBACK_MODEL,
-        &[("choices", json!(["use_installed"]))],
-        &user,
-    );
-
-    let (upstream, gateway) = Upstream::start_preferred(
-        PAID_MODEL,
-        catalog(vec![paid(PAID_MODEL), free(PREFERRED_MODEL)]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
-    let fixture = Fixture::new(Some(gateway)).await;
-    let user = fixture.user(0xbc, false).await;
-    let [(identity, credential), _] = credentials(&user);
-    let response = fixture
-        .send(request(
-            identity,
-            credential,
-            setup_request_body(&["use_installed"]).to_string(),
-        ))
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let calls = upstream.calls();
-    let sent = completion_calls(&calls);
-    assert_eq!(sent.len(), 1);
-    assert_completion(
-        sent[0].0,
-        sent[0].1,
-        PREFERRED_MODEL,
-        &[("choices", json!(["use_installed"]))],
-        &user,
-    );
-}
-
-#[tokio::test]
-async fn an_unavailable_preferred_model_falls_back_to_the_next_free_model() {
-    for (case, listed) in [
-        ("preferred unavailable", models(&[FALLBACK_MODEL])),
-        (
-            "only paid and fallback",
-            catalog(vec![paid(PAID_MODEL), free(FALLBACK_MODEL)]),
-        ),
-    ] {
-        let (upstream, gateway) =
-            Upstream::start(listed, completion(&json!({"choice": "use_installed"}))).await;
-        let fixture = Fixture::new(Some(gateway)).await;
-        let user = fixture.user(USER_NUMBER, false).await;
-        let [(identity, credential), _] = credentials(&user);
-        let response = fixture
-            .send(request(
-                identity,
-                credential,
-                setup_request_body(&["use_installed"]).to_string(),
-            ))
-            .await;
-        assert_eq!(response.status(), StatusCode::OK, "{case}");
-
-        let calls = upstream.calls();
-        let sent = completion_calls(&calls);
-        assert!(!sent.is_empty(), "{case}");
-        for (headers, payload) in sent {
-            assert_completion(
-                headers,
-                payload,
-                FALLBACK_MODEL,
-                &[("choices", json!(["use_installed"]))],
-                &user,
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn missing_compatible_free_models_are_unavailable() {
-    const PRIVATE_ERROR: &str = "synthetic-private-model-list-error";
-
-    for (case, models_response) in [
-        (
-            "paid models only",
-            catalog(vec![paid(PAID_MODEL), paid("synthetic-paid-model")]),
-        ),
-        (
-            "allowlisted free-looking model is paid",
-            catalog(vec![paid(PREFERRED_MODEL), paid(FALLBACK_MODEL)]),
-        ),
-        (
-            "allowlisted model has no cost",
-            catalog(vec![unpriced(PREFERRED_MODEL), unpriced(FALLBACK_MODEL)]),
-        ),
-        (
-            "allowlisted model is not chat",
-            catalog(vec![model(PREFERRED_MODEL, "decision", 0.0, 0.0)]),
-        ),
-        ("empty model list", models(&[])),
-        ("no data", (StatusCode::OK, json!({}))),
-        (
-            "wrong data type",
-            (StatusCode::OK, json!({"data": "synthetic-list"})),
-        ),
-        (
-            "provider error",
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": PRIVATE_ERROR}),
-            ),
-        ),
-    ] {
-        let (upstream, gateway) = Upstream::start(
-            models_response,
-            completion(&json!({"choice": "use_installed"})),
-        )
-        .await;
-        let fixture = Fixture::new(Some(gateway)).await;
-        let user = fixture.user(USER_NUMBER, false).await;
-        let [(identity, credential), _] = credentials(&user);
-        let response = fixture
-            .send(request(identity, credential, setup_body().to_string()))
-            .await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
-        assert_no_store(&response);
-        let text = response_text(response).await;
-        assert!(!text.contains(credential), "{case}");
-        assert!(!text.contains(GATEWAY_KEY), "{case}");
-        assert!(!text.contains(PAID_MODEL), "{case}");
-        assert!(!text.contains(PRIVATE_ERROR), "{case}");
-        assert!(completion_calls(&upstream.calls()).is_empty(), "{case}");
-    }
-}
-
-#[tokio::test]
-async fn first_model_unusable_output_falls_back_to_the_next_free_model() {
-    let (upstream, gateway) = Upstream::start_script(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        vec![
-            completion(&json!({"choice": "not_offered"})),
-            completion(&json!({"choice": "use_installed"})),
-        ],
-    )
-    .await;
-    let fixture = Fixture::new(Some(gateway)).await;
-    let user = fixture.user(USER_NUMBER, false).await;
-    let [(identity, credential), _] = credentials(&user);
-    let response = fixture
-        .send(request(
-            identity,
-            credential,
-            setup_request_body(&["use_installed"]).to_string(),
-        ))
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let calls = upstream.calls();
-    let sent = completion_calls(&calls);
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0].1["model"], json!(PREFERRED_MODEL));
-    assert_eq!(sent[1].1["model"], json!(FALLBACK_MODEL));
 }
 
 #[tokio::test]
@@ -1610,68 +1134,23 @@ async fn malformed_provider_payloads_are_gateway_errors() {
 }
 
 #[tokio::test]
-async fn provider_server_and_auth_failures_fall_back_and_are_hidden() {
-    const PRIVATE_ERROR: &str = "synthetic-private-suflyor-upstream-error";
-    for (first_status, second_status, expected) in [
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::OK,
-            StatusCode::OK,
-        ),
-        (StatusCode::UNAUTHORIZED, StatusCode::OK, StatusCode::OK),
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::BAD_GATEWAY,
-        ),
-        (
-            StatusCode::UNAUTHORIZED,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::BAD_GATEWAY,
-        ),
-    ] {
-        let (upstream, gateway) = Upstream::start_script(
-            models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-            vec![
-                (first_status, json!({"error": PRIVATE_ERROR})),
-                if second_status == StatusCode::OK {
-                    completion(&json!({"choice": "use_installed"}))
-                } else {
-                    (second_status, json!({"error": PRIVATE_ERROR}))
-                },
-            ],
+async fn provider_server_and_auth_failures_return_a_single_gateway_error() {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::INTERNAL_SERVER_ERROR] {
+        assert_upstream_rejected_as_gateway_error(
+            &setup_body(),
+            (status, json!({"error":"synthetic-private-provider-error"})),
         )
         .await;
-        let fixture = Fixture::new(Some(gateway)).await;
-        let user = fixture.user(USER_NUMBER, false).await;
-        let [(identity, credential), _] = credentials(&user);
-        let response = fixture
-            .send(request(identity, credential, setup_body().to_string()))
-            .await;
-        assert_eq!(
-            response.status(),
-            expected,
-            "{first_status}/{second_status}"
-        );
-        assert_no_store(&response);
-        let text = response_text(response).await;
-        assert!(!text.contains(PRIVATE_ERROR));
-        assert!(!text.contains(credential));
-        assert!(!text.contains(GATEWAY_KEY));
-        assert_eq!(completion_calls(&upstream.calls()).len(), 2);
     }
 }
 
 #[tokio::test]
 async fn upstream_throttling_is_preserved_without_falling_back() {
     const PRIVATE_ERROR: &str = "synthetic-private-suflyor-throttle-error";
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            json!({"error": PRIVATE_ERROR}),
-        ),
-    )
+    let (upstream, gateway) = Upstream::start((
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"error": PRIVATE_ERROR}),
+    ))
     .await;
     let fixture = Fixture::new(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
@@ -1685,38 +1164,13 @@ async fn upstream_throttling_is_preserved_without_falling_back() {
     let text = response_text(response).await;
     assert!(!text.contains(PRIVATE_ERROR));
     let calls = upstream.calls();
-    assert_eq!(completion_calls(&calls).len(), 1);
-}
-
-#[tokio::test]
-async fn catalog_throttling_preserves_retry_after_without_a_completion() {
-    let (upstream, gateway) = Upstream::start(
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            json!({"error": "synthetic-private-catalog-throttle"}),
-        ),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
-    let fixture = Fixture::new(Some(gateway)).await;
-    let user = fixture.user(USER_NUMBER, false).await;
-    let [(identity, credential), _] = credentials(&user);
-    let response = fixture
-        .send(request(identity, credential, setup_body().to_string()))
-        .await;
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(response.headers()[RETRY_AFTER], UPSTREAM_RETRY_AFTER);
-    assert_no_store(&response);
-    assert!(completion_calls(&upstream.calls()).is_empty());
+    assert_eq!(calls.len(), 1);
 }
 
 #[tokio::test]
 async fn sibling_products_do_not_consume_suflyor_quota() {
-    let (upstream, gateway) = Upstream::start(
-        models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
-        completion(&json!({"choice": "use_installed"})),
-    )
-    .await;
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let app = router(Some(gateway.clone())).merge(super::nina_assistant::router(Some(gateway)));
     let fixture = Fixture::with_routes(app).await;
     let user = fixture.user(USER_NUMBER, false).await;
@@ -1738,6 +1192,5 @@ async fn sibling_products_do_not_consume_suflyor_quota() {
         assert_eq!(response.status(), StatusCode::OK);
     }
     let calls = upstream.calls();
-    assert_eq!(completion_calls(&calls).len(), 7);
-    assert_eq!(models_calls(&calls), 1);
+    assert_eq!(calls.len(), 7);
 }

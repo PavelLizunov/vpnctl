@@ -135,20 +135,18 @@ own six-per-account and 120-per-source quota buckets and returns
 `Cache-Control: no-store`. See [suflyor-assistant.md](suflyor-assistant.md) for
 the request, response and provider contract.
 
-Configure the owner's OpenCode Zen gateway in `/etc/vpnctl/vpnctld.env`:
+Configure the owner's OpenCode Go subscription in `/etc/vpnctl/vpnctld.env`:
 
 ```sh
-VPNCTLD_SUFLYOR_GATEWAY_URL=https://opencode.ai/zen/v1/chat/completions
-VPNCTLD_SUFLYOR_GATEWAY_MODEL=deepseek-v4.1-flash-free
-VPNCTLD_SUFLYOR_GATEWAY_KEY_FILE=/etc/vpnctl/suflyor-opencode.key
+VPNCTLD_SUFLYOR_GATEWAY_URL=https://opencode.ai/inference/go/openai/v1/chat/completions
+VPNCTLD_SUFLYOR_GATEWAY_MODEL=deepseek-v4.1-flash
+VPNCTLD_SUFLYOR_GATEWAY_KEY_FILE=/etc/vpnctl/nina-opencode-go.key
 ```
 
-The URL must end exactly in `/chat/completions`; vpnctld derives the free-model
-list from `https://opencode.ai/zen/v1/models` and rejects paid, non-chat or
-unpriced entries. Both requests identify as `Suflyor-Assistant/1.0` because
-the Zen catalog commonly returns 403 without an identifying User-Agent. Install
-the key file as `root:user 0640` because the unit runs as `User=user`, and
-never place the key in `Environment=` or in the repo.
+Use the same owner key file as VPNRouter, readable by the daemon as
+`root:user 0640`. When upgrading from Zen, change both URL and model and
+restart vpnctld. Keep the bearer value in the key file. Verify the setup and
+profile tasks through the public ingress.
 
 The production ingress is `https://ninitux.com/api/v1/assistant/suflyor`. Route
 exactly that POST path to the daemon, preserve `Authorization` and
@@ -166,8 +164,7 @@ handle /api/v1/assistant/suflyor {
 ```
 
 Add the proxy address to `VPNCTLD_TRUSTED_PROXIES` (for example
-`127.0.0.1/32`). A valid request with no configured gateway, or with no
-validated free chat model, returns 503 without calling a paid model.
+`127.0.0.1/32`). A valid request without the configured Go endpoint, model and key returns 503.
 
 Build static musl binaries with `just build-release` on a
 [HomeLab worker](agent-workflow.md#remote-builds-and-tests) or in GitHub Actions.
