@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
@@ -19,11 +19,8 @@ const PATH: &str = "/api/v1/assistant/diagnose";
 const OPENCODE_GO: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
 const DEEPSEEK_FLASH: &str = "deepseek-v4.1-flash";
 const UPSTREAM_LIMIT: usize = 32 * 1024;
-const MODEL_LIST_LIMIT: usize = 1024 * 1024;
-const MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_UPSTREAM_RETRY_AFTER: u64 = 60;
 const MAX_UPSTREAM_RETRY_AFTER: u64 = 24 * 60 * 60;
-const SUFLYOR_USER_AGENT: &str = "Suflyor-Assistant/1.0";
 const CHECK_IDS: [&str; 6] = [
     "dns.youtube",
     "dns.discord",
@@ -83,36 +80,6 @@ pub(super) struct Gateway {
     model: String,
     authorization: header::HeaderValue,
     key: Zeroizing<String>,
-    catalog: Arc<Mutex<Option<Catalog>>>,
-}
-
-struct Catalog {
-    fetched_at: Instant,
-    free_chat: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct CatalogModel {
-    id: String,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    cost: Option<CatalogCost>,
-}
-
-#[derive(Deserialize)]
-struct CatalogCost {
-    text: Option<CatalogTextCost>,
-}
-
-#[derive(Deserialize)]
-struct CatalogTextCost {
-    input: Option<CatalogPrice>,
-    output: Option<CatalogPrice>,
-}
-
-#[derive(Deserialize)]
-struct CatalogPrice {
-    price: Option<Value>,
 }
 
 impl Gateway {
@@ -151,7 +118,6 @@ impl Gateway {
             model: model.to_owned(),
             authorization,
             key: Zeroizing::new(key.to_owned()),
-            catalog: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -175,93 +141,7 @@ impl Gateway {
         None
     }
 
-    pub(super) fn model_id(&self) -> &str {
-        &self.model
-    }
-
-    /// Return the models the gateway currently advertises as free chat models.
-    ///
-    /// The OpenCode Zen list carries `type: "chat"` and
-    /// `cost.text.{input,output}.price`. A model is usable only when both
-    /// prices are explicitly zero; a missing or paid price fails closed. The
-    /// list shape and the derived `/models` URL are part of the deployment
-    /// contract. A successful discovery is cached for a short window so one
-    /// user request does not always spend an extra upstream round-trip.
-    pub(super) async fn free_chat_models(&self) -> Result<Vec<String>> {
-        if let Some(models) = self.cached_free_chat_models() {
-            return Ok(models);
-        }
-        let base = self
-            .url
-            .as_str()
-            .strip_suffix("/chat/completions")
-            .ok_or(ApiError::Unavailable)?;
-        let request = self
-            .client
-            .get(format!("{base}/models"))
-            .header(header::AUTHORIZATION, self.authorization.clone())
-            .header(header::USER_AGENT, SUFLYOR_USER_AGENT);
-        let bytes = Self::read_upstream(request, MODEL_LIST_LIMIT, true)
-            .await
-            .map_err(|err| {
-                if let ApiError::Quota(retry) = err {
-                    ApiError::Quota(retry)
-                } else {
-                    ApiError::Unavailable
-                }
-            })?;
-        let payload: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::Unavailable)?;
-        let data = payload["data"].as_array().ok_or(ApiError::Unavailable)?;
-        let free_chat = data.iter().filter_map(free_chat_model).collect::<Vec<_>>();
-        self.cache_free_chat_models(free_chat.clone());
-        Ok(free_chat)
-    }
-
-    fn cached_free_chat_models(&self) -> Option<Vec<String>> {
-        let catalog = self.catalog.lock().unwrap_or_else(|p| p.into_inner());
-        catalog
-            .as_ref()
-            .filter(|catalog| catalog.fetched_at.elapsed() < MODEL_CACHE_TTL)
-            .map(|catalog| catalog.free_chat.clone())
-    }
-
-    fn cache_free_chat_models(&self, models: Vec<String>) {
-        *self.catalog.lock().unwrap_or_else(|p| p.into_inner()) = Some(Catalog {
-            fetched_at: Instant::now(),
-            free_chat: models,
-        });
-    }
-
-    pub(super) fn free_model_request(
-        &self,
-        model: &str,
-        prompt: &str,
-        report: &str,
-        max_tokens: u32,
-    ) -> reqwest::RequestBuilder {
-        let mut body = json!({
-            "model": model,
-            "temperature": 0,
-            "max_tokens": max_tokens,
-            "stream": false,
-            "messages": [{"role":"system","content":prompt}, {"role":"user","content":report}]
-        });
-        if model.starts_with("deepseek-") {
-            // DeepSeek's OpenAI-compatible toggle; Zen passes it through.
-            body["thinking"] = json!({"type": "disabled"});
-        } else if model.starts_with("hy4-") {
-            // Hy4 advertises reasoning efforts `none` and `high`.
-            body["reasoning_effort"] = json!("none");
-        }
-        self.client
-            .post(self.url.clone())
-            .header(header::AUTHORIZATION, self.authorization.clone())
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::USER_AGENT, SUFLYOR_USER_AGENT)
-            .body(body.to_string())
-    }
-
-    fn uses_open_code_flash(&self) -> bool {
+    pub(super) fn uses_open_code_flash(&self) -> bool {
         self.url.as_str() == OPENCODE_GO && self.model == DEEPSEEK_FLASH
     }
 
@@ -276,15 +156,16 @@ impl Gateway {
         report: &str,
         user_agent: &str,
     ) -> reqwest::RequestBuilder {
-        self.chat_request_with_limit(prompt, report, user_agent, 400)
+        self.chat_request_with_options(prompt, report, user_agent, 400, None)
     }
 
-    pub(super) fn chat_request_with_limit(
+    pub(super) fn chat_request_with_options(
         &self,
         prompt: &str,
         report: &str,
         user_agent: &str,
         max_tokens: u32,
+        temperature: Option<u8>,
     ) -> reqwest::RequestBuilder {
         let mut body = json!({
             "model": self.model,
@@ -295,6 +176,9 @@ impl Gateway {
             "max_tokens": max_tokens,
             "stream": false,
         });
+        if let Some(temperature) = temperature {
+            body["temperature"] = json!(temperature);
+        }
         let mut request = self
             .client
             .post(self.url.clone())
@@ -317,7 +201,7 @@ impl Gateway {
     }
 
     pub(super) async fn complete(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
-        Self::read_upstream(request, UPSTREAM_LIMIT, false).await
+        Self::read_upstream(request, false).await
     }
 
     /// The Suflyor route forwards the provider's quota hint; the sibling
@@ -326,12 +210,11 @@ impl Gateway {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<Vec<u8>> {
-        Self::read_upstream(request, UPSTREAM_LIMIT, true).await
+        Self::read_upstream(request, true).await
     }
 
     async fn read_upstream(
         request: reqwest::RequestBuilder,
-        limit: usize,
         forward_retry_after: bool,
     ) -> Result<Vec<u8>> {
         let mut response = request.send().await.map_err(|_| ApiError::Gateway)?;
@@ -344,7 +227,7 @@ impl Gateway {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| ApiError::Gateway)? {
-            if chunk.len() > limit - bytes.len() {
+            if chunk.len() > UPSTREAM_LIMIT - bytes.len() {
                 return Err(ApiError::Gateway);
             }
             bytes.extend_from_slice(&chunk);
@@ -383,17 +266,6 @@ impl Gateway {
     pub(super) fn contains_key(&self, text: &str) -> bool {
         text.contains(self.key.as_str())
     }
-}
-
-fn free_chat_model(value: &Value) -> Option<String> {
-    let model: CatalogModel = serde_json::from_value(value.clone()).ok()?;
-    if model.id.trim().is_empty() || model.kind.as_deref() != Some("chat") {
-        return None;
-    }
-    let text = model.cost?.text?;
-    let input = text.input?.price?;
-    let output = text.output?.price?;
-    (input.as_f64() == Some(0.0) && output.as_f64() == Some(0.0)).then_some(model.id)
 }
 
 fn upstream_retry_after(response: &reqwest::Response) -> u64 {
@@ -473,55 +345,6 @@ mod request_tests {
             .decode_explanation(response.to_string().as_bytes(), "synthetic-subscriber")
             .unwrap();
         assert_eq!(reply["explanation"], "Explanation");
-    }
-
-    #[test]
-    fn catalog_models_are_free_only_with_explicit_zero_prices() {
-        let free = json!({
-            "id": "synthetic-free",
-            "type": "chat",
-            "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
-        });
-        assert_eq!(free_chat_model(&free).as_deref(), Some("synthetic-free"));
-        for rejected in [
-            json!({
-                "id": "synthetic-paid",
-                "type": "chat",
-                "cost": {"text": {"input": {"price": 0}, "output": {"price": 0.5}}}
-            }),
-            json!({
-                "id": "synthetic-missing-price",
-                "type": "chat",
-                "cost": {"text": {"input": {"price": 0}}}
-            }),
-            json!({"id": "synthetic-no-cost", "type": "chat"}),
-            json!({
-                "id": "synthetic-decision",
-                "type": "decision",
-                "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
-            }),
-            json!({
-                "id": "",
-                "type": "chat",
-                "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
-            }),
-        ] {
-            assert!(free_chat_model(&rejected).is_none(), "{rejected}");
-        }
-    }
-
-    #[tokio::test]
-    async fn catalog_discovery_requires_a_chat_completions_endpoint() {
-        let gateway = Gateway::new(
-            "https://synthetic.example/v1",
-            DEEPSEEK_FLASH,
-            "synthetic-key",
-        )
-        .unwrap();
-        assert!(matches!(
-            gateway.free_chat_models().await,
-            Err(ApiError::Unavailable)
-        ));
     }
 }
 
