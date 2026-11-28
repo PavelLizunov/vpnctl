@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 589 (373 prod / 216 test)
-- **Total Rust LOC:** 228,142 (117,443 prod / 110,699 test)
+- **Total Rust LOC:** 228,145 (117,443 prod / 110,702 test)
 - **Database Migrations:** 79
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 164
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,241 (20) | 2,460 (9) | **10,701** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 18 tests | 5,889 (28) | 7,500 (18) | **13,389** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 2,825 (5) | 1,191 (5) | **4,016** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 71,101 (214) | 67,583 (109) | **138,684** |
-| **Total** | | | | **117,443 (373)** | **110,699 (216)** | **228,142** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 71,101 (214) | 67,586 (109) | **138,687** |
+| **Total** | | | | **117,443 (373)** | **110,702 (216)** | **228,145** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -39,8 +39,8 @@
 | `daemon/src/health_monitor/tests.rs` | 1,845 | `daemon` | Prod |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |
+| `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,739 | `daemon` | Test |
 | `daemon/tests/admin_smoke/users.rs` | 1,739 | `daemon` | Test |
-| `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,736 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/servers.rs` | 1,620 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
