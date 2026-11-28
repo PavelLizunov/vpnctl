@@ -247,11 +247,14 @@ fn unpriced(id: &str) -> Value {
 }
 
 fn catalog(entries: Vec<Value>) -> (StatusCode, Value) {
-    (StatusCode::OK, json!({"object": "list", "data": entries}))
+    (
+        StatusCode::OK,
+        json!({"object": "list", "data": Value::Array(entries)}),
+    )
 }
 
 fn models(ids: &[&str]) -> (StatusCode, Value) {
-    catalog(ids.iter().map(|id| free(*id)).collect())
+    catalog(ids.iter().copied().map(free).collect())
 }
 
 fn completion(content: &Value) -> (StatusCode, Value) {
@@ -1233,7 +1236,7 @@ async fn output_crlf_is_normalized_and_trimmed_before_limits() {
             }),
         ),
     ] {
-        let (upstream, gateway) = Upstream::start(
+        let (_upstream, gateway) = Upstream::start(
             models(&[PREFERRED_MODEL, FALLBACK_MODEL]),
             completion(&content),
         )
