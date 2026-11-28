@@ -171,7 +171,11 @@ impl Upstream {
                     let body = models_body.clone();
                     async move {
                         record.send(Call::Models(headers)).unwrap();
-                        (models_status, Json(body))
+                        let mut response = (models_status, Json(body)).into_response();
+                        response
+                            .headers_mut()
+                            .insert(RETRY_AFTER, HeaderValue::from_static(UPSTREAM_RETRY_AFTER));
+                        response
                     }
                 }),
             )
@@ -1169,7 +1173,7 @@ async fn invalid_profile_output_is_a_gateway_error() {
         json!({"name": "a".repeat(97), "context": "Synthetic context."}),
         json!({"context": "Synthetic context."}),
         json!({"name": "\u{202e}Synthetic", "context": "Synthetic context."}),
-        json!({"name": "\nSynthetic", "context": "Synthetic context."}),
+        json!({"name": "Syn\nthetic", "context": "Synthetic context."}),
         json!({"name": "Synthetic", "context": "Synthetic\u{0007}context"}),
         json!({"name": "Synthetic", "context": overflow}),
         json!({"name": "Synthetic", "context": "Synthetic context.", "extra": true}),
