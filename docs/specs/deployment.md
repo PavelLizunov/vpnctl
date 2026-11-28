@@ -127,6 +127,48 @@ unregistered version/commit/platform/arch tuple returns HTTP 200 with
 
 An account can occupy one provider slot. Each daemon has two slots. When either limit is reached, the route returns HTTP 429 with `diagnosis_busy` and `Retry-After: 1`.
 
+### Suflyor setup assistant
+
+`POST /api/v1/assistant/suflyor` uses the same subscription/device credentials,
+the enabled-account check and the 2048-byte body limit as VPNRouter. It has its
+own six-per-account and 120-per-source quota buckets and returns
+`Cache-Control: no-store`. See [suflyor-assistant.md](suflyor-assistant.md) for
+the request, response and provider contract.
+
+Configure the owner's OpenCode Zen gateway in `/etc/vpnctl/vpnctld.env`:
+
+```sh
+VPNCTLD_SUFLYOR_GATEWAY_URL=https://opencode.ai/zen/v1/chat/completions
+VPNCTLD_SUFLYOR_GATEWAY_MODEL=deepseek-v4.1-flash-free
+VPNCTLD_SUFLYOR_GATEWAY_KEY_FILE=/etc/vpnctl/suflyor-opencode.key
+```
+
+The URL must end exactly in `/chat/completions`; vpnctld derives the free-model
+list from `https://opencode.ai/zen/v1/models` and rejects paid, non-chat or
+unpriced entries. Both requests identify as `Suflyor-Assistant/1.0` because
+the Zen catalog commonly returns 403 without an identifying User-Agent. Install
+the key file as `root:user 0640` because the unit runs as `User=user`, and
+never place the key in `Environment=` or in the repo.
+
+The production ingress is `https://ninitux.com/api/v1/assistant/suflyor`. Route
+exactly that POST path to the daemon, preserve `Authorization` and
+`X-Vpnctl-Identity`, keep the 2048-byte limit and authoritatively overwrite
+`X-Real-IP`. The Caddy block used by the existing public proxy is:
+
+```caddyfile
+handle /api/v1/assistant/suflyor {
+    reverse_proxy 127.0.0.1:18402 {
+        header_up -X-Real-IP
+        header_up X-Real-IP {http.request.remote.host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+```
+
+Add the proxy address to `VPNCTLD_TRUSTED_PROXIES` (for example
+`127.0.0.1/32`). A valid request with no configured gateway, or with no
+validated free chat model, returns 503 without calling a paid model.
+
 Build static musl binaries with `just build-release` on a
 [HomeLab worker](agent-workflow.md#remote-builds-and-tests) or in GitHub Actions.
 The CI job installs `musl-tools`, `cmake`, and the Rust

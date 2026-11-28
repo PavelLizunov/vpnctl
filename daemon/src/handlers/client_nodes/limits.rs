@@ -35,7 +35,11 @@ impl PollLimits {
         let now = Instant::now();
         let anonymous = matches!(
             namespace,
-            b"nodes:ip" | b"nina:ip" | b"vpnrouter:assistant:ip" | b"vpnrouter:source-diagnosis:ip"
+            b"nodes:ip"
+                | b"nina:ip"
+                | b"vpnrouter:assistant:ip"
+                | b"vpnrouter:source-diagnosis:ip"
+                | b"suflyor:assistant:ip"
         );
         let (buckets, max_buckets) = if anonymous {
             (&mut self.anonymous_ips, MAX_IP_BUCKETS)
@@ -94,12 +98,15 @@ fn pool(namespace: &[u8]) -> &'static OnceLock<Mutex<PollLimits>> {
     static NINA_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static VPNROUTER_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static VPNROUTER_SOURCE_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
+    static SUFLYOR_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     if namespace.starts_with(b"nina:") {
         &NINA_LIMITS
     } else if namespace.starts_with(b"vpnrouter:assistant:") {
         &VPNROUTER_LIMITS
     } else if namespace.starts_with(b"vpnrouter:source-diagnosis:") {
         &VPNROUTER_SOURCE_LIMITS
+    } else if namespace.starts_with(b"suflyor:assistant:") {
+        &SUFLYOR_LIMITS
     } else {
         &NODE_LIMITS
     }
@@ -133,6 +140,24 @@ mod tests {
         let user = b"vpnrouter:assistant:user";
         assert!(std::ptr::eq(pool(ip), pool(user)));
         assert!(!std::ptr::eq(pool(ip), pool(b"nina:ip")));
+        assert!(!std::ptr::eq(pool(user), pool(b"nodes:device")));
+
+        let owner = Arc::new(RateLimiter::default());
+        let mut limits = PollLimits::default();
+        assert!(limits.acquire(&owner, ip, [1; 32], 120).is_ok());
+        assert_eq!(limits.anonymous_ips.len(), 1);
+        assert!(limits.credentials.is_empty());
+        assert!(limits.acquire(&owner, user, [2; 32], 6).is_ok());
+        assert_eq!(limits.credentials.len(), 1);
+    }
+
+    #[test]
+    fn suflyor_assistant_has_isolated_ip_and_account_capacity() {
+        let ip = b"suflyor:assistant:ip";
+        let user = b"suflyor:assistant:user";
+        assert!(std::ptr::eq(pool(ip), pool(user)));
+        assert!(!std::ptr::eq(pool(ip), pool(b"nina:ip")));
+        assert!(!std::ptr::eq(pool(ip), pool(b"vpnrouter:assistant:ip")));
         assert!(!std::ptr::eq(pool(user), pool(b"nodes:device")));
 
         let owner = Arc::new(RateLimiter::default());
