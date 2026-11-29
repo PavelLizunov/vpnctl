@@ -775,6 +775,16 @@ mod tests {
             assert_eq!(response.headers()["cache-control"], "no-store");
         }
 
+        let missing = Request::builder()
+            .uri("/not-a-route")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(missing).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for header in ["cache-control", "x-content-type-options", "x-frame-options"] {
+            assert!(!response.headers().contains_key(header), "{header}");
+        }
+
         let webhook = Request::builder()
             .method("POST")
             .uri("/api/v1/suflyor/p100/telegram/webhook")

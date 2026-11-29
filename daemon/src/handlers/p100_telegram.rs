@@ -305,8 +305,8 @@ fn routes(runtime: Option<Arc<P100Runtime>>) -> Router<AppState> {
             WEBHOOK_PATH,
             post(webhook).layer(DefaultBodyLimit::max(UPDATE_BODY_LIMIT)),
         )
-        .layer(Extension(runtime))
-        .layer(
+        .route_layer(Extension(runtime))
+        .route_layer(
             tower_http::set_header::SetResponseHeaderLayer::if_not_present(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("no-store"),

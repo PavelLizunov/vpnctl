@@ -148,11 +148,12 @@ struct ModelCard {
 }
 
 pub(crate) fn router(state: AppState) -> Router {
+    // Keep middleware off the fallback that Axum merges into the legacy router.
     let meta = Router::new()
         .route(STATUS_PATH, post(status))
         .route(CONNECT_PATH, post(connect))
-        .layer(RequestBodyLimitLayer::new(META_BODY_LIMIT))
-        .layer(TimeoutLayer::with_status_code(
+        .route_layer(RequestBodyLimitLayer::new(META_BODY_LIMIT))
+        .route_layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             META_TIMEOUT,
         ));
@@ -161,23 +162,23 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(MODELS_PATH_TRAILING, get(models))
         .route(CHAT_PATH, post(chat_completions))
         .route(CHAT_PATH_TRAILING, post(chat_completions))
-        .layer(RequestBodyLimitLayer::new(MAX_CHAT_BODY));
+        .route_layer(RequestBodyLimitLayer::new(MAX_CHAT_BODY));
     // Production selector: the bot loads its runtime from inventory per request.
     // Tests use p100_telegram::router_with_runtime instead.
     let telegram = super::p100_telegram::router()
-        .layer(axum::middleware::from_fn(require_webhook_secret_header));
+        .route_layer(axum::middleware::from_fn(require_webhook_secret_header));
     meta.merge(inference)
         .merge(telegram)
         .with_state(state)
-        .layer(SetResponseHeaderLayer::if_not_present(
+        .route_layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
-        .layer(SetResponseHeaderLayer::if_not_present(
+        .route_layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
-        .layer(SetResponseHeaderLayer::if_not_present(
+        .route_layer(SetResponseHeaderLayer::if_not_present(
             header::X_FRAME_OPTIONS,
             HeaderValue::from_static("DENY"),
         ))
