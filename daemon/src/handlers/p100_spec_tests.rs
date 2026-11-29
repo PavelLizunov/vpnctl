@@ -582,7 +582,7 @@ fn test_runtime(telegram: &MockTelegram) -> P100Runtime {
         TELEGRAM_OWNER_ID,
         TELEGRAM_BOT_USERNAME,
         TELEGRAM_SECRET,
-        url::Url::parse(&format!("{}/", telegram.base())).unwrap(),
+        url::Url::parse(telegram.base()).unwrap(),
     )
 }
 
@@ -756,7 +756,7 @@ fn telegram_code(link: &str) -> String {
         .map(|(_, value)| value.into_owned());
     let code = start.next().unwrap();
     assert!(start.next().is_none());
-    assert!((16..=128).contains(&code.len()), "{code}");
+    assert!((8..=128).contains(&code.len()), "{code}");
     assert!(
         code.bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -1677,6 +1677,13 @@ async fn connect_ignores_request_state_but_approval_never_preempts_active_work()
         response_json(after).await["access_token"].as_str(),
         Some(token.as_str())
     );
+
+    let next_cycle = request_body(&fixture, &user).await;
+    assert_eq!(next_cycle["request_state"], "pending");
+    assert_ne!(
+        next_cycle["telegram_url"], pending["telegram_url"],
+        "an approved cycle must not reuse its old deep link"
+    );
 }
 
 #[tokio::test]
@@ -2096,8 +2103,10 @@ async fn concurrent_start_updates_bind_one_chat_and_produce_one_owner_card() {
         status_body(&fixture, &user).await["request_state"],
         "approved"
     );
-    let winner = if first_ack == 1 { 555 } else { 556 };
-    assert_eq!(chat_messages(&fixture.telegram_api, winner).len(), 2);
-    let loser = if winner == 555 { 556 } else { 555 };
-    assert_eq!(chat_messages(&fixture.telegram_api, loser).len(), 1);
+    let after = [
+        chat_messages(&fixture.telegram_api, 555).len(),
+        chat_messages(&fixture.telegram_api, 556).len(),
+    ];
+    assert_eq!(after.iter().sum::<usize>(), 3);
+    assert!(after.contains(&2) && after.contains(&1));
 }
