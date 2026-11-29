@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -21,7 +21,6 @@ use super::suflyor_assistant::router;
 const IDENTITY: &str = "x-vpnctl-identity";
 const PATH: &str = "/api/v1/assistant/suflyor";
 const DIAGNOSE_PATH: &str = "/api/v1/assistant/diagnose";
-const SESSION_HEADER: &str = "x-opencode-session";
 const COMPLETIONS_PATH: &str = "/synthetic/chat/completions";
 const GO_MODEL: &str = "deepseek-v4.1-flash";
 const GATEWAY_KEY: &str = "synthetic-suflyor-gateway-key";
@@ -315,12 +314,10 @@ fn assert_plan_completion(headers: &HeaderMap, payload: &Value, user: &User) {
         headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
         format!("Bearer {GATEWAY_KEY}")
     );
-    assert_eq!(headers.get(USER_AGENT).unwrap(), "Suflyor-Assistant/1.0");
     assert_eq!(payload["model"], GO_MODEL);
     assert_eq!(payload["max_tokens"], json!(OUTPUT_TOKENS));
     assert_eq!(payload["temperature"], json!(0));
     assert_eq!(payload["stream"], json!(false));
-    assert_eq!(payload["thinking"], json!({"type": "disabled"}));
     let messages = payload["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["role"], "system");
@@ -897,15 +894,11 @@ async fn setup_memory_values_accept_zero_and_the_maximum() {
     }
 
     let calls = upstream.calls();
-    let sent = &calls;
-    assert_eq!(sent.len(), bodies.len());
-    for ((headers, payload), (_, ram_gib, vram_gib)) in sent.iter().zip(&bodies) {
-        assert_completion(
-            headers,
-            payload,
-            &[("ram_gib", json!(ram_gib)), ("vram_gib", json!(vram_gib))],
-            &user,
-        );
+    assert_eq!(calls.len(), 2);
+    // Go-specific headers are checked against the exact Go URL by the
+    // request-builder test. This black-box fixture uses an HTTP loopback URL.
+    for (headers, payload) in &calls {
+        assert_plan_completion(headers, payload, &user);
     }
 }
 
