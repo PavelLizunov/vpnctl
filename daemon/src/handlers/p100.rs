@@ -265,11 +265,11 @@ async fn models(State(state): State<AppState>, request: Request) -> Response {
     )
     .await
     {
-        return openai_error(error);
+        return openai_error(&error);
     }
     let model = state.p100.model();
     if model.is_empty() {
-        return openai_error(P100Error::Offline);
+        return openai_error(&P100Error::Offline);
     }
     Json(ModelList {
         object: "list",
@@ -293,11 +293,11 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
     )
     .await
     {
-        return openai_error(error);
+        return openai_error(&error);
     }
     let body: Value = match read_report(request, &state).await {
         Ok(body) => body,
-        Err(error) => return openai_error(map_read_error(error)),
+        Err(error) => return openai_error(&map_read_error(&error)),
     };
     match state.p100.chat(body).await {
         Ok(ChatOutcome::Json { body }) => json_response(body),
@@ -305,7 +305,7 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
             response,
             admission,
         }) => stream_response(response, admission, state.p100.sse_idle_timeout()),
-        Err(error) => openai_error(error),
+        Err(error) => openai_error(&error),
     }
 }
 
@@ -318,7 +318,7 @@ async fn authorize_meta(
 ) -> Result<AuthorizedAccount, P100Error> {
     let account = authorized_account(state, headers, extensions, b"p100:meta:ip")
         .await
-        .map_err(map_auth_error)?;
+        .map_err(|error| map_auth_error(&error))?;
     if !state
         .inv
         .p100_subscription_active(&vpnctl_core::UserId(account.id.clone()))
@@ -398,7 +398,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 async fn read_empty(request: Request, state: &AppState) -> Result<Empty, P100Error> {
     read_report::<Empty>(request, state)
         .await
-        .map_err(map_read_error)
+        .map_err(|error| map_read_error(&error))
 }
 
 async fn require_webhook_secret_header(request: Request, next: axum::middleware::Next) -> Response {
@@ -410,19 +410,19 @@ async fn require_webhook_secret_header(request: Request, next: axum::middleware:
     next.run(request).await
 }
 
-fn map_read_error(error: ApiError) -> P100Error {
+fn map_read_error(error: &ApiError) -> P100Error {
     match error {
         ApiError::TooLarge => P100Error::TooLarge,
-        ApiError::Quota(retry) => P100Error::Quota(retry),
+        ApiError::Quota(retry) => P100Error::Quota(*retry),
         _ => P100Error::Invalid,
     }
 }
 
-fn map_auth_error(error: ApiError) -> P100Error {
+fn map_auth_error(error: &ApiError) -> P100Error {
     match error {
         ApiError::Unauthorized => P100Error::Unauthorized,
         ApiError::Disabled => P100Error::Disabled,
-        ApiError::Quota(retry) => P100Error::Quota(retry),
+        ApiError::Quota(retry) => P100Error::Quota(*retry),
         _ => P100Error::Unavailable,
     }
 }
@@ -484,7 +484,7 @@ fn stream_response(upstream: reqwest::Response, admission: Admission, idle: Dura
     response
 }
 
-fn openai_error(error: P100Error) -> Response {
+fn openai_error(error: &P100Error) -> Response {
     let (status, message, code, retry) = match error {
         P100Error::Unauthorized => (
             StatusCode::UNAUTHORIZED,
@@ -557,7 +557,7 @@ fn openai_error(error: P100Error) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             "Quota exceeded",
             "quota_exceeded",
-            retry,
+            *retry,
         ),
         P100Error::Upstream => (
             StatusCode::BAD_GATEWAY,

@@ -617,8 +617,8 @@ pub(super) fn prepare_chat(body: Value, expected_model: &str) -> Result<Prepared
         object.remove("max_completion_tokens"),
     ) {
         (None, None) => DEFAULT_MAX_OUTPUT_TOKENS,
-        (Some(value), None) | (None, Some(value)) => token_limit(value)?,
-        (Some(left), Some(right)) => token_limit(left)?.min(token_limit(right)?),
+        (Some(value), None) | (None, Some(value)) => token_limit(&value)?,
+        (Some(left), Some(right)) => token_limit(&left)?.min(token_limit(&right)?),
     };
     let force_n_one = match object.remove("n") {
         None => false,
@@ -657,7 +657,7 @@ pub(super) fn prepare_chat(body: Value, expected_model: &str) -> Result<Prepared
     })
 }
 
-fn token_limit(value: Value) -> Result<u64, P100Error> {
+fn token_limit(value: &Value) -> Result<u64, P100Error> {
     let limit = value.as_u64().ok_or(P100Error::Invalid)?;
     if limit == 0 {
         return Err(P100Error::Invalid);

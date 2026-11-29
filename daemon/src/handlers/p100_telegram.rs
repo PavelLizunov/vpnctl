@@ -369,11 +369,11 @@ async fn active_runtime(
         .ok_or(P100Error::Unavailable)
 }
 
-fn map_auth_error(error: ApiError) -> P100Error {
+fn map_auth_error(error: &ApiError) -> P100Error {
     match error {
         ApiError::Unauthorized => P100Error::Unauthorized,
         ApiError::Disabled => P100Error::SubscriptionDisabled,
-        ApiError::Quota(retry) => P100Error::Quota(retry),
+        ApiError::Quota(retry) => P100Error::Quota(*retry),
         _ => P100Error::Unavailable,
     }
 }
@@ -406,10 +406,10 @@ async fn authorize_subscriber(
     let extensions = Extensions::new();
     authorized_account(state, headers, &extensions, b"p100:meta:ip")
         .await
-        .map_err(map_auth_error)
+        .map_err(|error| map_auth_error(&error))
 }
 
-fn json_error(rejection: JsonRejection) -> P100Error {
+fn json_error(rejection: &JsonRejection) -> P100Error {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         P100Error::TooLarge
     } else {
@@ -437,7 +437,7 @@ async fn create_request(
         .map_err(|retry| P100Error::Quota(Some(retry)))?;
     let Json(EmptyRequest {}) = Json::<EmptyRequest>::from_request(request, &state)
         .await
-        .map_err(json_error)?;
+        .map_err(|rejection| json_error(&rejection))?;
 
     let now = Utc::now();
     let request_id = vpnctl_crypto::gen_uuid();
@@ -524,7 +524,7 @@ async fn process_webhook(
     }
     let Json(update) = Json::<TelegramUpdate>::from_request(request, &state)
         .await
-        .map_err(json_error)?;
+        .map_err(|rejection| json_error(&rejection))?;
     process_update(&state, &runtime, update).await
 }
 

@@ -287,7 +287,7 @@ async fn response_header_timeout_returns_504_and_releases_admission() {
         "a headers timeout must not retry inference"
     );
     assert_eq!(
-        super::openai_error(super::P100Error::Timeout).status(),
+        super::openai_error(&super::P100Error::Timeout).status(),
         StatusCode::GATEWAY_TIMEOUT
     );
 }

@@ -298,7 +298,7 @@ async fn strata_chat(
             first,
             last,
         } => {
-            let release = Arc::clone(&release);
+            let release = Arc::clone(release);
             let first = first.to_string();
             let last = last.to_string();
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
