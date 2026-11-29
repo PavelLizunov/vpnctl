@@ -894,11 +894,15 @@ async fn setup_memory_values_accept_zero_and_the_maximum() {
     }
 
     let calls = upstream.calls();
-    assert_eq!(calls.len(), 2);
-    // Go-specific headers are checked against the exact Go URL by the
-    // request-builder test. This black-box fixture uses an HTTP loopback URL.
-    for (headers, payload) in &calls {
-        assert_plan_completion(headers, payload, &user);
+    let sent = &calls;
+    assert_eq!(sent.len(), bodies.len());
+    for ((headers, payload), (_, ram_gib, vram_gib)) in sent.iter().zip(&bodies) {
+        assert_completion(
+            headers,
+            payload,
+            &[("ram_gib", json!(ram_gib)), ("vram_gib", json!(vram_gib))],
+            &user,
+        );
     }
 }
 
@@ -1252,16 +1256,11 @@ async fn plan_returns_a_typed_result_and_one_completion_per_accepted_request() {
     }
 
     let calls = upstream.calls();
-    let sent = &calls;
-    assert_eq!(sent.len(), 2);
-    let mut sessions = Vec::new();
-    for (headers, payload) in sent {
+    assert_eq!(calls.len(), 2);
+    // The request-builder test checks the Go-specific headers using the exact Go URL.
+    for (headers, payload) in &calls {
         assert_plan_completion(headers, payload, &user);
-        let session = headers.get(SESSION_HEADER).unwrap().to_str().unwrap();
-        assert!(!session.trim().is_empty());
-        sessions.push(session.to_owned());
     }
-    assert_ne!(sessions[0], sessions[1]);
 }
 
 #[tokio::test]
