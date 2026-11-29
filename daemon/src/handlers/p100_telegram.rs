@@ -1,9 +1,11 @@
+use std::ffi::OsStr;
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State, rejection::JsonRejection};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
@@ -30,7 +32,9 @@ const SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 
 const OWNER_ID_ENV: &str = "VPNCTLD_SUFLYOR_P100_TELEGRAM_OWNER_ID";
 const USERNAME_ENV: &str = "VPNCTLD_SUFLYOR_P100_TELEGRAM_BOT_USERNAME";
+const TOKEN_FILE_ENV: &str = "VPNCTLD_SUFLYOR_P100_TELEGRAM_TOKEN_FILE";
 const SECRET_ENV: &str = "VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET";
+const SECRET_FILE_ENV: &str = "VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET_FILE";
 const PROXY_ENV: &str = "VPNCTLD_SUFLYOR_P100_TELEGRAM_PROXY";
 const LEGACY_PROXY_ENV: &str = "VPNCTLD_HTTPS_PROXY";
 const API_BASE_ENV: &str = "VPNCTLD_SUFLYOR_P100_TELEGRAM_API_BASE";
@@ -38,6 +42,7 @@ const TTL_ENV: &str = "VPNCTLD_SUFLYOR_P100_REQUEST_TTL_SECS";
 
 const DEFAULT_API_BASE: &str = "https://api.telegram.org";
 const DEFAULT_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+const SECRET_FILE_MAX_BYTES: u64 = 4096;
 const MIN_TTL_SECS: i64 = 60 * 60;
 const MAX_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 const REQUEST_BODY_LIMIT: usize = 2 * 1024;
@@ -77,23 +82,39 @@ impl fmt::Debug for P100Runtime {
 
 impl P100Runtime {
     async fn load(inventory: &SqliteInventory) -> anyhow::Result<Option<Self>> {
-        let Some(config) = inventory.get_telegram_config().await? else {
+        let config = inventory.get_telegram_config().await?;
+        let token_file = std::env::var_os(TOKEN_FILE_ENV);
+        let Some(token) = resolve_token(
+            token_file.as_deref(),
+            config.as_ref().and_then(|config| config.token.as_deref()),
+        ) else {
+            if token_file.is_some() {
+                tracing::warn!(
+                    target = "vpnctld::p100_telegram",
+                    setting = TOKEN_FILE_ENV,
+                    "P100 Telegram token file is unavailable or invalid; the bot stays unavailable"
+                );
+            }
             return Ok(None);
         };
-        let Some(token) = config
-            .token
-            .as_deref()
-            .filter(|token| crate::alert_sink::valid_telegram_bot_token(token))
-        else {
-            return Ok(None);
-        };
-        let Some(owner_id) = owner_id(&config) else {
+        let Some(owner_id) = owner_id(config.as_ref()) else {
             return Ok(None);
         };
         let Some(username) = bot_username() else {
             return Ok(None);
         };
-        let Some(webhook_secret) = webhook_secret() else {
+        let secret_file = std::env::var_os(SECRET_FILE_ENV);
+        let env_secret = std::env::var(SECRET_ENV).ok();
+        let Some(webhook_secret) =
+            resolve_webhook_secret(secret_file.as_deref(), env_secret.as_deref())
+        else {
+            if secret_file.is_some() {
+                tracing::warn!(
+                    target = "vpnctld::p100_telegram",
+                    setting = SECRET_FILE_ENV,
+                    "P100 Telegram webhook secret file is unavailable or invalid; the bot stays unavailable"
+                );
+            }
             return Ok(None);
         };
         let Some(api_base) = api_base() else {
@@ -117,7 +138,11 @@ impl P100Runtime {
             webhook_secret,
             api_base,
             proxy,
-            locale: Locale::from_lang_code(config.language.as_deref()),
+            locale: Locale::from_lang_code(
+                config
+                    .as_ref()
+                    .and_then(|config| config.language.as_deref()),
+            ),
             ttl: request_ttl(),
         }))
     }
@@ -151,10 +176,34 @@ fn positive_id(raw: &str) -> Option<i64> {
         .filter(|id| *id > 0)
 }
 
-fn owner_id(config: &TelegramConfig) -> Option<i64> {
+fn owner_id(config: Option<&TelegramConfig>) -> Option<i64> {
     match std::env::var(OWNER_ID_ENV) {
         Ok(raw) => positive_id(&raw),
-        Err(_) => config.chat_id.as_deref().and_then(positive_id),
+        Err(_) => config
+            .and_then(|config| config.chat_id.as_deref())
+            .and_then(positive_id),
+    }
+}
+
+fn read_secret_file(path: &OsStr) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = file.take(SECRET_FILE_MAX_BYTES + 1);
+    let mut value = String::new();
+    reader.read_to_string(&mut value).ok()?;
+    if value.len() as u64 > SECRET_FILE_MAX_BYTES {
+        return None;
+    }
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn resolve_token(token_file: Option<&OsStr>, inventory_token: Option<&str>) -> Option<String> {
+    match token_file {
+        Some(path) => read_secret_file(path)
+            .filter(|token| crate::alert_sink::valid_telegram_bot_token(token)),
+        None => inventory_token
+            .filter(|token| crate::alert_sink::valid_telegram_bot_token(token))
+            .map(str::to_owned),
     }
 }
 
@@ -173,14 +222,20 @@ fn bot_username() -> Option<String> {
     valid_bot_username(name).then(|| name.to_owned())
 }
 
-fn webhook_secret() -> Option<String> {
-    let raw = std::env::var(SECRET_ENV).ok()?;
-    let secret = raw.trim();
+fn valid_webhook_secret(secret: &str) -> Option<String> {
+    let secret = secret.trim();
     ((1..=256).contains(&secret.len())
         && secret
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
     .then(|| secret.to_owned())
+}
+
+fn resolve_webhook_secret(secret_file: Option<&OsStr>, env_secret: Option<&str>) -> Option<String> {
+    match secret_file {
+        Some(path) => read_secret_file(path).and_then(|secret| valid_webhook_secret(&secret)),
+        None => env_secret.and_then(valid_webhook_secret),
+    }
 }
 
 fn api_base() -> Option<Url> {
@@ -314,19 +369,44 @@ async fn active_runtime(
         .ok_or(P100Error::Unavailable)
 }
 
-async fn authorize(
+fn map_auth_error(error: ApiError) -> P100Error {
+    match error {
+        ApiError::Unauthorized => P100Error::Unauthorized,
+        ApiError::Disabled => P100Error::SubscriptionDisabled,
+        ApiError::Quota(retry) => P100Error::Quota(retry),
+        _ => P100Error::Unavailable,
+    }
+}
+
+fn enforce_meta_ip(
     state: &AppState,
-    request: &Request,
-    ip_bucket: &[u8],
+    headers: &HeaderMap,
+    extensions: &Extensions,
+) -> Result<(), P100Error> {
+    if let Some(axum::extract::ConnectInfo(peer)) =
+        extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        let ip = crate::real_ip::resolve_peer_real_ip(headers, peer.ip());
+        limits::acquire(&state.rate_limiter, b"p100:meta:ip", &ip.to_string(), 120)
+            .map_err(|retry| P100Error::Quota(Some(retry)))?;
+    }
+    Ok(())
+}
+
+/// Shared subscriber credential check for the gateway worker.
+///
+/// This validates `Authorization` + `X-Vpnctl-Identity` against inventory and
+/// maps disabled/unknown accounts. It deliberately does not apply the source-IP
+/// or per-account quota; the caller handles IP separately and then applies its
+/// own subscription/limit checks.
+pub(in crate::handlers) async fn authorize_subscriber(
+    state: &AppState,
+    headers: &HeaderMap,
 ) -> Result<AuthorizedAccount, P100Error> {
-    authorized_account(state, request.headers(), request.extensions(), ip_bucket)
+    let extensions = Extensions::new();
+    authorized_account(state, headers, &extensions, b"p100:meta:ip")
         .await
-        .map_err(|error| match error {
-            ApiError::Unauthorized => P100Error::Unauthorized,
-            ApiError::Disabled => P100Error::SubscriptionDisabled,
-            ApiError::Quota(retry) => P100Error::Quota(retry),
-            _ => P100Error::Unavailable,
-        })
+        .map_err(map_auth_error)
 }
 
 fn json_error(rejection: JsonRejection) -> P100Error {
@@ -343,7 +423,8 @@ async fn create_request(
     request: Request,
 ) -> Result<Json<RequestReply>, P100Error> {
     let runtime = active_runtime(&state, runtime.as_deref()).await?;
-    let account = authorize(&state, &request, b"p100:meta:ip").await?;
+    enforce_meta_ip(&state, request.headers(), request.extensions())?;
+    let account = authorize_subscriber(&state, request.headers()).await?;
     if !state
         .inv
         .p100_subscription_active(&vpnctl_core::UserId(account.id.clone()))
@@ -1206,10 +1287,12 @@ impl TelegramApi {
 
     async fn call(&self, method: &str, body: &Value) -> Result<Value, TelegramError> {
         let url = self.method_url(method)?;
+        let body = serde_json::to_vec(body).map_err(|_| TelegramError::InvalidResponse)?;
         let response = self
             .client
             .post(url)
-            .json(body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
             .send()
             .await
             .map_err(|_| TelegramError::Transport)?;
@@ -1392,6 +1475,66 @@ mod tests {
         assert!(!valid_bot_username("suflyor_test"));
         assert!(secret_matches("synthetic-secret", "synthetic-secret"));
         assert!(!secret_matches("synthetic-secret", "synthetic-secret2"));
+    }
+
+    #[test]
+    fn separate_token_file_wins_and_missing_or_invalid_files_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p100-bot-token");
+        let file_token = "9876543210:AAH_file_synthetic_token";
+        let global_token = "1234567890:AAH_global_synthetic_token";
+        std::fs::write(&path, format!("{file_token}\n")).unwrap();
+        assert_eq!(
+            resolve_token(Some(path.as_os_str()), Some(global_token)).as_deref(),
+            Some(file_token)
+        );
+        assert_eq!(
+            resolve_token(None, Some(global_token)).as_deref(),
+            Some(global_token)
+        );
+
+        let missing = dir.path().join("missing-token");
+        assert_eq!(
+            resolve_token(Some(missing.as_os_str()), Some(global_token)),
+            None,
+            "a specified but missing file must not fall back to the global bot"
+        );
+        std::fs::write(&path, "not-a-token").unwrap();
+        assert_eq!(
+            resolve_token(Some(path.as_os_str()), Some(global_token)),
+            None,
+            "a specified but invalid file must not fall back to the global bot"
+        );
+        assert_eq!(resolve_token(None, Some("not-a-token")), None);
+    }
+
+    #[test]
+    fn webhook_secret_file_wins_and_missing_or_invalid_files_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p100-webhook-secret");
+        std::fs::write(&path, "file-secret_123\n").unwrap();
+        assert_eq!(
+            resolve_webhook_secret(Some(path.as_os_str()), Some("env-secret_123")).as_deref(),
+            Some("file-secret_123")
+        );
+        assert_eq!(
+            resolve_webhook_secret(None, Some("env-secret_123")).as_deref(),
+            Some("env-secret_123")
+        );
+
+        let missing = dir.path().join("missing-secret");
+        assert_eq!(
+            resolve_webhook_secret(Some(missing.as_os_str()), Some("env-secret_123")),
+            None,
+            "a specified but missing secret file must not fall back to env"
+        );
+        std::fs::write(&path, "bad secret!").unwrap();
+        assert_eq!(
+            resolve_webhook_secret(Some(path.as_os_str()), Some("env-secret_123")),
+            None,
+            "a specified but invalid secret file must not fall back to env"
+        );
+        assert_eq!(resolve_webhook_secret(None, Some("bad secret!")), None);
     }
 
     #[test]

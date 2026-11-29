@@ -175,7 +175,11 @@ cycle, and a final cycle never blocks a later request. An owner decision checks
 old button cannot approve it. The approval notice only says the owner agreed
 and Suflyor will connect when P100 is free; it never preempts a running stream.
 Outbox delivery is serialized per request by a lease and is retried on webhook
-503/restart. See [suflyor-p100-telegram.md](suflyor-p100-telegram.md).
+503/restart. A dedicated bot token may come from
+`VPNCTLD_SUFLYOR_P100_TELEGRAM_TOKEN_FILE` and the webhook secret from
+`VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET_FILE`; both file forms are fail-closed and
+take priority over the global notification token / env secret. See
+[suflyor-p100-telegram.md](suflyor-p100-telegram.md).
 
 ### Configuration
 

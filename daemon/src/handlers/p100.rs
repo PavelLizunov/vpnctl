@@ -187,8 +187,14 @@ async fn status(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Json<StatusResponse>, P100Error> {
-    let account =
-        authorize_meta(&state, &request, b"p100:status:user", STATUS_ACCOUNT_LIMIT).await?;
+    let account = authorize_meta(
+        &state,
+        request.headers().clone(),
+        request.extensions().clone(),
+        b"p100:status:user",
+        STATUS_ACCOUNT_LIMIT,
+    )
+    .await?;
     let _: Empty = read_empty(request, &state).await?;
     let (capacity, request_state) = tokio::join!(
         state.p100.capacity(),
@@ -211,7 +217,8 @@ async fn connect(
 ) -> Result<Json<ConnectResponse>, P100Error> {
     let account = authorize_meta(
         &state,
-        &request,
+        request.headers().clone(),
+        request.extensions().clone(),
         b"p100:connect:user",
         CONNECT_ACCOUNT_LIMIT,
     )
@@ -300,18 +307,14 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
 
 async fn authorize_meta(
     state: &AppState,
-    request: &Request,
+    headers: HeaderMap,
+    extensions: Extensions,
     account_bucket: &[u8],
     account_limit: u32,
 ) -> Result<AuthorizedAccount, P100Error> {
-    let account = authorized_account(
-        state,
-        request.headers(),
-        request.extensions(),
-        b"p100:meta:ip",
-    )
-    .await
-    .map_err(map_auth_error)?;
+    let account = authorized_account(state, &headers, &extensions, b"p100:meta:ip")
+        .await
+        .map_err(map_auth_error)?;
     if !state
         .inv
         .p100_subscription_active(&vpnctl_core::UserId(account.id.clone()))

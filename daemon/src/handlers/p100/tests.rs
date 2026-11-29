@@ -333,13 +333,15 @@ async fn sse_idle_timeout_ends_body_and_releases_admission() {
     };
     let response = super::stream_response(response, admission, p100.sse_idle_timeout());
     let body = response.into_body();
-    let bytes = tokio::time::timeout(
+    let bytes = match tokio::time::timeout(
         Duration::from_millis(150),
         axum::body::to_bytes(body, 64 * 1024),
     )
     .await
-    .expect("SSE idle timeout must end the body before the mock closes")
-    .unwrap();
+    {
+        Ok(bytes) => bytes.unwrap(),
+        Err(_) => panic!("SSE idle timeout must end the body before the mock closes"),
+    };
     assert!(String::from_utf8_lossy(&bytes).contains("upstream_timeout"));
     wait_available(&p100).await;
     assert_eq!(mock.chats(), 1, "a timeout must not retry inference");

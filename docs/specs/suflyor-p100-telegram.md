@@ -123,23 +123,47 @@ handled; every other update is recorded and acknowledged.
 
 ### Configuration
 
-The bot token and notification language are the existing
-`/admin/settings/notifications` values; no second token store or admin page is
-introduced. Set these in `/etc/vpnctl/vpnctld.env`:
+By default the bot token and notification language come from the existing
+`/admin/settings/notifications` values; the global notification bot and its
+database rows are otherwise untouched. A dedicated bot can instead use a
+server-side token file:
 
 ```sh
-# Required. The numeric Telegram user id allowed to approve or deny.
+# Optional. If set, only this file is used; it must exist and validate.
+VPNCTLD_SUFLYOR_P100_TELEGRAM_TOKEN_FILE=/etc/vpnctl/suflyor-p100-bot.token
+# Required unless the legacy global token is used.
 VPNCTLD_SUFLYOR_P100_TELEGRAM_OWNER_ID=123456789
 # Required. Bot username without '@', for the https://t.me/<bot>?start= link.
 VPNCTLD_SUFLYOR_P100_TELEGRAM_BOT_USERNAME=suflyor_access_bot
-# Required. Telegram's secret_token for setWebhook, 1..256 [A-Za-z0-9_-].
+# Required unless VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET_FILE is set.
 VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET=<webhook-secret>
 ```
 
+`VPNCTLD_SUFLYOR_P100_TELEGRAM_TOKEN_FILE` takes priority over the global
+inventory token. When it is present, the file is the only token source: a
+missing, unreadable, oversized, empty or malformed file keeps the bot
+unavailable (HTTP 503) and never falls back to the global notification bot.
+The file is trimmed of surrounding whitespace and must contain one valid
+Telegram bot token (`<digits>:<token>`). This path is what lets the separate
+P100 bot run without any global inventory Telegram token; explicit owner id,
+bot username and webhook secret are then sufficient. The global notification
+language is reused when the global config row exists; otherwise locale is
+`en`.
+
+`VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET_FILE` takes priority over
+`VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET` with the same fail-closed rule: if the
+file variable is present, its file is the only webhook-secret source.
+A missing or invalid secret file keeps the bot at 503 and never falls back to
+the env secret. Valid values are 1..256 bytes of `[A-Za-z0-9_-]`.
+
 If `OWNER_ID` is unset, a purely numeric positive
-`notification_settings.telegram_chat_id` is reused as the owner id. The bot
-stays unavailable (HTTP 503) until the token, owner id, username and webhook
-secret are valid.
+`notification_settings.telegram_chat_id` is reused as the owner id when the
+global config exists. The bot stays unavailable (HTTP 503) until the selected
+token source, owner id, username and selected webhook-secret source are valid.
+No global notification settings or delivery state are written by this module.
+Install token and secret files as `root:user 0640` (or `0600`) and never put
+live values in the repository, shell history or logs. Neither file path nor
+contents are logged; failure messages name only the environment variable.
 
 Telegram API egress must be explicit. `VPNCTLD_SUFLYOR_P100_TELEGRAM_PROXY`
 takes an `http://` or `https://` HTTP CONNECT proxy URL and is passed to
@@ -175,6 +199,14 @@ assistant and keeps `Authorization`, `X-Vpnctl-Identity` and the trusted
 
 ## 3. Verification Checklist
 
+- [ ] The separate token file works with no global inventory Telegram config
+      when owner id, bot username and webhook secret are explicit; a missing,
+      empty or invalid token file returns 503 and never falls back to the global
+      bot.
+- [ ] The webhook secret file has priority over the env secret; a missing or
+      invalid secret file returns 503 and never falls back to env.
+- [ ] Global notification settings and delivery rows are unchanged by the P100
+      bot configuration.
 - [ ] Both identity forms succeed; unknown, malformed, disabled and lapsed
       Boosty accounts receive 401/403 without creating a row or Telegram call.
 - [ ] The first request creates one pending row; a repeated request returns the
