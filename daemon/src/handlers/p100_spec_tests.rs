@@ -216,7 +216,7 @@ impl MockStrata {
             .route("/slots", get(strata_slots))
             .route("/v1/models", get(strata_models))
             .route("/v1/chat/completions", post(strata_chat))
-            .with_state(inner.clone());
+            .with_state(Arc::clone(&inner));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -298,7 +298,7 @@ async fn strata_chat(
             first,
             last,
         } => {
-            let release = release.clone();
+            let release = Arc::clone(&release);
             let first = first.to_string();
             let last = last.to_string();
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
@@ -352,7 +352,7 @@ impl MockTelegram {
         });
         let app = Router::new()
             .route("/bot{token}/{method}", post(telegram_api))
-            .with_state(inner.clone());
+            .with_state(Arc::clone(&inner));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -468,7 +468,7 @@ impl Fixture {
         let (mut state, writer) =
             crate::app::make_app_state_for_tests(inventory.clone(), test_registry());
         let p100 = P100::for_tests(strata.base(), MODEL);
-        state.p100 = p100.clone();
+        state.p100 = Arc::clone(&p100);
         let gateway = super::p100::router(state.clone());
         let telegram =
             super::p100_telegram::router_with_runtime(runtime.clone()).with_state(state.clone());
@@ -491,7 +491,7 @@ impl Fixture {
         let (mut state, writer) =
             crate::app::make_app_state_for_tests(self.inventory.clone(), test_registry());
         let p100 = P100::for_tests(self.strata.base(), MODEL);
-        state.p100 = p100.clone();
+        state.p100 = Arc::clone(&p100);
         let gateway = super::p100::router(state.clone());
         let telegram = super::p100_telegram::router_with_runtime(self.runtime.clone())
             .with_state(state.clone());

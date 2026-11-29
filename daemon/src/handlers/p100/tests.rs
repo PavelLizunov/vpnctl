@@ -177,7 +177,7 @@ impl MockUpstream {
             .route("/v1/chat/completions", post(mock_chat))
             .with_state(MockState {
                 mode,
-                chats: chats.clone(),
+                chats: Arc::clone(&chats),
             });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

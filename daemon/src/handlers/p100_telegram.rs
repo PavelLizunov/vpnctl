@@ -393,13 +393,13 @@ fn enforce_meta_ip(
     Ok(())
 }
 
-/// Shared subscriber credential check for the gateway worker.
+/// Validate the subscriber credential for the request endpoint.
 ///
 /// This validates `Authorization` + `X-Vpnctl-Identity` against inventory and
 /// maps disabled/unknown accounts. It deliberately does not apply the source-IP
 /// or per-account quota; the caller handles IP separately and then applies its
 /// own subscription/limit checks.
-pub(in crate::handlers) async fn authorize_subscriber(
+async fn authorize_subscriber(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthorizedAccount, P100Error> {

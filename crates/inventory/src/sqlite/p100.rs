@@ -1,5 +1,4 @@
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use vpnctl_core::{User, UserId};
 
 use crate::sqlite::base::SqliteInventory;
@@ -151,11 +150,12 @@ mod tests {
         }
     }
 
-    async fn fresh() -> SqliteInventory {
+    async fn fresh() -> (tempfile::TempDir, SqliteInventory) {
         let dir = tempfile::tempdir().unwrap();
-        SqliteInventory::open(&dir.path().join("inv.db"))
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
             .await
-            .unwrap()
+            .unwrap();
+        (dir, inv)
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn token_is_stable_scoped_and_removed_with_the_user() {
-        let inv = fresh().await;
+        let (_dir, inv) = fresh().await;
         let user = sample_user();
         inv.add_user(&user).await.unwrap();
 
@@ -212,7 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_observed_boosty_lapse_blocks_p100_even_while_enabled() {
-        let inv = fresh().await;
+        let (_dir, inv) = fresh().await;
         let user = sample_user();
         inv.add_user(&user).await.unwrap();
         inv.link_boosty_subscriber(&user.id, 100).await.unwrap();

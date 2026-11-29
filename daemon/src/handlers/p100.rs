@@ -187,10 +187,12 @@ async fn status(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Json<StatusResponse>, P100Error> {
+    let headers = request.headers().clone();
+    let extensions = request.extensions().clone();
     let account = authorize_meta(
         &state,
-        request.headers().clone(),
-        request.extensions().clone(),
+        &headers,
+        &extensions,
         b"p100:status:user",
         STATUS_ACCOUNT_LIMIT,
     )
@@ -215,10 +217,12 @@ async fn connect(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Json<ConnectResponse>, P100Error> {
+    let headers = request.headers().clone();
+    let extensions = request.extensions().clone();
     let account = authorize_meta(
         &state,
-        request.headers().clone(),
-        request.extensions().clone(),
+        &headers,
+        &extensions,
         b"p100:connect:user",
         CONNECT_ACCOUNT_LIMIT,
     )
@@ -307,12 +311,12 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
 
 async fn authorize_meta(
     state: &AppState,
-    headers: HeaderMap,
-    extensions: Extensions,
+    headers: &HeaderMap,
+    extensions: &Extensions,
     account_bucket: &[u8],
     account_limit: u32,
 ) -> Result<AuthorizedAccount, P100Error> {
-    let account = authorized_account(state, &headers, &extensions, b"p100:meta:ip")
+    let account = authorized_account(state, headers, extensions, b"p100:meta:ip")
         .await
         .map_err(map_auth_error)?;
     if !state

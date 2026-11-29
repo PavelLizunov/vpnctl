@@ -189,9 +189,7 @@ impl P100 {
         if self.upstream.is_none() {
             return Err(P100Error::Offline);
         }
-        let permit = self
-            .admission
-            .clone()
+        let permit = Arc::clone(&self.admission)
             .try_acquire_owned()
             .map_err(|_| P100Error::Busy)?;
         let capacity = self.probe().await;
@@ -743,7 +741,7 @@ impl P100 {
     #[allow(dead_code)]
     pub(crate) async fn hold_admission_for_tests(&self) -> Admission {
         loop {
-            if let Ok(permit) = self.admission.clone().try_acquire_owned() {
+            if let Ok(permit) = Arc::clone(&self.admission).try_acquire_owned() {
                 return Admission { _permit: permit };
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
