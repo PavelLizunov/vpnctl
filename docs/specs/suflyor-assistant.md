@@ -80,7 +80,7 @@ profile until the user applies the draft.
 
 ## 3. Provider
 
-Both tasks use the Go Chat Completions endpoint and model specified below.
+All three tasks use the Go Chat Completions endpoint and model specified below.
 Use VPNRouter's request convention: a fresh `x-opencode-session` per request,
 `User-Agent: Suflyor-Assistant/1.0` and `thinking: {"type":"disabled"}`.
 Send one system and one user message, temperature zero, up to 2048 output
@@ -141,3 +141,7 @@ route.
 - The exact production ingress path with a real subscription and a real
   OpenCode Go key; confirm no credential appears in client responses or
   vpnctld logs.
+
+## Setup plan
+
+A Windows client can send task `plan`, schema 2, locale, optional goal (empty string for defaults) and one through 32 hardware-filtered candidates within the 2048-byte request limit. With no eligible candidates the client requests a connection locally and skips Go. Each candidate carries its source, a public label and download size in MiB. Paths, endpoints, devices, transcripts and keys stay on the client. The Go completion returns up to four unique candidate indexes in priority order, a screenshot-disable flag and a requested answer style (keep, short or detailed). The handler rejects out-of-range indexes and unsolicited changes on an empty goal. Clients execute and verify locally. Previous task and response formats remain supported.
