@@ -166,6 +166,21 @@ handle /api/v1/assistant/suflyor {
 Add the proxy address to `VPNCTLD_TRUSTED_PROXIES` (for example
 `127.0.0.1/32`). A valid request without the configured Go endpoint, model and key returns 503.
 
+### Suflyor P100 approval
+
+`POST /api/v1/suflyor/p100/request` uses the same subscription/device
+credentials, lapsed-subscription check and 2048-byte body limit as the
+Suflyor assistant. It returns the active server-side Telegram approval
+request; an explicit retry after a final or expired cycle opens a new one.
+The bot webhook is the separate
+`POST /api/v1/suflyor/p100/telegram/webhook` path and authenticates with
+Telegram's `X-Telegram-Bot-Api-Secret-Token` header. Set the owner id, bot
+username, webhook secret and HTTP CONNECT proxy in
+`/etc/vpnctl/vpnctld.env`; the bot token and language come from the existing
+notification settings. See
+[suflyor-p100-telegram.md](suflyor-p100-telegram.md) for the full env,
+setWebhook and ingress contract.
+
 Build static musl binaries with `just build-release` on a
 [HomeLab worker](agent-workflow.md#remote-builds-and-tests) or in GitHub Actions.
 The CI job installs `musl-tools`, `cmake`, and the Rust

@@ -6,6 +6,10 @@ pub(crate) mod health;
 pub(crate) mod nina_assistant;
 #[cfg(test)]
 mod nina_assistant_spec_tests;
+pub(crate) mod p100;
+#[cfg(test)]
+mod p100_spec_tests;
+pub(crate) mod p100_telegram;
 pub(crate) mod stats;
 pub(crate) mod sub;
 pub(crate) mod suflyor_assistant;

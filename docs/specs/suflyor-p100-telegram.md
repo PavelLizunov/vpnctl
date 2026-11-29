@@ -1,0 +1,261 @@
+# Spec: Suflyor P100 Telegram approval
+
+## 1. Intent & Invariants
+
+- What: Suflyor clients ask the owner for access to P100 compute. The app
+  authenticates with its existing NINA subscription/device credential; a real
+  Telegram bot delivers the request to the owner and returns the decision.
+- One pending request per account. It survives daemon restarts. While pending, a
+  repeated app request returns the same request and the same deep link.
+- A finished cycle (`approved`, `denied` or expired) never blocks the next
+  capacity request. The next explicit `POST /request` opens a fresh cycle with
+  a new request id and a new opaque link. Historical rows remain so an old
+  Telegram button or old `/start` link can only affect the request it was sent
+  for.
+- The deep-link `start` value is random server-side data. It is never the
+  subscription token, VPNRouter device id or a personally identifying URL.
+  Only the first private Telegram chat can bind it; a second chat is refused.
+- A queued Telegram message is committed in the same SQLite transaction as the
+  state change. Telegram updates are idempotent by `update_id`. A failed
+  delivery makes the webhook return 503 so Telegram retries, and the durable
+  outbox resumes without duplicating earlier messages. One request-level lease
+  serializes concurrent flushes and each row also gets a short lease, so two
+  handlers cannot send the same row before `sent_at` is committed. A crashed
+  sender is recoverable when the 60-second lease expires.
+- An owner decision is atomic with the pending link deadline: acting after
+  `expires_at` persists `denied`/expired and never approves. Old approve/deny
+  buttons resolve only against their own request id and cannot decide a newer
+  cycle.
+- The approval notice says the owner agreed and Suflyor will connect when P100
+  becomes free. Approval is informational and never preempts a live stream.
+  Denials and expiries name the request id and apply only to that cycle.
+- The owner decision is authorized by the configured numeric Telegram user id,
+  not by chat title, username or message content.
+- P100 compute is a separate gateway. It never requires a prior Telegram
+  request: an active subscription with a free slot connects immediately. The
+  request state is informational; only a busy slot returns 409 and suggests a
+  voluntary request. Active work is never preempted for an approved request.
+
+## 2. Interface / Data Contract
+
+### App endpoint
+
+`POST /api/v1/suflyor/p100/request` accepts exactly `{}` (2048-byte body cap)
+and the same `Authorization: Bearer <credential>` +
+`X-Vpnctl-Identity: subscription|device` contract as
+[NINA](nina-assistant.md). Resolve the credential against the current
+inventory on every request. Unknown credentials return 401; disabled accounts
+return 403 `subscription_disabled`; a linked Boosty subscription with
+`boosty_lapsed_since` set returns 403 `subscription_expired`. The endpoint shares the P100 guided-setup IP bucket and
+uses its own six-per-account-per-minute bucket.
+
+Success is HTTP 200:
+
+```json
+{"request_state":"pending","telegram_url":"https://t.me/<bot>?start=<opaque>"}
+```
+
+A pending call returns the same active request and link. A call after a final
+(`approved`/`denied`) or expired cycle creates a new pending request with a new
+id and link. When that call closes an expired cycle — including one already
+persisted as expired by a status read — it queues an expiry notice to the old
+cycle's bound chat (if any). Clients poll the status route for the current
+state and treat `POST /request` as the explicit "ask for another cycle" action. The older rows are retained and remain addressable by id for
+decision/claim idempotency, but they are not returned by this endpoint. The
+response schema keeps `request_state` and nullable `telegram_url` for forward
+compatibility; a successful request is `pending` with a link. Final states are
+read from the gateway status route, which reads the latest cycle. Responses
+carry `Cache-Control: no-store`. Unknown JSON fields return 400.
+
+A pending request whose link deadline
+(`VPNCTLD_SUFLYOR_P100_REQUEST_TTL_SECS`, default 7 days, clamped to 1 hour..30
+days) has passed is persisted as `denied` with a null link. The next explicit
+`POST /request` then starts a new cycle.
+
+The sibling gateway calls:
+
+```rust
+p100_telegram::request_state(&state, &account_id).await
+    -> anyhow::Result<String> // "none" | "pending" | "approved" | "denied"
+```
+
+`none` means no request row. `request_state` follows the latest cycle; expired
+pending latest becomes `denied` before the string is returned. A database error
+is returned as `Err` and the status route renders `none`. The daemon passes
+`p100_telegram::router()` to `axum::Router<AppState>`; the route module is
+merged into the public router by the sibling gateway change.
+
+### Telegram webhook
+
+`POST /api/v1/suflyor/p100/telegram/webhook` is a Telegram webhook, not an app
+endpoint. It requires exactly one
+`X-Telegram-Bot-Api-Secret-Token` header equal to
+`VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET` (constant-time compare). A mismatch is
+401. The body cap is 8 KiB. Only `message` and `callback_query` updates are
+handled; every other update is recorded and acknowledged.
+
+- `/start <opaque>` in a private chat where `chat.id == from.id` binds the
+  request once and queues the owner notification plus subscriber
+  acknowledgement. A link already bound to another chat queues one refusal to
+  the new chat and never changes the binding. An expired, final or unknown link
+  never binds a new cycle. The owner message carries the account id, request
+  id, inline Approve/Deny buttons and `/approve <uuid>` / `/deny <uuid>`
+  fallbacks.
+- `/approve <uuid>` and `/deny <uuid>` are accepted only when `from.id` equals
+  the numeric owner id. Inline callbacks are authorized the same way. A
+  decision is accepted only while that exact request id is pending and its
+  `expires_at` is still in the future; an expired pending request is persisted
+  as denied/expired and cannot be approved. Repeating a decision on an already
+  expired cycle returns the final state and may enqueue the idempotent expiry
+  notice, never an approval. Repeated attempts return the final state and
+  cannot flip it or decide a newer cycle. The subscriber's bound chat receives
+  one confirmation naming the request id.
+- `update_id` is recorded in `suflyor_p100_telegram_updates`. Replaying the
+  same update flushes unsent outbox rows and returns without changing state or
+  enqueueing duplicates. `suflyor_p100_telegram_outbox` is unique by
+  `(request_id, kind)`; `sent_at`, `attempts`, `last_error` and `lease_until`
+  make failures observable. Delivery is at-least-once: a crash after Telegram
+  accepts a message but before `sent_at` commits can repeat that one message.
+  The request-level lease is held for the whole flush; a second concurrent
+  handler waits up to five seconds, then returns 503. Each row also has a
+  60-second lease. If a sender crashes, its leases expire and the next delayed
+  Telegram retry resumes; a stale release cannot clear a successor's lease.
+
+### Configuration
+
+The bot token and notification language are the existing
+`/admin/settings/notifications` values; no second token store or admin page is
+introduced. Set these in `/etc/vpnctl/vpnctld.env`:
+
+```sh
+# Required. The numeric Telegram user id allowed to approve or deny.
+VPNCTLD_SUFLYOR_P100_TELEGRAM_OWNER_ID=123456789
+# Required. Bot username without '@', for the https://t.me/<bot>?start= link.
+VPNCTLD_SUFLYOR_P100_TELEGRAM_BOT_USERNAME=suflyor_access_bot
+# Required. Telegram's secret_token for setWebhook, 1..256 [A-Za-z0-9_-].
+VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET=<webhook-secret>
+```
+
+If `OWNER_ID` is unset, a purely numeric positive
+`notification_settings.telegram_chat_id` is reused as the owner id. The bot
+stays unavailable (HTTP 503) until the token, owner id, username and webhook
+secret are valid.
+
+Telegram API egress must be explicit. `VPNCTLD_SUFLYOR_P100_TELEGRAM_PROXY`
+takes an `http://` or `https://` HTTP CONNECT proxy URL and is passed to
+reqwest as `Proxy::all`. When it is unset, the existing
+`VPNCTLD_HTTPS_PROXY` setting is used. The notification page's SSH-based
+`proxy_via_server_id` egress dropdown is not used by this bot; set one of the
+HTTP proxy variables instead. Ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+values are ignored so an unrelated host-wide proxy cannot silently receive the
+Bot API URL. An invalid configured proxy disables the bot instead of silently
+falling back to a direct connection. The Bot API URL contains the token, so
+logs and error text never include that URL or the token; only the method name,
+the account/request id, and a redacted Telegram description may be logged.
+
+`VPNCTLD_SUFLYOR_P100_TELEGRAM_API_BASE` is optional and exists for a loopback
+mock Telegram server during stand verification. It must be
+`https://api.telegram.org` or an `http://127.0.0.1:...` / `[::1]` base.
+
+Register the webhook once, outside the daemon, with placeholders replaced from
+the env file (never put a live token in shell history):
+
+```sh
+curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
+  --data-urlencode "url=https://<public-host>/api/v1/suflyor/p100/telegram/webhook" \
+  --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
+  --data-urlencode 'allowed_updates=["message","callback_query"]'
+```
+
+The public ingress must route exactly that POST path to vpnctld, forward the
+secret header, keep HTTPS and the 8 KiB body limit, not cache it, and not add
+app authentication. The app endpoint is routed like the existing Suflyor
+assistant and keeps `Authorization`, `X-Vpnctl-Identity` and the trusted
+`X-Real-IP` handling. See [deployment.md](deployment.md).
+
+## 3. Verification Checklist
+
+- [ ] Both identity forms succeed; unknown, malformed, disabled and lapsed
+      Boosty accounts receive 401/403 without creating a row or Telegram call.
+- [ ] The first request creates one pending row; a repeated request returns the
+      same `request_state` and the exact same `telegram_url`; restart preserves
+      both.
+- [ ] An approved, denied or expired cycle does not block the next explicit
+      request: it creates a new pending row and a new link; the old link cannot
+      bind it and an old approve/deny button cannot decide it. `status` reads
+      the newest cycle.
+- [ ] `{}` works, unknown fields and bodies above 2048 bytes are rejected.
+- [ ] A pending row past its deadline becomes denied; the next request opens a
+      fresh cycle.
+- [ ] A private `/start` binds the first chat, sends exactly one owner request
+      and one subscriber acknowledgement; a second chat is refused and the
+      original binding is unchanged; replaying the same `update_id` sends no
+      duplicate.
+- [ ] Only the numeric owner id can approve/deny by command or callback; a
+      non-owner is refused; approve then deny cannot change an approved row.
+- [ ] An approve after `expires_at` becomes denied/expired in the same
+      transaction; the old button cannot approve it.
+- [ ] The subscriber gets exactly one decision confirmation naming the request
+      id; approval says "connect when P100 is free" and never claims an active
+      stream was displaced. Denial/expiry names only that cycle.
+- [ ] A Telegram send failure leaves an unsent outbox row and the webhook
+      returns 503; replaying the update after the mock recovers delivers the
+      row once and marks it sent.
+- [ ] Two concurrent flushes for one request (barrier) produce one send per
+      outbox row, not a duplicate before `sent_at`; the loser waits or gets 503.
+      A crashed lease recovers after expiry and a restart resumes pending rows.
+- [ ] Logs, error strings and stored outbox errors contain neither the bot
+      token nor the `api.telegram.org/bot<token>` URL.
+- [ ] `VPNCTLD_SUFLYOR_P100_TELEGRAM_PROXY`/`VPNCTLD_HTTPS_PROXY` reaches a
+      loopback HTTP CONNECT mock and an invalid proxy leaves the bot at 503.
+- [ ] Run on an immutable stand SHA: `cargo fmt --all -- --check`,
+      `cargo check --workspace --all-targets`, the inventory and daemon tests,
+      then repeat the webhook contract against a loopback mock. No real bot
+      registration or live message is part of this task.
+
+### Test seam
+
+- Production: `p100_telegram::router() -> axum::Router<AppState>` reads
+  inventory/env per request. The sibling P100 router merges it.
+- Tests: `#[cfg(test)] p100_telegram::router_with_runtime(P100Runtime)` returns
+  the same routes with injected settings. Mount it with `.with_state(state)`.
+- `P100Runtime::for_tests(token, owner_id, username, webhook_secret, api_base)`
+  is a `#[cfg(test)]` constructor. Its `proxy`, `locale` and `ttl` fields are
+  `pub(crate)` and may be set after construction. Point `api_base` at
+  `http://127.0.0.1:<port>` for a mock Telegram Bot API; no live network is
+  needed. `P100Runtime` Debug redacts the token, secret, API base and proxy.
+- Webhook secret env: `VPNCTLD_SUFLYOR_P100_TELEGRAM_SECRET`. Owner env:
+  `VPNCTLD_SUFLYOR_P100_TELEGRAM_OWNER_ID`. Bot username env:
+  `VPNCTLD_SUFLYOR_P100_TELEGRAM_BOT_USERNAME`. Proxy env:
+  `VPNCTLD_SUFLYOR_P100_TELEGRAM_PROXY` (fallback `VPNCTLD_HTTPS_PROXY`).
+  The token itself is seeded through
+  `SqliteInventory::set_telegram_config(Some(<token>), Some(<chat-id>), None)`
+  or left out when using `router_with_runtime`.
+- `p100_telegram::request_state(&state, &account_id).await ->
+  anyhow::Result<String>` is the gateway seam; seed the row with
+  `suflyor_p100_create_request` or `suflyor_p100_decide` instead of overriding
+  the result.
+- Inventory creation: `suflyor_p100_create_request(account_id, request_id,
+  start_token, now, expires_at, SuflyorP100CreateNotices { expired_text })`
+  returns `SuflyorP100CreateOutcome { request, expired_request_id }`. The
+  caller should flush `expired_request_id` to deliver the old expiry notice.
+- Inventory decision: `suflyor_p100_decide(update_id, request_id, approve,
+  decided_by, now, SuflyorP100DecisionNotices { decided, expired })` returns
+  `Updated`, `Expired`, `AlreadyFinal` or `Duplicate`.
+- Outbox leases: `suflyor_p100_acquire_outbox_lease`,
+  `suflyor_p100_release_outbox_lease`, `suflyor_p100_claim_outbox` and
+  `suflyor_p100_has_pending_outbox`. A barrier test can hold the first row
+  lease and prove the second claim returns `None`; the HTTP-level test should
+  see one `sendMessage` for that row.
+- Subscriber ownership is created by posting a private `/start <token>`
+  update with matching `chat.id` and `from.id`; the owner id comes from the
+  runtime/env, never from the update. The latest request is readable through
+  `suflyor_p100_request`, the full cycle history through
+  `suflyor_p100_request_history`, and an individual cycle through
+  `suflyor_p100_request_by_token` / `suflyor_p100_request_by_id`.
+- Idempotency/retry assertions: `suflyor_p100_update_processed(update_id)`
+  proves the update row; `suflyor_p100_outbox(request_id)` exposes `sent_at`,
+  `attempts`, `last_error` and `lease_until`; `suflyor_p100_pending_outbox` is
+  the retry view. Replaying the same update must not add outbox rows or change
+  the request; after a mock send failure the webhook returns 503, leaves one
+  pending row, and a replay after recovery marks it sent once.

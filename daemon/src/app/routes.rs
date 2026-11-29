@@ -53,6 +53,7 @@ pub fn router_with_corp_operator(
     });
 
     let admin_router = admin_router(state.clone());
+    let p100_router = handlers::p100::router(state.clone());
 
     let public_router = Router::new()
         .merge(handlers::nina_assistant::from_env())
@@ -140,6 +141,7 @@ pub fn router_with_corp_operator(
             Duration::from_secs(15),
         ));
 
+    let legacy = legacy.merge(p100_router);
     let operator = crate::corp_operator::isolate(legacy, state.clone(), config);
     crate::corp_portal::isolate(operator, state).layer(trace_layer)
 }
@@ -730,5 +732,57 @@ mod tests {
             resp.headers()["permissions-policy"],
             "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
         );
+    }
+
+    #[tokio::test]
+    async fn production_router_keeps_public_paths_and_protects_p100_routes() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let (state, _handle) = crate::app::make_app_state_for_tests(
+            inv,
+            std::sync::Arc::new(crate::app::build_registry().unwrap()),
+        );
+        let app = router(state);
+
+        let health = Request::builder()
+            .uri("/api/v1/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(health).await.unwrap().status(),
+            StatusCode::OK,
+            "ordinary public paths must stay reachable after the p100 merge"
+        );
+
+        for path in [
+            "/api/v1/suflyor/p100/status",
+            "/api/v1/suflyor/p100/connect",
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+
+        let webhook = Request::builder()
+            .method("POST")
+            .uri("/api/v1/suflyor/p100/telegram/webhook")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.oneshot(webhook).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["cache-control"], "no-store");
     }
 }
