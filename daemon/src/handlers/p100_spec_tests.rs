@@ -1090,24 +1090,27 @@ async fn meta_routes_reject_missing_unknown_disabled_and_lapsed_identities() {
                 .gateway(p100_request(path, identity, credential))
                 .await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            let text = response_text(response).await;
-            assert!(text.contains("subscription_disabled"));
+            assert_no_store(&response);
+            assert_eq!(
+                response_json(response).await,
+                json!({"error": "subscription_disabled"})
+            );
         }
         for (identity, credential) in credentials(&lapsed) {
             let response = fixture
                 .gateway(p100_request(path, identity, credential))
                 .await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            let text = response_text(response).await;
-            assert!(text.contains("subscription_lapsed"));
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{identity} {path}"
+            );
+            assert_no_store(&response);
+            assert_eq!(
+                response_json(response).await,
+                json!({"error": "subscription_lapsed"})
+            );
         }
-    }
-    fixture.recover(&lapsed).await;
-    for (identity, credential) in credentials(&lapsed) {
-        let response = fixture
-            .gateway(p100_request(STATUS_PATH, identity, credential))
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
     }
 
     for (name, request) in [
@@ -1155,8 +1158,11 @@ async fn meta_routes_reject_missing_unknown_disabled_and_lapsed_identities() {
             ))
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let text = response_text(response).await;
-        assert!(text.contains("subscription_disabled"));
+        assert_no_store(&response);
+        assert_eq!(
+            response_json(response).await,
+            json!({"error": "subscription_disabled"})
+        );
     }
     for (identity, credential) in credentials(&lapsed) {
         let response = fixture
@@ -1167,9 +1173,16 @@ async fn meta_routes_reject_missing_unknown_disabled_and_lapsed_identities() {
                 body.clone(),
             ))
             .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let text = response_text(response).await;
-        assert!(text.contains("subscription_expired"));
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{identity} {REQUEST_PATH}"
+        );
+        assert_no_store(&response);
+        assert_eq!(
+            response_json(response).await,
+            json!({"error": "subscription_expired"})
+        );
     }
     assert_eq!(fixture.telegram_api.all_calls(), 0);
     assert!(
@@ -1240,6 +1253,78 @@ async fn meta_routes_reject_missing_unknown_disabled_and_lapsed_identities() {
             .unwrap()
             .is_none(),
         "rejected request bodies must not create a request row"
+    );
+
+    fixture.recover(&lapsed).await;
+    for (identity, credential) in credentials(&lapsed) {
+        let response = fixture
+            .gateway(p100_request(STATUS_PATH, identity, credential))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{identity} {STATUS_PATH}"
+        );
+        assert_no_store(&response);
+        assert_eq!(
+            response_json(response).await,
+            json!({"state": "available", "model": MODEL, "request_state": "none"})
+        );
+    }
+
+    let requested = request_body(&fixture, &lapsed).await;
+    assert_eq!(requested["request_state"], "pending");
+    let link = requested["telegram_url"].as_str().unwrap();
+    let start_code = telegram_code(link);
+    assert_link_confidential(link, &lapsed);
+
+    let [(subscription, subscription_token), (device, device_id)] = credentials(&lapsed);
+    let repeated = fixture
+        .webhook(p100_request(REQUEST_PATH, device, device_id))
+        .await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+    assert_no_store(&repeated);
+    assert_eq!(response_json(repeated).await, requested);
+    let requests = fixture
+        .inventory
+        .suflyor_p100_request_history(&lapsed.id.0)
+        .await
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].state.as_str(), "pending");
+    assert_eq!(requests[0].start_token, start_code);
+    assert!(
+        fixture
+            .inventory
+            .suflyor_p100_outbox(&requests[0].id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.telegram_api.all_calls(), 0);
+    assert!(
+        fixture
+            .inventory
+            .p100_token_for_user(&lapsed.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "requesting capacity must not mint an inference token"
+    );
+
+    let access_token = fixture.connect(subscription, subscription_token).await;
+    assert_p100_token(&access_token);
+    assert!(!access_token.contains(subscription_token));
+    assert!(!access_token.contains(device_id));
+    assert_eq!(fixture.connect(device, device_id).await, access_token);
+    assert_eq!(
+        fixture
+            .inventory
+            .p100_token_for_user(&lapsed.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(access_token.as_str())
     );
 }
 
