@@ -741,7 +741,7 @@ fn telegram_code(link: &str) -> String {
     assert!(url.username().is_empty());
     assert!(url.password().is_none());
     assert!(url.fragment().is_none());
-    let segments: Vec<_> = url.path_segments().unwrap().collect();
+    let segments: Vec<&str> = url.path_segments().unwrap().collect();
     assert_eq!(segments.len(), 1);
     assert!(!segments[0].is_empty());
     assert!(
