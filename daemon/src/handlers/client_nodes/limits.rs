@@ -40,6 +40,8 @@ impl PollLimits {
                 | b"vpnrouter:assistant:ip"
                 | b"vpnrouter:source-diagnosis:ip"
                 | b"suflyor:assistant:ip"
+                | b"p100:meta:ip"
+                | b"p100:inference:ip"
         );
         let (buckets, max_buckets) = if anonymous {
             (&mut self.anonymous_ips, MAX_IP_BUCKETS)
@@ -99,6 +101,7 @@ fn pool(namespace: &[u8]) -> &'static OnceLock<Mutex<PollLimits>> {
     static VPNROUTER_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static VPNROUTER_SOURCE_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static SUFLYOR_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
+    static P100_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     if namespace.starts_with(b"nina:") {
         &NINA_LIMITS
     } else if namespace.starts_with(b"vpnrouter:assistant:") {
@@ -107,6 +110,8 @@ fn pool(namespace: &[u8]) -> &'static OnceLock<Mutex<PollLimits>> {
         &VPNROUTER_SOURCE_LIMITS
     } else if namespace.starts_with(b"suflyor:assistant:") {
         &SUFLYOR_LIMITS
+    } else if namespace.starts_with(b"p100:") {
+        &P100_LIMITS
     } else {
         &NODE_LIMITS
     }

@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 uuid = { version = "1", features = ["v4"] }
 rand = "0.9"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 base64 = "0.22"
 hex = "0.4"
 

@@ -26,6 +26,8 @@ Two kinds of documents live here:
    (or equivalent mutation) and then passes with the implementation.
 
    Recent feature micro-specs:
+   - [`suflyor-p100.md`](suflyor-p100.md) — Shared P100 inference gateway: capacity, admission, scoped tokens and OpenAI-compatible streaming
+   - [`suflyor-p100-telegram.md`](suflyor-p100-telegram.md) — Owner-approved P100 compute requests delivered by Telegram
    - [`admin-server-names.md`](admin-server-names.md) — Subscription names in operator lists, server pages and client access controls
    - [`tcp-subscription-suppression.md`](tcp-subscription-suppression.md) — Confirmed TCP outages automatically hide routes until confirmed recovery
    - [`boosty-income-and-connect.md`](boosty-income-and-connect.md) — Boosty income tracking, P&L cost coverage & 1-click bookmarklet

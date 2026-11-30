@@ -170,6 +170,41 @@ fn profile_body(description: &str) -> Value {
     })
 }
 
+fn plan_candidate(source: &str, label: &str, download_mib: u32) -> Value {
+    json!({"source": source, "label": label, "download_mib": download_mib})
+}
+
+fn plan_request_body(goal: Option<&str>, candidates: &[Value]) -> Value {
+    let mut body = json!({
+        "schema": 2,
+        "locale": "en",
+        "task": "plan",
+        "candidates": candidates,
+    });
+    if let Some(goal) = goal {
+        body["goal"] = json!(goal);
+    }
+    body
+}
+
+fn plan_body() -> Value {
+    plan_request_body(
+        Some(""),
+        &[
+            plan_candidate("current", "Current connection", 0),
+            plan_candidate("strata", "Strata public model", 4200),
+        ],
+    )
+}
+
+fn plan_reply(order: &[usize], disable_screenshots: bool, answer_style: &str) -> Value {
+    json!({
+        "order": order,
+        "disable_screenshots": disable_screenshots,
+        "answer_style": answer_style,
+    })
+}
+
 fn with_field(mut body: Value, field: &str, value: Value) -> Value {
     body[field] = value;
     body
@@ -257,6 +292,38 @@ fn assert_completion(
     for (field, value) in expected_fields {
         assert_eq!(forwarded.get(*field), Some(value), "{field}");
     }
+
+    let wire = payload.to_string();
+    assert!(!wire.contains(GATEWAY_KEY));
+    for private in [
+        user.id.0.as_str(),
+        user.sub_token.as_deref().unwrap(),
+        user.vpn_router_device_id.as_deref().unwrap(),
+    ] {
+        assert!(!wire.contains(private));
+        assert!(
+            !headers
+                .values()
+                .any(|value| value.to_str().is_ok_and(|value| value.contains(private)))
+        );
+    }
+}
+
+fn assert_plan_completion(headers: &HeaderMap, payload: &Value, user: &User) {
+    assert_eq!(
+        headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
+        format!("Bearer {GATEWAY_KEY}")
+    );
+    assert_eq!(payload["model"], GO_MODEL);
+    assert_eq!(payload["max_tokens"], json!(OUTPUT_TOKENS));
+    assert_eq!(payload["temperature"], json!(0));
+    assert_eq!(payload["stream"], json!(false));
+    let messages = payload["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert!(!messages[0]["content"].as_str().unwrap().trim().is_empty());
+    assert_eq!(messages[1]["role"], "user");
+    assert!(!messages[1]["content"].as_str().unwrap().trim().is_empty());
 
     let wire = payload.to_string();
     assert!(!wire.contains(GATEWAY_KEY));
@@ -1165,6 +1232,304 @@ async fn upstream_throttling_is_preserved_without_falling_back() {
     assert!(!text.contains(PRIVATE_ERROR));
     let calls = upstream.calls();
     assert_eq!(calls.len(), 1);
+}
+
+#[tokio::test]
+async fn plan_returns_a_typed_result_and_one_completion_per_accepted_request() {
+    let reply = plan_reply(&[1, 0], false, "keep");
+    let (upstream, gateway) = Upstream::start(completion(&reply)).await;
+    let fixture = Fixture::new(Some(gateway)).await;
+    let user = fixture.user(USER_NUMBER, false).await;
+    let body = plan_body().to_string();
+    let expected = json!({"schema": 2, "result": reply});
+
+    for (identity, credential) in credentials(&user) {
+        let response = fixture
+            .send(request(identity, credential, body.clone()))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{identity}");
+        assert_no_store(&response);
+        let text = response_text(response).await;
+        assert!(!text.contains(credential));
+        assert!(!text.contains(GATEWAY_KEY));
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
+    }
+
+    let calls = upstream.calls();
+    assert_eq!(calls.len(), 2);
+    // The request-builder test checks the Go-specific headers using the exact Go URL.
+    for (headers, payload) in &calls {
+        assert_plan_completion(headers, payload, &user);
+    }
+}
+
+#[tokio::test]
+async fn plan_goal_controls_requested_screenshot_and_answer_style_changes() {
+    let reply = plan_reply(&[0], true, "short");
+    let (upstream, gateway) = Upstream::start(completion(&reply)).await;
+    let fixture = Fixture::new(Some(gateway)).await;
+    let user = fixture.user(USER_NUMBER, false).await;
+    let [(identity, credential), _] = credentials(&user);
+    let body = plan_request_body(
+        Some("Disable screenshots and keep answers short."),
+        &[plan_candidate("current", "Current connection", 0)],
+    );
+    let response = fixture
+        .send(request(identity, credential, body.to_string()))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let text = response_text(response).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"schema": 2, "result": reply})
+    );
+    assert_eq!(upstream.calls().len(), 1);
+
+    for content in [
+        plan_reply(&[0], true, "keep"),
+        plan_reply(&[0], false, "short"),
+        plan_reply(&[0], false, "detailed"),
+        plan_reply(&[0], true, "short"),
+    ] {
+        assert_upstream_rejected_as_gateway_error(&plan_body(), completion(&content)).await;
+    }
+}
+
+#[tokio::test]
+async fn plan_rejects_out_of_range_duplicate_and_oversized_index_lists() {
+    let body = plan_body();
+    for content in [
+        plan_reply(&[2], false, "keep"),
+        plan_reply(&[0, 2], false, "keep"),
+        plan_reply(&[0, 0], false, "keep"),
+        plan_reply(&[1, 0, 1], false, "keep"),
+        plan_reply(&[0, 1, 0, 1], false, "keep"),
+        plan_reply(&[usize::MAX], false, "keep"),
+    ] {
+        assert_upstream_rejected_as_gateway_error(&body, completion(&content)).await;
+    }
+
+    let candidates: Vec<Value> = (0..5).map(|_| plan_candidate("strata", "M", 42)).collect();
+    let body = plan_request_body(Some(""), &candidates);
+    assert_upstream_rejected_as_gateway_error(
+        &body,
+        completion(&plan_reply(&[0, 1, 2, 3, 4], false, "keep")),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn plan_candidate_count_bounds_accept_one_and_thirty_two() {
+    for (count, order) in [(1_usize, vec![0_usize]), (32, vec![31, 0, 15, 7])] {
+        let reply = plan_reply(&order, false, "keep");
+        let (upstream, gateway) = Upstream::start(completion(&reply)).await;
+        let fixture = Fixture::new(Some(gateway)).await;
+        let user = fixture.user(USER_NUMBER, false).await;
+        let [(identity, credential), _] = credentials(&user);
+        let candidates: Vec<Value> = (0..count)
+            .map(|_| plan_candidate("strata", "M", 42))
+            .collect();
+        let body = plan_request_body(Some(""), &candidates).to_string();
+        assert!(body.len() <= 2048, "{count}");
+        let response = fixture.send(request(identity, credential, body)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{count}");
+        let text = response_text(response).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"schema": 2, "result": reply})
+        );
+        assert_eq!(upstream.calls().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn invalid_plan_requests_are_rejected_before_the_provider() {
+    let (upstream, gateway) = Upstream::start(completion(&plan_reply(&[0], false, "keep"))).await;
+    let fixture = Fixture::new(Some(gateway)).await;
+    let valid = plan_body();
+    let many: Vec<Value> = (0..33).map(|_| plan_candidate("strata", "M", 42)).collect();
+    let mut cases: Vec<(&str, Value)> = vec![
+        (
+            "empty candidates",
+            with_field(valid.clone(), "candidates", json!([])),
+        ),
+        (
+            "candidates not an array",
+            with_field(valid.clone(), "candidates", json!("synthetic")),
+        ),
+        (
+            "more than 32 candidates",
+            with_field(valid.clone(), "candidates", json!(many)),
+        ),
+        (
+            "goal not a string",
+            with_field(valid.clone(), "goal", json!(5)),
+        ),
+        (
+            "unknown field",
+            with_field(valid.clone(), "extra", json!("synthetic")),
+        ),
+        (
+            "url field",
+            with_field(
+                valid.clone(),
+                "url",
+                json!("https://synthetic.example.test"),
+            ),
+        ),
+        (
+            "device field",
+            with_field(valid.clone(), "device", json!("synthetic-device")),
+        ),
+        (
+            "transcript field",
+            with_field(valid.clone(), "transcript", json!("synthetic transcript")),
+        ),
+        (
+            "schema one plan",
+            with_field(valid.clone(), "schema", json!(1)),
+        ),
+        (
+            "unknown task",
+            with_field(valid.clone(), "task", json!("synthetic")),
+        ),
+        (
+            "candidate without source",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{"label": "Public model", "download_mib": 42}]),
+            ),
+        ),
+        (
+            "candidate without label",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{"source": "strata", "download_mib": 42}]),
+            ),
+        ),
+        (
+            "candidate without download size",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{"source": "strata", "label": "Public model"}]),
+            ),
+        ),
+        (
+            "candidate not an object",
+            with_field(valid.clone(), "candidates", json!(["strata"])),
+        ),
+        (
+            "negative download size",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{"source": "strata", "label": "Public model", "download_mib": -1}]),
+            ),
+        ),
+        (
+            "fractional download size",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{"source": "strata", "label": "Public model", "download_mib": 1.5}]),
+            ),
+        ),
+        (
+            "download size not a number",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{"source": "strata", "label": "Public model", "download_mib": "42"}]),
+            ),
+        ),
+        (
+            "empty candidate label",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{"source": "strata", "label": "", "download_mib": 42}]),
+            ),
+        ),
+        (
+            "unknown candidate field",
+            with_field(
+                valid.clone(),
+                "candidates",
+                json!([{
+                    "source": "strata",
+                    "label": "Public model",
+                    "download_mib": 42,
+                    "path": "synthetic",
+                }]),
+            ),
+        ),
+    ];
+    for field in ["schema", "locale", "task", "candidates"] {
+        let mut body = valid.clone();
+        body.as_object_mut().unwrap().remove(field);
+        cases.push((field, body));
+    }
+
+    for (index, (case, body)) in cases.into_iter().enumerate() {
+        let user = fixture.user(0x200 + index as u32, false).await;
+        let [(identity, credential), _] = credentials(&user);
+        let response = fixture
+            .send(request(identity, credential, body.to_string()))
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+        assert_no_store(&response);
+    }
+    upstream.assert_silent();
+}
+
+#[tokio::test]
+async fn earlier_schema_one_setup_and_profile_still_work() {
+    let (upstream, gateway) =
+        Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
+    let fixture = Fixture::new(Some(gateway)).await;
+    let user = fixture.user(USER_NUMBER, false).await;
+    let [(identity, credential), _] = credentials(&user);
+    let response = fixture
+        .send(request(identity, credential, setup_body().to_string()))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let text = response_text(response).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"schema": 1, "result": {"choice": "use_installed"}})
+    );
+    assert_eq!(upstream.calls().len(), 1);
+
+    let (upstream, gateway) = Upstream::start(completion(
+        &json!({"name": "Guide", "context": "Synthetic context."}),
+    ))
+    .await;
+    let fixture = Fixture::new(Some(gateway)).await;
+    let user = fixture.user(USER_NUMBER, false).await;
+    let [(identity, credential), _] = credentials(&user);
+    let response = fixture
+        .send(request(
+            identity,
+            credential,
+            profile_body("Install Suflyor.").to_string(),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let text = response_text(response).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({
+            "schema": 1,
+            "result": {"name": "Guide", "context": "Synthetic context."},
+        })
+    );
+    assert_eq!(upstream.calls().len(), 1);
 }
 
 #[tokio::test]

@@ -203,6 +203,21 @@ async fn retained_contents(pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)>
     tables
 }
 
+async fn expected_upgraded_contents(legacy_pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)> {
+    let mut expected = retained_contents(legacy_pool).await;
+    expected.extend(
+        [
+            "p100_tokens",
+            "suflyor_p100_requests",
+            "suflyor_p100_telegram_outbox",
+            "suflyor_p100_telegram_updates",
+        ]
+        .map(|table| (table.to_owned(), Vec::new())),
+    );
+    expected.sort_unstable();
+    expected
+}
+
 async fn assert_current_migrations(pool: &SqlitePool) {
     let rows: Vec<(i64, String, bool)> = sqlx::query_as(
         "SELECT version, description, success FROM _sqlx_migrations
@@ -380,7 +395,7 @@ impl Fixture {
 async fn frozen_production_70_upgrades_normally_without_rewriting_any_legacy_data() {
     let f = Fixture::new().await;
     let pool = f.pool().await;
-    let before = retained_contents(&pool).await;
+    let expected = expected_upgraded_contents(&pool).await;
     let original_70 = marker(&pool, 70).await;
     pool.close().await;
     let mut upgraded_snapshot = None;
@@ -395,10 +410,10 @@ async fn frozen_production_70_upgrades_normally_without_rewriting_any_legacy_dat
         let pool = f.pool().await;
         assert_current_migrations(&pool).await;
         assert_eq!(marker(&pool, 70).await, original_70);
-        assert_eq!(retained_contents(&pool).await, before);
+        assert_eq!(retained_contents(&pool).await, expected);
         let current = snapshot(&pool).await;
-        if let Some(expected) = &upgraded_snapshot {
-            assert_eq!(&current, expected);
+        if let Some(previous) = &upgraded_snapshot {
+            assert_eq!(&current, previous);
         } else {
             upgraded_snapshot = Some(current);
         }
@@ -422,7 +437,7 @@ async fn current_main_71_upgrades_path_history_preserving_both_published_migrati
     }
     let original_70 = marker(&pool, 70).await;
     let original_71 = marker(&pool, 71).await;
-    let before = retained_contents(&pool).await;
+    let expected = expected_upgraded_contents(&pool).await;
     pool.close().await;
     let inv = SqliteInventory::open(&f.path()).await.unwrap();
     f.assert_identities(&inv).await;
@@ -430,7 +445,7 @@ async fn current_main_71_upgrades_path_history_preserving_both_published_migrati
     assert_current_migrations(&pool).await;
     assert_eq!(marker(&pool, 70).await, original_70);
     assert_eq!(marker(&pool, 71).await, original_71);
-    assert_eq!(retained_contents(&pool).await, before);
+    assert_eq!(retained_contents(&pool).await, expected);
     pool.close().await;
     inv.close().await;
 }
@@ -483,7 +498,7 @@ async fn unsuccessful_production_70_marker_fails_without_history_or_identity_cha
 async fn restoring_frozen_production_70_preserves_its_metadata_quotas_and_all_identities() {
     let f = Fixture::new().await;
     let source = f.pool().await;
-    let before = retained_contents(&source).await;
+    let expected = expected_upgraded_contents(&source).await;
     let original_70 = marker(&source, 70).await;
     let snapshot_path = f.dir.path().join("production-format-snapshot.db");
     sqlx::query("VACUUM INTO ?1")
@@ -501,7 +516,7 @@ async fn restoring_frozen_production_70_preserves_its_metadata_quotas_and_all_id
     let restored_pool = connect(&destination).await;
     assert_current_migrations(&restored_pool).await;
     assert_eq!(marker(&restored_pool, 70).await, original_70);
-    assert_eq!(retained_contents(&restored_pool).await, before);
+    assert_eq!(retained_contents(&restored_pool).await, expected);
     let restored_snapshot = snapshot(&restored_pool).await;
     restored_pool.close().await;
     for _ in 0..2 {
