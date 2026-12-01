@@ -202,8 +202,8 @@ pub(crate) fn render_access_tab(
                 p style="font-family: var(--serif); font-style: italic; color: var(--mute); padding: 12px 0;" {
                     (crate::i18n::tr(
                         lang,
-                        "No servers in the inventory yet. Add one from the Servers page wizard (paste IP + root password).",
-                        "Серверов в инвентаре ещё нет. Добавь сервер через мастер на странице серверов (вставь IP + root-пароль).",
+                        "No servers in the inventory yet. Add one using the wizard on the Servers page.",
+                        "Серверов в инвентаре ещё нет. Добавь сервер через мастер на странице серверов.",
                     ))
                 }
             } @else {

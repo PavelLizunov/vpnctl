@@ -16,8 +16,8 @@ Linux x86_64 · Rust · SQLite · English and Russian admin UI.
 
 ## What it does
 
-- Add a server through the web wizard: paste its address and root password,
-  then follow bootstrap, hardening and deployment progress.
+- Add a server through the web wizard: enter its address and connect with an
+  SSH key or password, then follow bootstrap and deployment progress.
 - Create users and grant access; hand each user an importable subscription,
   QR code or native configuration file.
 - Manage several VPN protocols and node kernels through one inventory.
