@@ -262,8 +262,8 @@ pub(crate) async fn servers(
                 span.ed-grid__mut style="font-family: var(--serif); font-style: italic; font-size: 12px; line-height: 1.5;" {
                     (crate::i18n::tr(
                         lang,
-                        "Enter the server's address and connect with an SSH key or password. The wizard verifies the deploy key and sets up the VPN service.",
-                        "Укажи адрес сервера и подключись по SSH-ключу или паролю. Мастер проверит ключ деплоя и настроит VPN-сервис.",
+                        "Enter the server's address and connect with an SSH key or password. The wizard installs the deploy key, hardens the node and deploys its config. If the deploy key already works, it skips key installation.",
+                        "Укажи адрес сервера и подключись по SSH-ключу или паролю. Мастер установит ключ деплоя, подготовит ноду и развернёт конфигурацию. Если ключ уже работает, повторно устанавливать его не нужно.",
                     ))
                 }
             }
