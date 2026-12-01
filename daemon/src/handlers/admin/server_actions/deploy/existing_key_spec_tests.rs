@@ -22,11 +22,21 @@ mod spec {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    fn uses_fixture_reference_key(case: &str) -> bool {
+        matches!(
+            case,
+            "wizard_key_only_reference"
+                | "wizard_key_only_both_denied"
+                | "wizard_key_only_unreachable"
+                | "wizard_key_only_ha"
+        )
+    }
+
     fn run_case(case: &str) {
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        for name in ["deploy", "host"] {
+        for name in ["deploy", "host", "reference"] {
             let output = Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])
                 .arg(dir.path().join(name))
@@ -44,6 +54,7 @@ input=$(/bin/cat)
   printf 'STDIN-BEGIN\n%s\nSSH-END\n' "$input"
 } >> "$VPNCTL_SPEC_DIR/transport.log"
 previous=
+identity=
 for arg in "$@"; do
   case "$arg" in
     UserKnownHostsFile=*)
@@ -66,11 +77,14 @@ for arg in "$@"; do
           esac ;;
       esac ;;
   esac
-  if [ "$previous" = '-F' ]; then
+  if [ "$previous" = '-i' ]; then
+    identity=$arg
+  elif [ "$previous" = '-F' ]; then
     /bin/cat "$arg" >> "$VPNCTL_SPEC_DIR/transport.log"
     while read -r keyword value rest; do
       if [ "$keyword" = IdentityFile ]; then
         value=${value#\"}; value=${value%\"}
+        identity=$value
         case "$*" in
           *PubkeyAuthentication=no*) ;;
           *) [ -f "$value" ] || exit 255 ;;
@@ -88,6 +102,22 @@ case "$* $input" in
     exit 0 ;;
 esac
 case "$VPNCTL_EXISTING_KEY_SPEC_CASE" in
+  wizard_key_only_denied) printf 'Permission denied (publickey).\n' >&2; exit 255 ;;
+  wizard_key_only_both_denied)
+    printf '%s: Permission denied (publickey).\n' "${identity##*/}" >&2
+    exit 255 ;;
+  wizard_key_only_unreachable) printf 'Connection timed out\n' >&2; exit 255 ;;
+  wizard_key_only_reference)
+    case "$identity" in
+      */reference)
+        case "$*" in *authorized_keys*) : > "$VPNCTL_SPEC_DIR/deploy-authorized" ;; esac ;;
+      */deploy)
+        if [ ! -f "$VPNCTL_SPEC_DIR/deploy-authorized" ]; then
+          printf 'Permission denied (publickey).\n' >&2
+          exit 255
+        fi ;;
+      *) exit 255 ;;
+    esac ;;
   timeout) exec /bin/sleep 30 ;;
   password_timeout)
     printf '%s\n' "$$" > "$VPNCTL_SPEC_DIR/ssh.pid"
@@ -152,6 +182,7 @@ esac
             .env("VPNCTLD_DEPLOY_KEY", dir.path().join("deploy"))
             .env("VPNCTLD_SSH_TIMEOUT_SECS", "10")
             .env_remove("VPNCTLD_REFERENCE_SSH_KEY")
+            .env_remove("VPNCTLD_HA_EXECUTOR_SOCKET")
             .env_remove("SSH_AUTH_SOCK")
             .env("HOME", dir.path())
             .env("TMPDIR", dir.path())
@@ -159,6 +190,14 @@ esac
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
         if case == "password_reference_pin_failure" {
             child.env("VPNCTLD_REFERENCE_SSH_KEY", dir.path().join("deploy"));
+        } else if uses_fixture_reference_key(case) {
+            child.env("VPNCTLD_REFERENCE_SSH_KEY", dir.path().join("reference"));
+        }
+        if case == "wizard_key_only_ha" {
+            child.env(
+                "VPNCTLD_HA_EXECUTOR_SOCKET",
+                dir.path().join("executor.sock"),
+            );
         }
         let output = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -199,6 +238,36 @@ esac
     #[test]
     fn wizard_ssh_443_skips_reality_before_registration_with_visible_note() {
         run_case("wizard_ssh_443");
+    }
+
+    #[test]
+    fn wizard_key_only_uses_pre_authorized_deploy_key_without_writing_keys() {
+        run_case("wizard_key_only_deploy");
+    }
+
+    #[test]
+    fn wizard_key_only_installs_deploy_key_with_reference_key() {
+        run_case("wizard_key_only_reference");
+    }
+
+    #[test]
+    fn wizard_key_only_stops_before_registration_if_ssh_denies_access() {
+        run_case("wizard_key_only_denied");
+    }
+
+    #[test]
+    fn wizard_key_only_reports_both_failures_if_neither_key_is_authorized() {
+        run_case("wizard_key_only_both_denied");
+    }
+
+    #[test]
+    fn wizard_key_only_does_not_try_reference_key_when_connection_times_out() {
+        run_case("wizard_key_only_unreachable");
+    }
+
+    #[test]
+    fn wizard_key_only_does_not_use_local_reference_key_with_ha_executor() {
+        run_case("wizard_key_only_ha");
     }
 
     #[test]
@@ -435,7 +504,7 @@ esac
                 let root = PathBuf::from(std::env::var("VPNCTL_SPEC_DIR").unwrap());
                 assert_eq!(
                     std::env::var_os("VPNCTLD_REFERENCE_SSH_KEY").is_some(),
-                    case == "password_reference_pin_failure"
+                    case == "password_reference_pin_failure" || uses_fixture_reference_key(&case)
                 );
                 let inv = SqliteInventory::open(&root.join("inventory.db"))
                     .await
@@ -478,8 +547,26 @@ esac
                     use crate::wizard_bootstrap::{BootstrapEvent, BootstrapPlan, run_bootstrap};
                     use tokio_stream::StreamExt;
 
+                    let broker = if case == "wizard_key_only_ha" {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                        let listener = tokio::net::UnixListener::bind(root.join("executor.sock"))
+                            .unwrap();
+                        Some(tokio::spawn(async move {
+                            let (mut stream, _) = listener.accept().await.unwrap();
+                            let mut request = Vec::new();
+                            stream.read_to_end(&mut request).await.unwrap();
+                            stream
+                                .write_all(b"{\"ok\":false,\"stdout_b64\":\"\",\"error\":\"exit=Some(255) Permission denied (publickey).\"}\n")
+                                .await
+                                .unwrap();
+                        }))
+                    } else {
+                        None
+                    };
                     let root_login =
                         case.starts_with("wizard_root_") || case == "wizard_key_changed";
+                    let key_only = case.starts_with("wizard_key_only_");
                     let events: Vec<_> = run_bootstrap(
                         BootstrapPlan {
                             server_id: "wizard-spec".into(),
@@ -492,7 +579,11 @@ esac
                             } else {
                                 2222
                             },
-                            root_password: "SPEC_PASSWORD".into(),
+                            root_password: if key_only {
+                                String::new()
+                            } else {
+                                "SPEC_PASSWORD".into()
+                            },
                             deploy_key_path: root.join("deploy"),
                             known_hosts_path: root.join("known_hosts"),
                         },
@@ -503,13 +594,68 @@ esac
                     .await;
                     let password_calls = read_log(&root, "sshpass-called").lines().count();
                     let log = read_log(&root, "transport.log");
-                    assert_eq!(log.matches("StrictHostKeyChecking=accept-new").count(), 1);
                     let stored = state
                         .inv
                         .get_server(&ServerId("wizard-spec".into()))
                         .await
                         .unwrap();
-                    if case.ends_with("pin_mismatch")
+                    if let Some(broker) = broker {
+                        broker.await.unwrap();
+                        assert_eq!(password_calls, 0);
+                        assert!(log.is_empty());
+                        assert!(stored.is_none());
+                        assert!(matches!(
+                            events.last(),
+                            Some(BootstrapEvent::Error { phase: "probe", message })
+                                if message.contains("Permission denied (publickey)")
+                        ));
+                        return;
+                    }
+                    assert_eq!(log.matches("StrictHostKeyChecking=accept-new").count(), 1);
+                    if key_only {
+                        assert_eq!(password_calls, 0);
+                        assert!(log.contains("debian@203.0.113.71"));
+                        assert!(log.contains("2222"));
+                        let with_reference = case == "wizard_key_only_reference";
+                        assert_eq!(log.contains("authorized_keys"), with_reference);
+                        if case == "wizard_key_only_both_denied" {
+                            assert!(stored.is_none());
+                            assert!(!events.iter().any(|event| matches!(
+                                event,
+                                BootstrapEvent::Step { phase: "verify-key" | "register", .. }
+                            )));
+                            assert!(matches!(
+                                events.last(),
+                                Some(BootstrapEvent::Error { phase: "probe", message })
+                                    if message.contains("Deploy key:")
+                                        && message.contains("deploy: Permission denied (publickey)")
+                                        && message.contains("Reference key:")
+                                        && message.contains("reference: Permission denied (publickey)")
+                                        && message.contains("hosting provider's console")
+                            ));
+                        } else if matches!(case.as_str(), "wizard_key_only_denied" | "wizard_key_only_unreachable") {
+                            assert!(stored.is_none());
+                            assert!(!log.contains("/reference"));
+                            let expected = if case == "wizard_key_only_denied" {
+                                "Permission denied (publickey)"
+                            } else {
+                                "Connection timed out"
+                            };
+                            assert!(matches!(
+                                events.last(),
+                                Some(BootstrapEvent::Error { phase: "probe", message })
+                                    if message.contains(expected) && message.contains("hosting provider's console")
+                            ));
+                        } else {
+                            let stored = stored.unwrap();
+                            assert_eq!(stored.ssh_user, "debian");
+                            assert_eq!(stored.ssh_port, 2222);
+                            assert_eq!(stored.trusted_host_fingerprint, Some(fingerprint));
+                            assert!(log.lines().any(|line| line == "sudo -n sh -c true"));
+                            assert!(log.contains("StrictHostKeyChecking yes"));
+                            assert!(matches!(events.last(), Some(BootstrapEvent::Ok { .. })));
+                        }
+                    } else if case.ends_with("pin_mismatch")
                         || matches!(case.as_str(), "wizard_missing_known_hosts")
                     {
                         assert_eq!(password_calls, 1, "must not send password again");

@@ -26,10 +26,16 @@ async fn admin_wizard_new_renders_form_with_required_fields() {
         html.contains(r#"name="root_password""#),
         "root_password field missing"
     );
-    assert!(
-        html.contains(r#"id="root_password" name="root_password" type="password""#),
-        "root_password must be type=password"
-    );
+    let password_input = html
+        .split(r#"<input id="root_password""#)
+        .nth(1)
+        .unwrap()
+        .split('>')
+        .next()
+        .unwrap();
+    assert!(password_input.contains(r#"type="password""#));
+    assert!(!password_input.contains("required"));
+    assert!(html.contains("/admin/settings#deploy-ssh-key"));
     assert!(html.contains("Only VLESS+REALITY is enabled by default."));
     assert!(
         html.contains("Add server · step 1 of 2"),
@@ -187,7 +193,43 @@ async fn admin_wizard_submit_rejects_invalid_ssh_user_400() {
 }
 
 #[tokio::test]
-async fn admin_wizard_submit_rejects_empty_password_400() {
+async fn admin_wizard_submit_without_password_renders_key_login_on_step2() {
+    for form in [
+        "address=192.0.2.1&ssh_user=debian&ssh_port=2222&root_password=",
+        "address=192.0.2.1&ssh_user=debian&ssh_port=2222",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let app = router(state(&dir).await);
+        let response = app
+            .clone()
+            .oneshot(
+                add_same_origin(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/servers/new")
+                        .header("content-type", "application/x-www-form-urlencoded"),
+                )
+                .body(Body::from(form))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], "/admin/servers/new/step-2");
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        let html = fetch_html_with_cookie(
+            app,
+            "/admin/servers/new/step-2",
+            cookie.split(';').next().unwrap(),
+        )
+        .await;
+        assert!(html.contains("192.0.2.1:2222 · debian · SSH key login"));
+        assert!(!html.contains("password used for setup"));
+    }
+}
+
+#[tokio::test]
+async fn admin_wizard_submit_rejects_oversized_password_400() {
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);
     let resp = app
@@ -198,7 +240,10 @@ async fn admin_wizard_submit_rejects_empty_password_400() {
                     .uri("/admin/servers/new")
                     .header("content-type", "application/x-www-form-urlencoded"),
             )
-            .body(Body::from("address=192.0.2.1&root_password="))
+            .body(Body::from(format!(
+                "address=192.0.2.1&root_password={}",
+                "x".repeat(257)
+            )))
             .unwrap(),
         )
         .await

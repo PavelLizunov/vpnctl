@@ -82,7 +82,7 @@ pub(super) fn accepted_host_fingerprint(
         .output()
         .map_err(|e| format!("reading accepted host key: {e}"))?;
     if !output.status.success() {
-        return Err("the password login did not record a host key in known_hosts".into());
+        return Err("the first SSH connection did not record a host key in known_hosts".into());
     }
     let mut fingerprints = vpnctl_host_fingerprint::extract_all_sha256_tokens(
         &String::from_utf8_lossy(&output.stdout),
@@ -109,7 +109,8 @@ pub(super) fn accepted_host_fingerprint(
                 .into_iter()
                 .find(|fp| *fp == presented)
                 .ok_or_else(|| {
-                    "the host key the node presents is not one the password login accepted".into()
+                    "the host key the node presents is not one the first SSH connection accepted"
+                        .into()
                 })
         }
     }

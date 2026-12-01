@@ -15,8 +15,7 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
     let body = html! {
         div.ed-art-eyebrow { (tr(lang, "Add server · step 1 of 2", "Добавить сервер · шаг 1 из 2")) }
         h1.ed-art-h1 {
-            (tr(lang, "Paste an ", "Вставь ")) em { "IP" }
-            (tr(lang, " and the ", " и ")) em { (tr(lang, "root password", "root-пароль")) }
+            (tr(lang, "Connect a server ", "Подключение сервера ")) em { (tr(lang, "over SSH", "по SSH")) }
         }
         p.ed-art-deck {
             (tr(lang, "The daemon will SSH in as the user below", "Демон зайдёт по SSH под указанным ниже пользователем"))
@@ -79,17 +78,25 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
             div style="display: flex; flex-direction: column; gap: 4px;" {
                 label for="root_password"
                       style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase;" {
-                    (tr(lang, "ssh password", "ssh-пароль"))
+                    (tr(lang, "SSH password (optional)", "SSH-пароль (необязательно)"))
                 }
-                input id="root_password" name="root_password" type="password" required="required"
+                input id="root_password" name="root_password" type="password"
                       autocomplete="new-password"
                       style="padding: 6px 10px; border: 1px solid var(--rule-s); background: var(--paper); font-family: var(--mono); font-size: 13px; color: var(--ink);";
                 p style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
                     (tr(
                         lang,
-                        "Used once to push our SSH key; every later step authenticates with the key. Held in daemon memory for 10 minutes; nothing is written to disk. Password auth stays as the host had it.",
-                        "Используется один раз чтобы запушить наш SSH-ключ; дальше все шаги ходят по ключу. Лежит в памяти демона 10 минут; на диск ничего не пишется. Password-auth остаётся как был на хосте.",
+                        "Leave blank to use the daemon's deploy key or a configured reference SSH key. If neither key is authorized, add the public deploy key for the SSH user through your hosting provider's console.",
+                        "Оставь пустым для входа по ключу деплоя или настроенному резервному SSH-ключу. Если сервер не принимает ни один из этих ключей, добавь публичный ключ деплоя для указанного пользователя через консоль хостера.",
                     ))
+                    " " a href="/admin/settings#deploy-ssh-key" target="_blank" rel="noopener" {
+                        (tr(lang, "View public deploy key", "Посмотреть публичный ключ деплоя"))
+                    }
+                }
+                p style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
+                    (tr(lang,
+                        "If entered, the password is used only for initial setup. It stays in daemon memory, is never written to disk, and does not change the host's password authentication settings.",
+                        "Пароль, если указан, используется только для первоначальной настройки. Он хранится в памяти демона, не пишется на диск и не меняет настройки входа по паролю на сервере."))
                 }
             }
             div style="display: flex; flex-direction: column; gap: 4px;" {
@@ -153,7 +160,9 @@ pub(crate) async fn wizard_new_submit(State(state): State<AppState>, body: Strin
         Ok(s) => s.to_string(),
         Err(why) => return bad_request(&format!("invalid ssh_user — {why}")),
     };
-    if let Err(why) = crate::wizard::validate_password(&password_raw) {
+    if !password_raw.is_empty()
+        && let Err(why) = crate::wizard::validate_password(&password_raw)
+    {
         return bad_request(&format!("invalid root password — {why}"));
     }
     let ssh_port = match crate::wizard::validate_ssh_port(&port_raw) {
@@ -205,6 +214,15 @@ pub(crate) async fn wizard_step2_stub(
             );
         }
     };
+    let ssh_auth = if session.root_password.is_empty() {
+        crate::i18n::tr(lang, "SSH key login", "вход по SSH-ключу")
+    } else {
+        crate::i18n::tr(
+            lang,
+            "password used for setup",
+            "пароль для первичной настройки",
+        )
+    };
 
     let body = html! {
         div.ed-art-eyebrow {
@@ -216,11 +234,11 @@ pub(crate) async fn wizard_step2_stub(
             }
             span.ed-tip title=(crate::i18n::tr(
                 lang,
-                "SSHes in with the supplied user and password once, installs the deploy key, discards the password, installs kernels, mints secrets, deploys, probes. Non-root users are elevated with passwordless sudo. Don't close this tab — the live log attaches once; the bootstrap finishes server-side either way and the result lands on the server's detail page + audit timeline.",
-                "Заходит по SSH под указанным пользователем и паролем один раз, ставит deploy-ключ, забывает пароль, ставит ядра, чеканит секреты, деплоит, пробит. Пользователь не root повышается через беспарольный sudo. Не закрывай вкладку — живой лог подключается один раз; bootstrap всё равно доработает серверно, результат будет на странице сервера и в audit-таймлайне.",
+                "Connects as the selected SSH user, checks the deploy key and installs it if needed, then installs and verifies the VPN service. Non-root users need passwordless sudo. The live log attaches once; bootstrap finishes server-side even if you close this tab.",
+                "Подключается под указанным SSH-пользователем, проверяет ключ деплоя и при необходимости устанавливает его, затем устанавливает и проверяет VPN-сервис. Пользователю не root нужен беспарольный sudo. Живой лог подключается один раз; настройка продолжится на сервере, даже если закрыть вкладку.",
             )) { (status("info", lang, "Information", "Информация")) }
             span style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                (session.address) ":" (session.ssh_port) " · " (session.ssh_user) " " (crate::i18n::tr(lang, "· password used once", "· пароль одноразово"))
+                (session.address) ":" (session.ssh_port) " · " (session.ssh_user) " · " (ssh_auth)
             }
         }
 
@@ -230,7 +248,7 @@ pub(crate) async fn wizard_step2_stub(
                 table.ed-feed style="margin: 8px 0 16px;" {
                     tbody {
                         tr { td.ed-grid__mut style="width: 90px;" { "host" } td { (session.address) ":" (session.ssh_port) } }
-                        tr { td.ed-grid__mut { "ssh user" } td { (session.ssh_user) " · " span.ed-grid__mut { (crate::i18n::tr(lang, "password used once", "пароль одноразово")) } } }
+                        tr { td.ed-grid__mut { "ssh user" } td { (session.ssh_user) " · " span.ed-grid__mut { (ssh_auth) } } }
                         tr { td.ed-grid__mut { "kernels" } td.ed-grid__sm { "sing-box" } }
                     }
                 }

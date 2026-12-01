@@ -194,8 +194,8 @@ pub(crate) async fn servers(
             span.ed-tip
                 title=(crate::i18n::tr(
                     lang,
-                    "Read straight from the SQLite inventory. Add a server through the wizard (paste IP + root password, the daemon does the rest) — it bootstraps secrets and deploys the config automatically.",
-                    "Читаются напрямую из SQLite-инвентаря. Добавь сервер через мастер (вставь IP + root-пароль, остальное сделает демон) — он сам создаст секреты и задеплоит конфиг.",
+                    "Read straight from the SQLite inventory. To add a server, use the wizard — it connects over SSH, creates secrets and deploys the config automatically.",
+                    "Читаются напрямую из SQLite-инвентаря. Чтобы добавить сервер, запусти мастер — он подключится по SSH, создаст секреты и задеплоит конфиг.",
                 )) { (icon("info")) }
             @if !server_list.is_empty() {
                 div.ed-headrow__actions {
@@ -262,8 +262,8 @@ pub(crate) async fn servers(
                 span.ed-grid__mut style="font-family: var(--serif); font-style: italic; font-size: 12px; line-height: 1.5;" {
                     (crate::i18n::tr(
                         lang,
-                        "Paste the IP and root password. The wizard installs the deploy key, hardens the node and deploys its config — the primary way to add a server.",
-                        "Вставь IP и root-пароль. Мастер установит deploy-ключ, подготовит ноду и задеплоит конфиг — основной способ добавить сервер.",
+                        "Enter the server's address and connect with an SSH key or password. The wizard installs the deploy key, hardens the node and deploys its config. If the deploy key already works, it skips key installation.",
+                        "Укажи адрес сервера и подключись по SSH-ключу или паролю. Мастер установит ключ деплоя, подготовит ноду и развернёт конфигурацию. Если ключ уже работает, повторно устанавливать его не нужно.",
                     ))
                 }
             }

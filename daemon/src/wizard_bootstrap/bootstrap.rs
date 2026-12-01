@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use futures_core::Stream;
 use tokio::sync::mpsc;
@@ -14,6 +14,58 @@ use vpnctl_inventory::{SqliteInventory, bootstrap_server_secrets};
 
 pub(super) const VERIFY_KEY_FAIL_HINT: &str = "The deploy key push didn't take — \
      restart the wizard or re-run deploy from the server page.";
+const KEY_LOGIN_HINT: &str = "Check the IP, SSH user and port. If neither key is authorized, copy the deploy public key from Settings → Deploy SSH key and add it for this user via your hosting provider's console.";
+
+enum BootstrapLogin {
+    Password,
+    DeployKey,
+    ReferenceKey(PathBuf),
+}
+
+impl BootstrapLogin {
+    async fn run(
+        &self,
+        plan: &BootstrapPlan,
+        fingerprint: Option<&str>,
+        command: &str,
+    ) -> Result<String, String> {
+        let key_path = match self {
+            Self::Password => {
+                return ssh_password_run(
+                    &plan.address,
+                    plan.ssh_port,
+                    &plan.ssh_user,
+                    &plan.root_password,
+                    &plan.known_hosts_path,
+                    fingerprint,
+                    command,
+                )
+                .await;
+            }
+            Self::DeployKey => &plan.deploy_key_path,
+            Self::ReferenceKey(path) => path,
+        };
+        SubprocessSshTransport::new(&plan.address, &plan.ssh_user, key_path.clone())
+            .port(plan.ssh_port)
+            .known_hosts(plan.known_hosts_path.clone())
+            .trusted_fingerprint(fingerprint.map(str::to_string))
+            .exec_unprivileged(command)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn reference_key_after_rejection(plan: &BootstrapPlan, error: &str) -> Option<PathBuf> {
+    if std::env::var_os("VPNCTLD_HA_EXECUTOR_SOCKET").is_some()
+        || !error.contains("exit=Some(255)")
+        || !error.contains("Permission denied (")
+    {
+        return None;
+    }
+    std::env::var_os("VPNCTLD_REFERENCE_SSH_KEY")
+        .map(PathBuf::from)
+        .filter(|path| path != &plan.deploy_key_path && path.is_file())
+}
 
 pub fn run_bootstrap(
     plan: BootstrapPlan,
@@ -76,31 +128,41 @@ async fn bootstrap_pipeline(
         ),
     };
 
-    send_step!(
-        "probe",
-        "ssh {}@{}:{} with supplied password…",
-        plan.ssh_user,
-        plan.address,
-        plan.ssh_port
-    );
-    match ssh_password_run(
-        &plan.address,
-        plan.ssh_port,
-        &plan.ssh_user,
-        &plan.root_password,
-        &plan.known_hosts_path,
-        None,
-        "true",
-    )
-    .await
-    {
-        Ok(_) => send_step!("probe", "ok — {} login confirmed.", plan.ssh_user),
-        Err(e) if e.starts_with("vpnctld cannot run sshpass") => fail!("probe", "{e}."),
-        Err(e) => fail!("probe", "{e}. Re-check IP, port, SSH user and password."),
-    }
+    let (login, deploy_key_rejection) = if plan.root_password.is_empty() {
+        send_step!(
+            "probe",
+            "ssh {}@{}:{} with the daemon's deploy key…",
+            plan.ssh_user,
+            plan.address,
+            plan.ssh_port
+        );
+        match BootstrapLogin::DeployKey.run(&plan, None, "true").await {
+            Ok(_) => (BootstrapLogin::DeployKey, None),
+            Err(deploy_error) => {
+                let Some(reference) = reference_key_after_rejection(&plan, &deploy_error) else {
+                    fail!("probe", "{deploy_error}. {KEY_LOGIN_HINT}");
+                };
+                (BootstrapLogin::ReferenceKey(reference), Some(deploy_error))
+            }
+        }
+    } else {
+        send_step!(
+            "probe",
+            "ssh {}@{}:{} with supplied password…",
+            plan.ssh_user,
+            plan.address,
+            plan.ssh_port
+        );
+        let login = BootstrapLogin::Password;
+        match login.run(&plan, None, "true").await {
+            Ok(_) => (login, None),
+            Err(e) if e.starts_with("vpnctld cannot run sshpass") => fail!("probe", "{e}."),
+            Err(e) => fail!("probe", "{e}. Re-check IP, port, SSH user and password."),
+        }
+    };
     send_step!(
         "fingerprint",
-        "reading the host key accepted by the password login…"
+        "reading the host key accepted during the first SSH connection…"
     );
     let addr = plan.address.clone();
     let port = plan.ssh_port;
@@ -116,18 +178,22 @@ async fn bootstrap_pipeline(
     };
     send_step!("fingerprint", "pinned {}", fingerprint);
 
+    if let Some(deploy_error) = deploy_key_rejection {
+        send_step!("probe", "trying the configured reference SSH key…");
+        if let Err(error) = login.run(&plan, Some(&fingerprint), "true").await {
+            fail!(
+                "probe",
+                "Deploy key: {deploy_error}. Reference key: {error}. {KEY_LOGIN_HINT}"
+            );
+        }
+    }
+    send_step!("probe", "ok — {} login confirmed.", plan.ssh_user);
+
     if plan.ssh_user != "root" {
         send_step!("probe", "checking passwordless sudo for {}…", plan.ssh_user);
-        match ssh_password_run(
-            &plan.address,
-            plan.ssh_port,
-            &plan.ssh_user,
-            &plan.root_password,
-            &plan.known_hosts_path,
-            Some(&fingerprint),
-            "sudo -n sh -c true",
-        )
-        .await
+        match login
+            .run(&plan, Some(&fingerprint), "sudo -n sh -c true")
+            .await
         {
             Ok(_) => send_step!("probe", "ok — passwordless sudo confirmed."),
             Err(e) => fail!(
@@ -138,24 +204,24 @@ async fn bootstrap_pipeline(
         }
     }
 
-    send_step!(
-        "push-key",
-        "appending deploy pubkey to ~/.ssh/authorized_keys (idempotent)…"
-    );
-    let push_cmd = super::authorized_key_push_cmd(&deploy_pubkey);
-    match ssh_password_run(
-        &plan.address,
-        plan.ssh_port,
-        &plan.ssh_user,
-        &plan.root_password,
-        &plan.known_hosts_path,
-        Some(&fingerprint),
-        &push_cmd,
-    )
-    .await
-    {
-        Ok(_) => send_step!("push-key", "ok — pubkey present in authorized_keys."),
-        Err(e) => fail!("push-key", "{e}"),
+    if matches!(login, BootstrapLogin::DeployKey) {
+        send_step!(
+            "push-key",
+            "deploy key already authorized; no key installed."
+        );
+    } else {
+        send_step!(
+            "push-key",
+            "appending deploy pubkey to ~/.ssh/authorized_keys (idempotent)…"
+        );
+        let push_cmd = super::authorized_key_push_cmd(&deploy_pubkey);
+        match login.run(&plan, Some(&fingerprint), &push_cmd).await {
+            Ok(_) => send_step!("push-key", "ok — pubkey present in authorized_keys."),
+            Err(e) => fail!("push-key", "{e}"),
+        }
+        if matches!(login, BootstrapLogin::ReferenceKey(_)) {
+            send_step!("push-key", "the existing reference key was left unchanged.");
+        }
     }
 
     send_step!(
