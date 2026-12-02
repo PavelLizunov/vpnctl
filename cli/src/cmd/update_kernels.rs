@@ -448,6 +448,27 @@ mod tests {
     }
 
     #[test]
+    fn contended_node_lock_is_a_terminal_failure_not_a_skipped_success() {
+        // NodeOperationLock::try_acquire yields None while another deploy or
+        // update owns the server; update_one_server turns that into an error,
+        // which must stay visible as a failed server instead of a silent skip.
+        let busy = ServerUpdate {
+            server: "host.al".into(),
+            kernels: Vec::new(),
+            reboot_required: None,
+            error: Some("server 'host.al' is busy with deploy/update".into()),
+        };
+        assert_eq!(
+            failed_kernel_ids(std::slice::from_ref(&busy)),
+            vec!["host.al/*"]
+        );
+        assert!(
+            !failed_kernel_ids(std::slice::from_ref(&busy)).is_empty(),
+            "a busy server must fail the command, never be reported as success"
+        );
+    }
+
+    #[test]
     fn nightly_timer_and_service_contract() {
         let timer = include_str!("../../../scripts/vpnctl-update-kernels.timer");
         let service = include_str!("../../../scripts/vpnctl-update-kernels.service");

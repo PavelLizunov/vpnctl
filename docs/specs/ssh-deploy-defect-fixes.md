@@ -39,6 +39,14 @@
   reported by `sshd -T`, deduplicated. Config-file detection and port 22 remain
   fallbacks when the transport/configuration supplies no port.
 - Fleet kernel updates emit a terminal error if any server failed.
+- A pinned subprocess maintenance operation reads host keys at most once per
+  endpoint, port, recorded fingerprint and jump route in one observation
+  window. Reuse only replaces the unauthenticated `ssh-keyscan` that selects
+  the raw key behind the pin: OpenSSH still connects with
+  `StrictHostKeyChecking yes` and must be presented that exact key for every
+  command. A changed address, port, recorded fingerprint or jump route probes
+  again; a probe that does not present the pin fails closed and is never
+  retained.
 - AWG, sing-box and Xray apply must finish copying the live configuration to a
   temporary snapshot and rename it to `.bak` before replacing the live file.
   Snapshot failure aborts without changing the live file or its previous backup.
@@ -56,7 +64,10 @@ reconciliation fails for an undeclared disabled kernel instead of silently leavi
 it running. Absent units require no change. SSH shutdown errors fail the deploy.
 `SubprocessSshTransport::exec_password` reuses direct host pinning and bounded
 child execution. It rejects jump routes; password jump authentication remains
-unsupported. The synchronous deploy task owns its guard through completion.
+unsupported. Pinned host-key reuse is internal to `vpnctl-ssh`: transport clones
+share one bounded cache (128 entries, 900-second reuse window) keyed by endpoint,
+port, pinned fingerprint and jump route. No new public API, inventory schema or
+client wire format changes. The synchronous deploy task owns its guard through completion.
 `SshTransport::target_port() -> Option<u16>` exposes target connection metadata
 without a kernel-specific dependency: subprocess and russh transports return the
 port supplied from inventory, including through a jump host; transports without
@@ -87,6 +98,10 @@ cannot discard it.
       absent units are untouched; shutdown errors propagate.
 - [ ] Hostnames and literal IPs share the VLESS+REALITY-only default.
 - [ ] Failed/locked fleet updates end with `error`; empty successful fleet with `ok`.
+- [ ] Repeated commands of one pinned operation reuse the verified host key —
+      one probe per endpoint/pin instead of one per command — including through
+      a jump host; a changed address, port, recorded fingerprint or jump route
+      probes again, and a foreign key is rejected without being cached.
 - [ ] Partial snapshot copy leaves live/staged configuration and the previous
       backup unchanged, without attempting service changes.
 - [ ] All kernels propagate active UFW allow failures; absent/inactive UFW is a

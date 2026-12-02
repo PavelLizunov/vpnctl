@@ -1,3 +1,4 @@
+mod host_keys;
 pub mod mock;
 pub mod subprocess;
 
