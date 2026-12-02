@@ -3,11 +3,18 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
+pub(crate) struct WizardIdentity {
+    pub(crate) callsign: String,
+    pub(crate) hoster: String,
+}
+
+#[derive(Clone)]
 pub struct WizardSession {
     pub address: String,
     pub ssh_user: String,
     pub root_password: String,
     pub ssh_port: u16,
+    pub(crate) identity: Option<WizardIdentity>,
     pub created: Instant,
 }
 
@@ -44,6 +51,17 @@ impl WizardStore {
         root_password: String,
         ssh_port: u16,
     ) -> String {
+        self.insert_with_identity(address, ssh_user, root_password, ssh_port, None)
+    }
+
+    pub(crate) fn insert_with_identity(
+        &self,
+        address: String,
+        ssh_user: String,
+        root_password: String,
+        ssh_port: u16,
+        identity: Option<WizardIdentity>,
+    ) -> String {
         let id = vpnctl_crypto::gen_password(32)
             .unwrap_or_else(|_| format!("fallback-{}", Instant::now().elapsed().as_nanos()));
         let session = WizardSession {
@@ -51,6 +69,7 @@ impl WizardStore {
             ssh_user,
             root_password,
             ssh_port,
+            identity,
             created: Instant::now(),
         };
         if let Ok(mut g) = self.inner.lock() {
@@ -182,6 +201,7 @@ mod tests {
             ssh_user: "root".into(),
             root_password: "PW_ROOT_MUST_NOT_LEAK".into(),
             ssh_port: 22,
+            identity: None,
             created: Instant::now(),
         };
         let dbg = format!("{session:?}");
@@ -236,6 +256,7 @@ mod tests {
                 ssh_user: "root".into(),
                 root_password: "stale-root-secret".into(),
                 ssh_port: 2222,
+                identity: None,
                 created: stale_created,
             },
         );

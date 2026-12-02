@@ -520,7 +520,7 @@ pub(crate) fn server_detail_display_name_section(
                 }
                 input.ed-field id="server-display-name" type="text" name="display_name" maxlength="64"
                       value=(current.unwrap_or(""))
-                      placeholder=(tr(lang, "e.g. Kyrgyzstan  (blank = auto)", "напр. Kyrgyzstan  (пусто = авто)"));
+                      placeholder=(tr(lang, "e.g. Flint (blank = auto)", "напр. Flint (пусто = авто)"));
                 button.ed-btn-primary type="submit"
                        title=(tr(
                            lang,
@@ -530,6 +530,14 @@ pub(crate) fn server_detail_display_name_section(
                     (icon("save")) (tr(lang, "Save display name", "Сохранить"))
                 }
             }
+        }
+        form.ed-form method="post" action=(format!("/admin/servers/{sid_enc}/hoster")) {
+            label.ed-form-label for="server-hoster" { (tr(lang, "Hosting provider", "Хостер")) }
+            div.ed-form-row.ed-form-row--inline.ed-form-row--grow {
+                input.ed-field id="server-hoster" name="hoster" type="text" maxlength="64" required value=(&server.hoster);
+                button.ed-btn-primary type="submit" { (icon("save")) (tr(lang,"Save provider", "Сохранить хостера")) }
+            }
+            p.ed-form-hint { (tr(lang,"The rental provider is kept separately from the subscription name.", "Хостер указан в панели и не добавляется к имени в подписке.")) }
         }
     }
 }

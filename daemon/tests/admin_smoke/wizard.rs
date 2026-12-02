@@ -18,6 +18,10 @@ async fn admin_wizard_new_renders_form_with_required_fields() {
         "form action missing"
     );
     assert!(html.contains(r#"name="address""#), "address field missing");
+    assert!(html.contains(r#"name="callsign" required"#));
+    assert!(html.contains(r#"value="Flint">Flint</option>"#));
+    assert!(html.contains("data-callsign-more"));
+    assert!(html.contains(r#"name="hoster" type="text" required"#));
     assert!(
         html.contains(r#"id="ssh_user" name="ssh_user" type="text" value="root""#),
         "ssh_user field with root default missing"
@@ -41,6 +45,59 @@ async fn admin_wizard_new_renders_form_with_required_fields() {
         html.contains("Add server · step 1 of 2"),
         "step indicator missing"
     );
+}
+
+#[tokio::test]
+async fn wizard_accepts_free_callsign_and_provider_without_password_but_rejects_invalid_identity() {
+    let dir = TempDir::new().unwrap();
+    let app = router(state(&dir).await);
+    for (fields, expected) in [
+        ("callsign=Flint&hoster=Example+Host", StatusCode::SEE_OTHER),
+        ("callsign=Flint&hoster=", StatusCode::BAD_REQUEST),
+        ("callsign=Flint&hoster=Bad%0AHost", StatusCode::BAD_REQUEST),
+        (
+            "callsign=198.51.100.1&hoster=Example",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let req = add_same_origin(
+            Request::post("/admin/servers/new")
+                .header("content-type", "application/x-www-form-urlencoded"),
+        )
+        .body(Body::from(format!("address=198.51.100.22&{fields}")))
+        .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::SEE_OTHER {
+            let cookie = response.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let step2 = app
+                .clone()
+                .oneshot(
+                    Request::get("/admin/servers/new/step-2")
+                        .header("cookie", cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let html = String::from_utf8(
+                step2
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains(">Flint</td>") && html.contains(">Example Host</td>"));
+        }
+    }
 }
 
 #[tokio::test]

@@ -4,6 +4,16 @@ use std::collections::HashSet;
 use std::net::{IpAddr, ToSocketAddrs};
 use vpnctl_core::ServerId;
 
+pub(super) fn resolve_ips(address: &str) -> Option<Vec<IpAddr>> {
+    if let Ok(ip) = address.parse::<IpAddr>() {
+        return Some(vec![ip]);
+    }
+    (address, 0)
+        .to_socket_addrs()
+        .ok()
+        .map(|iter| iter.map(|socket| socket.ip()).collect())
+}
+
 pub(super) async fn server_id_for_address_on(
     conn: &mut sqlx::SqliteConnection,
     addr: &str,
@@ -66,13 +76,7 @@ impl SqliteInventory {
             servers
                 .into_iter()
                 .map(|(id, address)| {
-                    let ips = match address.parse::<IpAddr>() {
-                        Ok(ip) => Some(vec![ip]),
-                        Err(_) => (address.as_str(), 0)
-                            .to_socket_addrs()
-                            .ok()
-                            .map(|iter| iter.map(|socket| socket.ip()).collect()),
-                    };
+                    let ips = resolve_ips(&address);
                     (id, ips)
                 })
                 .collect::<Vec<_>>()

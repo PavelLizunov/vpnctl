@@ -70,6 +70,7 @@ pub(crate) async fn wizard_step2_sse(
         inv,
         registry,
         std::sync::Arc::clone(&state.boosty_roster_url),
+        session.identity,
     );
     let mapped = raw.map(|ev| {
         let name = match &ev {

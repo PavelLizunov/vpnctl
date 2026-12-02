@@ -291,6 +291,7 @@ pub(crate) fn admin_router(state: AppState) -> Router {
             "/admin/servers/{id}/display-name",
             post(admin::server_set_display_name),
         )
+        .route("/admin/servers/{id}/hoster", post(admin::server_set_hoster))
         .route(
             "/admin/servers/{id}/naive-config",
             post(admin::server_set_naive_config),
