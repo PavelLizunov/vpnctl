@@ -148,7 +148,7 @@ jobs:
 
   static-musl:
     name: static musl release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # Use Ubuntu's baseline amd64 musl packages.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -164,12 +164,13 @@ jobs:
       - name: musl build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools cmake
+          sudo apt-get install -y --no-install-recommends musl-tools cmake qemu-user
       - name: canonical release build
         env:
           VPNCTL_BUILD_SHA: ${{ github.sha }}
+          CFLAGS: -march=x86-64
         run: just build-release
-      - name: verify daemon and CLI have no dynamic interpreter
+      - name: verify static linkage and startup on a CPU without AVX
         run: |
           for binary in vpnctld vpnctl; do
             artifact="target/x86_64-unknown-linux-musl/release/$binary"
@@ -179,6 +180,7 @@ jobs:
               echo "$binary unexpectedly requires a dynamic interpreter" >&2
               exit 1
             fi
+            qemu-x86_64 -cpu Nehalem "$artifact" --version
           done
       - name: stage exact-source daemon delivery
         run: |
