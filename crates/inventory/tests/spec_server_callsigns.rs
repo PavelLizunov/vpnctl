@@ -97,7 +97,7 @@ async fn audit_for(inv: &SqliteInventory, target: &str) -> usize {
 }
 
 fn assert_validation_error(err: SqliteInventoryError, context: &str) {
-    match &err {
+    match err {
         SqliteInventoryError::Invalid(_) | SqliteInventoryError::AlreadyExists(_) => {}
         other => panic!("{context}: expected a validation/conflict rejection, got {other:?}"),
     }
