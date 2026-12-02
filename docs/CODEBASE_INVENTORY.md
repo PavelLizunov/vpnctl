@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 599 (380 prod / 219 test)
-- **Total Rust LOC:** 237,450 (122,395 prod / 115,055 test)
+- **Tracked Rust Files:** 600 (381 prod / 219 test)
+- **Total Rust LOC:** 238,216 (123,161 prod / 115,055 test)
 - **Database Migrations:** 81
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 165
 
@@ -22,9 +22,9 @@
 | `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 63 tests | 20,876 (68) | 30,428 (69) | **51,304** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,241 (20) | 2,460 (9) | **10,701** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 18 tests | 5,889 (28) | 7,500 (18) | **13,389** |
-| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 2,825 (5) | 1,191 (5) | **4,016** |
+| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
 | `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 74,635 (218) | 69,935 (110) | **144,570** |
-| **Total** | | | | **122,395 (380)** | **115,055 (219)** | **237,450** |
+| **Total** | | | | **123,161 (381)** | **115,055 (219)** | **238,216** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -37,6 +37,7 @@
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
 | `crates/inventory/src/sqlite/tests.rs` | 2,065 | `crates/inventory` | Prod |
 | `crates/kernels/src/sing_box/tests.rs` | 1,890 | `crates/kernels` | Prod |
+| `crates/ssh/src/subprocess.rs` | 1,865 | `crates/ssh` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,845 | `daemon` | Prod |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |
@@ -50,7 +51,6 @@
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,514 | `daemon` | Test |
 | `daemon/tests/spec_corp_policy_eligibility.rs` | 1,404 | `daemon` | Test |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,398 | `daemon` | Test |
-| `crates/ssh/src/subprocess.rs` | 1,380 | `crates/ssh` | Prod |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,378 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,378 | `daemon` | Test |
 | `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,340 | `daemon` | Prod |

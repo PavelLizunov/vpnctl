@@ -10,6 +10,8 @@ use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use tempfile::TempDir;
 use vpnctl_core::{CoreError, PinnedJumpRoute, Result, SshTransport};
 
+use crate::host_keys::{HostKeyCache, HostKeyCacheKey, SharedHostKeyCache};
+
 mod ha_bridge;
 
 pub use ha_bridge::handle_ha_execute_request;
@@ -77,6 +79,7 @@ pub struct SubprocessSshTransport {
     key_path: PathBuf,
     known_hosts: PathBuf,
     timeout: Duration,
+    host_keys: SharedHostKeyCache,
 }
 
 impl SubprocessSshTransport {
@@ -97,6 +100,7 @@ impl SubprocessSshTransport {
             key_path,
             known_hosts,
             timeout: default_ssh_timeout(),
+            host_keys: Arc::new(HostKeyCache::default()),
         }
     }
 
@@ -284,6 +288,7 @@ impl SubprocessSshTransport {
 const JUMP_ALIAS: &str = "vpnctl-pinned-jump";
 const TARGET_ALIAS: &str = "vpnctl-pinned-target";
 
+#[derive(Debug)]
 struct PreparedJump {
     _dir: TempDir,
     config: PathBuf,
@@ -301,7 +306,93 @@ impl PreparedJump {
     }
 }
 
+/// One unauthenticated host-key probe. Extracted so the pinned paths can be
+/// exercised against local fixtures, and so the probe a pinned path performs is
+/// an explicit, countable step instead of an implicit side effect of every
+/// command.
+trait HostKeyProbe {
+    /// Probe `host:port` from the controller.
+    fn scan(&self, host: &str, port: u16) -> Result<Vec<u8>>;
+
+    /// Probe the jump-reachable target through the already rendered jump
+    /// configuration.
+    fn scan_through_jump(
+        &self,
+        config: &Path,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Vec<u8>>;
+}
+
+struct SystemHostKeyProbe;
+
+impl HostKeyProbe for SystemHostKeyProbe {
+    fn scan(&self, host: &str, port: u16) -> Result<Vec<u8>> {
+        run_keyscan(host, port)
+    }
+
+    fn scan_through_jump(
+        &self,
+        config: &Path,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Vec<u8>> {
+        let target_port = port.to_string();
+        let remote_scan = format!(
+            "ssh-keyscan {}",
+            vpnctl_host_fingerprint::build_keyscan_args(&target_port, host).join(" ")
+        );
+        let args = vec![
+            "-F".to_string(),
+            config.to_string_lossy().into_owned(),
+            "--".to_string(),
+            JUMP_ALIAS.to_string(),
+            remote_scan,
+        ];
+        let mut stage = Command::new("ssh");
+        stage.args(args);
+        run_child_with_timeout(stage, None, timeout, label)
+    }
+}
+
+/// Raw host key for one pin: reused when the same identity was already matched
+/// in this operation, otherwise read once and retained.
+///
+/// A cached entry only replaces the unauthenticated probe that selects the raw
+/// key behind the pin. OpenSSH still has to be presented that exact key, so a
+/// node that changed its host key still fails the connection. A probe whose
+/// keys do not contain the pin is never cached and fails closed.
+fn pinned_raw_key(
+    cache: &HostKeyCache,
+    key: HostKeyCacheKey,
+    expected: &str,
+    mismatch: impl FnOnce() -> CoreError,
+    probe: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<String> {
+    if let Some(raw_key) = cache.get(&key) {
+        return Ok(raw_key);
+    }
+    let scan = probe()?;
+    let fingerprints = run_keyscan_fingerprints(&scan)?;
+    let raw_key =
+        select_matching_raw_key(&String::from_utf8_lossy(&scan), &fingerprints, expected)?
+            .ok_or_else(mismatch)?;
+    cache.insert(key, raw_key.clone());
+    Ok(raw_key)
+}
+
 fn prepare_pinned_direct(transport: &SubprocessSshTransport) -> Result<PreparedJump> {
+    prepare_pinned_direct_with(transport, &SystemHostKeyProbe)
+}
+
+fn prepare_pinned_direct_with(
+    transport: &SubprocessSshTransport,
+    probe: &impl HostKeyProbe,
+) -> Result<PreparedJump> {
     let expected = transport
         .target_fingerprint
         .as_deref()
@@ -316,13 +407,18 @@ fn prepare_pinned_direct(transport: &SubprocessSshTransport) -> Result<PreparedJ
         transport.port,
     )?;
     let identity_path = identity_path_for_config(&transport.key_path)?;
-    let scan = run_keyscan(&transport.host, transport.port)?;
-    let key = matching_raw_key(&scan, &expected)?.ok_or_else(|| {
-        CoreError::Transport(format!(
-            "target host {}:{} did not present its inventory-pinned host key",
-            transport.host, transport.port
-        ))
-    })?;
+    let key = pinned_raw_key(
+        &transport.host_keys,
+        HostKeyCacheKey::direct(&transport.host, transport.port, &expected),
+        &expected,
+        || {
+            CoreError::Transport(format!(
+                "target host {}:{} did not present its inventory-pinned host key",
+                transport.host, transport.port
+            ))
+        },
+        || probe.scan(&transport.host, transport.port),
+    )?;
     let dir = tempfile::Builder::new()
         .prefix("vpnctl-pinned-ssh-")
         .tempdir()
@@ -394,6 +490,13 @@ fn identity_path_for_config(path: &Path) -> Result<PathBuf> {
 }
 
 fn prepare_pinned_jump(transport: &SubprocessSshTransport) -> Result<PreparedJump> {
+    prepare_pinned_jump_with(transport, &SystemHostKeyProbe)
+}
+
+fn prepare_pinned_jump_with(
+    transport: &SubprocessSshTransport,
+    probe: &impl HostKeyProbe,
+) -> Result<PreparedJump> {
     let route = transport
         .jump
         .as_ref()
@@ -402,13 +505,18 @@ fn prepare_pinned_jump(transport: &SubprocessSshTransport) -> Result<PreparedJum
     let mut normalized = transport.clone();
     normalized.key_path = identity_path_for_config(&transport.key_path)?;
 
-    let jump_scan = run_keyscan(&route.host, route.port)?;
-    let jump_key = matching_raw_key(&jump_scan, &route.jump_fingerprint)?.ok_or_else(|| {
-        CoreError::Transport(format!(
-            "jump host {}:{} did not present its pinned host key",
-            route.host, route.port
-        ))
-    })?;
+    let jump_key = pinned_raw_key(
+        &transport.host_keys,
+        HostKeyCacheKey::direct(&route.host, route.port, &route.jump_fingerprint),
+        &route.jump_fingerprint,
+        || {
+            CoreError::Transport(format!(
+                "jump host {}:{} did not present its pinned host key",
+                route.host, route.port
+            ))
+        },
+        || probe.scan(&route.host, route.port),
+    )?;
 
     let dir = tempfile::Builder::new()
         .prefix("vpnctl-pinned-ssh-")
@@ -418,41 +526,43 @@ fn prepare_pinned_jump(transport: &SubprocessSshTransport) -> Result<PreparedJum
         })?;
     let known_hosts = dir.path().join("known_hosts");
     let config = dir.path().join("ssh_config");
-    std::fs::write(&known_hosts, known_hosts_entry(JUMP_ALIAS, &jump_key)?)
-        .map_err(|e| CoreError::Transport(format!("writing staged known_hosts: {e}")))?;
-    std::fs::write(
-        &config,
-        render_ssh_config(&normalized, route, &known_hosts, false),
-    )
-    .map_err(|e| CoreError::Transport(format!("writing staged ssh_config: {e}")))?;
 
-    let target_port = transport.port.to_string();
-    let remote_scan = format!(
-        "ssh-keyscan {}",
-        vpnctl_host_fingerprint::build_keyscan_args(&target_port, &transport.host).join(" ")
-    );
-    let stage_args = vec![
-        "-F".to_string(),
-        config.to_string_lossy().into_owned(),
-        "--".to_string(),
-        JUMP_ALIAS.to_string(),
-        remote_scan,
-    ];
-    let mut stage = Command::new("ssh");
-    stage.args(stage_args);
-    let target_scan = run_child_with_timeout(
-        stage,
-        None,
-        transport.timeout,
-        &format!("pinned jump scan via {}:{}", route.host, route.port),
-    )?;
-    let target_key =
-        matching_raw_key(&target_scan, &route.target_fingerprint)?.ok_or_else(|| {
+    let target_key = pinned_raw_key(
+        &transport.host_keys,
+        HostKeyCacheKey::through_jump(
+            &transport.host,
+            transport.port,
+            &route.target_fingerprint,
+            &route.host,
+            route.port,
+            &route.jump_fingerprint,
+        ),
+        &route.target_fingerprint,
+        || {
             CoreError::Transport(format!(
                 "target host {}:{} did not present its pinned host key",
                 transport.host, transport.port
             ))
-        })?;
+        },
+        || {
+            // The staged route only exists to reach the target once; a reused
+            // target key skips both the file work and the extra SSH session.
+            std::fs::write(&known_hosts, known_hosts_entry(JUMP_ALIAS, &jump_key)?)
+                .map_err(|e| CoreError::Transport(format!("writing staged known_hosts: {e}")))?;
+            std::fs::write(
+                &config,
+                render_ssh_config(&normalized, route, &known_hosts, false),
+            )
+            .map_err(|e| CoreError::Transport(format!("writing staged ssh_config: {e}")))?;
+            probe.scan_through_jump(
+                &config,
+                &transport.host,
+                transport.port,
+                transport.timeout,
+                &format!("pinned jump scan via {}:{}", route.host, route.port),
+            )
+        },
+    )?;
 
     let entries = format!(
         "{}{}",
@@ -527,7 +637,7 @@ fn run_keyscan(host: &str, port: u16) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn matching_raw_key(scan: &[u8], expected: &str) -> Result<Option<String>> {
+fn run_keyscan_fingerprints(scan: &[u8]) -> Result<Vec<String>> {
     let mut cmd = Command::new("ssh-keygen");
     cmd.args(["-lf", "-"]);
     let output = run_child_with_timeout(
@@ -536,9 +646,9 @@ fn matching_raw_key(scan: &[u8], expected: &str) -> Result<Option<String>> {
         Duration::from_secs(12),
         "pinned host fingerprint",
     )?;
-    let fingerprints =
-        vpnctl_host_fingerprint::extract_all_sha256_tokens(&String::from_utf8_lossy(&output));
-    select_matching_raw_key(&String::from_utf8_lossy(scan), &fingerprints, expected)
+    Ok(vpnctl_host_fingerprint::extract_all_sha256_tokens(
+        &String::from_utf8_lossy(&output),
+    ))
 }
 
 fn select_matching_raw_key(
@@ -1005,6 +1115,8 @@ pub fn read_public_key(private_path: &Path) -> std::io::Result<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
     async fn ha_identity_defaults_are_isolated_and_missing_keys_fail_closed() {
@@ -1375,6 +1487,379 @@ mod tests {
         assert_eq!(
             transport.privileged_command("printf '%s' \"$HOME\""),
             "sudo -n sh -c 'printf '\\''%s'\\'' \"$HOME\"'"
+        );
+    }
+
+    fn fixture_host_key(dir: &Path, name: &str) -> (String, String) {
+        let private = dir.join(name);
+        let generated = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&private)
+            .status()
+            .expect("ssh-keygen fixture");
+        assert!(generated.success(), "ssh-keygen fixture failed");
+        let public = std::fs::read_to_string(public_key_path(&private)).expect("public key");
+        let key = public
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let listing = Command::new("ssh-keygen")
+            .args(["-l", "-E", "sha256", "-f"])
+            .arg(public_key_path(&private))
+            .output()
+            .expect("ssh-keygen fingerprint");
+        assert!(listing.status.success(), "ssh-keygen fingerprint failed");
+        let fingerprint = vpnctl_host_fingerprint::extract_sha256_token(&String::from_utf8_lossy(
+            &listing.stdout,
+        ))
+        .expect("SHA256 fingerprint token");
+        (fingerprint, key)
+    }
+
+    fn scan_line(host: &str, port: u16, key: &str) -> String {
+        format!("[{host}]:{port} {key}\n")
+    }
+
+    /// Offline stand-in for `ssh-keyscan`: real key material and real
+    /// `ssh-keygen` fingerprinting, no network.
+    #[derive(Default)]
+    struct FixtureProbe {
+        direct: std::sync::Mutex<HashMap<(String, u16), Vec<u8>>>,
+        through_jump: std::sync::Mutex<HashMap<(String, u16), Vec<u8>>>,
+        direct_calls: AtomicUsize,
+        jump_calls: AtomicUsize,
+    }
+
+    impl FixtureProbe {
+        fn serve(&self, host: &str, port: u16, scan: &str) {
+            self.direct
+                .lock()
+                .expect("direct fixture lock")
+                .insert((host.to_string(), port), scan.as_bytes().to_vec());
+        }
+
+        fn serve_via_jump(&self, host: &str, port: u16, scan: &str) {
+            self.through_jump
+                .lock()
+                .expect("jump fixture lock")
+                .insert((host.to_string(), port), scan.as_bytes().to_vec());
+        }
+
+        fn direct_calls(&self) -> usize {
+            self.direct_calls.load(Ordering::SeqCst)
+        }
+
+        fn jump_calls(&self) -> usize {
+            self.jump_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HostKeyProbe for FixtureProbe {
+        fn scan(&self, host: &str, port: u16) -> Result<Vec<u8>> {
+            self.direct_calls.fetch_add(1, Ordering::SeqCst);
+            self.direct
+                .lock()
+                .expect("direct fixture lock")
+                .get(&(host.to_string(), port))
+                .cloned()
+                .ok_or_else(|| {
+                    CoreError::Transport(format!("fixture has no scan for {host}:{port}"))
+                })
+        }
+
+        fn scan_through_jump(
+            &self,
+            _config: &Path,
+            host: &str,
+            port: u16,
+            _timeout: Duration,
+            _label: &str,
+        ) -> Result<Vec<u8>> {
+            self.jump_calls.fetch_add(1, Ordering::SeqCst);
+            self.through_jump
+                .lock()
+                .expect("jump fixture lock")
+                .get(&(host.to_string(), port))
+                .cloned()
+                .ok_or_else(|| {
+                    CoreError::Transport(format!("fixture has no jump scan for {host}:{port}"))
+                })
+        }
+    }
+
+    fn pinned_transport(host: &str, port: u16, fingerprint: &str) -> SubprocessSshTransport {
+        SubprocessSshTransport::new(host, "root", PathBuf::from("/tmp/test-key"))
+            .port(port)
+            .trusted_fingerprint(Some(fingerprint.into()))
+    }
+
+    fn staged_known_hosts(prepared: &PreparedJump) -> String {
+        std::fs::read_to_string(
+            prepared
+                .config
+                .parent()
+                .expect("staging dir")
+                .join("known_hosts"),
+        )
+        .expect("staged known_hosts")
+    }
+
+    fn key_blob(key: &str) -> String {
+        key.split_whitespace().last().expect("key blob").to_string()
+    }
+
+    #[test]
+    fn verified_host_key_probe_is_reused_within_one_operation() {
+        let dir = TempDir::new().unwrap();
+        let (fingerprint, key) = fixture_host_key(dir.path(), "host-al");
+        let probe = FixtureProbe::default();
+        probe.serve("host.al", 22, &scan_line("host.al", 22, &key));
+        let transport = pinned_transport("host.al", 22, &fingerprint);
+
+        let first = prepare_pinned_direct_with(&transport, &probe).unwrap();
+        let second = prepare_pinned_direct_with(&transport, &probe).unwrap();
+
+        assert_eq!(probe.direct_calls(), 1, "one probe for two commands");
+        for prepared in [&first, &second] {
+            assert!(staged_known_hosts(prepared).contains(&key_blob(&key)));
+            let config = std::fs::read_to_string(&prepared.config).unwrap();
+            assert!(config.contains("StrictHostKeyChecking yes"));
+            assert!(!config.contains("accept-new"));
+        }
+    }
+
+    #[test]
+    fn changed_address_port_or_pin_probes_again() {
+        let dir = TempDir::new().unwrap();
+        let (fingerprint_a, key_a) = fixture_host_key(dir.path(), "host-a");
+        let (fingerprint_b, key_b) = fixture_host_key(dir.path(), "host-b");
+        let both = format!(
+            "{}{}",
+            scan_line("host.al", 22, &key_a),
+            scan_line("host.al", 22, &key_b)
+        );
+        let probe = FixtureProbe::default();
+        probe.serve("host.al", 22, &both);
+
+        let first = pinned_transport("host.al", 22, &fingerprint_a);
+        prepare_pinned_direct_with(&first, &probe).unwrap();
+        assert_eq!(probe.direct_calls(), 1);
+
+        let other_pin = pinned_transport("host.al", 22, &fingerprint_b);
+        let prepared = prepare_pinned_direct_with(&other_pin, &probe).unwrap();
+        assert_eq!(probe.direct_calls(), 2, "a changed pin is a new identity");
+        assert!(staged_known_hosts(&prepared).contains(&key_blob(&key_b)));
+        assert!(!staged_known_hosts(&prepared).contains(&key_blob(&key_a)));
+
+        let other_port = pinned_transport("host.al", 2222, &fingerprint_a);
+        assert!(
+            prepare_pinned_direct_with(&other_port, &probe).is_err(),
+            "an unscanned port must not reuse the port 22 observation"
+        );
+        assert_eq!(probe.direct_calls(), 3);
+    }
+
+    #[test]
+    fn foreign_host_key_is_rejected_and_never_cached() {
+        let dir = TempDir::new().unwrap();
+        let (pinned, _pinned_key) = fixture_host_key(dir.path(), "pinned");
+        let (_foreign, foreign_key) = fixture_host_key(dir.path(), "foreign");
+        let probe = FixtureProbe::default();
+        probe.serve("host.al", 22, &scan_line("host.al", 22, &foreign_key));
+        let transport = pinned_transport("host.al", 22, &pinned);
+
+        for _ in 0..2 {
+            let error = prepare_pinned_direct_with(&transport, &probe).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("did not present its inventory-pinned host key"),
+                "{error}"
+            );
+        }
+        assert_eq!(probe.direct_calls(), 2, "a mismatch is never cached");
+        assert_eq!(transport.host_keys.len(), 0);
+    }
+
+    #[test]
+    fn cached_key_is_not_replaced_by_a_later_foreign_key() {
+        let dir = TempDir::new().unwrap();
+        let (pinned, pinned_key) = fixture_host_key(dir.path(), "pinned");
+        let (_foreign, foreign_key) = fixture_host_key(dir.path(), "foreign");
+        let probe = FixtureProbe::default();
+        probe.serve("host.al", 22, &scan_line("host.al", 22, &pinned_key));
+        let transport = pinned_transport("host.al", 22, &pinned);
+        prepare_pinned_direct_with(&transport, &probe).unwrap();
+
+        probe.serve("host.al", 22, &scan_line("host.al", 22, &foreign_key));
+        let prepared = prepare_pinned_direct_with(&transport, &probe).unwrap();
+
+        assert_eq!(probe.direct_calls(), 1);
+        let known_hosts = staged_known_hosts(&prepared);
+        assert!(known_hosts.contains(&key_blob(&pinned_key)));
+        assert!(!known_hosts.contains(&key_blob(&foreign_key)));
+    }
+
+    #[test]
+    fn concurrent_commands_reuse_a_previously_verified_key() {
+        let dir = TempDir::new().unwrap();
+        let (fingerprint, key) = fixture_host_key(dir.path(), "host-al");
+        let probe = std::sync::Arc::new(FixtureProbe::default());
+        probe.serve("host.al", 22, &scan_line("host.al", 22, &key));
+        let transport = pinned_transport("host.al", 22, &fingerprint);
+
+        let first = prepare_pinned_direct_with(&transport, probe.as_ref()).unwrap();
+        assert!(staged_known_hosts(&first).contains(&key_blob(&key)));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let transport = transport.clone();
+                let probe = std::sync::Arc::clone(&probe);
+                std::thread::spawn(move || prepare_pinned_direct_with(&transport, probe.as_ref()))
+            })
+            .collect();
+        for handle in handles {
+            let prepared = handle.join().expect("thread").unwrap();
+            assert!(staged_known_hosts(&prepared).contains(&key_blob(&key)));
+        }
+        assert_eq!(probe.direct_calls(), 1);
+    }
+
+    #[test]
+    fn jump_route_reuses_jump_and_target_probes() {
+        let dir = TempDir::new().unwrap();
+        let (jump_fingerprint, jump_key) = fixture_host_key(dir.path(), "jump");
+        let (target_fingerprint, target_key) = fixture_host_key(dir.path(), "target");
+        let probe = FixtureProbe::default();
+        probe.serve(
+            "198.51.100.4",
+            2200,
+            &scan_line("198.51.100.4", 2200, &jump_key),
+        );
+        probe.serve_via_jump(
+            "203.0.113.7",
+            2222,
+            &scan_line("203.0.113.7", 2222, &target_key),
+        );
+        let transport = make_transport().with_jump(Some(PinnedJumpRoute {
+            host: "198.51.100.4".into(),
+            user: "bastion".into(),
+            port: 2200,
+            jump_fingerprint,
+            target_fingerprint,
+        }));
+
+        let first = prepare_pinned_jump_with(&transport, &probe).unwrap();
+        let second = prepare_pinned_jump_with(&transport, &probe).unwrap();
+
+        assert_eq!(probe.direct_calls(), 1, "the jump host is probed once");
+        assert_eq!(probe.jump_calls(), 1, "the target is probed once");
+        for prepared in [&first, &second] {
+            let known_hosts = staged_known_hosts(prepared);
+            assert!(known_hosts.contains(&key_blob(&jump_key)));
+            assert!(known_hosts.contains(&key_blob(&target_key)));
+            let config = std::fs::read_to_string(&prepared.config).unwrap();
+            assert!(config.contains("ProxyJump vpnctl-pinned-jump"));
+            assert!(config.contains("StrictHostKeyChecking yes"));
+        }
+    }
+
+    fn write_fake_command(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// End-to-end proof on the real execution path: several pinned commands of
+    /// one operation reach a scripted `ssh`/`ssh-keyscan` once per host key
+    /// observation, not once per command, while every connection still uses
+    /// the private strict `known_hosts`.
+    #[tokio::test]
+    async fn pinned_executions_probe_host_keys_once_per_operation() {
+        if std::env::var_os("VPNCTL_TEST_PINNED_EXEC_CASE").is_some() {
+            let dir = PathBuf::from(std::env::var_os("VPNCTL_TEST_PINNED_EXEC_DIR").unwrap());
+            let fingerprint = std::env::var("VPNCTL_TEST_PINNED_EXEC_FINGERPRINT").unwrap();
+            let transport = SubprocessSshTransport::new("host.al", "root", dir.join("deploy-key"))
+                .port(22)
+                .trusted_fingerprint(Some(fingerprint));
+            for _ in 0..3 {
+                assert_eq!(transport.exec_unprivileged("true").await.unwrap(), "ok");
+            }
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let (fingerprint, key) = fixture_host_key(dir.path(), "host-al");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log_dir = dir.path().join("log");
+        std::fs::create_dir(&log_dir).unwrap();
+        let scan_fixture = dir.path().join("scan");
+        std::fs::write(&scan_fixture, scan_line("host.al", 22, &key)).unwrap();
+        let real_keygen = Command::new("which")
+            .arg("ssh-keygen")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        assert!(
+            real_keygen.starts_with('/'),
+            "ssh-keygen must be resolvable for the fixture"
+        );
+        write_fake_command(
+            &bin,
+            "ssh-keyscan",
+            "#!/bin/sh\nprintf 'keyscan\\n' >> \"$VPNCTL_TEST_PINNED_LOG_DIR/keyscan.log\"\ncat \"$VPNCTL_TEST_PINNED_SCAN_FIXTURE\"\n",
+        );
+        write_fake_command(
+            &bin,
+            "ssh-keygen",
+            "#!/bin/sh\nexec \"$VPNCTL_TEST_REAL_SSH_KEYGEN\" \"$@\"\n",
+        );
+        write_fake_command(
+            &bin,
+            "ssh",
+            "#!/bin/sh\nprintf 'ssh\\n' >> \"$VPNCTL_TEST_PINNED_LOG_DIR/ssh.log\"\nprintf ok\n",
+        );
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "subprocess::tests::pinned_executions_probe_host_keys_once_per_operation",
+                "--nocapture",
+            ])
+            .env("VPNCTL_TEST_PINNED_EXEC_CASE", "child")
+            .env("VPNCTL_TEST_PINNED_EXEC_DIR", dir.path())
+            .env("VPNCTL_TEST_PINNED_EXEC_FINGERPRINT", &fingerprint)
+            .env("VPNCTL_TEST_PINNED_LOG_DIR", &log_dir)
+            .env("VPNCTL_TEST_PINNED_SCAN_FIXTURE", &scan_fixture)
+            .env("VPNCTL_TEST_REAL_SSH_KEYGEN", &real_keygen)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env_remove("VPNCTLD_HA_EXECUTOR_SOCKET")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let read_log = |name: &str| {
+            std::fs::read_to_string(log_dir.join(name))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert_eq!(read_log("ssh.log"), 3, "every command still connects");
+        assert_eq!(
+            read_log("keyscan.log"),
+            1,
+            "the verified host key is reused across the operation"
         );
     }
 }
