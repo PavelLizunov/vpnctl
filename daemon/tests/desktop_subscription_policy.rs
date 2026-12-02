@@ -2,11 +2,12 @@
 
 //! Contract tests for the per-server desktop subscription policy.
 //!
-//! A server can be pinned to the exact VPNRouter desktop core build. While the
+//! A server can be pinned to a minimum VPNRouter desktop core build. While the
 //! pin is set, the node must stay out of every ordinary subscription surface
 //! and must reach `/api/v1/app/config/{device_id}` only for a granted device
-//! whose VPNRouter identity headers match the pin exactly. Clearing the pin
-//! returns the node to ordinary behaviour.
+//! whose VPNRouter identity headers report the pinned core or any newer
+//! canonical managed core. Clearing the pin returns the node to ordinary
+//! behaviour.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http_body_util::BodyExt;
 use serde_json::Value;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -182,6 +184,23 @@ async fn post_core_version(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     (status, location)
+}
+
+/// Overwrites the stored policy directly, bypassing the admin form validation,
+/// to prove the delivery path fails closed on a malformed saved value.
+async fn overwrite_stored_policy(dir: &TempDir, server: &str, value: &str) {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(dir.path().join("inv.db")))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE servers SET desktop_subscription_core = ?1 WHERE id = ?2")
+        .bind(value)
+        .bind(server)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
 }
 
 fn assert_setup_redirect(status: StatusCode, location: Option<String>, server: &str) {
@@ -439,11 +458,43 @@ async fn desktop_identity_mismatches_hide_only_the_policy_server() {
             ],
         ),
         (
-            "different core version",
+            "older base version with a newer fork revision",
             vec![
                 (USER_AGENT_HEADER, DESKTOP_UA),
                 (PLATFORM_HEADER, "windows"),
-                (CORE_HEADER, "1.15.0-vpnctl.3"),
+                (CORE_HEADER, "1.14.3-vpnctl.99"),
+            ],
+        ),
+        (
+            "malformed core version without a fork revision",
+            vec![
+                (USER_AGENT_HEADER, DESKTOP_UA),
+                (PLATFORM_HEADER, "windows"),
+                (CORE_HEADER, "1.14.4"),
+            ],
+        ),
+        (
+            "malformed core version with a zero fork revision",
+            vec![
+                (USER_AGENT_HEADER, DESKTOP_UA),
+                (PLATFORM_HEADER, "windows"),
+                (CORE_HEADER, "1.15.0-vpnctl.0"),
+            ],
+        ),
+        (
+            "malformed core version with a revision suffix",
+            vec![
+                (USER_AGENT_HEADER, DESKTOP_UA),
+                (PLATFORM_HEADER, "windows"),
+                (CORE_HEADER, "1.15.0-vpnctl.10x"),
+            ],
+        ),
+        (
+            "malformed core version with a leading zero",
+            vec![
+                (USER_AGENT_HEADER, DESKTOP_UA),
+                (PLATFORM_HEADER, "windows"),
+                (CORE_HEADER, "1.015.0-vpnctl.1"),
             ],
         ),
         (
@@ -501,6 +552,104 @@ async fn desktop_identity_mismatches_hide_only_the_policy_server() {
     for (label, headers) in &mismatches {
         assert_app_config_presence(&state, DEVICE_ID, headers, false, label).await;
     }
+}
+
+#[tokio::test]
+async fn desktop_core_minimum_is_inclusive_across_all_four_numbers() {
+    let dir = TempDir::new().unwrap();
+    let (state, _token) = seed(&dir).await;
+    pin_locked(&state).await;
+
+    let desktop_core = |core: &'static str| -> Headers<'static> {
+        vec![
+            (USER_AGENT_HEADER, DESKTOP_UA),
+            (PLATFORM_HEADER, "windows"),
+            (CORE_HEADER, core),
+        ]
+    };
+
+    for (label, core) in [
+        ("exact minimum", "1.14.4-vpnctl.4"),
+        ("newer fork revision", "1.14.4-vpnctl.9"),
+        (
+            "newer fork revision across the 9/10 string boundary",
+            "1.14.4-vpnctl.10",
+        ),
+        ("newer patch", "1.14.5-vpnctl.1"),
+        ("newer minor", "1.15.0-vpnctl.1"),
+        ("newer major", "2.0.0-vpnctl.1"),
+    ] {
+        assert_app_config_presence(&state, DEVICE_ID, &desktop_core(core), true, label).await;
+    }
+
+    for (label, core) in [
+        ("older fork revision", "1.14.4-vpnctl.3"),
+        ("older patch despite a newer revision", "1.14.3-vpnctl.99"),
+        ("older minor despite a newer revision", "1.13.99-vpnctl.99"),
+        ("older major despite a newer revision", "0.99.99-vpnctl.99"),
+    ] {
+        assert_app_config_presence(&state, DEVICE_ID, &desktop_core(core), false, label).await;
+    }
+}
+
+#[tokio::test]
+async fn stored_fork_revision_nine_and_newer_ten_receive_byte_equal_profiles() {
+    let dir = TempDir::new().unwrap();
+    let (state, _token) = seed(&dir).await;
+    let (status, location) = post_core_version(&state, LOCKED_SERVER, "1.14.4-vpnctl.9").await;
+    assert_setup_redirect(status, location, LOCKED_SERVER);
+
+    let raw_desktop_identity = |core: &'static str| {
+        [
+            (USER_AGENT_HEADER, "VPNRouter/2.51.3 v2rayN/6.62"),
+            (PLATFORM_HEADER, "windows"),
+            (CORE_HEADER, core),
+        ]
+    };
+    let (status, baseline) =
+        app_config(&state, DEVICE_ID, &raw_desktop_identity("1.14.4-vpnctl.9")).await;
+    assert_eq!(status, StatusCode::OK);
+    let lines = app_config_lines(&baseline);
+    assert_server_presence(&lines, LOCKED_SERVER, true, "minimum revision nine");
+    assert_server_presence(&lines, OPEN_SERVER, true, "minimum revision nine");
+
+    let (status, newer) =
+        app_config(&state, DEVICE_ID, &raw_desktop_identity("1.14.4-vpnctl.10")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(newer, baseline);
+
+    assert_app_config_presence(
+        &state,
+        DEVICE_ID,
+        &raw_desktop_identity("1.14.4-vpnctl.8"),
+        false,
+        "revision eight is older than the minimum",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_stored_core_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let (state, token) = seed(&dir).await;
+    overwrite_stored_policy(&dir, LOCKED_SERVER, "1.14.4").await;
+
+    assert_app_config_presence(
+        &state,
+        DEVICE_ID,
+        &desktop_identity("windows"),
+        false,
+        "a malformed stored minimum must hide the node from desktop clients",
+    )
+    .await;
+
+    let (status, text) = sub_text(&state, &format!("/sub/{token}"), LEGACY_UA).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !text.contains(LOCKED_HOST),
+        "a configured node still leaves ordinary /sub"
+    );
+    assert!(text.contains(OPEN_HOST));
 }
 
 #[tokio::test]

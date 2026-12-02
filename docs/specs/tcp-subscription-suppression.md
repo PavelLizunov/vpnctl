@@ -5,10 +5,10 @@
   subscription hiding. Preserve grants, identities, protocol visibility, node
   services and cached client profiles. Clients receive changes on subscription
   refresh. TCP reachability is scoped to the named measurement network.
-- Keep the per-server auto-suppress switch. New `register_server` registrations
-  enable it; low-level imports/fixtures and existing stored choices are unchanged.
-  Enable it for the owner's existing fleet through audited operator actions at
-  rollout. No schema migration or new network probes are required.
+- Each new server uses the schema default (off), including `register_server`
+  registrations and low-level imports. Existing servers retain their saved
+  setting. The operator can enable it per server through the audited Setup
+  action.
 
 ## Interface / data contract
 - `SqliteInventory::record_service_path(&ServiceQualitySample, &str, u64)` keeps
@@ -44,8 +44,8 @@
   SSH logins and configured client entries keep their own meaning.
 
 ## Verification
-- Independent spec tests cover default registration, two-round hide/restore,
-  opt-out, partial/unknown/gap/reset, stale/duplicate/multi-path observations,
+- Independent spec tests cover default opt-out registration, explicit opt-in,
+  two-round hide/restore, partial/unknown/gap/reset, stale/duplicate/multi-path observations,
   persistence/reopen, error paths and exactly-once audit.
 - HTTP regression covers `/sub` formats and app-config before, hidden and
   restored; compare complete recovered response bytes and preserve grants.

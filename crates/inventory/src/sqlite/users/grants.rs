@@ -1,5 +1,6 @@
 use crate::sqlite::base::SqliteInventory;
 use crate::sqlite::models::{Result, SqliteInventoryError};
+use crate::sqlite::servers::managed_core_at_least;
 use crate::sqlite::users::crud::row_to_user;
 use chrono::{DateTime, Utc};
 use sqlx::Row;
@@ -290,7 +291,8 @@ impl SqliteInventory {
         self.list_subscription_servers(user, false, None).await
     }
 
-    /// Granted exits eligible for profile delivery. Token subscriptions pass no desktop core.
+    /// Granted exits eligible for profile delivery. Token subscriptions pass no desktop core;
+    /// a configured node core is an inclusive minimum for desktop clients.
     pub async fn subscription_servers_for_client(
         &self,
         user: &UserId,
@@ -307,21 +309,25 @@ impl SqliteInventory {
         desktop_core: Option<&str>,
     ) -> Result<Vec<Server>> {
         let rows = sqlx::query(
-            "SELECT g.server_id FROM grants g
+            "SELECT g.server_id, s.desktop_subscription_core FROM grants g
              INNER JOIN servers s ON s.id = g.server_id
              WHERE g.user_id = ?1 AND s.role = 'vpn-exit'
-               AND (NOT ?2 OR s.desktop_subscription_core IS NULL OR s.desktop_subscription_core = ?3)
              ORDER BY g.server_id",
         )
         .bind(&user.0)
-        .bind(desktop_policy)
-        .bind(desktop_core)
         .fetch_all(&self.pool)
         .await?;
-        let sids: Vec<ServerId> = rows
-            .into_iter()
-            .map(|r| r.try_get::<String, _>("server_id").map(ServerId))
-            .collect::<std::result::Result<_, _>>()?;
+        let mut sids = Vec::with_capacity(rows.len());
+        for row in rows {
+            if desktop_policy
+                && let Some(minimum) =
+                    row.try_get::<Option<String>, _>("desktop_subscription_core")?
+                && !desktop_core.is_some_and(|core| managed_core_at_least(core, &minimum))
+            {
+                continue;
+            }
+            sids.push(ServerId(row.try_get("server_id")?));
+        }
         self.get_servers_batch(&sids).await
     }
 
