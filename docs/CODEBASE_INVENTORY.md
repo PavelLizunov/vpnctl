@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 597 (379 prod / 218 test)
-- **Total Rust LOC:** 235,858 (121,999 prod / 113,859 test)
+- **Tracked Rust Files:** 599 (380 prod / 219 test)
+- **Total Rust LOC:** 237,450 (122,395 prod / 115,055 test)
 - **Database Migrations:** 81
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 164
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 165
 
 ## Workspace Crates & Targets
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib | 1,447 (13) | 0 (0) | **1,447** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 62 tests | 20,634 (67) | 29,371 (68) | **50,005** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 63 tests | 20,876 (68) | 30,428 (69) | **51,304** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,241 (20) | 2,460 (9) | **10,701** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 18 tests | 5,889 (28) | 7,500 (18) | **13,389** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 2,825 (5) | 1,191 (5) | **4,016** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 74,481 (218) | 69,796 (110) | **144,277** |
-| **Total** | | | | **121,999 (379)** | **113,859 (218)** | **235,858** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 74,635 (218) | 69,935 (110) | **144,570** |
+| **Total** | | | | **122,395 (380)** | **115,055 (219)** | **237,450** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -51,9 +51,9 @@
 | `daemon/tests/spec_corp_policy_eligibility.rs` | 1,404 | `daemon` | Test |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,398 | `daemon` | Test |
 | `crates/ssh/src/subprocess.rs` | 1,380 | `crates/ssh` | Prod |
-| `daemon/src/handlers/admin/server_actions/config.rs` | 1,352 | `daemon` | Prod |
-| `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,332 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,330 | `daemon` | Test |
+| `daemon/src/handlers/admin/server_actions/config.rs` | 1,378 | `daemon` | Prod |
+| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,378 | `daemon` | Test |
+| `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,340 | `daemon` | Prod |
 | `crates/inventory/tests/spec_full_node_traffic.rs` | 1,313 | `crates/inventory` | Test |
 
 ## Database Migrations (81)
@@ -142,7 +142,7 @@
 | `0080` | p100 tokens | `crates/inventory/migrations/0080_p100_tokens.sql` | 9 |
 | `0081` | suflyor p100 requests | `crates/inventory/migrations/0081_suflyor_p100_requests.sql` | 94 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (164)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (165)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -216,6 +216,7 @@
 | `POST` | `/admin/servers/{id}/grants` | `admin::server_grant_user_form` |
 | `POST` | `/admin/servers/{id}/grants/_grant-all` | `admin::server_grant_all_users` |
 | `POST` | `/admin/servers/{id}/grants/_revoke-all` | `admin::server_revoke_all_users` |
+| `POST` | `/admin/servers/{id}/hoster` | `admin::server_set_hoster` |
 | `POST` | `/admin/servers/{id}/hysteria2-obfs-rotate` | `admin::server_rotate_hysteria2_obfs` |
 | `POST` | `/admin/servers/{id}/kernels/{kernel}/disable` | `admin::server_disable_kernel` |
 | `POST` | `/admin/servers/{id}/kernels/{kernel}/enable` | `admin::server_enable_kernel` |

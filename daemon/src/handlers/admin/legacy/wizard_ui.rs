@@ -9,9 +9,17 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
-pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>) -> Markup {
+pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>) -> Response {
     let (theme, accent, lang) = theme_accent_lang(&headers);
     use crate::i18n::tr;
+    let mut callsigns = match state.inv.available_callsigns().await {
+        Ok(names) => names,
+        Err(e) => return internal_error(anyhow::Error::new(e)),
+    };
+    if !callsigns.is_empty() {
+        let offset = getrandom::u32().unwrap_or_default() as usize % callsigns.len();
+        callsigns.rotate_left(offset);
+    }
     let body = html! {
         div.ed-art-eyebrow { (tr(lang, "Add server · step 1 of 2", "Добавить сервер · шаг 1 из 2")) }
         h1.ed-art-h1 {
@@ -34,6 +42,20 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
 
         form method="post" action="/admin/servers/new"
              style="margin: 24px 0; padding: 18px 20px; border: 1px solid var(--rule); background: var(--paper); display: flex; flex-direction: column; gap: 14px;" {
+            label.ed-form-label for="callsign" { (tr(lang,"Callsign in subscriptions", "Позывной в подписке")) }
+            select.ed-field id="callsign" name="callsign" required {
+                @for name in &callsigns { option value=(name) { (name) } }
+            }
+            @if callsigns.is_empty() {
+                p role="alert" { (tr(lang, "No free callsigns remain. Free a name in server setup before continuing.", "Свободных позывных нет. Освободи имя в настройках сервера, чтобы продолжить.")) }
+            } @else {
+                div data-callsign-picker hidden {
+                    span data-callsign-options {}
+                    button.ed-abtn type="button" data-callsign-more { (tr(lang, "Suggest others", "Предложить другие")) }
+                }
+            }
+            label.ed-form-label for="hoster" { (tr(lang, "Hosting provider (admin only)", "Хостер (только для администратора)")) }
+            input.ed-field id="hoster" name="hoster" type="text" required maxlength="64";
             div style="display: flex; flex-direction: column; gap: 4px;" {
                 label for="address"
                       style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase;" {
@@ -121,7 +143,7 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
                 }
             }
             div style="display: flex; gap: 12px; align-items: center; margin-top: 6px;" {
-                button.ed-btn-primary type="submit"
+                button.ed-btn-primary type="submit" disabled[callsigns.is_empty()]
                        title=(tr(
                            lang,
                            "Validate inputs and continue to the bootstrap log",
@@ -136,7 +158,9 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
             }
         }
     };
-    render_page(&state, "servers", &theme, &accent, lang, body).await
+    render_page(&state, "servers", &theme, &accent, lang, body)
+        .await
+        .into_response()
 }
 
 pub(crate) async fn wizard_new_submit(State(state): State<AppState>, body: String) -> Response {
@@ -182,9 +206,41 @@ pub(crate) async fn wizard_new_submit(State(state): State<AppState>, body: Strin
         Err(e) => return internal_error(anyhow::Error::new(e)),
     }
 
-    let session_id = state
-        .wizard
-        .insert(address, ssh_user, password_raw, ssh_port);
+    let chosen = form_field(&body, "callsign");
+    let provider = form_field(&body, "hoster");
+    let hoster = match (chosen.as_ref(), provider.as_deref()) {
+        (None, None) => "generic",
+        (_, value) => {
+            match vpnctl_inventory::sqlite::validate_server_hoster(value.unwrap_or_default()) {
+                Ok(hoster) => hoster,
+                Err(error) => return bad_request(&error.to_string()),
+            }
+        }
+    };
+    let free = match state.inv.available_callsigns().await {
+        Ok(free) => free,
+        Err(e) => return internal_error(anyhow::Error::new(e)),
+    };
+    let callsign = match chosen {
+        Some(name) if free.contains(&name) => name,
+        Some(_) => {
+            return bad_request("callsign unavailable — reopen the wizard and choose a free name");
+        }
+        None => match free.into_iter().next() {
+            Some(name) => name,
+            None => return bad_request("no free callsigns remain"),
+        },
+    };
+    let session_id = state.wizard.insert_with_identity(
+        address,
+        ssh_user,
+        password_raw,
+        ssh_port,
+        Some(crate::wizard::WizardIdentity {
+            callsign,
+            hoster: hoster.to_owned(),
+        }),
+    );
 
     let cookie = format!(
         "{name}={id}; HttpOnly; SameSite=Strict; Path=/admin/servers/new; Max-Age=600",
@@ -247,6 +303,10 @@ pub(crate) async fn wizard_step2_stub(
                 div.ed-art-eyebrow { (crate::i18n::tr(lang, "Target", "Цель")) }
                 table.ed-feed style="margin: 8px 0 16px;" {
                     tbody {
+                        @if let Some(identity) = &session.identity {
+                            tr { td.ed-grid__mut { (crate::i18n::tr(lang,"Callsign", "Позывной")) } td { (identity.callsign) } }
+                            tr { td.ed-grid__mut { (crate::i18n::tr(lang,"Provider", "Хостер")) } td { (identity.hoster) } }
+                        }
                         tr { td.ed-grid__mut style="width: 90px;" { "host" } td { (session.address) ":" (session.ssh_port) } }
                         tr { td.ed-grid__mut { "ssh user" } td { (session.ssh_user) " · " span.ed-grid__mut { (ssh_auth) } } }
                         tr { td.ed-grid__mut { "kernels" } td.ed-grid__sm { "sing-box" } }

@@ -77,6 +77,7 @@ pub fn run_bootstrap(
         inv,
         registry,
         Arc::from(crate::boosty_bandwidth::ROSTER_URL),
+        None,
     )
 }
 
@@ -85,10 +86,11 @@ pub(crate) fn run_bootstrap_with_roster(
     inv: SqliteInventory,
     registry: Arc<Registry>,
     roster_url: Arc<str>,
+    identity: Option<crate::wizard::WizardIdentity>,
 ) -> impl Stream<Item = BootstrapEvent> + Send + 'static {
     let (tx, rx) = mpsc::channel::<BootstrapEvent>(64);
     tokio::spawn(async move {
-        bootstrap_pipeline(plan, inv, registry, &roster_url, tx).await;
+        bootstrap_pipeline(plan, inv, registry, &roster_url, identity, tx).await;
     });
     ReceiverStream::new(rx)
 }
@@ -98,6 +100,7 @@ async fn bootstrap_pipeline(
     inv: SqliteInventory,
     registry: Arc<Registry>,
     roster_url: &str,
+    identity: Option<crate::wizard::WizardIdentity>,
     tx: mpsc::Sender<BootstrapEvent>,
 ) {
     macro_rules! send_step {
@@ -114,6 +117,20 @@ async fn bootstrap_pipeline(
         }};
     }
 
+    let callsign_claim = if let Some(item) = &identity {
+        match inv
+            .claim_server_callsign(&ServerId(plan.server_id.clone()), &item.callsign)
+            .await
+        {
+            Ok(claim) => Some(claim),
+            Err(error) => fail!(
+                "setup",
+                "Cannot claim callsign before SSH: {error}. Reopen the wizard to choose a free name."
+            ),
+        }
+    } else {
+        None
+    };
     send_step!(
         "setup",
         "loading vpnctld deploy pubkey from {}",
@@ -287,11 +304,21 @@ async fn bootstrap_pipeline(
         kernels: vec![kernel_id.clone()],
         enabled_protocols: default_protocols.clone(),
         trusted_host_fingerprint: Some(fingerprint.clone()),
-        hoster: "generic".into(),
+        hoster: identity
+            .as_ref()
+            .map_or("generic", |item| item.hoster.as_str())
+            .into(),
         jump_via: None,
         usage_coefficient: 1.0,
     };
-    match crate::boosty_bandwidth::register_new_server(&inv, &server, roster_url).await {
+    match crate::boosty_bandwidth::register_new_server(
+        &inv,
+        &server,
+        roster_url,
+        callsign_claim.as_ref(),
+    )
+    .await
+    {
         Ok(true) => send_step!(
             "register",
             "Base speed saved. Apply Boosty rates in Protocols after the dashboard has a fresh roster."
@@ -299,6 +326,7 @@ async fn bootstrap_pipeline(
         Ok(false) => {}
         Err(e) => fail!("register", "cannot register server: {e}"),
     }
+    drop(callsign_claim);
     if let Err(e) = inv
         .update_trusted_fingerprint(&server.id, &fingerprint)
         .await

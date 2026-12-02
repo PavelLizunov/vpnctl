@@ -246,6 +246,11 @@ esac
     }
 
     #[test]
+    fn wizard_losing_a_callsign_never_starts_ssh() {
+        run_case("wizard_key_only_callsign_busy");
+    }
+
+    #[test]
     fn wizard_key_only_installs_deploy_key_with_reference_key() {
         run_case("wizard_key_only_reference");
     }
@@ -544,7 +549,9 @@ esac
                     .unwrap()
                     .to_owned();
                 if case.starts_with("wizard_") {
-                    use crate::wizard_bootstrap::{BootstrapEvent, BootstrapPlan, run_bootstrap};
+                    use crate::wizard_bootstrap::{
+                        BootstrapEvent, BootstrapPlan, run_bootstrap_with_roster,
+                    };
                     use tokio_stream::StreamExt;
 
                     let broker = if case == "wizard_key_only_ha" {
@@ -567,7 +574,17 @@ esac
                     let root_login =
                         case.starts_with("wizard_root_") || case == "wizard_key_changed";
                     let key_only = case.starts_with("wizard_key_only_");
-                    let events: Vec<_> = run_bootstrap(
+                    let _competing_claim = if case == "wizard_key_only_callsign_busy" {
+                        Some(
+                            state.inv
+                                .claim_server_callsign(&ServerId("other".into()), "Flint")
+                                .await
+                                .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    let events: Vec<_> = run_bootstrap_with_roster(
                         BootstrapPlan {
                             server_id: "wizard-spec".into(),
                             address: HOST.into(),
@@ -589,6 +606,11 @@ esac
                         },
                         state.inv.clone(),
                         std::sync::Arc::clone(&state.registry),
+                        std::sync::Arc::clone(&state.boosty_roster_url),
+                        Some(crate::wizard::WizardIdentity {
+                            callsign: "Flint".into(),
+                            hoster: "Example Host".into(),
+                        }),
                     )
                     .collect()
                     .await;
@@ -599,6 +621,16 @@ esac
                         .get_server(&ServerId("wizard-spec".into()))
                         .await
                         .unwrap();
+                    if case == "wizard_key_only_callsign_busy" {
+                        assert_eq!(password_calls, 0);
+                        assert!(log.is_empty() && stored.is_none());
+                        assert!(matches!(
+                            events.last(),
+                            Some(BootstrapEvent::Error { phase: "setup", message })
+                                if message.contains("Flint")
+                        ));
+                        return;
+                    }
                     if let Some(broker) = broker {
                         broker.await.unwrap();
                         assert_eq!(password_calls, 0);
@@ -648,6 +680,8 @@ esac
                             ));
                         } else {
                             let stored = stored.unwrap();
+                            assert_eq!(stored.hoster, "Example Host");
+                            assert_eq!(state.inv.server_display_name(&stored.id).await.unwrap().as_deref(), Some("Flint"));
                             assert_eq!(stored.ssh_user, "debian");
                             assert_eq!(stored.ssh_port, 2222);
                             assert_eq!(stored.trusted_host_fingerprint, Some(fingerprint));

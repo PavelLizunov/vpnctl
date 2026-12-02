@@ -6,7 +6,7 @@ use vpnctl_core::{KernelId, ProtocolId, Server, ServerId};
 impl SqliteInventory {
     /// Low-level insertion for imports and existing inventory fixtures.
     pub async fn add_server(&self, s: &Server) -> Result<()> {
-        self.insert_server(s, None, &[]).await
+        self.insert_server(s, None, &[], None).await
     }
 
     /// Register a node once, checking its canonical address and auditing atomically.
@@ -21,15 +21,51 @@ impl SqliteInventory {
         actor: &str,
         values: &[(&str, &str)],
     ) -> Result<()> {
-        self.insert_server(s, Some(actor), values).await
+        self.insert_server(s, Some(actor), values, None).await
     }
 
-    async fn insert_server(
+    pub async fn register_server_with_identity(
+        &self,
+        s: &Server,
+        actor: &str,
+        values: &[(&str, &str)],
+        callsign: &str,
+    ) -> Result<()> {
+        self.claim_server_callsign(&s.id, callsign)
+            .await?
+            .register(s, actor, values)
+            .await
+    }
+
+    pub(super) async fn insert_server(
         &self,
         s: &Server,
         registration_actor: Option<&str>,
         values: &[(&str, &str)],
+        callsign: Option<&str>,
     ) -> Result<()> {
+        let literal_ip = s.address.parse::<std::net::IpAddr>().ok();
+        let addresses = if callsign.is_some() && literal_ip.is_none() {
+            let address = s.address.clone();
+            tokio::task::spawn_blocking(move || super::address::resolve_ips(&address))
+                .await
+                .map_err(|error| {
+                    SqliteInventoryError::Invalid(format!("resolve server address: {error}"))
+                })?
+                .filter(|ips| !ips.is_empty())
+                .ok_or_else(|| {
+                    SqliteInventoryError::Invalid("cannot resolve the server hostname".into())
+                })?
+        } else {
+            literal_ip.into_iter().collect()
+        };
+        let _legacy_id_guard = if callsign.is_none() {
+            super::callsigns::canonical_callsign(&s.id.0)
+                .map(|word| self.lock_callsign(word))
+                .transpose()?
+        } else {
+            None
+        };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if registration_actor.is_some()
             && let Some(existing) =
@@ -40,19 +76,29 @@ impl SqliteInventory {
                 s.address
             )));
         }
+        let hoster = if let Some(name) = callsign {
+            super::callsigns::check_available(&mut tx, name, None).await?;
+            super::validate_server_hoster(&s.hoster)?
+        } else {
+            &s.hoster
+        };
+        if super::callsigns::canonical_callsign(&s.id.0).is_some() {
+            super::callsigns::check_available(&mut tx, &s.id.0, None).await?;
+        }
         let res = sqlx::query(
-            "INSERT INTO servers (id, address, ssh_port, ssh_user, hoster, jump_via, trusted_host_fingerprint, usage_coefficient, auto_suppress_when_unreachable)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO servers (id, address, ssh_port, ssh_user, hoster, jump_via, trusted_host_fingerprint, usage_coefficient, auto_suppress_when_unreachable, display_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&s.id.0)
         .bind(&s.address)
         .bind(i64::from(s.ssh_port))
         .bind(&s.ssh_user)
-        .bind(&s.hoster)
+        .bind(hoster)
         .bind(s.jump_via.as_ref().map(|v| v.0.clone()))
         .bind(&s.trusted_host_fingerprint)
         .bind(s.usage_coefficient)
         .bind(i64::from(registration_actor.is_some()))
+        .bind(callsign)
         .execute(&mut *tx)
         .await;
         map_unique(res, format!("server {}", s.id.0))?;
@@ -73,9 +119,9 @@ impl SqliteInventory {
                 .await?;
         }
 
-        if let Ok(ip) = s.address.parse::<std::net::IpAddr>() {
+        for ip in addresses {
             sqlx::query(
-                "INSERT INTO server_resolved_addresses (server_id, address) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO server_resolved_addresses (server_id, address) VALUES (?1, ?2)",
             )
             .bind(&s.id.0)
             .bind(ip.to_string())
@@ -106,18 +152,23 @@ impl SqliteInventory {
         }
 
         if let Some(actor) = registration_actor {
+            let mut payload = serde_json::json!({ "address": s.address });
+            if let Some(name) = callsign {
+                payload["display_name"] = name.into();
+                payload["hoster"] = hoster.into();
+            }
             sqlx::query(
                 "INSERT INTO audit_log (actor, action, target, payload)
                  VALUES (?1, 'server.register', ?2, ?3)",
             )
             .bind(actor)
             .bind(&s.id.0)
-            .bind(serde_json::json!({ "address": s.address }).to_string())
+            .bind(payload.to_string())
             .execute(&mut *tx)
             .await?;
         }
         tx.commit().await?;
-        if s.address.parse::<std::net::IpAddr>().is_err() {
+        if callsign.is_none() && literal_ip.is_none() {
             self.refresh_server_resolved_addresses().await?;
         }
         Ok(())
@@ -307,6 +358,19 @@ impl SqliteInventory {
         if prior_val == new_val {
             tx.commit().await?;
             return Ok(());
+        }
+
+        let word = new_val
+            .as_deref()
+            .and_then(super::callsigns::canonical_callsign);
+        let _name_guard = word.map(|word| self.lock_callsign(word)).transpose()?;
+        if let Some(word) = word {
+            if word.eq_ignore_ascii_case(&sid.0) {
+                return Err(SqliteInventoryError::Invalid(
+                    "callsign must differ from the technical ID".into(),
+                ));
+            }
+            super::callsigns::check_available(&mut tx, word, Some(sid)).await?;
         }
 
         sqlx::query("UPDATE servers SET display_name = ?1 WHERE id = ?2")

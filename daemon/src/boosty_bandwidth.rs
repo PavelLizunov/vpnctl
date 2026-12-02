@@ -36,6 +36,7 @@ pub(crate) async fn register_new_server(
     inv: &SqliteInventory,
     server: &Server,
     roster_url: &str,
+    callsign: Option<&vpnctl_inventory::sqlite::ServerCallsignClaim>,
 ) -> Result<bool, SqliteInventoryError> {
     let mut settings = vec![
         (
@@ -80,8 +81,12 @@ pub(crate) async fn register_new_server(
         .iter()
         .map(|(k, v)| (*k, v.as_str()))
         .collect::<Vec<_>>();
-    inv.register_server_with_secrets(server, "admin", &values)
-        .await?;
+    if let Some(claim) = callsign {
+        claim.register(server, "admin", &values).await?;
+    } else {
+        inv.register_server_with_secrets(server, "admin", &values)
+            .await?;
+    }
     Ok(pending)
 }
 

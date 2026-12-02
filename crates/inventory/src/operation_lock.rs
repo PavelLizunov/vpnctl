@@ -16,7 +16,10 @@ impl NodeOperationLock {
         Self::try_acquire_in(default_lock_dir(), server_id)
     }
 
-    fn try_acquire_in(dir: impl AsRef<Path>, server_id: &str) -> io::Result<Option<Self>> {
+    pub(crate) fn try_acquire_in(
+        dir: impl AsRef<Path>,
+        server_id: &str,
+    ) -> io::Result<Option<Self>> {
         validate_server_id(server_id)?;
         std::fs::create_dir_all(dir.as_ref())?;
         let path = dir.as_ref().join(format!("{server_id}.lock"));

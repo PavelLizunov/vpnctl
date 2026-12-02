@@ -653,6 +653,9 @@ pub(crate) async fn server_set_display_name(
     }
 
     if let Err(e) = state.inv.set_server_display_name(&sid, Some(&name)).await {
+        if let vpnctl_inventory::SqliteInventoryError::AlreadyExists(reason) = e {
+            return error_resp(StatusCode::CONFLICT, &reason);
+        }
         return internal_error(anyhow::Error::new(e));
     }
 
@@ -661,6 +664,29 @@ pub(crate) async fn server_set_display_name(
         path_segment_encode(&server_id)
     ))
     .into_response()
+}
+
+pub(crate) async fn server_set_hoster(
+    Path(server_id): Path<String>,
+    State(state): State<AppState>,
+    body: String,
+) -> Response {
+    let sid = vpnctl_core::ServerId(server_id);
+    match state.inv.get_server(&sid).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found("no such server"),
+        Err(e) => return internal_error(anyhow::Error::new(e)),
+    }
+    let hoster = form_field(&body, "hoster").unwrap_or_default();
+    match state.inv.set_server_hoster(&sid, &hoster).await {
+        Ok(()) => Redirect::to(&format!(
+            "/admin/servers/{}/setup",
+            path_segment_encode(&sid.0)
+        ))
+        .into_response(),
+        Err(vpnctl_inventory::SqliteInventoryError::Invalid(reason)) => bad_request(&reason),
+        Err(e) => internal_error(anyhow::Error::new(e)),
+    }
 }
 
 pub(crate) async fn server_set_auto_suppress(

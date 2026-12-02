@@ -1,5 +1,6 @@
 mod address;
 mod billing;
+mod callsigns;
 mod crud;
 mod currency;
 mod deploy;
@@ -8,6 +9,7 @@ mod role;
 mod subscription_policy;
 
 pub use billing::{advance_date_by_cycle, validate_due_date};
+pub use callsigns::{ServerCallsignClaim, validate_server_hoster};
 pub use currency::{convert_minor, monthly_equivalent};
 
 #[allow(unused_imports)]

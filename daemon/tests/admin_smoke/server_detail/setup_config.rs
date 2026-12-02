@@ -10,6 +10,54 @@ use vpnctld::router;
 use crate::common::*;
 
 #[tokio::test]
+async fn operator_can_edit_provider_without_changing_the_subscription_label() {
+    let dir = TempDir::new().unwrap();
+    let state = state(&dir).await;
+    let server = naive_server("test-node");
+    state.inv.add_server(&server).await.unwrap();
+    state
+        .inv
+        .set_server_display_name(&server.id, Some("Flint"))
+        .await
+        .unwrap();
+    let app = router(state.clone());
+    let page = fetch_html(app.clone(), "/admin/servers/test-node/setup").await;
+    assert!(page.contains(r#"action="/admin/servers/test-node/hoster""#));
+    for (id, body, status) in [
+        ("test-node", "hoster=Example+Host", StatusCode::SEE_OTHER),
+        ("missing", "hoster=Example+Host", StatusCode::NOT_FOUND),
+        ("test-node", "hoster=", StatusCode::BAD_REQUEST),
+    ] {
+        let req = add_same_origin(
+            Request::post(format!("/admin/servers/{id}/hoster"))
+                .header("content-type", "application/x-www-form-urlencoded"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), status);
+    }
+    assert_eq!(
+        state
+            .inv
+            .get_server(&server.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .hoster,
+        "Example Host"
+    );
+    assert_eq!(
+        state
+            .inv
+            .server_display_name(&server.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Flint")
+    );
+}
+
+#[tokio::test]
 async fn admin_server_detail_naive_section_renders_when_enabled() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;

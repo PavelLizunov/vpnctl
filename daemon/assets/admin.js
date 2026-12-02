@@ -1129,7 +1129,43 @@
     });
   }
 
+  function wireCallsignPicker() {
+    var picker = document.querySelector('[data-callsign-picker]');
+    var select = document.getElementById('callsign');
+    if (!picker || !select) return;
+    var box = picker.querySelector('[data-callsign-options]');
+    var more = picker.querySelector('[data-callsign-more]');
+    var names = Array.from(select.options, function (option) { return option.value; });
+    var previous = [];
+    function draw() {
+      var shuffled = names.slice();
+      for (var end = shuffled.length - 1; end > 0; end--) {
+        var index = Math.floor(Math.random() * (end + 1));
+        var temp = shuffled[index]; shuffled[index] = shuffled[end]; shuffled[end] = temp;
+      }
+      var pool = shuffled.filter(function (name) { return !previous.includes(name); }).concat(previous);
+      var picks = [];
+      pool.forEach(function (name) {
+        if (picks.length < 3 && !picks.some(function (other) { return other[0] === name[0]; })) picks.push(name);
+      });
+      pool.forEach(function (name) { if (picks.length < 3 && !picks.includes(name)) picks.push(name); });
+      previous = picks;
+      box.replaceChildren();
+      picks.forEach(function (name) {
+        var button = document.createElement('button');
+        button.type = 'button'; button.className = 'ed-abtn'; button.textContent = name;
+        button.addEventListener('click', function () { select.value = name; select.focus(); });
+        box.append(button);
+      });
+    }
+    draw();
+    more.hidden = names.length <= 3;
+    more.addEventListener('click', draw);
+    picker.hidden = false;
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
+    wireCallsignPicker();
     watchPrivateChecks();
     watchCheburcheckChecks();
     wireSearchHotkey();
