@@ -19,14 +19,14 @@ pub(super) fn server_detail_desktop_subscription_section(
             p id="desktop-subscription-help" class="ed-form-hint" {
                 (tr(
                     lang,
-                    "Enter the exact core version to offer this server only in desktop VPNRouter subscriptions, including Omarchy. Leave blank to allow ordinary subscriptions. Previously saved profiles retain access.",
-                    "Укажите точную версию ядра, чтобы выдавать этот сервер только в настольном VPNRouter, включая Omarchy. Пустое поле разрешает обычные подписки. Ранее сохранённые профили сохраняют доступ.",
+                    "Enter the minimum core version to offer this server only in desktop VPNRouter subscriptions, including Omarchy; newer managed core versions, including newer fork revisions, also qualify. Leave blank to allow ordinary subscriptions. Previously saved profiles retain access.",
+                    "Укажите минимальную версию ядра, чтобы выдавать этот сервер только в настольном VPNRouter, включая Omarchy; более новые версии управляемого ядра, включая новые ревизии форка, также подходят. Пустое поле разрешает обычные подписки. Ранее сохранённые профили сохраняют доступ.",
                 ))
             }
             form.ed-form method="post" action=(format!("/admin/servers/{server_id}/desktop-subscription")) {
                 div.ed-form-row.ed-form-row--inline.ed-form-row--grow {
                     label.ed-form-label for="desktop-subscription-core" {
-                        (tr(lang, "Required sing-box-vpnctl version", "Требуемая версия sing-box-vpnctl"))
+                        (tr(lang, "Minimum sing-box-vpnctl version", "Минимальная версия sing-box-vpnctl"))
                     }
                     input.ed-field id="desktop-subscription-core" name="core_version" type="text"
                           value=(core.unwrap_or_default()) maxlength="64" placeholder="1.14.4-vpnctl.4"

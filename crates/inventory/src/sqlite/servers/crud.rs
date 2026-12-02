@@ -85,9 +85,10 @@ impl SqliteInventory {
         if super::callsigns::canonical_callsign(&s.id.0).is_some() {
             super::callsigns::check_available(&mut tx, &s.id.0, None).await?;
         }
+        // Registration takes the schema default for automatic subscription suppression.
         let res = sqlx::query(
-            "INSERT INTO servers (id, address, ssh_port, ssh_user, hoster, jump_via, trusted_host_fingerprint, usage_coefficient, auto_suppress_when_unreachable, display_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO servers (id, address, ssh_port, ssh_user, hoster, jump_via, trusted_host_fingerprint, usage_coefficient, display_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(&s.id.0)
         .bind(&s.address)
@@ -97,7 +98,6 @@ impl SqliteInventory {
         .bind(s.jump_via.as_ref().map(|v| v.0.clone()))
         .bind(&s.trusted_host_fingerprint)
         .bind(s.usage_coefficient)
-        .bind(i64::from(registration_actor.is_some()))
         .bind(callsign)
         .execute(&mut *tx)
         .await;

@@ -67,10 +67,19 @@ async fn inventory() -> (TempDir, SqliteInventory) {
     (directory, inventory)
 }
 
-async fn registered(inventory: &SqliteInventory, id: &str, address: &str) -> Server {
+async fn register(inventory: &SqliteInventory, id: &str, address: &str) -> Server {
     let server = server(id, address);
     inventory
         .register_server(&server, "spec-test")
+        .await
+        .unwrap();
+    server
+}
+
+async fn registered(inventory: &SqliteInventory, id: &str, address: &str) -> Server {
+    let server = register(inventory, id, address).await;
+    inventory
+        .set_server_auto_suppress(&server.id, true)
         .await
         .unwrap();
     server
@@ -112,19 +121,30 @@ async fn toggle_audits(inventory: &SqliteInventory) -> (usize, usize) {
 }
 
 #[tokio::test]
-async fn registration_opts_in_while_low_level_addition_retains_opt_out() {
+async fn registration_and_low_level_addition_both_default_to_opt_out_until_enabled() {
     let (_directory, inventory) = inventory().await;
     let low_level = server("fixture", "198.51.100.42");
     inventory.add_server(&low_level).await.unwrap();
-    let registered = registered(&inventory, "registered", "198.51.100.43").await;
+    let registered = register(&inventory, "registered", "198.51.100.43").await;
 
-    assert_eq!(
-        inventory
-            .server_auto_suppress_state(&low_level.id)
-            .await
-            .unwrap(),
-        (false, None)
-    );
+    for candidate in [&low_level, &registered] {
+        assert_eq!(
+            inventory
+                .server_auto_suppress_state(&candidate.id)
+                .await
+                .unwrap(),
+            (false, None),
+            "{} must stay opted out after creation",
+            candidate.id.0
+        );
+        assert!(!suppressed(&inventory, candidate).await);
+    }
+    assert_eq!(toggle_audits(&inventory).await, (0, 0));
+
+    inventory
+        .set_server_auto_suppress(&registered.id, true)
+        .await
+        .unwrap();
     assert_eq!(
         inventory
             .server_auto_suppress_state(&registered.id)
@@ -132,8 +152,8 @@ async fn registration_opts_in_while_low_level_addition_retains_opt_out() {
             .unwrap(),
         (true, None)
     );
-    assert!(!suppressed(&inventory, &low_level).await);
     assert!(!suppressed(&inventory, &registered).await);
+    assert!(!suppressed(&inventory, &low_level).await);
     assert_eq!(toggle_audits(&inventory).await, (0, 0));
 }
 

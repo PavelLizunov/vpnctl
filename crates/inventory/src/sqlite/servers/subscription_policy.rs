@@ -52,21 +52,61 @@ impl SqliteInventory {
     }
 }
 
-fn valid_core_version(version: &str) -> bool {
-    let Some((base, revision)) = version.split_once("-vpnctl.") else {
-        return false;
-    };
-    let canonical_number = |value: &str| {
-        value.as_bytes().iter().all(u8::is_ascii_digit)
-            && (!value.starts_with('0') || value.len() == 1)
-            && value.parse::<u32>().is_ok()
-    };
+struct CoreVersion {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    revision: u32,
+}
+
+impl CoreVersion {
+    fn numbers(self) -> (u32, u32, u32, u32) {
+        (self.major, self.minor, self.patch, self.revision)
+    }
+}
+
+fn canonical_number(value: &str) -> bool {
+    value.as_bytes().iter().all(u8::is_ascii_digit)
+        && (!value.starts_with('0') || value.len() == 1)
+        && value.parse::<u32>().is_ok()
+}
+
+fn canonical_base_component(value: &str) -> Option<u32> {
+    if !canonical_number(value) {
+        return None;
+    }
+    let number = value.parse::<u32>().ok()?;
+    i32::try_from(number).is_ok().then_some(number)
+}
+
+fn parse_core_version(version: &str) -> Option<CoreVersion> {
+    let (base, revision) = version.split_once("-vpnctl.")?;
     let mut components = base.split('.');
-    (0..3).all(|_| {
-        components
-            .next()
-            .is_some_and(|value| canonical_number(value) && value.parse::<i32>().is_ok())
-    }) && components.next().is_none()
-        && canonical_number(revision)
-        && revision != "0"
+    let major = canonical_base_component(components.next()?)?;
+    let minor = canonical_base_component(components.next()?)?;
+    let patch = canonical_base_component(components.next()?)?;
+    if components.next().is_some() || !canonical_number(revision) || revision == "0" {
+        return None;
+    }
+    let revision = revision.parse::<u32>().ok()?;
+    Some(CoreVersion {
+        major,
+        minor,
+        patch,
+        revision,
+    })
+}
+
+fn valid_core_version(version: &str) -> bool {
+    parse_core_version(version).is_some()
+}
+
+/// True when `candidate` is at least `minimum` in the canonical
+/// `major.minor.patch-vpnctl.revision` order. Malformed values on either side
+/// fail closed so a node with a policy is never offered to an unrecognised client.
+pub(crate) fn managed_core_at_least(candidate: &str, minimum: &str) -> bool {
+    match (parse_core_version(candidate), parse_core_version(minimum)) {
+        (Some(candidate), Some(minimum)) => candidate.numbers() >= minimum.numbers(),
+        _ => false,
+    }
 }

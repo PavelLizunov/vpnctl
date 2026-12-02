@@ -717,8 +717,8 @@ pub(crate) fn server_detail_auto_suppress_section(
         div.ed-art-eyebrow
             title=(tr(
                 lang,
-                "Enabled for new servers. Two fully failed TCP VPN-port rounds from the measurement network hide this server from subscriptions; two fully successful rounds restore it. Missing measurements and SSH availability do not trigger hiding or recovery. Grants and keys stay unchanged.",
-                "Включено для новых серверов. Два полностью неудачных раунда TCP-портов VPN из сети проверки скрывают сервер из подписок; два полностью успешных возвращают его. Отсутствие измерений и состояние SSH не вызывают скрытие или возврат. Доступы и ключи сохраняются.",
+                "Off for new servers. Turn it on to hide this server from subscriptions after two fully failed TCP VPN-port rounds from the measurement network; two fully successful rounds restore it. Missing measurements and SSH availability do not trigger hiding or recovery. Grants and keys stay unchanged.",
+                "Выключено для новых серверов. Включите, чтобы скрывать сервер из подписок после двух полностью неудачных раундов TCP-портов VPN из сети проверки; два полностью успешных возвращают его. Отсутствие измерений и состояние SSH не вызывают скрытие или возврат. Доступы и ключи сохраняются.",
             )) {
             (tr(lang, "AUTO-SUPPRESS WHEN DOWN", "АВТО-СКРЫТИЕ ПРИ ПАДЕНИИ"))
         }
