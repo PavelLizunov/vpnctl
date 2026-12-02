@@ -1702,12 +1702,15 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_commands_share_one_verified_observation() {
+    fn concurrent_commands_reuse_a_previously_verified_key() {
         let dir = TempDir::new().unwrap();
         let (fingerprint, key) = fixture_host_key(dir.path(), "host-al");
         let probe = std::sync::Arc::new(FixtureProbe::default());
         probe.serve("host.al", 22, &scan_line("host.al", 22, &key));
         let transport = pinned_transport("host.al", 22, &fingerprint);
+
+        let first = prepare_pinned_direct_with(&transport, probe.as_ref()).unwrap();
+        assert!(staged_known_hosts(&first).contains(&key_blob(&key)));
 
         let handles: Vec<_> = (0..8)
             .map(|_| {
@@ -1720,8 +1723,7 @@ mod tests {
             let prepared = handle.join().expect("thread").unwrap();
             assert!(staged_known_hosts(&prepared).contains(&key_blob(&key)));
         }
-        let calls = probe.direct_calls();
-        assert!((1..=8).contains(&calls), "bounded probes, got {calls}");
+        assert_eq!(probe.direct_calls(), 1);
     }
 
     #[test]
