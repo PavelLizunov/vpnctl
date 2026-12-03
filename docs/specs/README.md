@@ -33,6 +33,7 @@ Two kinds of documents live here:
    - [`boosty-income-and-connect.md`](boosty-income-and-connect.md) — Boosty income tracking, P&L cost coverage & 1-click bookmarklet
    - [`currency-exchange.md`](currency-exchange.md) — Multi-currency conversion engine & total spend tracking
    - [`server-billing.md`](server-billing.md) — Server rental and payment scheduling
+   - [`vless-grpc.md`](vless-grpc.md) — VLESS gRPC over authenticated TLS with configurable port and service name
 
 2. **Standing contracts** — distilled operational knowledge, enforced by tests
    wherever possible:

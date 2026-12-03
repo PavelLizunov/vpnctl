@@ -82,7 +82,7 @@ impl<'a> TlsMaterial<'a> {
                     "trusttunnel.domain must be a DNS hostname".into(),
                 ));
             }
-            validate_tls_identity(domain, certificate, key)?;
+            validate_tls_identity("TrustTunnel", domain, certificate, key)?;
             return Ok(Self::Custom {
                 domain,
                 certificate,

@@ -6,6 +6,9 @@ use std::sync::Arc;
 use super::*;
 use vpnctl_core::{KernelId, ProtocolId, RenderCtx, Server, ServerId};
 
+#[path = "../../tests/fixtures/tls.rs"]
+mod tls;
+
 #[test]
 fn derive_server_id_keeps_ipv4_unchanged() {
     assert_eq!(derive_server_id("198.51.100.42"), "198.51.100.42");
@@ -188,6 +191,8 @@ async fn bootstrap_provides_every_secret_each_enabled_protocol_needs_to_render()
     };
     inv.add_server(&server).await.unwrap();
 
+    let grpc_certificate = tls::pem("CERTIFICATE", tls::TLS_CERTIFICATE_DER);
+    let grpc_key = tls::pem("PRIVATE KEY", tls::TLS_KEY_DER);
     for (key, value) in [
         ("vmess.domain", "vmess.example.com"),
         (
@@ -202,6 +207,9 @@ async fn bootstrap_provides_every_secret_each_enabled_protocol_needs_to_render()
                 "PRIVATE KEY-----"
             ),
         ),
+        ("vlessgrpc.domain", "fixture.example.com"),
+        ("vlessgrpc.certificate", grpc_certificate.as_str()),
+        ("vlessgrpc.key", grpc_key.as_str()),
     ] {
         inv.set_server_secret(&server.id, key, value).await.unwrap();
     }
@@ -210,14 +218,23 @@ async fn bootstrap_provides_every_secret_each_enabled_protocol_needs_to_render()
         .await
         .unwrap();
 
-    assert!(minted.iter().all(|key| !key.starts_with("vmess.")));
+    assert!(
+        minted
+            .iter()
+            .all(|key| !key.starts_with("vmess.") && !key.starts_with("vlessgrpc."))
+    );
 
     let ctx = RenderCtx::new(&server, &secrets);
     for pid in &enabled {
         let proto = registry.protocol(pid).unwrap();
-        if let Err(vpnctl_core::CoreError::MissingSecret { key, .. }) =
-            proto.server_inbound(&ctx, &[])
-        {
+        let inbound = proto.server_inbound(&ctx, &[]);
+        if pid.0 == "vless+grpc" {
+            assert!(
+                inbound.is_ok(),
+                "VLESS gRPC must render after bootstrap: {inbound:?}"
+            );
+        }
+        if let Err(vpnctl_core::CoreError::MissingSecret { key, .. }) = inbound {
             panic!("protocol {pid:?} still missing secret `{key}` after bootstrap — kg-class bug");
         }
     }

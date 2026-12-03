@@ -13,6 +13,7 @@ mod tuic_v5;
 mod turnrelay;
 mod turnrelay_relay;
 mod username_password;
+mod vless_grpc;
 mod vless_reality;
 mod vless_ws;
 mod vless_xhttp;
@@ -39,6 +40,7 @@ pub use turnrelay::{
     turnrelay_outbound_id, turnrelay_relayed_vless_outbound_id, turnrelay_vless_outbound_id,
 };
 pub use turnrelay_relay::{TURNRELAY_RELAY_PORT, TurnRelayRelay};
+pub use vless_grpc::{VLESS_GRPC_PORT, VLESS_GRPC_SERVICE_NAME, VlessGrpc};
 pub use vless_reality::{
     DEFAULT_REALITY_FP, DEFAULT_REALITY_SNI, NEW_SERVER_REALITY_FP, NEW_SERVER_REALITY_SNI,
     VALID_REALITY_FPS, VLESS_PACKET_ENCODING, VlessReality, is_valid_reality_fp,

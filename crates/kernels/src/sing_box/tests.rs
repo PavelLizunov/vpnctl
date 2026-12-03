@@ -211,7 +211,7 @@ fn sing_box_vpnctl_release_artifacts_and_sha256_constants_are_pinned() {
         SING_BOX_AMD64_SHA256, SING_BOX_ARM64_SHA256, SING_BOX_ARMV7_SHA256,
         SING_BOX_VPNCTL_VERSION,
     };
-    assert_eq!(SING_BOX_VPNCTL_VERSION, "1.14.5-vpnctl.1");
+    assert_eq!(SING_BOX_VPNCTL_VERSION, "1.14.7-vpnctl.1");
     let acquisition_script = include_str!("../../../../tools/singbox-attr-patch/build.sh");
     assert!(acquisition_script.contains(&format!("VERSION=\"{SING_BOX_VPNCTL_VERSION}\"")));
     let acquisition_readme = include_str!("../../../../tools/singbox-attr-patch/README.md");
@@ -231,15 +231,15 @@ fn sing_box_vpnctl_release_artifacts_and_sha256_constants_are_pinned() {
     }
     assert_eq!(
         SING_BOX_AMD64_SHA256,
-        "72a65339089f9f41a05d746f03c2ee0105878a91a373295a0fae2af07cd2b7d4"
+        "d806b49984a2e889a067cfc586bc3fdbcfbbc1a4811209c6872ce769c20f5a67"
     );
     assert_eq!(
         SING_BOX_ARM64_SHA256,
-        "4e8963ca3400238938948dc730e081923d07ed24152653981f6604d73db0888e"
+        "24d2c7926c4fbeb21aef69ca0d8de7c3ce4313a0400306fbe614f2d742e235e8"
     );
     assert_eq!(
         SING_BOX_ARMV7_SHA256,
-        "fe2d91bebf34d4f6d2bc3b60ab1a3f8b43d47b172eed496cb3dc0d2b00abfea3"
+        "6811da844fb3044cbf5683c48154b4bc2cd0514c79933a14930b5c0d13ec7f6c"
     );
 }
 

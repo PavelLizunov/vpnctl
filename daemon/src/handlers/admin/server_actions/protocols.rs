@@ -82,7 +82,10 @@ pub(crate) async fn server_enable_protocol(
                 return bad_request(&format!("cannot enable protocol '{protocol_id_str}': {e}"));
             }
         }
-        if matches!(pid.0.as_str(), "vmess" | "trusttunnel" | "mieru") {
+        if matches!(
+            pid.0.as_str(),
+            "vmess" | "vless+grpc" | "trusttunnel" | "mieru"
+        ) {
             let secrets = match state.inv.list_server_secrets(&sid).await {
                 Ok(secrets) => secrets,
                 Err(error) => return internal_error(error.into()),
@@ -357,6 +360,7 @@ pub(super) async fn check_protocol_reserved_ports(
     }) {
         let label = match pid.0.as_str() {
             "vmess" => "VMess",
+            "vless+grpc" => "VLESS gRPC",
             "trusttunnel" => "TrustTunnel",
             "mieru" => "Mieru",
             other => other,

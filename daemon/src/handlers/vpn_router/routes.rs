@@ -225,6 +225,7 @@ pub(crate) async fn get_config(
     const EXTRA_PROTOCOLS: &[(&str, &str, Option<&str>)] = &[
         ("naive", "NAIVE", Some("naive.domain")),
         ("vless-ws", "WS", Some("vlessws.domain")),
+        ("vless+grpc", "gRPC", Some("vlessgrpc.domain")),
     ];
     for (pid_str, label_tag, require_secret) in EXTRA_PROTOCOLS {
         let pid = vpnctl_core::ProtocolId((*pid_str).to_string());

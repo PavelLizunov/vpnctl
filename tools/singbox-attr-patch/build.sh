@@ -2,27 +2,27 @@
 set -euo pipefail
 
 FORCE_BUILD="${FORCE_BUILD:-0}"
-VERSION="1.14.5-vpnctl.1"
+VERSION="1.14.7-vpnctl.1"
 TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="${OUT:-${HERE}/sing-box-${VERSION}-${TARGET_ARCH}}"
-SOURCE_REV="74153cb4e936af1b846cfa26053981daedd61f81"
+SOURCE_REV="12e8aa8e90add2b2cbbf6eb5a4667bf9ffabce58"
 SOURCE_URL="https://github.com/PavelLizunov/sing-box-vpnctl.git"
 
 case "$TARGET_ARCH" in
     x86_64|amd64)
         ASSET="sing-box-${VERSION}-linux-amd64.tar.gz"
-        EXPECTED_SHA="72a65339089f9f41a05d746f03c2ee0105878a91a373295a0fae2af07cd2b7d4"
+        EXPECTED_SHA="d806b49984a2e889a067cfc586bc3fdbcfbbc1a4811209c6872ce769c20f5a67"
         GOARCH="amd64"
         ;;
     aarch64|arm64)
         ASSET="sing-box-${VERSION}-linux-arm64.tar.gz"
-        EXPECTED_SHA="4e8963ca3400238938948dc730e081923d07ed24152653981f6604d73db0888e"
+        EXPECTED_SHA="24d2c7926c4fbeb21aef69ca0d8de7c3ce4313a0400306fbe614f2d742e235e8"
         GOARCH="arm64"
         ;;
     armv7*|armhf)
         ASSET="sing-box-${VERSION}-linux-armv7.tar.gz"
-        EXPECTED_SHA="fe2d91bebf34d4f6d2bc3b60ab1a3f8b43d47b172eed496cb3dc0d2b00abfea3"
+        EXPECTED_SHA="6811da844fb3044cbf5683c48154b4bc2cd0514c79933a14930b5c0d13ec7f6c"
         GOARCH="arm"
         export GOARM=7
         ;;
@@ -56,7 +56,7 @@ verify_or_skip_exec() {
             return 1
         fi
         tags=$(sed -n 's/^Tags: //p' <<<"$version_output")
-        for feature in with_v2ray_api with_trusttunnel with_mieru; do
+        for feature in with_v2ray_api with_trusttunnel with_mieru with_soar with_connectudp; do
             if ! grep -Fxq "$feature" < <(tr ',' '\n' <<<"$tags"); then
                 echo "managed sing-box lacks required build tag $feature" >&2
                 return 1
@@ -87,7 +87,7 @@ fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_v2ray_api,badlinkname,tfogo_checklinkname0,with_xhttp,with_awg,with_turnrelay,with_trusttunnel,with_mieru"
+TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_v2ray_api,badlinkname,tfogo_checklinkname0,with_xhttp,with_awg,with_turnrelay,with_trusttunnel,with_mieru,with_soar,with_connectudp"
 
 git -C "$WORK" init -q
 git -C "$WORK" fetch --depth 1 "$SOURCE_URL" "$SOURCE_REV"

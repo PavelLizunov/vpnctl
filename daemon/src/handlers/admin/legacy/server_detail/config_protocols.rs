@@ -1211,6 +1211,67 @@ pub(crate) fn server_detail_vmess_section(
     }
 }
 
+pub(crate) fn server_detail_vlessgrpc_section(
+    server: &vpnctl_core::Server,
+    secrets: &HashMap<String, String>,
+    lang: crate::i18n::Locale,
+) -> Markup {
+    use crate::i18n::tr;
+    if !server.kernels.iter().any(|kernel| kernel.0 == "sing-box") {
+        return html! {};
+    }
+    let sid = path_segment_encode(&server.id.0);
+    let domain = secrets
+        .get("vlessgrpc.domain")
+        .map(String::as_str)
+        .unwrap_or("");
+    let port = vpnctl_protocols::VLESS_GRPC_PORT.to_string();
+    let port = secrets
+        .get("vlessgrpc.listen_port")
+        .map_or(port.as_str(), String::as_str);
+    let service_name = secrets
+        .get("vlessgrpc.service_name")
+        .map_or(vpnctl_protocols::VLESS_GRPC_SERVICE_NAME, String::as_str);
+    html! {
+        div.ed-rule {}
+        div.ed-art-eyebrow id="vlessgrpc" { "VLESS gRPC + TLS" }
+        form.ed-form method="post" action=(format!("/admin/servers/{sid}/vlessgrpc-config")) {
+            div.ed-form-grid {
+                div.ed-form-row.ed-form-row--wide {
+                    label.ed-form-label for="vlessgrpc-domain" { (tr(lang, "TLS hostname", "Имя хоста TLS")) }
+                    input.ed-field id="vlessgrpc-domain" type="text" name="domain" value=(domain) required maxlength="253";
+                }
+                div.ed-form-row {
+                    label.ed-form-label for="vlessgrpc-listen-port" { (tr(lang, "TCP port", "Порт TCP")) }
+                    input.ed-field id="vlessgrpc-listen-port" type="number" name="listen_port" value=(port) min="1" max="65535" required;
+                }
+                div.ed-form-row {
+                    label.ed-form-label for="vlessgrpc-service-name" { (tr(lang, "gRPC service name", "Имя gRPC-сервиса")) }
+                    input.ed-field id="vlessgrpc-service-name" type="text" name="service_name" value=(service_name) maxlength="64" required;
+                }
+                div.ed-form-row.ed-form-row--wide {
+                    label.ed-form-label for="vlessgrpc-certificate" { (tr(lang, "PEM certificate chain", "Цепочка сертификатов PEM")) }
+                    textarea.ed-field id="vlessgrpc-certificate" name="certificate" rows="4" autocomplete="off" {}
+                }
+                div.ed-form-row.ed-form-row--wide {
+                    label.ed-form-label for="vlessgrpc-key" { (tr(lang, "PEM private key", "Закрытый ключ PEM")) }
+                    textarea.ed-field id="vlessgrpc-key" name="key" rows="4" autocomplete="off" {}
+                }
+                @if secrets.contains_key("vlessgrpc.key") {
+                    p.ed-form-hint.ed-form-row--wide {
+                        (tr(lang, "Leave both PEM fields blank to keep the saved pair.", "Оставьте оба поля PEM пустыми, чтобы сохранить действующую пару."))
+                    }
+                }
+            }
+            div.ed-form-actions {
+                button.ed-btn-primary type="submit" {
+                    (icon("save")) (tr(lang, "Save VLESS gRPC settings", "Сохранить настройки VLESS gRPC"))
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn server_detail_trusttunnel_section(
     server: &vpnctl_core::Server,
     secrets: &HashMap<String, String>,

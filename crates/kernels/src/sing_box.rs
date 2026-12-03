@@ -72,6 +72,7 @@ impl Kernel for SingBox {
             ProtocolId("amneziawg2".to_string()),
             ProtocolId("amneziawg3".to_string()),
             ProtocolId("vmess".to_string()),
+            ProtocolId("vless+grpc".to_string()),
             ProtocolId("trusttunnel".into()),
             ProtocolId("mieru".into()),
         ]

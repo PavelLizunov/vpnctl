@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 600 (381 prod / 219 test)
-- **Total Rust LOC:** 238,432 (123,208 prod / 115,224 test)
+- **Tracked Rust Files:** 604 (382 prod / 222 test)
+- **Total Rust LOC:** 240,042 (123,622 prod / 116,420 test)
 - **Database Migrations:** 81
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 165
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 166
 
 ## Workspace Crates & Targets
 
@@ -20,11 +20,11 @@
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
 | `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 63 tests | 20,923 (68) | 30,448 (69) | **51,371** |
-| `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,241 (20) | 2,460 (9) | **10,701** |
-| `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 18 tests | 5,889 (28) | 7,500 (18) | **13,389** |
+| `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
+| `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 74,635 (218) | 70,084 (110) | **144,719** |
-| **Total** | | | | **123,208 (381)** | **115,224 (219)** | **238,432** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 74,821 (218) | 70,779 (112) | **145,600** |
+| **Total** | | | | **123,622 (382)** | **116,420 (222)** | **240,042** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -49,11 +49,11 @@
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,514 | `daemon` | Test |
+| `daemon/src/handlers/admin/server_actions/config.rs` | 1,473 | `daemon` | Prod |
 | `daemon/tests/spec_corp_policy_eligibility.rs` | 1,404 | `daemon` | Test |
+| `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,401 | `daemon` | Prod |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,398 | `daemon` | Test |
-| `daemon/src/handlers/admin/server_actions/config.rs` | 1,378 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,378 | `daemon` | Test |
-| `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,340 | `daemon` | Prod |
 | `crates/inventory/tests/spec_full_node_traffic.rs` | 1,313 | `crates/inventory` | Test |
 
 ## Database Migrations (81)
@@ -142,7 +142,7 @@
 | `0080` | p100 tokens | `crates/inventory/migrations/0080_p100_tokens.sql` | 9 |
 | `0081` | suflyor p100 requests | `crates/inventory/migrations/0081_suflyor_p100_requests.sql` | 94 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (165)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (166)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -246,6 +246,7 @@
 | `GET` | `/admin/servers/{id}/update-kernels/sse` | `admin::server_update_kernels_sse` |
 | `POST` | `/admin/servers/{id}/user-bandwidth` | `admin::server_set_user_bandwidth` |
 | `POST` | `/admin/servers/{id}/user-bandwidth-default` | `admin::server_set_new_server_bandwidth_default` |
+| `POST` | `/admin/servers/{id}/vlessgrpc-config` | `admin::server_set_vlessgrpc_config` |
 | `POST` | `/admin/servers/{id}/vlessws-config` | `admin::server_set_vlessws_config` |
 | `POST` | `/admin/servers/{id}/vmess-config` | `admin::server_set_vmess_config` |
 | `POST` | `/admin/servers/{sid}/grants/{uid}` | `admin::server_grant_user` |
