@@ -10,8 +10,7 @@ use vpnctl_core::{KernelId, ProtocolId, RenderCtx, Server, ServerId, User, UserI
 use vpnctl_inventory::SqliteInventory;
 use vpnctld::{AppState, router};
 
-#[path = "../fixtures/tls.rs"]
-mod tls;
+use super::tls;
 
 const ALICE_UUID: &str = "11111111-2222-4333-8444-555555555555";
 const BOB_UUID: &str = "22222222-2222-4333-8444-555555555555";

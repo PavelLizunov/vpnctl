@@ -17,8 +17,7 @@ use vpnctl_kernels::SingBox;
 use vpnctl_protocols::{VlessGrpc, VlessReality};
 use vpnctld::router;
 
-#[path = "../fixtures/tls.rs"]
-mod tls;
+use super::tls;
 
 const DOMAIN: &str = "fixture.example.com";
 const UUID: &str = "69fcc06e-70c5-4f78-9dec-38d5636b4115";
