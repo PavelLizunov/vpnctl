@@ -12,3 +12,9 @@ mod mihomo;
 mod payloads;
 #[path = "sub_endpoint/rate_limiting.rs"]
 mod rate_limiting;
+#[path = "fixtures/tls.rs"]
+mod tls;
+#[path = "sub_endpoint/vless_grpc.rs"]
+mod vless_grpc;
+#[path = "sub_endpoint/vless_grpc_access.rs"]
+mod vless_grpc_access;

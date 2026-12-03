@@ -1,8 +1,8 @@
 use crate::{AmneziaWg, Caddy, SingBox, TurnRelayKernel, Xray};
 use vpnctl_core::Registry;
 use vpnctl_protocols::{
-    AnyTls, Hysteria2, Naive, Shadowsocks2022, Trojan, TuicV5, TurnRelay, VlessReality, VlessWs,
-    VlessXhttp, WireGuard,
+    AnyTls, Hysteria2, Naive, Shadowsocks2022, Trojan, TuicV5, TurnRelay, VlessGrpc, VlessReality,
+    VlessWs, VlessXhttp, WireGuard,
 };
 
 /// Build the canonical kernel and protocol registry shared by CLI and daemon.
@@ -29,6 +29,7 @@ pub fn build_registry() -> vpnctl_core::Result<Registry> {
     reg.register_protocol(Box::new(Naive::new()))?;
     reg.register_protocol(Box::new(VlessWs::new()))?;
     reg.register_protocol(Box::new(VlessXhttp::new()))?;
+    reg.register_protocol(Box::new(VlessGrpc::new()))?;
     reg.register_protocol(Box::new(vpnctl_protocols::Dnstt))?;
     reg.register_protocol(Box::new(vpnctl_protocols::Vmess))?;
     reg.register_protocol(Box::new(TurnRelay))?;
@@ -61,6 +62,7 @@ mod tests {
                 "naive",
                 "vless-ws",
                 "vless+xhttp",
+                "vless+grpc",
                 "dnstt",
                 "vmess",
                 "turnrelay",
@@ -92,9 +94,9 @@ mod tests {
     #[test]
     fn protocol_testing_matrix_matches_registry() {
         let matrix = include_str!("../../../docs/PROTOCOL_TESTING.md");
-        let mut shipped: Vec<String> = matrix
+        let mut documented: Vec<String> = matrix
             .lines()
-            .filter(|line| line.contains("| ✅ shipped"))
+            .filter(|line| line.contains("| ✅ shipped") || line.contains("| ✅ registered"))
             .map(|line| {
                 line.split('|')
                     .nth(1)
@@ -110,9 +112,9 @@ mod tests {
             .into_iter()
             .map(|id| id.0)
             .collect();
-        shipped.sort();
+        documented.sort();
         registered.sort();
-        assert_eq!(shipped, registered);
+        assert_eq!(documented, registered);
     }
 
     #[test]

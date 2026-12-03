@@ -922,7 +922,7 @@ pub(crate) async fn server_set_vmess_config(
     if let Err(error) = state.registry.validate_server(&server, &candidate) {
         return bad_request(&error.to_string());
     }
-    if !certificate.trim().is_empty() && !vmess_tls_pair_matches(certificate.trim(), key.trim()) {
+    if !certificate.trim().is_empty() && !tls_pair_matches(certificate.trim(), key.trim()) {
         return bad_request("The VMess PEM certificate and private key must form a valid pair");
     }
     if server.enabled_protocols.contains(&vmess) {
@@ -948,6 +948,101 @@ pub(crate) async fn server_set_vmess_config(
     }
     Redirect::to(&format!(
         "/admin/servers/{}/protocols#vmess",
+        path_segment_encode(&server_id)
+    ))
+    .into_response()
+}
+
+pub(crate) async fn server_set_vlessgrpc_config(
+    Path(server_id): Path<String>,
+    State(state): State<AppState>,
+    body: String,
+) -> Response {
+    let sid = vpnctl_core::ServerId(server_id.clone());
+    let server = match state.inv.get_server(&sid).await {
+        Ok(Some(server)) => server,
+        Ok(None) => return not_found("VLESS gRPC server not found"),
+        Err(error) => return internal_error(anyhow::Error::new(error)),
+    };
+    let pid = vpnctl_core::ProtocolId("vless+grpc".into());
+    let Some(protocol) = state.registry.protocol(&pid) else {
+        return bad_request("VLESS gRPC is not registered");
+    };
+    let domain = form_field(&body, "domain")
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let port = form_field(&body, "listen_port").unwrap_or_default();
+    let port = if port.trim().is_empty() {
+        vpnctl_protocols::VLESS_GRPC_PORT.to_string()
+    } else {
+        port.trim().to_owned()
+    };
+    let service_name = form_field(&body, "service_name").unwrap_or_default();
+    let service_name = if service_name.trim().is_empty() {
+        vpnctl_protocols::VLESS_GRPC_SERVICE_NAME.to_owned()
+    } else {
+        service_name.trim().to_owned()
+    };
+    let certificate = form_field(&body, "certificate").unwrap_or_default();
+    let key = form_field(&body, "key").unwrap_or_default();
+    if certificate.trim().is_empty() != key.trim().is_empty() {
+        return bad_request("Provide both the VLESS gRPC certificate chain and private key");
+    }
+    let mut values = vec![
+        ("vlessgrpc.domain", domain.as_str()),
+        ("vlessgrpc.listen_port", port.as_str()),
+        ("vlessgrpc.service_name", service_name.as_str()),
+    ];
+    if !certificate.trim().is_empty() {
+        values.extend([
+            ("vlessgrpc.certificate", certificate.trim()),
+            ("vlessgrpc.key", key.trim()),
+        ]);
+    }
+    let mut candidate = match state.inv.list_server_secrets(&sid).await {
+        Ok(secrets) => secrets,
+        Err(error) => return internal_error(anyhow::Error::new(error)),
+    };
+    let changed = values
+        .iter()
+        .any(|(key, value)| candidate.get(*key).map(String::as_str) != Some(*value));
+    candidate.extend(
+        values
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+    if let Err(error) = protocol.validate_server(&vpnctl_core::RenderCtx::new(&server, &candidate))
+    {
+        return bad_request(&error.to_string());
+    }
+    if let Err(error) = state.registry.validate_server(&server, &candidate) {
+        return bad_request(&error.to_string());
+    }
+    if server.enabled_protocols.contains(&pid) {
+        let reserved = match state.inv.get_reserved_ports(&sid).await {
+            Ok(ports) => ports,
+            Err(error) => return internal_error(anyhow::Error::new(error)),
+        };
+        if let Some((_, port)) = protocol
+            .effective_listen_ports(&candidate)
+            .into_iter()
+            .find(|(_, port)| reserved.contains(port))
+        {
+            return bad_request(&format!("VLESS gRPC TCP/{port} is reserved on this server"));
+        }
+    }
+    if changed
+        && let Err(error) = state
+            .inv
+            .set_server_secrets_audited(&sid, "admin", "server.vlessgrpc.set", &values)
+            .await
+    {
+        return internal_error(anyhow::Error::new(error));
+    }
+    Redirect::to(&format!(
+        "/admin/servers/{}/protocols#vlessgrpc",
         path_segment_encode(&server_id)
     ))
     .into_response()
@@ -1360,7 +1455,7 @@ fn valid_turnrelay_publish_targets(value: &str) -> bool {
         })
 }
 
-fn vmess_tls_pair_matches(certificate: &str, key: &str) -> bool {
+fn tls_pair_matches(certificate: &str, key: &str) -> bool {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 

@@ -31,16 +31,20 @@ pub(crate) fn sha256_hex<'a>(ctx: &RenderCtx<'a>, key: &str) -> Option<&'a str> 
         .filter(|pin| pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-pub(crate) fn validate_tls_identity(domain: &str, certificate: &str, key: &str) -> Result<()> {
+pub(crate) fn validate_tls_identity(
+    protocol: &str,
+    domain: &str,
+    certificate: &str,
+    key: &str,
+) -> Result<()> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     use rustls::server::ParsedCertificate;
 
     let invalid_pair = || {
-        CoreError::Render(
-            "TrustTunnel needs a valid PEM certificate chain and matching unencrypted private key"
-                .into(),
-        )
+        CoreError::Render(format!(
+            "{protocol} needs a valid PEM certificate chain and matching unencrypted private key"
+        ))
     };
     if !certificate.starts_with("-----BEGIN CERTIFICATE-----")
         || !certificate.ends_with("-----END CERTIFICATE-----")
@@ -66,6 +70,8 @@ pub(crate) fn validate_tls_identity(domain: &str, certificate: &str, key: &str) 
         .map_err(|_| invalid_pair())?;
     let name = ServerName::try_from(domain).map_err(|_| invalid_pair())?;
     rustls::client::verify_server_name(&leaf, &name).map_err(|_| {
-        CoreError::Render("The TrustTunnel certificate must cover the custom TLS hostname".into())
+        CoreError::Render(format!(
+            "The {protocol} certificate must cover the custom TLS hostname"
+        ))
     })
 }

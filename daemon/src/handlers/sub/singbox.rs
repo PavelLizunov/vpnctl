@@ -316,6 +316,7 @@ fn protocol_display_name(protocol_id: &str) -> String {
         "trojan" => "Trojan".into(),
         "anytls" => "AnyTLS".into(),
         "wireguard" => "WireGuard".into(),
+        "vless+grpc" => "VLESS gRPC".into(),
         other => other.to_ascii_uppercase(),
     }
 }

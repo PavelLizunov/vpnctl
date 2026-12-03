@@ -1050,3 +1050,251 @@ async fn trusttunnel_custom_tls_can_be_saved_rotated_and_cleared_without_display
         assert!(!cleared.contains_key(key));
     }
 }
+
+const VLESSGRPC_CONFIG_PATH: &str = "/admin/servers/s0/vlessgrpc-config";
+const VLESSGRPC_DOMAIN: &str = "fixture.example.com";
+
+fn vlessgrpc_config_post(
+    port: &str,
+    service_name: &str,
+    certificate: &str,
+    key: &str,
+) -> Request<Body> {
+    protocol_settings_post(
+        VLESSGRPC_CONFIG_PATH,
+        &[
+            ("domain", VLESSGRPC_DOMAIN),
+            ("listen_port", port),
+            ("service_name", service_name),
+            ("certificate", certificate),
+            ("key", key),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn vlessgrpc_config_persists_settings_and_keeps_tls_material_out_of_ui_and_audit() {
+    let dir = TempDir::new().unwrap();
+    let state = vmess_state(&dir).await;
+    let sid = ServerId("s0".into());
+    let app = router(state.clone());
+    let certificate = vmess_pem("CERTIFICATE", VMESS_CERTIFICATE_DER);
+    let key = vmess_pem("PRIVATE KEY", VMESS_KEY_DER);
+
+    let response = app
+        .clone()
+        .oneshot(vlessgrpc_config_post("8445", "vpnctl", &certificate, &key))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION].to_str().unwrap();
+    assert_eq!(
+        location.split('#').next(),
+        Some("/admin/servers/s0/protocols")
+    );
+
+    let settings = state.inv.list_server_secrets(&sid).await.unwrap();
+    for (field, expected) in [
+        ("vlessgrpc.domain", VLESSGRPC_DOMAIN),
+        ("vlessgrpc.listen_port", "8445"),
+        ("vlessgrpc.service_name", "vpnctl"),
+        ("vlessgrpc.certificate", certificate.as_str()),
+        ("vlessgrpc.key", key.as_str()),
+    ] {
+        assert!(
+            settings.get(field).is_some_and(|value| value == expected),
+            "{field}"
+        );
+    }
+    let audit = state.inv.recent_audit(100).await.unwrap();
+    assert_eq!(audit[0].action, "server.vlessgrpc.set");
+    assert_eq!(audit[0].actor, "admin");
+    assert_eq!(audit[0].target.as_deref(), Some("s0"));
+    for row in &audit {
+        if let Some(payload) = &row.payload {
+            assert_vmess_tls_redacted(&payload.to_string());
+        }
+    }
+    assert!(state.inv.server_pending_deploy(&sid).await.unwrap());
+
+    let html = fetch_html(app.clone(), "/admin/servers/s0/protocols").await;
+    assert!(html.contains(VLESSGRPC_CONFIG_PATH));
+    assert!(html.contains(VLESSGRPC_DOMAIN));
+    assert_vmess_tls_redacted(&html);
+
+    // An identical save neither audits nor re-marks the server pending.
+    state
+        .inv
+        .audit("test", "server.deploy", Some("s0"), None)
+        .await
+        .unwrap();
+    let latest = state.inv.recent_audit(1).await.unwrap()[0].id;
+    let response = app
+        .clone()
+        .oneshot(vlessgrpc_config_post("8445", "vpnctl", "", ""))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(state.inv.recent_audit(1).await.unwrap()[0].id, latest);
+    assert!(!state.inv.server_pending_deploy(&sid).await.unwrap());
+    let unchanged = state.inv.list_server_secrets(&sid).await.unwrap();
+    for field in ["vlessgrpc.certificate", "vlessgrpc.key"] {
+        assert_eq!(
+            unchanged[field], settings[field],
+            "blank input overwrote {field}"
+        );
+    }
+
+    // A changed port re-audits and is applied while the PEM pair is retained.
+    let response = app
+        .clone()
+        .oneshot(vlessgrpc_config_post("9445", "edge-1", "", ""))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let updated = state.inv.list_server_secrets(&sid).await.unwrap();
+    assert_eq!(updated["vlessgrpc.listen_port"], "9445");
+    assert_eq!(updated["vlessgrpc.service_name"], "edge-1");
+    assert_eq!(updated["vlessgrpc.certificate"], certificate);
+    assert_eq!(
+        state.inv.recent_audit(1).await.unwrap()[0].action,
+        "server.vlessgrpc.set"
+    );
+}
+
+#[tokio::test]
+async fn vlessgrpc_config_rejects_partial_mismatched_and_invalid_tls_without_mutation() {
+    let dir = TempDir::new().unwrap();
+    let state = vmess_state(&dir).await;
+    let sid = ServerId("s0".into());
+    let app = router(state.clone());
+    let certificate = vmess_pem("CERTIFICATE", VMESS_CERTIFICATE_DER);
+    let key = vmess_pem("PRIVATE KEY", VMESS_KEY_DER);
+    let unrelated_key = vmess_pem("PRIVATE KEY", VMESS_UNRELATED_KEY_DER);
+    let before = state.inv.list_server_secrets(&sid).await.unwrap();
+    let baseline = state.inv.recent_audit(100).await.unwrap().len();
+
+    for (port, service_name, certificate, key) in [
+        ("8445", "vpnctl", certificate.as_str(), ""),
+        ("8445", "vpnctl", "", key.as_str()),
+        (
+            "8445",
+            "vpnctl",
+            certificate.as_str(),
+            unrelated_key.as_str(),
+        ),
+        ("0", "vpnctl", certificate.as_str(), key.as_str()),
+        ("8445", "has space", certificate.as_str(), key.as_str()),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(vlessgrpc_config_post(port, service_name, certificate, key))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "port {port} service {service_name:?}"
+        );
+        assert_eq!(
+            state.inv.list_server_secrets(&sid).await.unwrap(),
+            before,
+            "rejected save must not persist secrets"
+        );
+        assert_eq!(state.inv.recent_audit(100).await.unwrap().len(), baseline);
+    }
+}
+
+#[tokio::test]
+async fn vlessgrpc_enable_rejects_reserved_and_ssh_ports_without_mutation() {
+    let dir = TempDir::new().unwrap();
+    let state = vmess_state(&dir).await;
+    let app = router(state.clone());
+    let certificate = vmess_pem("CERTIFICATE", VMESS_CERTIFICATE_DER);
+    let key = vmess_pem("PRIVATE KEY", VMESS_KEY_DER);
+
+    let response = app
+        .clone()
+        .oneshot(protocol_settings_post(
+            "/admin/servers/s0/reserved-ports",
+            &[("ports", "8445")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = app
+        .clone()
+        .oneshot(vlessgrpc_config_post("8445", "vpnctl", &certificate, &key))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+    let sid = ServerId("s0".into());
+    let enabled = state
+        .inv
+        .get_server(&sid)
+        .await
+        .unwrap()
+        .unwrap()
+        .enabled_protocols;
+    let settings = state.inv.list_server_secrets(&sid).await.unwrap();
+    let baseline = state.inv.recent_audit(100).await.unwrap().len();
+    let response = app
+        .clone()
+        .oneshot(protocol_settings_post(
+            "/admin/servers/s0/protocols/vless%2Bgrpc/enable",
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let message = std::str::from_utf8(&body).unwrap();
+    assert!(
+        message.contains("VLESS gRPC tcp/8445 is reserved"),
+        "unexpected enable error: {message}"
+    );
+    assert_eq!(
+        state
+            .inv
+            .get_server(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled_protocols,
+        enabled
+    );
+    assert_eq!(state.inv.list_server_secrets(&sid).await.unwrap(), settings);
+    assert_eq!(state.inv.recent_audit(100).await.unwrap().len(), baseline);
+
+    // The SSH port is rejected by protocol validation before any mutation.
+    state
+        .inv
+        .set_server_secret(&sid, "vlessgrpc.listen_port", "22")
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(protocol_settings_post(
+            "/admin/servers/s0/protocols/vless%2Bgrpc/enable",
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("conflicts with SSH")
+    );
+    assert!(
+        !state
+            .inv
+            .get_server(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled_protocols
+            .contains(&ProtocolId("vless+grpc".into()))
+    );
+}

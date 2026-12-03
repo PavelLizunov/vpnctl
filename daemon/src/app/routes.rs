@@ -317,6 +317,10 @@ pub(crate) fn admin_router(state: AppState) -> Router {
             post(admin::server_set_vmess_config),
         )
         .route(
+            "/admin/servers/{id}/vlessgrpc-config",
+            post(admin::server_set_vlessgrpc_config),
+        )
+        .route(
             "/admin/servers/{id}/trusttunnel-config",
             post(admin::server_set_trusttunnel_config),
         )
