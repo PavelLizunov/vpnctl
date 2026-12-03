@@ -129,13 +129,13 @@ async fn table_names(pool: &SqlitePool) -> Vec<String> {
 }
 
 async fn table_contents(pool: &SqlitePool, table: &str) -> Vec<Vec<String>> {
-    table_contents_excluding(pool, table, None).await
+    table_contents_excluding(pool, table, &[]).await
 }
 
 async fn table_contents_excluding(
     pool: &SqlitePool,
     table: &str,
-    excluded_column: Option<&str>,
+    excluded_columns: &[&str],
 ) -> Vec<Vec<String>> {
     let info = sqlx::query(&format!("PRAGMA table_info({})", quoted_identifier(table)))
         .fetch_all(pool)
@@ -145,7 +145,7 @@ async fn table_contents_excluding(
         .iter()
         .filter_map(|row| {
             let name: String = row.get("name");
-            (Some(name.as_str()) != excluded_column)
+            (!excluded_columns.contains(&name.as_str()))
                 .then(|| format!("quote({})", quoted_identifier(&name)))
         })
         .collect();
@@ -196,8 +196,12 @@ async fn retained_contents(pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)>
         {
             continue;
         }
-        let new_column = (table == "servers").then_some("desktop_subscription_core");
-        let contents = table_contents_excluding(pool, &table, new_column).await;
+        let new_columns: &[&str] = if table == "servers" {
+            &["desktop_subscription_core", "legacy_subscription_label"]
+        } else {
+            &[]
+        };
+        let contents = table_contents_excluding(pool, &table, new_columns).await;
         tables.push((table, contents));
     }
     tables
@@ -253,6 +257,13 @@ async fn assert_current_migrations(pool: &SqlitePool) {
         restricted, 0,
         "migration must leave existing delivery unrestricted"
     );
+    let aliased: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM servers WHERE legacy_subscription_label IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(aliased, 0, "migration must leave existing labels in place");
     assert!(table_contents(pool, "ssh_access_checks").await.is_empty());
     for table in [
         "server_security_reports",

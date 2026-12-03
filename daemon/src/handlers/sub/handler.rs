@@ -11,6 +11,9 @@ use super::mihomo::render_mihomo;
 use super::singbox::render_singbox;
 use super::v2ray::render_v2ray_subscription;
 use crate::app::AppState;
+use crate::handlers::vpn_router::{
+    CALLSIGN_REFRESH_CAPABILITY, has_client_capability, is_vpnrouter_client_ua,
+};
 
 static WARNED_MISSING_CONNECT_INFO: AtomicBool = AtomicBool::new(false);
 
@@ -302,7 +305,9 @@ pub(crate) async fn get(
             .await
             .map(|(uid, body)| (uid, body, "text/plain; charset=utf-8")),
         SubFormat::SingBox { stock_only } => {
-            render_singbox(&state, &user, stock_only, ua.as_deref())
+            let current_callsigns = ua.as_deref().is_some_and(is_vpnrouter_client_ua)
+                && has_client_capability(request.headers(), CALLSIGN_REFRESH_CAPABILITY);
+            render_singbox(&state, &user, stock_only, ua.as_deref(), current_callsigns)
                 .await
                 .map(|(uid, cfg)| (uid, cfg.to_string(), "application/json"))
         }
@@ -332,7 +337,16 @@ pub(crate) async fn get(
                 },
             );
 
-            (StatusCode::OK, [("content-type", content_type)], body).into_response()
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::VARY, "User-Agent, X-VPNRouter-Capabilities"),
+                ],
+                body,
+            )
+                .into_response()
         }
         Err(SubError::NotFound) => (StatusCode::NOT_FOUND, "unknown token\n").into_response(),
         Err(SubError::Internal(msg)) => {

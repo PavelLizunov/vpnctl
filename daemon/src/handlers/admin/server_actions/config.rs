@@ -652,7 +652,16 @@ pub(crate) async fn server_set_display_name(
         return bad_request("display name too long (max 64 characters)");
     }
 
-    if let Err(e) = state.inv.set_server_display_name(&sid, Some(&name)).await {
+    let result = if form_field(&body, "preserve_subscription_label").as_deref() == Some("1") {
+        let fallback = crate::handlers::vpn_router::server_display_label(&server_id, None);
+        state
+            .inv
+            .set_server_display_name_preserving_subscription(&sid, Some(&name), &fallback)
+            .await
+    } else {
+        state.inv.set_server_display_name(&sid, Some(&name)).await
+    };
+    if let Err(e) = result {
         if let vpnctl_inventory::SqliteInventoryError::AlreadyExists(reason) = e {
             return error_resp(StatusCode::CONFLICT, &reason);
         }

@@ -1844,6 +1844,50 @@ async fn subscription_render_inputs_match_individual_lookups() -> Result<()> {
 }
 
 #[tokio::test]
+async fn preserving_rename_selects_client_label_and_rolls_back_on_audit_failure() -> Result<()> {
+    let inv = fresh().await;
+    let user = sample_user("reader");
+    let server = sample_server("de");
+    inv.add_user(&user).await?;
+    inv.add_server(&server).await?;
+    inv.grant(&user.id, &server.id).await?;
+
+    sqlx::query(
+        "CREATE TRIGGER reject_display_name_audit BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'server.display_name.set'
+         BEGIN SELECT RAISE(ABORT, 'rename audit unavailable'); END",
+    )
+    .execute(inv.pool())
+    .await?;
+    assert!(
+        inv.set_server_display_name_preserving_subscription(&server.id, Some("Amber"), "Germany")
+            .await
+            .is_err()
+    );
+    assert_eq!(inv.server_display_name(&server.id).await?, None);
+    assert_eq!(
+        inv.server_subscription_display_name(&server.id, false)
+            .await?,
+        None
+    );
+    sqlx::query("DROP TRIGGER reject_display_name_audit")
+        .execute(inv.pool())
+        .await?;
+
+    inv.set_server_display_name_preserving_subscription(&server.id, Some("Amber"), "Germany")
+        .await?;
+    let legacy = inv.subscription_render_inputs(&user.id, false).await?;
+    assert_eq!(legacy[0].display_name.as_deref(), Some("Germany"));
+    for (current_callsigns, label) in [(false, "Germany"), (true, "Amber")] {
+        let scoped = inv
+            .subscription_render_inputs_for_client(&user.id, false, None, current_callsigns)
+            .await?;
+        assert_eq!(scoped[0].display_name.as_deref(), Some(label));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn server_address_lookups_ignore_access_log_and_do_not_need_a_write_lock() -> Result<()> {
     let inv = fresh().await;
     inv.add_server(&sample_server("node")).await?;

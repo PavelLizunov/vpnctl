@@ -9,7 +9,9 @@ use super::collectors::{
     collect_awg_subscription_uris, collect_extra_protocol_uris, collect_turnrelay_uris,
     collect_vless_uris_with_entries, collect_vmess_uris, make_config_blob,
 };
-use super::compat::{is_vpn_client_ua, is_vpnrouter_client_ua};
+use super::compat::{
+    CALLSIGN_REFRESH_CAPABILITY, has_client_capability, is_vpn_client_ua, is_vpnrouter_client_ua,
+};
 use crate::app::AppState;
 
 #[derive(Serialize)]
@@ -140,15 +142,7 @@ pub(crate) async fn get_config(
     } else {
         None
     };
-    let supports = |capability: &str| {
-        vpnrouter
-            && headers
-                .get_all("X-VPNRouter-Capabilities")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|s| s.split(',').flat_map(str::split_whitespace))
-                .any(|token| token == capability)
-    };
+    let supports = |capability: &str| vpnrouter && has_client_capability(&headers, capability);
     let has_detour_cap = supports("detour-v1");
     let has_dnstt_cap = supports("dnstt-v1");
     let has_vmess_cap = supports("vmess-v1");
@@ -205,7 +199,12 @@ pub(crate) async fn get_config(
 
     let inputs = match state
         .inv
-        .subscription_render_inputs_for_client(&user.id, vpnrouter, desktop_core)
+        .subscription_render_inputs_for_client(
+            &user.id,
+            vpnrouter,
+            desktop_core,
+            supports(CALLSIGN_REFRESH_CAPABILITY),
+        )
         .await
     {
         Ok(inputs) => inputs,

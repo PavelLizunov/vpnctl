@@ -42,7 +42,7 @@ impl SqliteInventory {
         include_awg_peers: bool,
     ) -> Result<Vec<SubscriptionServer>> {
         let servers = self.subscription_servers_for_user(user).await?;
-        self.load_subscription_render_inputs(user, include_awg_peers, servers)
+        self.load_subscription_render_inputs(user, include_awg_peers, servers, false)
             .await
     }
 
@@ -51,11 +51,12 @@ impl SqliteInventory {
         user: &UserId,
         include_awg_peers: bool,
         desktop_core: Option<&str>,
+        current_callsigns: bool,
     ) -> Result<Vec<SubscriptionServer>> {
         let servers = self
             .subscription_servers_for_client(user, desktop_core)
             .await?;
-        self.load_subscription_render_inputs(user, include_awg_peers, servers)
+        self.load_subscription_render_inputs(user, include_awg_peers, servers, current_callsigns)
             .await
     }
 
@@ -64,17 +65,22 @@ impl SqliteInventory {
         user: &UserId,
         include_awg_peers: bool,
         servers: Vec<Server>,
+        current_callsigns: bool,
     ) -> Result<Vec<SubscriptionServer>> {
         let mut inputs = HashMap::with_capacity(servers.len());
         let rows = sqlx::query(
             "SELECT s.id, s.auto_suppress_when_unreachable, s.suppressed_at,
-                    s.client_detour_via, s.display_name, s.udp_pair_enabled,
+                    s.client_detour_via, s.udp_pair_enabled,
+                    CASE WHEN ?2 THEN s.display_name
+                         ELSE COALESCE(s.legacy_subscription_label, s.display_name)
+                    END AS display_name,
                     COALESCE(g.client_uuid, u.uuid) AS uuid
              FROM servers s JOIN grants g ON g.server_id = s.id
              JOIN users u ON u.id = g.user_id
              WHERE g.user_id = ?1 AND s.role = 'vpn-exit'",
         )
         .bind(&user.0)
+        .bind(current_callsigns)
         .fetch_all(&self.pool)
         .await?;
         let mut server_map: HashMap<_, _> =

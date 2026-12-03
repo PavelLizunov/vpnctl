@@ -386,6 +386,17 @@ pub(super) async fn server_detail_render(
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let effective_name =
         crate::handlers::vpn_router::server_display_label(&server.id.0, display_name.as_deref());
+    let legacy_subscription_label = if tab == ServerTab::Setup {
+        let label = state
+            .inv
+            .server_subscription_display_name(&sid, false)
+            .await
+            .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+        let label = crate::handlers::vpn_router::server_display_label(&sid.0, label.as_deref());
+        (label != effective_name).then_some(label)
+    } else {
+        None
+    };
 
     let (auto_suppress_optin, suppressed_at) = state
         .inv
@@ -1135,7 +1146,7 @@ pub(super) async fn server_detail_render(
             (server_detail_routing_policy_section(&server, server_role, &routing_candidates, routing_error.as_deref(), lang))
             (server_detail_client_detour_section(&server, client_detour_via.as_ref(), &client_detour_candidates, lang))
             (server_detail_desktop_subscription_section(&server, desktop_subscription_core.as_deref(), lang))
-            (server_detail_display_name_section(&server, display_name.as_deref(), lang))
+            (server_detail_display_name_section(&server, display_name.as_deref(), legacy_subscription_label.as_deref(), lang))
             (server_detail_billing_section(&server, server_billing.as_ref(), lang))
             (server_detail_auto_suppress_section(&server, auto_suppress_optin, suppressed_at.as_deref(), lang))
             (server_detail_push_deploy_key_section(&server, lang))
