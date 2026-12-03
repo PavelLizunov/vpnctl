@@ -490,6 +490,7 @@ pub(crate) fn server_detail_ss2022_mode_section(
 pub(crate) fn server_detail_display_name_section(
     server: &vpnctl_core::Server,
     current: Option<&str>,
+    legacy_subscription_label: Option<&str>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
@@ -500,16 +501,26 @@ pub(crate) fn server_detail_display_name_section(
         div.ed-art-eyebrow
             title=(tr(
                 lang,
-                "Friendly name end users see in their client's server list — the '{Country}' part of the subscription label (e.g. 'Kyrgyzstan VLESS ~alice'). Blank = fall back to the built-in country map, then the uppercased server id.",
-                "Понятное имя, которое пользователь видит в списке серверов клиента — часть '{Country}' в метке подписки (напр. 'Kyrgyzstan VLESS ~alice'). Пусто = фолбэк на встроенную карту стран, затем на server id в верхнем регистре.",
+                "Server name in the panel and in subscriptions that use the current label. Leave blank to use the built-in country name or uppercase server ID.",
+                "Имя сервера в панели и в подписках с новой меткой. Оставьте поле пустым, чтобы использовать название страны или ID сервера в верхнем регистре.",
             )) {
             (tr(lang, "DISPLAY NAME", "ОТОБРАЖАЕМОЕ ИМЯ"))
         }
         p.ed-form-hint {
-            (tr(lang, "Subscription label clients see: ", "Метка в подписке, которую видят клиенты: "))
+            @if legacy_subscription_label.is_some() {
+                (tr(lang, "Updated VPNRouter label: ", "Метка в обновлённом VPNRouter: "))
+            } @else {
+                (tr(lang, "Subscription label: ", "Метка в подписке: "))
+            }
             span.ed-mono { (effective) " VLESS ~<user>" }
             @if current.is_none() {
                 (tr(lang, " — auto (no custom name set)", " — авто (своё имя не задано)"))
+            }
+        }
+        @if let Some(label) = legacy_subscription_label {
+            p.ed-form-hint {
+                (tr(lang, "Preserved subscription label: ", "Сохранённая метка в подписке: "))
+                span.ed-mono { (label) " VLESS ~<user>" }
             }
         }
         form.ed-form method="post"
@@ -521,13 +532,22 @@ pub(crate) fn server_detail_display_name_section(
                 input.ed-field id="server-display-name" type="text" name="display_name" maxlength="64"
                       value=(current.unwrap_or(""))
                       placeholder=(tr(lang, "e.g. Flint (blank = auto)", "напр. Flint (пусто = авто)"));
-                button.ed-btn-primary type="submit"
-                       title=(tr(
-                           lang,
-                           "Save this server's display label. Takes effect on the next subscription pull by each client; cached URIs are unaffected.",
-                           "Сохранить отображаемую метку этого сервера. Применится при следующем обновлении подписки у каждого клиента; на кэшированные URI не влияет.",
-                       )) {
+                button.ed-btn-primary type="submit" {
                     (icon("save")) (tr(lang, "Save display name", "Сохранить"))
+                }
+            }
+            @if legacy_subscription_label.is_none() {
+                label.ed-form-check for="preserve-subscription-label" {
+                    input id="preserve-subscription-label" type="checkbox" name="preserve_subscription_label" value="1"
+                          aria-describedby="preserve-subscription-label-hint";
+                    (tr(lang, "Keep the old label in legacy subscriptions", "Сохранить старую метку в прежних подписках"))
+                }
+                p.ed-form-hint id="preserve-subscription-label-hint" {
+                    (tr(
+                        lang,
+                        "With this option enabled, the panel shows the new name immediately and updated VPNRouter clients receive it when they refresh.",
+                        "С этой настройкой новое имя сразу появится в панели, а в обновлённом VPNRouter — после обновления подписки.",
+                    ))
                 }
             }
         }

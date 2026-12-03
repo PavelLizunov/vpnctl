@@ -324,15 +324,48 @@ impl SqliteInventory {
     }
 
     pub async fn server_display_name(&self, sid: &ServerId) -> Result<Option<String>> {
-        let row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT display_name FROM servers WHERE id = ?1")
-                .bind(&sid.0)
-                .fetch_optional(&self.pool)
-                .await?;
+        self.server_subscription_display_name(sid, true).await
+    }
+
+    /// Select the label for the client's callsign capability.
+    pub async fn server_subscription_display_name(
+        &self,
+        sid: &ServerId,
+        current_callsigns: bool,
+    ) -> Result<Option<String>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT CASE WHEN ?2 THEN display_name
+                             ELSE COALESCE(legacy_subscription_label, display_name) END
+                 FROM servers WHERE id = ?1",
+        )
+        .bind(&sid.0)
+        .bind(current_callsigns)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.and_then(|(v,)| v).filter(|s| !s.trim().is_empty()))
     }
 
     pub async fn set_server_display_name(&self, sid: &ServerId, name: Option<&str>) -> Result<()> {
+        self.update_server_display_name(sid, name, None).await
+    }
+
+    /// Save the effective subscription label before the first protected rename.
+    pub async fn set_server_display_name_preserving_subscription(
+        &self,
+        sid: &ServerId,
+        name: Option<&str>,
+        fallback_label: &str,
+    ) -> Result<()> {
+        self.update_server_display_name(sid, name, Some(fallback_label))
+            .await
+    }
+
+    async fn update_server_display_name(
+        &self,
+        sid: &ServerId,
+        name: Option<&str>,
+        subscription_fallback: Option<&str>,
+    ) -> Result<()> {
         let new_val: Option<String> = name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -373,11 +406,18 @@ impl SqliteInventory {
             super::callsigns::check_available(&mut tx, word, Some(sid)).await?;
         }
 
-        sqlx::query("UPDATE servers SET display_name = ?1 WHERE id = ?2")
-            .bind(&new_val)
-            .bind(&sid.0)
-            .execute(&mut *tx)
-            .await?;
+        let legacy_label =
+            subscription_fallback.map(|fallback| prior_val.as_deref().unwrap_or(fallback));
+        sqlx::query(
+            "UPDATE servers SET display_name = ?1,
+                legacy_subscription_label = COALESCE(legacy_subscription_label, ?3)
+             WHERE id = ?2",
+        )
+        .bind(&new_val)
+        .bind(&sid.0)
+        .bind(legacy_label)
+        .execute(&mut *tx)
+        .await?;
 
         let payload = serde_json::json!({
             "server_id": sid.0,

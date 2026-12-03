@@ -16,6 +16,7 @@ pub(super) async fn render_singbox(
     user: &User,
     stock_only: bool,
     user_agent: Option<&str>,
+    current_callsigns: bool,
 ) -> Result<(UserId, Value), SubError> {
     let quic_pinning = sing_box_supports_quic_pinning(user_agent, stock_only);
     let compatibility = if stock_only {
@@ -23,7 +24,7 @@ pub(super) async fn render_singbox(
     } else {
         Compatibility::Legacy
     };
-    render_singbox_with(state, user, compatibility, quic_pinning).await
+    render_singbox_with(state, user, compatibility, quic_pinning, current_callsigns).await
 }
 
 fn sing_box_supports_quic_pinning(user_agent: Option<&str>, explicit_native: bool) -> bool {
@@ -43,7 +44,7 @@ pub(super) async fn render_singbox_for_mihomo(
     user: &User,
     quic_pinning: bool,
 ) -> Result<(UserId, Value), SubError> {
-    render_singbox_with(state, user, Compatibility::Mihomo, quic_pinning).await
+    render_singbox_with(state, user, Compatibility::Mihomo, quic_pinning, false).await
 }
 
 async fn render_singbox_with(
@@ -51,6 +52,7 @@ async fn render_singbox_with(
     user: &User,
     compatibility: Compatibility,
     quic_pinning: bool,
+    current_callsigns: bool,
 ) -> Result<(UserId, Value), SubError> {
     let user_id = user.id.clone();
 
@@ -113,9 +115,9 @@ async fn render_singbox_with(
 
         let custom_name = state
             .inv
-            .server_display_name(&server.id)
+            .server_subscription_display_name(&server.id, current_callsigns)
             .await
-            .map_err(|e| SubError::Internal(format!("server_display_name: {e}")))?;
+            .map_err(|e| SubError::Internal(format!("server_subscription_display_name: {e}")))?;
         let server_display =
             crate::handlers::vpn_router::server_display_label(&server.id.0, custom_name.as_deref());
 

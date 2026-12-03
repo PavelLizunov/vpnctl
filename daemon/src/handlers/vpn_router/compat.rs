@@ -1,3 +1,7 @@
+use axum::http::HeaderMap;
+
+pub(crate) const CALLSIGN_REFRESH_CAPABILITY: &str = "callsign-refresh-v1";
+
 const VPN_CLIENT_KEYWORDS: &[&str] = &[
     "streisand",
     "v2rayn",
@@ -33,6 +37,15 @@ const VPNROUTER_CLIENT_UAS: &[&str] = &["vpnrouter"];
 pub(crate) fn is_vpnrouter_client_ua(ua: &str) -> bool {
     let lower = ua.to_ascii_lowercase();
     VPNROUTER_CLIENT_UAS.iter().any(|kw| lower.contains(kw))
+}
+
+pub(crate) fn has_client_capability(headers: &HeaderMap, capability: &str) -> bool {
+    headers
+        .get_all("X-VPNRouter-Capabilities")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').flat_map(str::split_whitespace))
+        .any(|token| token == capability)
 }
 
 const V2RAY_CORE_NO_SINGBOX_TRANSPORTS: &[&str] = &["v2raytun", "v2rayn"];

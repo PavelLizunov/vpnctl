@@ -2493,11 +2493,14 @@ async fn public_credential_endpoints_are_not_cacheable() {
         .sub_token
         .unwrap();
     let app = router(s);
-    for uri in [
-        format!("/sub/{token}"),
-        format!("/api/v1/sub/{token}"),
-        "/sub/unknown-token".to_string(),
-        "/api/v1/app/config/a92b915032b48a2ed45ef72f4171e5f4".to_string(),
+    for (uri, cache_control) in [
+        (format!("/sub/{token}"), "private, no-store"),
+        (format!("/api/v1/sub/{token}"), "private, no-store"),
+        ("/sub/unknown-token".to_string(), "no-store"),
+        (
+            "/api/v1/app/config/a92b915032b48a2ed45ef72f4171e5f4".to_string(),
+            "no-store",
+        ),
     ] {
         let resp = app
             .clone()
@@ -2514,8 +2517,8 @@ async fn public_credential_endpoints_are_not_cacheable() {
             resp.headers()
                 .get("cache-control")
                 .and_then(|v| v.to_str().ok()),
-            Some("no-store"),
-            "{uri} must send Cache-Control: no-store (status {})",
+            Some(cache_control),
+            "{uri} must send Cache-Control: {cache_control} (status {})",
             resp.status()
         );
     }
