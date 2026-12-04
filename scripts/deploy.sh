@@ -6,6 +6,8 @@ DAEMON_DST=${VPNCTL_DAEMON_DST:-/opt/vpnctl/vpnctld}
 CLI_DST=${VPNCTL_CLI_DST:-/usr/local/bin/vpnctl}
 SING_BOX_DST=${VPNCTL_SING_BOX_ARTIFACT:-/opt/vpnctl/node-artifacts/sing-box}
 STATS_HELPER_DST=${VPNCTL_STATS_HELPER_ARTIFACT:-/opt/vpnctl/node-artifacts/singbox-stats-helper}
+SERVERSCAMP_HELPER_DST=${VPNCTL_SERVERSCAMP_HELPER_DST:-/opt/vpnctl/serverscamp-replacement-probe.py}
+SERVERSCAMP_HELPER_SRC=${VPNCTL_SERVERSCAMP_HELPER_SRC:-}
 TURNRELAY_DST=${VPNCTL_TURNRELAY_ARTIFACT_DIR:-/opt/vpnctl/node-artifacts}
 TURNRELAY_SRC=${VPNCTL_TURNRELAY_SRC:-}
 TURNRELAY_RELAY_SRC=${VPNCTL_TURNRELAY_RELAY_SRC:-}
@@ -61,6 +63,7 @@ elif [ "$#" -eq 0 ]; then
         log "TurnRelay exit-server artifacts skipped (set SING_BOX_VPNCTL_DIR to a sing-box-vpnctl checkout with protocol/turnrelay/UPSTREAM)"
     fi
     DEFAULT_ASSETS_SRC=daemon/assets
+    SERVERSCAMP_HELPER_SRC=${SERVERSCAMP_HELPER_SRC:-scripts/serverscamp-replacement-probe.py}
 else
     log "usage: deploy.sh [<vpnctld> <vpnctl> <sing-box> <stats-helper>]"
     log "TurnRelay artifacts: set VPNCTL_TURNRELAY_SRC to a directory with turnrelay-server-{amd64,arm64,armv7} and .sha256 sidecars (optional)"
@@ -85,6 +88,15 @@ fi
 SOURCES=("$SING_BOX_SRC" "$STATS_HELPER_SRC" "$CLI_SRC" "$DAEMON_SRC")
 DESTINATIONS=("$SING_BOX_DST" "$STATS_HELPER_DST" "$CLI_DST" "$DAEMON_DST")
 MODES=(0755 0755 0755 0755)
+if [ -z "$SERVERSCAMP_HELPER_SRC" ] && [ -f "$(dirname "$DAEMON_SRC")/serverscamp-replacement-probe.py" ]; then
+    SERVERSCAMP_HELPER_SRC="$(dirname "$DAEMON_SRC")/serverscamp-replacement-probe.py"
+fi
+if [ -n "$SERVERSCAMP_HELPER_SRC" ]; then
+    [ -f "$SERVERSCAMP_HELPER_SRC" ] || { log "FAIL: ServersCamp probe helper missing"; exit 1; }
+    SOURCES=("${SOURCES[@]:0:2}" "$SERVERSCAMP_HELPER_SRC" "${SOURCES[@]:2}")
+    DESTINATIONS=("${DESTINATIONS[@]:0:2}" "$SERVERSCAMP_HELPER_DST" "${DESTINATIONS[@]:2}")
+    MODES=("${MODES[@]:0:2}" 0755 "${MODES[@]:2}")
+fi
 add_turnrelay_artifacts() {
     local source=$1 binary=$2 arch suffix path
     [ -n "$source" ] || return 0

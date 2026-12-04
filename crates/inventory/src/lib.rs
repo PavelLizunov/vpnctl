@@ -59,6 +59,8 @@ pub use sqlite::{
     validate_due_date,
 };
 
+pub use sqlite::{ServersCampCutover, ServersCampJob};
+
 pub use sqlite::{
     CORP_MAX_REVISION, CorpCompany, CorpCompanySession, CorpCredentials, CorpInventory,
     CorpPublication, CorpReaderToken, CorpRecord, CorpResult, CorpRevision, CorpSession,

@@ -212,6 +212,7 @@ async fn expected_upgraded_contents(legacy_pool: &SqlitePool) -> Vec<(String, Ve
     expected.extend(
         [
             "p100_tokens",
+            "serverscamp_replacements",
             "suflyor_p100_requests",
             "suflyor_p100_telegram_outbox",
             "suflyor_p100_telegram_updates",

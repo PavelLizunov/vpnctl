@@ -31,6 +31,8 @@ mod server_names;
 mod server_security;
 #[path = "admin_smoke/servers.rs"]
 mod servers;
+#[path = "admin_smoke/serverscamp.rs"]
+mod serverscamp;
 #[path = "admin_smoke/settings_integrations.rs"]
 mod settings_integrations;
 #[path = "admin_smoke/shell_nav.rs"]

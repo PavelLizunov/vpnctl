@@ -302,6 +302,18 @@ impl SqliteInventory {
 
     pub async fn remove_server(&self, id: &ServerId) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let replacement: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM serverscamp_replacements WHERE server_id = ?1 AND active = 1)",
+        )
+        .bind(&id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if replacement {
+            return Err(SqliteInventoryError::Invalid(
+                "A ServersCamp replacement is in progress. Open the replacement status first."
+                    .into(),
+            ));
+        }
         let dependents = sqlx::query_scalar::<_, String>(
             "SELECT id FROM servers WHERE client_detour_via = ?1 ORDER BY id",
         )

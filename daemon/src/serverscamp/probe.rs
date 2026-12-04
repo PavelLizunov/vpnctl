@@ -1,0 +1,231 @@
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, ensure};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Request<'a> {
+    Preflight {
+        domain: Option<&'a str>,
+        old_ip: Ipv4Addr,
+    },
+    Certificate {
+        domain: &'a str,
+    },
+    Verify {
+        ip: Ipv4Addr,
+        profiles: &'a [String],
+        published: bool,
+    },
+    DnsAddress {
+        domain: &'a str,
+    },
+    SuspendDns {
+        domain: &'a str,
+        record: &'a DnsRecord,
+    },
+    WithdrawCandidateDns {
+        domain: &'a str,
+        ip: Ipv4Addr,
+    },
+    Dns {
+        domain: &'a str,
+        old_ip: Option<Ipv4Addr>,
+        ip: Ipv4Addr,
+        suspended_record: Option<&'a DnsRecord>,
+    },
+    Tls {
+        domain: &'a str,
+        ip: Ipv4Addr,
+        port: u16,
+    },
+}
+
+#[derive(Deserialize)]
+struct Ack {
+    ok: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Certificate {
+    pub(super) chain: String,
+    pub(super) key: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct DnsRecord {
+    id: String,
+    ip: Ipv4Addr,
+    ttl: u32,
+    comment: Option<String>,
+    tags: Vec<String>,
+}
+
+pub(super) fn valid_domain(name: &str) -> bool {
+    name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && part
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && part
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+async fn run<T: DeserializeOwned>(
+    request: Request<'_>,
+    label: &str,
+    seconds: u64,
+) -> anyhow::Result<T> {
+    let runner = std::env::var_os("VPNCTLD_SERVERSCAMP_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/vpnctl/serverscamp-replacement-probe.py"));
+    let runner = crate::protocol_assurance_poller::trusted_runner(&runner)
+        .map_err(|_| anyhow!("The ServersCamp verifier file must be a trusted executable."))?;
+    let payload = serde_json::to_vec(&request)?;
+    ensure!(
+        payload.len() <= 64 * 1024,
+        "The replacement probe request is too large."
+    );
+    let response = tokio::task::spawn_blocking(move || {
+        crate::protocol_assurance_poller::run_bounded_process(
+            &runner,
+            &payload,
+            Duration::from_secs(seconds),
+            128 * 1024,
+        )
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .with_context(|| format!("{label} failed or timed out."))?;
+    serde_json::from_slice(&response).map_err(|_| anyhow!("{label} returned invalid data."))
+}
+
+async fn acknowledged(request: Request<'_>, label: &str, seconds: u64) -> anyhow::Result<()> {
+    let result: Ack = run(request, label, seconds).await?;
+    ensure!(result.ok, "{label} did not pass.");
+    Ok(())
+}
+
+pub(super) async fn preflight(
+    domain: Option<&str>,
+    old_ip: Ipv4Addr,
+) -> anyhow::Result<Option<DnsRecord>> {
+    #[derive(Deserialize)]
+    struct Preflight {
+        ok: bool,
+        record: Option<DnsRecord>,
+    }
+    let result: Preflight = run(
+        Request::Preflight { domain, old_ip },
+        "Probe route and DNS preflight",
+        35,
+    )
+    .await?;
+    ensure!(
+        result.ok && result.record.is_some() == domain.is_some(),
+        "Probe route and DNS preflight did not pass."
+    );
+    Ok(result.record)
+}
+
+pub(super) async fn verify(
+    ip: Ipv4Addr,
+    profiles: &[String],
+    published: bool,
+) -> anyhow::Result<()> {
+    acknowledged(
+        Request::Verify {
+            ip,
+            profiles,
+            published,
+        },
+        "VPN handshake and egress verification",
+        100,
+    )
+    .await
+}
+
+pub(super) async fn stage_certificate(domain: &str) -> anyhow::Result<Certificate> {
+    let certificate: Certificate = run(
+        Request::Certificate { domain },
+        "WebSocket DNS-01 certificate staging",
+        300,
+    )
+    .await?;
+    ensure!(
+        certificate.chain.starts_with("-----BEGIN CERTIFICATE-----")
+            && certificate.key.starts_with("-----BEGIN ")
+            && certificate.key.contains("PRIVATE KEY-----"),
+        "Certificate staging did not return PEM files."
+    );
+    Ok(certificate)
+}
+
+pub(super) async fn publish_dns(
+    domain: &str,
+    old_ip: Option<Ipv4Addr>,
+    ip: Ipv4Addr,
+    suspended_record: Option<&DnsRecord>,
+) -> anyhow::Result<()> {
+    acknowledged(
+        Request::Dns {
+            domain,
+            old_ip,
+            ip,
+            suspended_record,
+        },
+        "WebSocket DNS switch and verification",
+        240,
+    )
+    .await
+}
+
+pub(super) async fn dns_address(domain: &str) -> anyhow::Result<Option<Ipv4Addr>> {
+    #[derive(Deserialize)]
+    struct Address {
+        ip: Option<Ipv4Addr>,
+    }
+    let result: Address = run(Request::DnsAddress { domain }, "WebSocket DNS readback", 25).await?;
+    Ok(result.ip)
+}
+
+pub(super) async fn suspend_dns(domain: &str, record: &DnsRecord) -> anyhow::Result<()> {
+    acknowledged(
+        Request::SuspendDns { domain, record },
+        "WebSocket DNS suspension and verification",
+        240,
+    )
+    .await
+}
+
+pub(super) async fn withdraw_candidate_dns(domain: &str, ip: Ipv4Addr) -> anyhow::Result<()> {
+    acknowledged(
+        Request::WithdrawCandidateDns { domain, ip },
+        "Candidate WebSocket DNS withdrawal",
+        240,
+    )
+    .await
+}
+
+pub(super) async fn verify_tls(domain: &str, ip: Ipv4Addr, port: u16) -> anyhow::Result<()> {
+    acknowledged(
+        Request::Tls { domain, ip, port },
+        "Published WebSocket certificate verification",
+        150,
+    )
+    .await
+}

@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 609 (385 prod / 224 test)
-- **Total Rust LOC:** 243,460 (126,155 prod / 117,305 test)
-- **Database Migrations:** 82
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 166
+- **Tracked Rust Files:** 618 (392 prod / 226 test)
+- **Total Rust LOC:** 246,941 (129,285 prod / 117,656 test)
+- **Database Migrations:** 83
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 168
 
 ## Workspace Crates & Targets
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib | 1,447 (13) | 0 (0) | **1,447** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 64 tests | 21,174 (68) | 30,724 (70) | **51,898** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 65 tests | 21,454 (69) | 31,009 (71) | **52,463** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 77,103 (221) | 71,388 (113) | **148,491** |
-| **Total** | | | | **126,155 (385)** | **117,305 (224)** | **243,460** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 79,953 (227) | 71,454 (114) | **151,407** |
+| **Total** | | | | **129,285 (392)** | **117,656 (226)** | **246,941** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -56,7 +56,7 @@
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,378 | `daemon` | Test |
 | `daemon/tests/admin_smoke/dashboard.rs` | 1,367 | `daemon` | Test |
 
-## Database Migrations (82)
+## Database Migrations (83)
 
 | Version | Migration Name | File | Lines |
 |---|---|---|---|
@@ -142,8 +142,9 @@
 | `0080` | p100 tokens | `crates/inventory/migrations/0080_p100_tokens.sql` | 9 |
 | `0081` | suflyor p100 requests | `crates/inventory/migrations/0081_suflyor_p100_requests.sql` | 94 |
 | `0082` | server legacy subscription label | `crates/inventory/migrations/0082_server_legacy_subscription_label.sql` | 1 |
+| `0083` | serverscamp replacement | `crates/inventory/migrations/0083_serverscamp_replacement.sql` | 10 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (166)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (168)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -234,6 +235,8 @@
 | `GET` | `/admin/servers/{id}/security` | `admin::server_security::detail` |
 | `POST` | `/admin/servers/{id}/security/apply` | `admin::server_security::apply` |
 | `POST` | `/admin/servers/{id}/security/check` | `admin::server_security::check` |
+| `GET` | `/admin/servers/{id}/serverscamp-replacement` | `crate::serverscamp::web::view` |
+| `POST` | `/admin/servers/{id}/serverscamp-replacement` | `crate::serverscamp::web::submit` |
 | `POST` | `/admin/servers/{id}/set-fingerprint` | `admin::server_set_fingerprint` |
 | `GET` | `/admin/servers/{id}/setup` | `admin::server_detail_setup` |
 | `POST` | `/admin/servers/{id}/ss2022-mode` | `admin::server_set_ss2022_mode` |
