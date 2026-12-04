@@ -630,32 +630,28 @@ pub fn render_alert(
             )),
         ),
         "user.sub_no_traffic" => {
-            let mins = u(payload, "minutes_since_fetch").or_else(|| u(payload, "minutes"));
-            let mw = mins
+            let fetch_age = u(payload, "fetch_age_minutes")
+                .or_else(|| u(payload, "minutes_since_fetch"))
+                .or_else(|| u(payload, "minutes"));
+            let when = fetch_age
                 .map(|m| pick(loc, format!("{m} min ago"), format!("{m} мин назад")))
                 .unwrap_or_else(|| pick(loc, "recently".into(), "недавно".into()));
             (
                 pick(
                     loc,
-                    format!("Sub fetched, no traffic — {subj}"),
-                    format!("Подписка обновлена, трафика нет — {subj}"),
+                    format!("No recorded traffic after subscription fetch — {subj}"),
+                    format!("После запроса подписки трафик не зафиксирован — {subj}"),
                 ),
                 pick(
                     loc,
                     format!(
-                        "User <b>{subj}</b> fetched the subscription {mw} but has had zero traffic since. They may be unable to connect (like the RU-block case)."
+                        "This check used a subscription request for <b>{subj}</b> made {when}. No VPN traffic was recorded for this user after that request."
                     ),
                     format!(
-                        "Юзер <b>{subj}</b> обновил подписку {mw}, но с тех пор ноль трафика. Возможно, не коннектится (как при РФ-блоке)."
+                        "Для этой проверки выбран запрос подписки пользователя <b>{subj}</b>, сделанный {when}. После этого запроса VPN-трафик пользователя не зафиксирован."
                     ),
                 ),
-                Some(pick(
-                    loc,
-                    "Ask the user whether they connect — it can signal a node / protocol problem."
-                        .into(),
-                    "Спроси юзера — подключается ли. Может быть сигналом проблемы ноды/протокола."
-                        .into(),
-                )),
+                None,
             )
         }
         "sub_access.suspicious_local_ip" => {

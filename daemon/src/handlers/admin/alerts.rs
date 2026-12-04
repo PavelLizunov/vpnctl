@@ -4,8 +4,12 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 
-use super::helpers::{bad_request, humanize_age, internal_error, render_page, theme_accent_lang};
+use super::helpers::{
+    bad_request, humanize_age, internal_error, render_page, server_identity, theme_accent_lang,
+};
 use crate::AppState;
+use crate::alert_text::server_context::ServerContext;
+use crate::alert_text::{self, is_panel_only, row_payload, row_subject};
 use crate::http_util::path_segment_encode;
 
 pub(crate) async fn alerts(
@@ -28,6 +32,12 @@ pub(crate) async fn alerts(
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
 
+    let contexts = ServerContext::load_many(
+        &state.inv,
+        &state.geo,
+        alerts_rows.iter().filter_map(|a| a.server_id.as_ref()),
+    )
+    .await;
     let (sub_rows, node_rows): (Vec<_>, Vec<_>) = alerts_rows
         .iter()
         .partition(|a| a.kind.starts_with("sub_access."));
@@ -51,15 +61,32 @@ pub(crate) async fn alerts(
             )
         } else if kind.starts_with("user.traffic_limit") {
             tr(lang, "on usage drop", "при спаде расхода")
+        } else if is_panel_only(kind) {
+            tr(
+                lang,
+                "on recorded traffic or window expiry",
+                "при появлении трафика или истечении окна",
+            )
         } else {
             tr(lang, "manual ack", "только вручную")
         }
     };
     let subject_cell = |a: &vpnctl_inventory::AdminAlert| -> Markup {
         match (&a.server_id, a.kind.split_once(':')) {
-            (Some(sid), _) => html! {
-                a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&sid.0))) { (sid.0) }
-            },
+            (Some(sid), _) => {
+                let context = contexts.get(sid);
+                html! {
+                    a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&sid.0))) {
+                        (server_identity(sid, context.map(|ctx| ctx.name.as_str())))
+                    }
+                    @if let Some(ctx) = context {
+                        @let details = ctx.details(lang);
+                        @if !details.is_empty() {
+                            div.ed-grid__mut.ed-grid__sm { (details) }
+                        }
+                    }
+                }
+            }
             (None, Some((_, subj))) if !subj.is_empty() => html! {
                 a.ed-grid__id href=(format!("/admin/users/{}", path_segment_encode(subj))) { (subj) }
             },
@@ -232,9 +259,12 @@ pub(crate) async fn alerts(
                 tbody {
                     @for a in &node_rows {
                         @let kind_base = a.kind.split(':').next().unwrap_or(&a.kind);
-                        tr class=(if a.acked_at.is_some() { "" } else if a.severity.eq_ignore_ascii_case("critical") { "on-warn" } else { "" }) {
+                        @let severity = display_severity(a);
+                        tr class=(if a.acked_at.is_some() { "" } else if severity.eq_ignore_ascii_case("critical") { "on-warn" } else { "" }) {
                             td {
-                                @if a.severity.eq_ignore_ascii_case("critical") {
+                                @if is_panel_only(&a.kind) {
+                                    span.ed-grid__mut { (status("info", lang, "Information", "Информация")) }
+                                } @else if severity.eq_ignore_ascii_case("critical") {
                                     span style="color: var(--red);" { (status("circle-x", lang, "Critical alert", "Критический алерт")) }
                                 } @else {
                                     span style="color: var(--warm);" { (status("triangle-alert", lang, "Warning", "Предупреждение")) }
@@ -245,7 +275,7 @@ pub(crate) async fn alerts(
                                 (humanize_age(now - a.created_at, lang))
                             }
                             td.ed-grid__mut.ed-grid__sm { (kind_base) }
-                            @let rendered = localized_alert(a, lang);
+                            @let rendered = localized_alert(a, a.server_id.as_ref().and_then(|id| contexts.get(id)), lang);
                             td.ed-grid__sm {
                                 (subject_cell(a))
                                 " " span.ed-grid__mut title=(crate::alert_text::to_plain(&rendered.body)) {
@@ -378,21 +408,19 @@ fn sub_access_detail_fields(a: &vpnctl_inventory::AdminAlert) -> (String, Option
     (ip, ip_kind, ua)
 }
 
-pub(crate) fn localized_alert(
-    a: &vpnctl_inventory::AdminAlert,
-    lang: crate::i18n::Locale,
-) -> crate::alert_text::RenderedAlert {
-    let subject = if let Some(sid) = &a.server_id {
-        crate::handlers::vpn_router::server_display_label(&sid.0, None)
-    } else if let Some((_, suffix)) = a.kind.split_once(':') {
-        suffix.to_string()
+pub(super) fn display_severity(a: &vpnctl_inventory::AdminAlert) -> &str {
+    if is_panel_only(&a.kind) {
+        "info"
     } else {
-        String::new()
-    };
-    let payload: serde_json::Value = a
-        .payload_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(serde_json::Value::Null);
-    crate::alert_text::render_alert(&a.kind, &a.severity, &subject, &payload, lang)
+        &a.severity
+    }
+}
+
+pub(super) fn localized_alert(
+    a: &vpnctl_inventory::AdminAlert,
+    context: Option<&ServerContext>,
+    lang: crate::i18n::Locale,
+) -> alert_text::RenderedAlert {
+    let subject = context.map_or_else(|| row_subject(&a.kind), |ctx| ctx.name.as_str());
+    alert_text::render_alert(&a.kind, display_severity(a), subject, &row_payload(a), lang)
 }

@@ -455,6 +455,9 @@ impl SqliteInventory {
         let rows = sqlx::query(
             "SELECT id FROM servers
              WHERE LOWER(id) LIKE ?1 ESCAPE '\\' OR LOWER(address) LIKE ?1 ESCAPE '\\'
+                OR LOWER(display_name) LIKE ?1 ESCAPE '\\'
+                OR LOWER(legacy_subscription_label) LIKE ?1 ESCAPE '\\'
+                OR LOWER(hoster) LIKE ?1 ESCAPE '\\'
              ORDER BY id
              LIMIT ?2",
         )

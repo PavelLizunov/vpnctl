@@ -801,6 +801,10 @@ async fn user_traffic_tab_separates_measured_from_weighted_and_keeps_node_period
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
+    s.inv
+        .set_server_display_name(&ServerId("s0".into()), Some("West & North"))
+        .await
+        .unwrap();
     let pool =
         sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("inv.db").display()))
             .await
@@ -865,9 +869,27 @@ async fn user_traffic_tab_separates_measured_from_weighted_and_keeps_node_period
         "period links must preserve the selected node"
     );
     assert!(
-        html.contains(r#"value="s0" selected"#),
-        "selected node must stay selected"
+        html.contains(r#"value="s0" selected>West &amp; North · ID: s0 · ×2.00</option>"#),
+        "selector must display the name while keeping the selected ID and multiplier"
     );
+    assert!(html.contains(r#"value="s1">S1 · ID: s1</option>"#));
+    let node_link = html
+        .split_once(r#"href="/admin/servers/s0/activity?vpn_window=24h#server-traffic""#)
+        .unwrap()
+        .1
+        .split_once("</a>")
+        .unwrap()
+        .0;
+    assert!(node_link.contains(r#"data-server-id="s0" data-server-name="West &amp; North""#));
+    assert_eq!(node_link.matches("ID: s0").count(), 1);
+    let trend_heading = html
+        .split_once("traffic trend · ")
+        .unwrap()
+        .1
+        .split_once("</div>")
+        .unwrap()
+        .0;
+    assert!(trend_heading.contains("West &amp; North"));
 }
 
 #[tokio::test]

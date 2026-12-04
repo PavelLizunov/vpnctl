@@ -1108,6 +1108,10 @@ async fn kernel_quality_release_renders_all_kernel_versions() {
     };
     s.inv.add_server(&server).await.unwrap();
     s.inv
+        .set_server_display_name(&server.id, Some("Kernel lab"))
+        .await
+        .unwrap();
+    s.inv
         .record_node_health(
             &server.id,
             Some(true),
@@ -1144,6 +1148,15 @@ async fn kernel_quality_release_renders_all_kernel_versions() {
         .split_once("fleet-kernel-versions")
         .expect("fleet kernel-version section")
         .1;
+    assert_eq!(
+        list.matches(r#"data-server-id="all-kernels" data-server-name="Kernel lab""#)
+            .count(),
+        2,
+        "kernel panel and inventory row must show the same identity"
+    );
+    assert_eq!(list.matches("ID: all-kernels").count(), 2);
+    assert!(list.contains("203.0.113.50:22"));
+    assert!(list.contains(r#"<td class="ed-grid__mut">not set</td>"#));
     let order = ["sing-box", "xray", "amneziawg", "caddy"].map(|kernel| {
         fleet_versions
             .find(kernel)
@@ -1197,13 +1210,28 @@ async fn admin_servers_billing_page_and_actions() {
     })
     .await
     .unwrap();
+    let sid = ServerId("srv-bill-1".into());
+    inv.set_server_display_name(&sid, Some("Rental & Relay"))
+        .await
+        .unwrap();
 
     let app = router(s);
 
     let html = fetch_html(app.clone(), "/admin/servers/billing").await;
     assert!(html.contains("Server rental &amp; payment schedule"));
-    assert!(html.contains("srv-bill-1"));
+    let identity = r#"data-server-id="srv-bill-1" data-server-name="Rental &amp; Relay""#;
+    assert_eq!(html.matches(identity).count(), 2);
+    assert_eq!(html.matches("ID: srv-bill-1").count(), 2);
+    assert!(html.contains(r#"href="/admin/servers/srv-bill-1""#));
+    assert!(html.contains(r#"<td class="ed-grid__sm">not set</td>"#));
+    assert!(html.contains(" · not set · "));
     assert!(html.contains("unconfigured"));
+    let html_ru =
+        fetch_html_with_cookie(app.clone(), "/admin/servers/billing", "vpnctl_lang=ru").await;
+    assert!(html_ru.contains(" · не указан · "));
+    inv.set_server_hoster(&sid, "Example Hosting")
+        .await
+        .unwrap();
 
     let resp = app
         .clone()
@@ -1222,6 +1250,9 @@ async fn admin_servers_billing_page_and_actions() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
     let html_after = fetch_html(app.clone(), "/admin/servers/billing").await;
+    assert_eq!(html_after.matches(identity).count(), 3);
+    assert_eq!(html_after.matches("ID: srv-bill-1").count(), 3);
+    assert!(html_after.contains(" · Example Hosting · "));
     assert!(html_after.contains("5.50 €"), "amount missing in html");
     assert!(html_after.contains("Order123"), "notes missing in html");
     assert!(

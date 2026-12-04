@@ -263,3 +263,36 @@ async fn search_zero_hits_renders_friendly_empty_state() {
         "fallback link to audit page must be present"
     );
 }
+
+#[tokio::test]
+async fn search_matches_current_and_legacy_server_names_and_configured_hoster() {
+    let dir = TempDir::new().unwrap();
+    let st = state(&dir).await;
+    seed(&st.inv, 1, 0, &[]).await;
+    let id = ServerId("s0".into());
+    st.inv
+        .set_server_display_name(&id, Some("Previous%name"))
+        .await
+        .unwrap();
+    st.inv
+        .set_server_display_name_preserving_subscription(&id, Some("Current <node>"), "s0")
+        .await
+        .unwrap();
+    st.inv
+        .set_server_hoster(&id, "Example Hosting")
+        .await
+        .unwrap();
+    let app = router(st);
+
+    for query in ["current", "PREVIOUS%25NAME", "hosting", "s0", "10.0.0.0"] {
+        let path = format!("/admin/search?q={query}");
+        let page = body_of(app.clone(), "GET", &path, None, None).await;
+        assert!(page.contains(r#"href="/admin/servers/s0""#), "{query}");
+        assert!(
+            page.contains(r#"data-server-id="s0" data-server-name="Current &lt;node&gt;""#),
+            "{query}"
+        );
+    }
+    let page = body_of(app, "GET", "/admin/search?q=Previous_name", None, None).await;
+    assert!(!page.contains(r#"href="/admin/servers/s0""#));
+}

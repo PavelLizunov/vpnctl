@@ -615,6 +615,18 @@ async fn dashboard_fleet_table_renders_row_per_server() {
     let s = state(&dir).await;
     seed(&s.inv, 2, 1, &[(0, 0)]).await;
     seed_dashboard_signals(&s.inv).await;
+    let pool =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("inv.db").display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO node_health (sample_id, ts, server_id, sing_box_active)
+         VALUES ('old-fleet-probe', strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-90 minutes'), 's1', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
     let html = fetch_html(router(s), "/admin/").await;
 
     assert!(
@@ -637,6 +649,7 @@ async fn dashboard_fleet_table_renders_row_per_server() {
         .split_once("</table>")
         .unwrap()
         .0;
+    assert!(fleet.contains("<th>sing-box</th><th>Availability</th>"));
     let row = fleet
         .split("<tr>")
         .find(|row| row.contains(r#"href="/admin/servers/s0""#))
@@ -644,6 +657,7 @@ async fn dashboard_fleet_table_renders_row_per_server() {
         .split_once("</tr>")
         .unwrap()
         .0;
+    assert!(row.contains(r#"class="ed-stat ed-stat--active""#));
     assert!(
         row.contains(r#"<td class="num">20%</td>"#),
         "s0 disk% cell must stay plain"
@@ -660,6 +674,16 @@ async fn dashboard_fleet_table_renders_row_per_server() {
             && mem.contains(r#"<use href="/admin/assets/icons.svg#triangle-alert""#),
         "s0 mem% above 70 must render the heat cell and high-usage warning icon"
     );
+    let stale_row = fleet
+        .split("<tr>")
+        .find(|row| row.contains(r#"href="/admin/servers/s1""#))
+        .unwrap()
+        .split_once("</tr>")
+        .unwrap()
+        .0;
+    assert!(stale_row.contains("stale</span>"));
+    assert!(!stale_row.contains(r#"class="ed-stat ed-stat--active""#));
+    assert!(stale_row.contains("1h ago</td>"));
 }
 
 #[tokio::test]

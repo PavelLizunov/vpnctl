@@ -1563,7 +1563,6 @@ async fn remediation_skips_a_busy_node_without_waiting() {
             1,
             "server.singbox.down",
             Remediation::RestartSingbox,
-            "test server",
         ),
     )
     .await
@@ -1609,7 +1608,6 @@ async fn remediation_rechecks_disabled_kernel_after_deploy() {
             1,
             "server.singbox.down",
             Remediation::RestartSingbox,
-            "test server",
         )
         .await
     );
@@ -1639,7 +1637,6 @@ async fn remediation_rechecks_recovered_condition_after_deploy() {
             1,
             "server.singbox.down",
             Remediation::RestartSingbox,
-            "test server",
         )
         .await
     );

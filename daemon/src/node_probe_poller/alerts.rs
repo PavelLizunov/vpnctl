@@ -2,6 +2,9 @@ use vpnctl_core::ServerId;
 use vpnctl_inventory::SqliteInventory;
 
 use super::{FailState, ProbeOutcome, UnreachableTransition};
+use crate::alert_text::server_context::{ServerContext, TELEGRAM_GEO};
+use crate::alert_text::{self, is_panel_only, row_payload, row_subject};
+use crate::i18n::Locale;
 
 pub async fn dispatch_alerts(
     inv: &SqliteInventory,
@@ -47,7 +50,7 @@ pub async fn dispatch_alerts(
                 "ip": server.address,
             });
             let payload = payload_val.to_string();
-            let subject = server_subject(inv, &server.id).await;
+
             let summary = format!(
                 "{consecutive_failures} consecutive SSH probes failed — host may be down, key revoked, or sshd port changed"
             );
@@ -67,7 +70,7 @@ pub async fn dispatch_alerts(
                         inv,
                         "server.unreachable",
                         "warning",
-                        &subject,
+                        AlertSubject::Server(&server.id),
                         &payload_val,
                         Some(id),
                     )
@@ -83,14 +86,12 @@ pub async fn dispatch_alerts(
             }
         }
         UnreachableTransition::Recovered => {
-            let subject = server_subject(inv, &server.id).await;
             recover_alert(
                 inv,
                 "server.unreachable",
                 "server.unreachable",
-                &subject,
                 &serde_json::json!({ "ip": server.address }),
-                Some(&server.id),
+                &server.id,
                 None,
             )
             .await;
@@ -117,7 +118,7 @@ pub async fn dispatch_alerts(
                     "ban_count_other": ban_count_other,
                 });
                 let payload = payload_val.to_string();
-                let subject = server_subject(inv, &server.id).await;
+
                 let summary = format!(
                     "daemon's outbound IP {our_ip} is in fail2ban's banned list for sshd. \
                      Daemon can't self-recover — use the hoster's console / KVM to run \
@@ -147,7 +148,7 @@ pub async fn dispatch_alerts(
                             inv,
                             "server.fail2ban.banned_self",
                             "critical",
-                            &subject,
+                            AlertSubject::Server(&server.id),
                             &payload_val,
                             Some(id),
                         )
@@ -206,24 +207,54 @@ pub(crate) async fn audit_alert_fire(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AlertSubject<'a> {
+    Server(&'a ServerId),
+    Text(&'a str),
+}
+
+async fn telegram_alert_text(
+    inv: &SqliteInventory,
+    kind: &str,
+    severity: &str,
+    subject: AlertSubject<'_>,
+    payload: &serde_json::Value,
+    loc: Locale,
+    at: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let rendered = match subject {
+        AlertSubject::Server(id) => {
+            let context = ServerContext::load(inv, &TELEGRAM_GEO, id).await;
+            let mut alert = alert_text::render_alert(kind, severity, &context.name, payload, loc);
+            alert.body = format!("{}\n\n{}", context.telegram_line(loc), alert.body);
+            alert
+        }
+        AlertSubject::Text(subject) => {
+            alert_text::render_alert(kind, severity, subject, payload, loc)
+        }
+    };
+    let time_local = crate::handlers::admin::format_local_with_pattern(at, "%d.%m %H:%M");
+    alert_text::to_telegram_html(&rendered, loc, &time_local, false)
+}
+
+async fn telegram_locale(inv: &SqliteInventory) -> Locale {
+    match inv.get_telegram_config().await {
+        Ok(Some(cfg)) => Locale::from_lang_code(cfg.language.as_deref()),
+        _ => Locale::En,
+    }
+}
+
 pub(crate) async fn push_alert(
     inv: &SqliteInventory,
     kind: &str,
     severity: &str,
-    subject: &str,
+    subject: AlertSubject<'_>,
     payload: &serde_json::Value,
     alert_id: Option<i64>,
 ) {
-    let loc = match inv.get_telegram_config().await {
-        Ok(Some(cfg)) => crate::i18n::Locale::from_lang_code(cfg.language.as_deref()),
-        _ => crate::i18n::Locale::En,
-    };
-    let rendered = crate::alert_text::render_alert(kind, severity, subject, payload, loc);
-    let time_local =
-        crate::handlers::admin::format_local_with_pattern(chrono::Utc::now(), "%d.%m %H:%M");
-    let text = crate::alert_text::to_telegram_html(&rendered, loc, &time_local, false);
-    let silent = crate::alert_text::is_silent(severity);
-
+    if is_panel_only(kind) {
+        return;
+    }
     let sink = match build_alert_sink(inv).await {
         Ok(Some(s)) => s,
         Ok(None) => return,
@@ -251,6 +282,18 @@ pub(crate) async fn push_alert(
         }
     }
 
+    let loc = telegram_locale(inv).await;
+    let text = telegram_alert_text(
+        inv,
+        kind,
+        severity,
+        subject,
+        payload,
+        loc,
+        chrono::Utc::now(),
+    )
+    .await;
+    let silent = alert_text::is_silent(severity);
     let kind = kind.to_string();
     let severity = severity.to_string();
     let inv = inv.clone();
@@ -341,23 +384,20 @@ async fn retry_alert_deliveries_with_sink(
         else {
             continue;
         };
-        let subject = if let Some(sid) = &alert.server_id {
-            server_subject(inv, sid).await
-        } else if let Some((_, suffix)) = alert.kind.split_once(':') {
-            suffix.to_string()
-        } else {
-            String::new()
+        let subject = match &alert.server_id {
+            Some(id) => AlertSubject::Server(id),
+            None => AlertSubject::Text(row_subject(&alert.kind)),
         };
-        let payload = alert
-            .payload_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let rendered =
-            crate::alert_text::render_alert(&alert.kind, &alert.severity, &subject, &payload, loc);
-        let time_local =
-            crate::handlers::admin::format_local_with_pattern(alert.created_at, "%d.%m %H:%M");
-        let text = crate::alert_text::to_telegram_html(&rendered, loc, &time_local, false);
+        let text = telegram_alert_text(
+            inv,
+            &alert.kind,
+            &alert.severity,
+            subject,
+            &row_payload(&alert),
+            loc,
+            alert.created_at,
+        )
+        .await;
         let result = sink
             .send_text(
                 &alert.kind,
@@ -398,26 +438,19 @@ async fn send_with_retry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover_alert(
     inv: &SqliteInventory,
     recovery_kind: &str,
     resolves_kind: &str,
-    subject: &str,
     payload: &serde_json::Value,
-    server_id: Option<&vpnctl_core::ServerId>,
+    server_id: &ServerId,
     fallback_alert_id: Option<i64>,
 ) {
-    let loc = match inv.get_telegram_config().await {
-        Ok(Some(cfg)) => crate::i18n::Locale::from_lang_code(cfg.language.as_deref()),
-        _ => crate::i18n::Locale::En,
-    };
-    let rendered = crate::alert_text::render_alert(recovery_kind, "info", subject, payload, loc);
-    let time_local =
-        crate::handlers::admin::format_local_with_pattern(chrono::Utc::now(), "%d.%m %H:%M");
-    let text = crate::alert_text::to_telegram_html(&rendered, loc, &time_local, false);
-
-    let message_id = match inv.latest_alert_message_id(resolves_kind, server_id).await {
+    let subject = AlertSubject::Server(server_id);
+    let message_id = match inv
+        .latest_alert_message_id(resolves_kind, Some(server_id))
+        .await
+    {
         Ok(mid) => mid,
         Err(e) => {
             tracing::warn!(
@@ -455,6 +488,17 @@ pub(crate) async fn recover_alert(
             return;
         }
     };
+    let loc = telegram_locale(inv).await;
+    let text = telegram_alert_text(
+        inv,
+        recovery_kind,
+        "info",
+        subject,
+        payload,
+        loc,
+        chrono::Utc::now(),
+    )
+    .await;
     let recovery_kind = recovery_kind.to_string();
     tokio::spawn(async move {
         let sink_name = sink.name();
@@ -478,9 +522,34 @@ pub(crate) async fn recover_alert(
     });
 }
 
-pub(crate) async fn server_subject(inv: &SqliteInventory, sid: &vpnctl_core::ServerId) -> String {
-    let custom = inv.server_display_name(sid).await.ok().flatten();
-    crate::handlers::vpn_router::server_display_label(&sid.0, custom.as_deref())
+async fn digest_titles(
+    inv: &SqliteInventory,
+    geo: &crate::geoip::GeoLookup,
+    loc: Locale,
+) -> anyhow::Result<Vec<String>> {
+    let alerts = inv.telegram_digest_alerts().await?;
+    let contexts =
+        ServerContext::load_many(inv, geo, alerts.iter().filter_map(|a| a.server_id.as_ref()))
+            .await;
+    Ok(alerts
+        .into_iter()
+        .map(|a| {
+            let context = a.server_id.as_ref().and_then(|id| contexts.get(id));
+            let subject = context.map_or_else(|| row_subject(&a.kind), |ctx| ctx.name.as_str());
+            let rendered =
+                alert_text::render_alert(&a.kind, &a.severity, subject, &row_payload(&a), loc);
+            if let Some(context) = context {
+                format!(
+                    "{} {} · {}",
+                    rendered.icon,
+                    rendered.title,
+                    context.telegram_line(loc)
+                )
+            } else {
+                format!("{} {}", rendered.icon, rendered.title)
+            }
+        })
+        .collect())
 }
 
 pub(crate) async fn send_digest(inv: &SqliteInventory) -> anyhow::Result<bool> {
@@ -488,28 +557,11 @@ pub(crate) async fn send_digest(inv: &SqliteInventory) -> anyhow::Result<bool> {
         return Ok(false);
     };
     let loc = match inv.get_telegram_config().await? {
-        Some(cfg) => crate::i18n::Locale::from_lang_code(cfg.language.as_deref()),
-        None => crate::i18n::Locale::En,
+        Some(cfg) => Locale::from_lang_code(cfg.language.as_deref()),
+        None => Locale::En,
     };
-    let open = inv.recent_alerts(50, false).await?;
+    let titles = digest_titles(inv, &TELEGRAM_GEO, loc).await?;
     let servers = inv.list_servers().await?.len();
-    let mut titles = Vec::with_capacity(open.len());
-    for a in &open {
-        let subject = if let Some(sid) = &a.server_id {
-            server_subject(inv, sid).await
-        } else if let Some((_, suffix)) = a.kind.split_once(':') {
-            suffix.to_string()
-        } else {
-            String::new()
-        };
-        let payload: serde_json::Value = a
-            .payload_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let r = crate::alert_text::render_alert(&a.kind, &a.severity, &subject, &payload, loc);
-        titles.push(format!("{} {}", r.icon, r.title));
-    }
     let time_local =
         crate::handlers::admin::format_local_with_pattern(chrono::Utc::now(), "%d.%m %H:%M");
     let messages =
@@ -519,7 +571,7 @@ pub(crate) async fn send_digest(inv: &SqliteInventory) -> anyhow::Result<bool> {
     }
     tracing::info!(
         target = "vpnctld::alert_sink",
-        open = open.len(),
+        open = titles.len(),
         "sent fleet digest"
     );
     Ok(true)
@@ -748,6 +800,171 @@ mod tests {
             Some(1)
         );
         (dir, inv, id, now)
+    }
+
+    #[tokio::test]
+    async fn telegram_server_context_tracks_renames_and_digest_skips_legacy_observations() {
+        let (_dir, inv, _, now) = pending_delivery().await;
+        let id = ServerId("demo-node".into());
+        inv.add_server(&vpnctl_core::Server {
+            id: id.clone(),
+            address: "192.0.2.9".into(),
+            ssh_port: 22,
+            ssh_user: "root".into(),
+            kernels: vec![vpnctl_core::KernelId("sing-box".into())],
+            enabled_protocols: vec![],
+            trusted_host_fingerprint: None,
+            hoster: "Demo & Host".into(),
+            jump_via: None,
+            usage_coefficient: 1.0,
+        })
+        .await
+        .unwrap();
+        inv.set_server_display_name(&id, Some("Previous name"))
+            .await
+            .unwrap();
+        let payload = serde_json::json!({"ip": "192.0.2.8"});
+        let aid = inv
+            .insert_alert(
+                "server.unreachable",
+                Some(&id),
+                "warning",
+                "old event",
+                Some(&payload.to_string()),
+            )
+            .await
+            .unwrap();
+
+        let original = telegram_alert_text(
+            &inv,
+            "server.unreachable",
+            "warning",
+            AlertSubject::Server(&id),
+            &payload,
+            Locale::En,
+            now,
+        )
+        .await;
+        assert!(
+            original
+                .contains("Previous name · <code>demo-node</code> · 192.0.2.9 · Demo &amp; Host")
+        );
+        assert!(!original.contains("0.00"));
+
+        inv.set_server_display_name(&id, Some("Current <node>"))
+            .await
+            .unwrap();
+        inv.set_server_billing(
+            &id,
+            &vpnctl_inventory::ServerBillingInput {
+                due_date: "2030-01-01".into(),
+                billing_cycle: vpnctl_inventory::BillingCycle::Quarterly,
+                amount_cents: 0,
+                currency: "USD".into(),
+                auto_renew: false,
+                billing_url: Some("https://billing.example.invalid/hidden".into()),
+                notes: Some("private billing fixture".into()),
+                initial_payments_count: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        #[derive(Default)]
+        struct RecordingSink(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl crate::alert_sink::AlertSink for RecordingSink {
+            async fn send_text(
+                &self,
+                _kind: &str,
+                _severity: &str,
+                text: &str,
+                _silent: bool,
+            ) -> Result<Option<String>, crate::alert_sink::AlertSinkError> {
+                self.0.lock().unwrap().push(text.to_owned());
+                Ok(Some("456".into()))
+            }
+
+            async fn edit_text(
+                &self,
+                _message_id: &str,
+                _text: &str,
+            ) -> Result<(), crate::alert_sink::AlertSinkError> {
+                Ok(())
+            }
+
+            fn name(&self) -> &'static str {
+                "recording"
+            }
+        }
+
+        for n in 0..55 {
+            let kind = format!("user.sub_no_traffic:user-{n}");
+            inv.insert_alert(&kind, None, "warning", "legacy", None)
+                .await
+                .unwrap();
+        }
+        inv.insert_alert("user.sub_no_traffic", None, "warning", "legacy", None)
+            .await
+            .unwrap();
+        inv.insert_alert(
+            "user.sub_no_traffic_other:sibling",
+            None,
+            "warning",
+            "different family",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let sink = RecordingSink::default();
+        retry_alert_deliveries_with_sink(&inv, Some(&sink), now + chrono::Duration::minutes(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            inv.latest_alert_message_id("server.unreachable", Some(&id))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("456")
+        );
+        let retries = sink.0.into_inner().unwrap();
+        assert_eq!(retries.len(), 3);
+        let retry = retries
+            .iter()
+            .find(|msg| msg.contains("<code>demo-node</code>"))
+            .unwrap();
+        let recovery = telegram_alert_text(
+            &inv,
+            "server.unreachable",
+            "info",
+            AlertSubject::Server(&id),
+            &payload,
+            Locale::En,
+            now,
+        )
+        .await;
+        assert!(recovery.contains("Node reachable again"));
+        let titles = digest_titles(&inv, &crate::geoip::GeoLookup::disabled(), Locale::En)
+            .await
+            .unwrap();
+        assert_eq!(titles.len(), 3);
+        let digest = titles
+            .iter()
+            .find(|line| line.contains("<code>demo-node</code>"))
+            .unwrap();
+        for rendered in [retry, &recovery, digest] {
+            assert!(rendered.contains("Current &lt;node&gt; · <code>demo-node</code> · 192.0.2.9 · Demo &amp; Host · 0.00 USD / quarter"));
+            assert!(!rendered.contains("Previous name"));
+            assert!(!rendered.contains("billing.example.invalid"));
+            assert!(!rendered.contains("private billing fixture"));
+        }
+        assert!(
+            inv.claim_alert_telegram_delivery(aid, now, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

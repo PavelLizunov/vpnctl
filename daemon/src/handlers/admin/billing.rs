@@ -6,9 +6,11 @@ use axum::response::Response;
 use chrono::{NaiveDate, Utc};
 use maud::{Markup, html};
 
-use super::helpers::{internal_error, render_page, theme_accent_lang};
+use super::helpers::{internal_error, render_page, server_identity, theme_accent_lang};
+use super::servers::hoster_label;
 use crate::AppState;
 use crate::handlers::admin::icons::icon;
+use crate::handlers::vpn_router::server_display_label;
 use crate::http_util::path_segment_encode;
 use vpnctl_inventory::{BillingCycle, ServerBillingItem};
 
@@ -463,7 +465,7 @@ pub(crate) async fn servers_billing(
                     @match next_due {
                         Some((item, days, due)) => {
                             a href=(format!("/admin/servers/{}", path_segment_encode(&item.server_id.0))) style="color: var(--ink); text-decoration: underline;" {
-                                (item.server_id.0)
+                                (billing_server_identity(item))
                             }
                             @if let Some(ref b) = item.billing {
                                 " · " (format_amount(b.amount_cents, &b.currency))
@@ -607,21 +609,16 @@ pub(crate) async fn servers_billing(
                 tbody {
                     @for (idx, comp) in computed_items.iter().enumerate() {
                         @let item = comp.item;
-                        @let sid = &item.server_id.0;
-                        @let sid_enc = path_segment_encode(sid);
-                        @let label = item.display_name.as_deref().unwrap_or(sid);
+                        @let sid_enc = path_segment_encode(&item.server_id.0);
 
                         tr {
                             td.ed-grid__mut { (format!("{:02}", idx + 1)) }
                             td {
                                 a.ed-grid__id href=(format!("/admin/servers/{sid_enc}")) {
-                                    b { (label) }
-                                }
-                                @if item.display_name.is_some() {
-                                    span.ed-grid__mut.ed-grid__sm { " (" (sid) ")" }
+                                    (billing_server_identity(item))
                                 }
                             }
-                            td.ed-grid__sm { (item.hoster) }
+                            td.ed-grid__sm { (hoster_label(&item.hoster, lang)) }
                             @match item.billing {
                                 Some(ref b) => {
                                     @let due_res = vpnctl_inventory::validate_due_date(&b.due_date);
@@ -750,17 +747,13 @@ pub(crate) async fn servers_billing(
 
             @for comp in &computed_items {
                 @let item = comp.item;
-                @let sid = &item.server_id.0;
-                @let sid_enc = path_segment_encode(sid);
+                @let sid_enc = path_segment_encode(&item.server_id.0);
                 @let b_opt = item.billing.as_ref();
 
                 details style="margin-bottom: 8px; border: 1px solid var(--rule); background: var(--paper-2); padding: 10px 14px;" {
                     summary style="cursor: pointer; font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--ink);" {
-                        (sid)
-                        @if let Some(ref d) = item.display_name {
-                            " (" (d) ")"
-                        }
-                        " · " (item.hoster) " · "
+                        (billing_server_identity(item))
+                        " · " (hoster_label(&item.hoster, lang)) " · "
                         @if let Some(b) = b_opt {
                             span style="color: var(--green); font-weight: 400;" {
                                 (crate::i18n::tr(lang, "Configured", "Настроено"))
@@ -882,6 +875,11 @@ pub(crate) async fn servers_billing(
     Ok(render_page(&state, "servers", &theme, &accent, lang, body).await)
 }
 
+fn billing_server_identity(item: &ServerBillingItem) -> Markup {
+    let name = server_display_label(&item.server_id.0, item.display_name.as_deref());
+    server_identity(&item.server_id, Some(&name))
+}
+
 fn currency_symbol(code: &str) -> &'static str {
     match code {
         "EUR" => "€",
@@ -937,7 +935,7 @@ fn format_days_badge(days: i64, lang: crate::i18n::Locale) -> Markup {
     }
 }
 
-fn cycle_label(cycle: BillingCycle, lang: crate::i18n::Locale) -> &'static str {
+pub(crate) fn cycle_label(cycle: BillingCycle, lang: crate::i18n::Locale) -> &'static str {
     match (cycle, lang) {
         (BillingCycle::Monthly, crate::i18n::Locale::Ru) => "мес",
         (BillingCycle::Monthly, crate::i18n::Locale::En) => "mo",

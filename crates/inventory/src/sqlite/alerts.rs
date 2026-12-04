@@ -3,6 +3,9 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use vpnctl_core::ServerId;
 
+const TELEGRAM_ALERT_KIND_FILTER: &str =
+    "kind != 'user.sub_no_traffic' AND kind NOT GLOB 'user.sub_no_traffic:*'";
+
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn row_to_admin_alert(r: sqlx::sqlite::SqliteRow) -> Result<AdminAlert> {
     let created_at_s: String = r.try_get("created_at")?;
@@ -158,6 +161,20 @@ impl SqliteInventory {
         } else {
             "WHERE acked_at IS NULL"
         };
+        self.select_recent_alerts(limit, where_clause).await
+    }
+
+    /// Return the 50 newest open alerts eligible for the Telegram digest.
+    pub async fn telegram_digest_alerts(&self) -> Result<Vec<AdminAlert>> {
+        let where_clause = format!("WHERE acked_at IS NULL AND {TELEGRAM_ALERT_KIND_FILTER}");
+        self.select_recent_alerts(50, &where_clause).await
+    }
+
+    async fn select_recent_alerts(
+        &self,
+        limit: i64,
+        where_clause: &str,
+    ) -> Result<Vec<AdminAlert>> {
         let sql = format!(
             "SELECT id, created_at, kind, server_id, severity, summary,
                     payload_json, acked_at
@@ -199,24 +216,26 @@ impl SqliteInventory {
         now: DateTime<Utc>,
         retry: bool,
     ) -> Result<Option<i64>> {
-        let row: Option<(i64,)> = sqlx::query_as(
+        let sql = format!(
             "UPDATE admin_alerts
              SET telegram_attempts = telegram_attempts + 1,
                  telegram_next_attempt_at = ?2
              WHERE id = ?1 AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
+               AND {TELEGRAM_ALERT_KIND_FILTER}
                AND ((?3 = 0 AND telegram_attempts = 0)
                  OR (?3 = 1 AND (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
                      AND julianday(created_at) > julianday(?4, '-24 hours')
                      AND julianday(COALESCE(telegram_next_attempt_at,
                          strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+5 minutes'))) <= julianday(?4)))
              RETURNING telegram_attempts",
-        )
-        .bind(alert_id)
-        .bind((now + chrono::Duration::minutes(5)).to_rfc3339())
-        .bind(retry)
-        .bind(now.to_rfc3339())
-        .fetch_optional(&self.pool)
-        .await?;
+        );
+        let row: Option<(i64,)> = sqlx::query_as(&sql)
+            .bind(alert_id)
+            .bind((now + chrono::Duration::minutes(5)).to_rfc3339())
+            .bind(retry)
+            .bind(now.to_rfc3339())
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(|(attempts,)| attempts))
     }
 
@@ -224,20 +243,22 @@ impl SqliteInventory {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<AdminAlert>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, created_at, kind, server_id, severity, summary, payload_json, acked_at
              FROM admin_alerts
              WHERE (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
                AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
+               AND {TELEGRAM_ALERT_KIND_FILTER}
                AND julianday(created_at) > julianday(?1, '-24 hours')
                AND julianday(COALESCE(telegram_next_attempt_at,
                    strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+5 minutes'))) <= julianday(?1)
              ORDER BY COALESCE(telegram_next_attempt_at, created_at), id
              LIMIT 20",
-        )
-        .bind(now.to_rfc3339())
-        .fetch_all(&self.pool)
-        .await?;
+        );
+        let rows = sqlx::query(&sql)
+            .bind(now.to_rfc3339())
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter().map(row_to_admin_alert).collect()
     }
 
@@ -277,15 +298,24 @@ impl SqliteInventory {
     }
 
     pub async fn expire_alert_telegram_deliveries(&self, now: DateTime<Utc>) -> Result<u64> {
-        let res = sqlx::query(
+        let clear_panel_only = format!(
+            "UPDATE admin_alerts SET telegram_next_attempt_at = NULL
+             WHERE acked_at IS NULL AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
+               AND telegram_next_attempt_at IS NOT NULL AND NOT ({TELEGRAM_ALERT_KIND_FILTER})",
+        );
+        sqlx::query(&clear_panel_only).execute(&self.pool).await?;
+
+        let sql = format!(
             "UPDATE admin_alerts SET telegram_gave_up_at = ?1, telegram_next_attempt_at = NULL
              WHERE (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
                AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
+               AND {TELEGRAM_ALERT_KIND_FILTER}
                AND julianday(created_at) <= julianday(?1, '-24 hours')",
-        )
-        .bind(now.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
+        );
+        let res = sqlx::query(&sql)
+            .bind(now.to_rfc3339())
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 

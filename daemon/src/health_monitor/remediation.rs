@@ -188,7 +188,6 @@ pub(crate) async fn auto_remediate_alert(
     alert_id: i64,
     condition_kind: &str,
     plan: Remediation,
-    subject: &str,
 ) -> bool {
     let Some((_operation_guard, server)) = prepare_remediation(inv, &server.id, plan).await else {
         return false;
@@ -306,9 +305,8 @@ pub(crate) async fn auto_remediate_alert(
                 inv,
                 plan.recovery_kind(),
                 condition_kind,
-                subject,
                 &payload,
-                Some(&server.id),
+                &server.id,
                 None,
             )
             .await;
@@ -327,9 +325,8 @@ pub(crate) async fn auto_remediate_alert(
         inv,
         plan.recovery_kind(),
         condition_kind,
-        subject,
         &payload,
-        Some(&server.id),
+        &server.id,
         Some(recovery_id),
     )
     .await;

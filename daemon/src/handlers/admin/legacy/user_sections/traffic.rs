@@ -5,11 +5,13 @@ use chrono::{Datelike, Utc};
 use maud::{Markup, html};
 
 use crate::AppState;
-use crate::handlers::admin::helpers::{display_tz, humanize_bytes};
+use crate::handlers::admin::helpers::{ServerNames, display_tz, humanize_bytes, named_server};
 use crate::handlers::admin::legacy::dashboard::sparkline_svg_scaled;
 use crate::handlers::admin::legacy::server_detail::status_tile;
+use crate::handlers::vpn_router::server_display_label;
 use crate::http_util::path_segment_encode;
 use crate::i18n::{K, Locale, t, tr};
+use vpnctl_core::ServerId;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::handlers::admin::legacy) struct VpnSparklineWindow {
@@ -772,6 +774,7 @@ pub(crate) async fn live_vpn_stats_section(
 ) -> Markup {
     let window = pick_vpn_sparkline_window(window_slug);
     let selected_server = server_slug.map(str::trim).filter(|value| !value.is_empty());
+    let selected_id = selected_server.map(|id| ServerId(id.to_owned()));
     let since_hours = if window.slug == "all" {
         u32::MAX
     } else {
@@ -806,22 +809,36 @@ pub(crate) async fn live_vpn_stats_section(
     if let Some(selected) = selected_server {
         option_ids.insert(selected.to_string());
     }
-    let server_options: Vec<(String, String)> = option_ids
-        .into_iter()
-        .map(|id| {
-            let label = coefficients.get(&id).map_or_else(
-                || id.clone(),
-                |coefficient| {
-                    if (*coefficient - 1.0).abs() > f64::EPSILON {
-                        format!("{id} · ×{coefficient:.2}")
-                    } else {
-                        id.clone()
-                    }
-                },
-            );
-            (id, label)
-        })
-        .collect();
+    let mut names: ServerNames = match state.inv.list_fleet_billing().await {
+        Ok(items) => items
+            .into_iter()
+            .map(|item| {
+                let name = server_display_label(&item.server_id.0, item.display_name.as_deref());
+                (item.server_id, name)
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!(target = "vpnctld::admin", error = %e, "server name lookup for traffic selector failed");
+            ServerNames::new()
+        }
+    };
+    let mut server_options = Vec::with_capacity(option_ids.len());
+    for id in option_ids {
+        let name = names
+            .entry(ServerId(id.clone()))
+            .or_insert_with(|| server_display_label(&id, None));
+        let mut label = if *name == id {
+            name.clone()
+        } else {
+            format!("{name} · ID: {id}")
+        };
+        if let Some(coefficient) = coefficients.get(&id)
+            && (*coefficient - 1.0).abs() > f64::EPSILON
+        {
+            label = format!("{label} · ×{coefficient:.2}");
+        }
+        server_options.push((id, label));
+    }
 
     let rows: Vec<vpnctl_inventory::VpnStatsRow> = all_rows
         .into_iter()
@@ -876,8 +893,8 @@ pub(crate) async fn live_vpn_stats_section(
         div.ed-art-eyebrow {
             (tr(lang, "Live VPN stats · ", "Живая статистика VPN · "))
             (window_label)
-            @if let Some(server) = selected_server {
-                " · " (server)
+            @if let Some(server) = &selected_id {
+                " · " (named_server(server, &names))
             }
         }
         p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 0;" {
@@ -932,8 +949,8 @@ pub(crate) async fn live_vpn_stats_section(
                 div style="margin: 6px 0 18px;" {
                     div style="font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--mute); margin-bottom: 2px;" {
                         (tr(lang, "traffic trend · ", "тренд трафика · ")) (window_label)
-                        @if let Some(server) = selected_server {
-                            " · " (server)
+                        @if let Some(server) = &selected_id {
+                            " · " (named_server(server, &names))
                         }
                     }
                     (sparkline_svg_scaled(&trend, 1160, 60, None, false))
@@ -983,7 +1000,7 @@ pub(crate) async fn live_vpn_stats_section(
                                     td style="padding: 5px 8px; color: var(--ink);" {
                                         a href=(format!("/admin/servers/{}/activity?vpn_window={}#server-traffic", path_segment_encode(server_id), window.slug))
                                           style="color: var(--ink); border-bottom: 1px dotted var(--ink); text-decoration: none;" {
-                                            (server_id)
+                                            (named_server(&ServerId(server_id.clone()), &names))
                                         }
                                     }
                                     td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (humanize_bytes(*up)) }
@@ -1020,6 +1037,14 @@ pub(crate) async fn live_vpn_stats_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_window_links_encode_legacy_node_ids() {
+        assert_eq!(
+            user_traffic_href("u0", "7d", Some("2001:db8::1")),
+            "/admin/users/u0/traffic?vpn_window=7d&vpn_server=2001%3Adb8%3A%3A1#timeframe"
+        );
+    }
 
     fn row_at(ts: i64, up: u64, down: u64) -> vpnctl_inventory::VpnStatsRow {
         vpnctl_inventory::VpnStatsRow {

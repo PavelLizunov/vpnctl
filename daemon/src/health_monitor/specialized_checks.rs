@@ -87,7 +87,7 @@ pub async fn check_user_traffic_limits(
                     inv,
                     &kind,
                     "warning",
-                    &uid.0,
+                    crate::node_probe_poller::AlertSubject::Text(&uid.0),
                     &payload,
                     Some(alert_id),
                 )
@@ -183,12 +183,12 @@ pub async fn check_attribution_stall(
                         "alert.fire audit row failed for server.attribution.stalled"
                     );
                 }
-                let subject = crate::node_probe_poller::server_subject(inv, sid).await;
+
                 crate::node_probe_poller::push_alert(
                     inv,
                     KIND,
                     "warning",
-                    &subject,
+                    crate::node_probe_poller::AlertSubject::Server(sid),
                     &payload,
                     Some(alert_id),
                 )
@@ -247,10 +247,9 @@ pub async fn check_sub_fetch_without_traffic(
 
     for u in &firing {
         let kind = format!("{KIND_PREFIX}{}", u.user_id.0);
-        let last_seen = u.last_traffic.as_deref().unwrap_or("never");
         let summary = format!(
-            "user {} re-fetched their subscription {}m ago but has sent no traffic since (last traffic: {}) — their issued config may no longer connect",
-            u.user_id.0, u.fetch_age_minutes, last_seen
+            "This check used a subscription request for {} made {} minutes ago. No VPN traffic was recorded for this user after that request.",
+            u.user_id.0, u.fetch_age_minutes
         );
         let payload = serde_json::json!({
             "user_id": u.user_id.0,
@@ -262,7 +261,7 @@ pub async fn check_sub_fetch_without_traffic(
         });
         let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
         match inv
-            .insert_alert_if_no_unacked(&kind, None, "warning", &summary, Some(&payload_str))
+            .insert_alert_if_no_unacked(&kind, None, "info", &summary, Some(&payload_str))
             .await
         {
             Ok(Some(alert_id)) => {
@@ -281,7 +280,7 @@ pub async fn check_sub_fetch_without_traffic(
                         Some(&serde_json::json!({
                             "alert_id": alert_id,
                             "kind": kind,
-                            "severity": "warning",
+                            "severity": "info",
                             "summary": summary,
                         })),
                     )
@@ -295,15 +294,6 @@ pub async fn check_sub_fetch_without_traffic(
                         "alert.fire audit row failed for user.sub_no_traffic"
                     );
                 }
-                crate::node_probe_poller::push_alert(
-                    inv,
-                    &kind,
-                    "warning",
-                    &u.user_id.0,
-                    &payload,
-                    Some(alert_id),
-                )
-                .await;
             }
             Ok(None) => {}
             Err(e) => tracing::warn!(

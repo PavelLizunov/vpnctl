@@ -8,6 +8,8 @@ use crate::handlers::admin::helpers::{
 };
 use crate::http_util::path_segment_encode;
 
+const PROBE_STALE_SECONDS: i64 = 20 * 60;
+
 fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches('v');
     if trimmed.is_empty() {
@@ -56,7 +58,7 @@ pub(in crate::handlers::admin::legacy) fn server_detail_kernel_inventory_section
         kernel_observations_of(latest.and_then(|row| row.kernel_versions_json.as_deref()));
     let kernels = ordered_kernel_ids(server);
     let probe_age = latest.map(|row| chrono::Utc::now() - row.ts);
-    let probe_stale = probe_age.is_some_and(|age| age.num_seconds() > 1200);
+    let probe_stale = probe_age.is_some_and(|age| age.num_seconds() > PROBE_STALE_SECONDS);
     html! {
         section id="kernel-version-inventory" style="margin-top: 28px;" {
             div.ed-art-eyebrow { (tr(lang, "Kernel versions", "Версии ядер")) }
@@ -241,7 +243,7 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                     thead {
                         tr {
                             th { (tr(lang, "server", "сервер")) }
-                            th { (tr(lang, "state", "состояние")) }
+                            th { "sing-box" }
                             th { (tr(lang, "Availability", "Доступность")) }
                             th.num { (tr(lang, "disk", "диск")) }
                             th.num { (tr(lang, "mem", "память")) }
@@ -258,6 +260,8 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                 .iter()
                                 .find(|(id, _)| *id == s.id)
                                 .and_then(|(_, h)| h.as_ref());
+                            @let probe_age = health.map(|h| now - h.ts);
+                            @let probe_stale = probe_age.is_some_and(|age| age.num_seconds() > PROBE_STALE_SECONDS);
                             @let conns = active_conns
                                 .iter()
                                 .find(|(id, _)| *id == s.id)
@@ -278,6 +282,7 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                 }
                                 td.ed-grid__sm {
                                     @match health.and_then(|h| h.sing_box_active) {
+                                        Some(_) if probe_stale => span.ed-stat.ed-stat--pending { (icon("triangle-alert")) (tr(lang, "stale", "устарело")) },
                                         Some(true) => span.ed-stat.ed-stat--active { (icon("circle")) (tr(lang, "up", "работает")) },
                                         Some(false) => span.ed-stat.ed-stat--failed { (icon("circle-x")) (tr(lang, "down", "не работает")) },
                                         None => span.ed-grid__mut { (dash) },
@@ -327,8 +332,8 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                     (kernel_versions_inline(s, kv_json, majority_version.as_deref()))
                                 }
                                 td.num.ed-grid__mut.ed-grid__sm {
-                                    @match health.map(|h| h.ts) {
-                                        Some(ts) => (humanize_age(now - ts, lang)),
+                                    @match probe_age {
+                                        Some(age) => (humanize_age(age, lang)),
                                         None => (dash),
                                     }
                                 }

@@ -253,7 +253,7 @@ async fn fire_suspicious_local_ip_alert(
             inv,
             &kind_str,
             "warning",
-            &rec.user_id.0,
+            crate::node_probe_poller::AlertSubject::Text(&rec.user_id.0),
             &payload,
             Some(alert_id),
         )
