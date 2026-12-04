@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 607 (383 prod / 224 test)
-- **Total Rust LOC:** 241,600 (124,492 prod / 117,108 test)
+- **Total Rust LOC:** 241,646 (124,510 prod / 117,136 test)
 - **Database Migrations:** 82
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 166
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 75,441 (219) | 71,202 (113) | **146,643** |
-| **Total** | | | | **124,492 (383)** | **117,108 (224)** | **241,600** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 75,459 (219) | 71,230 (113) | **146,689** |
+| **Total** | | | | **124,510 (383)** | **117,136 (224)** | **241,646** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -44,8 +44,8 @@
 | `daemon/tests/admin_smoke/users.rs` | 1,739 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/servers.rs` | 1,651 | `daemon` | Test |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,608 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,580 | `daemon` | Test |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |

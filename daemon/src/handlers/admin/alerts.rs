@@ -210,32 +210,39 @@ pub(crate) async fn alerts(
                     }
                 }
             }
-            table.ed-grid style="margin-top: 8px;" {
-                thead {
-                    tr {
-                        th style="width: 26px;" {}
-                        th style="width: 130px;" { (crate::i18n::tr(lang, "opened", "открыт")) }
-                        th style="width: 160px;" { (crate::i18n::tr(lang, "subject", "субъект")) }
-                        th style="width: 150px;" { (crate::i18n::tr(lang, "source IP", "IP источника")) }
-                        th { (crate::i18n::tr(lang, "client", "клиент")) }
-                        th style="width: 90px;" {}
+            table.ed-grid.ed-alert-grid role="table" style="margin-top: 8px;" {
+                thead role="rowgroup" {
+                    tr role="row" {
+                        th role="columnheader" scope="col" style="width: 26px;" {}
+                        th role="columnheader" scope="col" style="width: 130px;" { (crate::i18n::tr(lang, "opened", "открыт")) }
+                        th role="columnheader" scope="col" style="width: 160px;" { (crate::i18n::tr(lang, "subject", "субъект")) }
+                        th role="columnheader" scope="col" style="width: 150px;" { (crate::i18n::tr(lang, "source IP", "IP источника")) }
+                        th role="columnheader" scope="col" { (crate::i18n::tr(lang, "client", "клиент")) }
+                        th role="columnheader" scope="col" style="width: 90px;" {}
                     }
                 }
-                tbody {
+                tbody role="rowgroup" {
                     @for a in &sub_rows {
                         @let fields = sub_access_detail_fields(a);
-                        tr class=(if a.acked_at.is_some() { "" } else { "on-warn" }) {
-                            td { span style="color: var(--warm);" { (status("triangle-alert", lang, "Warning", "Предупреждение")) } }
-                            td.ed-grid__mut.ed-grid__sm { (humanize_age(now - a.created_at, lang)) }
-                            td { (subject_cell(a)) }
-                            td.ed-grid__sm title=(a.summary) {
+                        tr role="row" class=(if a.acked_at.is_some() { "" } else { "on-warn" }) {
+                            td role="cell" { span style="color: var(--warm);" { (status("triangle-alert", lang, "Warning", "Предупреждение")) } }
+                            td.ed-grid__mut.ed-grid__sm role="cell" {
+                                (mobile_label(lang, "Opened", "Открыт"))
+                                (humanize_age(now - a.created_at, lang))
+                            }
+                            td role="cell" { (subject_cell(a)) }
+                            td.ed-grid__sm role="cell" title=(a.summary) {
+                                (mobile_label(lang, "Source IP", "IP источника"))
                                 (fields.0)
                                 @if let Some(kind) = fields.1 {
                                     " " span.ed-grid__mut { "[" (kind) "]" }
                                 }
                             }
-                            td.ed-grid__mut.ed-grid__sm { (fields.2) }
-                            td.num { (ack_cell(a)) }
+                            td.ed-grid__mut.ed-grid__sm role="cell" {
+                                (mobile_label(lang, "Client", "Клиент"))
+                                (fields.2)
+                            }
+                            td.num role="cell" { (ack_cell(a)) }
                         }
                     }
                 }
@@ -245,23 +252,23 @@ pub(crate) async fn alerts(
             div.ed-art-eyebrow style="margin-top: 14px;" {
                 (crate::i18n::tr(lang, "node · fleet · user — ", "нода · флот · юзер — ")) (node_rows.len())
             }
-            table.ed-grid style="margin-top: 8px;" {
-                thead {
-                    tr {
-                        th style="width: 26px;" {}
-                        th style="width: 130px;" { (crate::i18n::tr(lang, "opened", "открыт")) }
-                        th style="width: 210px;" { (crate::i18n::tr(lang, "kind", "тип")) }
-                        th { (crate::i18n::tr(lang, "subject · detail", "субъект · детали")) }
-                        th style="width: 130px;" { (crate::i18n::tr(lang, "auto-resolve", "автозакрытие")) }
-                        th style="width: 90px;" {}
+            table.ed-grid.ed-alert-grid role="table" style="margin-top: 8px;" {
+                thead role="rowgroup" {
+                    tr role="row" {
+                        th role="columnheader" scope="col" style="width: 26px;" {}
+                        th role="columnheader" scope="col" style="width: 130px;" { (crate::i18n::tr(lang, "opened", "открыт")) }
+                        th role="columnheader" scope="col" style="width: 210px;" { (crate::i18n::tr(lang, "kind", "тип")) }
+                        th role="columnheader" scope="col" { (crate::i18n::tr(lang, "subject · detail", "субъект · детали")) }
+                        th role="columnheader" scope="col" style="width: 130px;" { (crate::i18n::tr(lang, "auto-resolve", "автозакрытие")) }
+                        th role="columnheader" scope="col" style="width: 90px;" {}
                     }
                 }
-                tbody {
+                tbody role="rowgroup" {
                     @for a in &node_rows {
                         @let kind_base = a.kind.split(':').next().unwrap_or(&a.kind);
                         @let severity = display_severity(a);
-                        tr class=(if a.acked_at.is_some() { "" } else if severity.eq_ignore_ascii_case("critical") { "on-warn" } else { "" }) {
-                            td {
+                        tr role="row" class=(if a.acked_at.is_some() { "" } else if severity.eq_ignore_ascii_case("critical") { "on-warn" } else { "" }) {
+                            td role="cell" {
                                 @if is_panel_only(&a.kind) {
                                     span.ed-grid__mut { (status("info", lang, "Information", "Информация")) }
                                 } @else if severity.eq_ignore_ascii_case("critical") {
@@ -270,13 +277,17 @@ pub(crate) async fn alerts(
                                     span style="color: var(--warm);" { (status("triangle-alert", lang, "Warning", "Предупреждение")) }
                                 }
                             }
-                            td.ed-grid__mut.ed-grid__sm {
+                            td.ed-grid__mut.ed-grid__sm role="cell" {
                                 @if a.acked_at.is_some() { (crate::i18n::tr(lang, "resolved ", "закрыт ")) }
+                                @else { (mobile_label(lang, "Opened", "Открыт")) }
                                 (humanize_age(now - a.created_at, lang))
                             }
-                            td.ed-grid__mut.ed-grid__sm { (kind_base) }
+                            td.ed-grid__mut.ed-grid__sm role="cell" {
+                                (mobile_label(lang, "Kind", "Тип"))
+                                (kind_base)
+                            }
                             @let rendered = localized_alert(a, a.server_id.as_ref().and_then(|id| contexts.get(id)), lang);
-                            td.ed-grid__sm {
+                            td.ed-grid__sm role="cell" {
                                 (subject_cell(a))
                                 " " span.ed-grid__mut title=(crate::alert_text::to_plain(&rendered.body)) {
                                     "· " (crate::alert_text::to_plain(&rendered.title))
@@ -287,8 +298,11 @@ pub(crate) async fn alerts(
                                     }
                                 }
                             }
-                            td.ed-grid__mut.ed-grid__sm { (auto_resolve_note(&a.kind)) }
-                            td.num { (ack_cell(a)) }
+                            td.ed-grid__mut.ed-grid__sm role="cell" {
+                                (mobile_label(lang, "Auto-resolve", "Автозакрытие"))
+                                (auto_resolve_note(&a.kind))
+                            }
+                            td.num role="cell" { (ack_cell(a)) }
                         }
                     }
                 }
@@ -296,6 +310,10 @@ pub(crate) async fn alerts(
         }
     };
     Ok(render_page(&state, "alerts", &theme, &accent, lang, body).await)
+}
+
+fn mobile_label(lang: crate::i18n::Locale, en: &'static str, ru: &'static str) -> Markup {
+    html! { span.ed-alert-grid__label aria-hidden="true" { (crate::i18n::tr(lang, en, ru)) " · " } }
 }
 
 pub(crate) async fn alert_ack(
