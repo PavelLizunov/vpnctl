@@ -149,7 +149,7 @@ async fn presence_pending_notice_and_lower_access_list_use_escaped_names_and_ids
     ] {
         let html = fetch_html(vpnctld::router(st.clone()), route).await;
         let heading = html.split("class=\"ed-headrow__actions\"").next().unwrap();
-        assert!(heading.contains("2 conns across"));
+        assert!(heading.contains("online · 2 sing-box flows"));
         for id in ["s0", "s1"] {
             assert_identity(heading, id, "Twin &lt;&amp;&gt; Node", None);
         }

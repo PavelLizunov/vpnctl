@@ -19,10 +19,12 @@ pub(crate) fn user_online_badge(
     let presence =
         crate::handlers::admin::live_telemetry::Presence::collect(&state.snapshot_cache, servers);
     html! {
-        (presence.badge(uid, lang))
-        @for (index, sid) in presence.nodes(uid).enumerate() {
-            (if index == 0 { " · " } else { ", " })
-            span.ed-mono { (named_server(&vpnctl_core::ServerId(sid.into()), names)) }
+        span title=(tr(lang, "Presence in fresh sing-box Clash snapshots", "Присутствие по свежим снимкам Clash sing-box")) {
+            (presence.badge(uid, lang))
+            @for (index, sid) in presence.nodes(uid).enumerate() {
+                (if index == 0 { " · " } else { ", " })
+                span.ed-mono { (named_server(&vpnctl_core::ServerId(sid.into()), names)) }
+            }
         }
     }
 }
