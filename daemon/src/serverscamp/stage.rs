@@ -1,0 +1,594 @@
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, ensure};
+use sha2::{Digest, Sha256};
+use vpnctl_core::{Kernel, Protocol, ProtocolId, RenderCtx, Server, SshTransport, User, UserId};
+
+use crate::AppState;
+use crate::ssh_subprocess::SubprocessSshTransport;
+
+use super::{Job, Phase, probe};
+
+const CERT: &str = "/etc/caddy/vpnctl-replacement/fullchain.pem";
+const KEY: &str = "/etc/caddy/vpnctl-replacement/key.pem";
+const REALITY: &str = "vless+reality";
+const XHTTP: &str = "vless+xhttp";
+const WS: &str = "vless-ws";
+const CREDENTIAL_FILES: [(&str, &str, &str); 3] = [
+    ("sing-box", "/etc/sing-box/config.json", "sing-box"),
+    ("xray", "/usr/local/etc/xray/config.json", "xray"),
+    ("caddy", "/etc/caddy/vlessws-singbox.json", "caddy-vlessws"),
+];
+
+const CERT_SETUP: &str = "set -eu
+install -d -o root -g caddy -m 0750 /etc/caddy/vpnctl-replacement
+install -o root -g caddy -m 0640 /dev/null /etc/caddy/vpnctl-replacement/fullchain.pem.new
+install -o root -g caddy -m 0640 /dev/null /etc/caddy/vpnctl-replacement/key.pem.new";
+
+pub(super) async fn validate_source(
+    state: &AppState,
+    source: &Server,
+) -> anyhow::Result<Option<String>> {
+    ensure!(
+        !source.enabled_protocols.is_empty()
+            && source
+                .enabled_protocols
+                .iter()
+                .all(|p| matches!(p.0.as_str(), REALITY | XHTTP | WS))
+            && source
+                .kernels
+                .iter()
+                .all(|k| matches!(k.0.as_str(), "sing-box" | "xray" | "caddy")),
+        "ServersCamp replacement supports REALITY, XHTTP and VLESS WebSocket."
+    );
+    for server in state.inv.list_servers().await? {
+        ensure!(
+            server.jump_via.as_ref() != Some(&source.id)
+                && state.inv.client_detour_via(&server.id).await?.as_ref() != Some(&source.id),
+            "Another node depends on this VPS as an entry or SSH jump."
+        );
+    }
+    ensure!(
+        state.inv.client_detour_via(&source.id).await?.is_none(),
+        "The source must use a direct client route."
+    );
+    let denials = state.inv.enabled_protocol_denials(&source.id).await?;
+    ensure!(
+        !denials.iter().any(|(protocol, users)| {
+            matches!(protocol.0.as_str(), XHTTP | WS) && !users.is_empty()
+        }),
+        "This VPS has XHTTP or WebSocket per-user exceptions that need explicit migration."
+    );
+    let secrets = state.inv.list_server_secrets(&source.id).await?;
+    state
+        .registry
+        .validate_server(source, &secrets)
+        .map_err(|_| anyhow!("The existing protocol settings cannot be rendered."))?;
+    if source.enabled_protocols.iter().any(|p| p.0 == WS) {
+        let domain = secrets
+            .get("vlessws.domain")
+            .context("The WebSocket TLS hostname is missing.")?;
+        ensure!(
+            probe::valid_domain(domain),
+            "The WebSocket TLS hostname is invalid."
+        );
+        Ok(Some(domain.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) async fn pin(ip: Ipv4Addr) -> anyhow::Result<String> {
+    let addr = ip.to_string();
+    tokio::task::spawn_blocking(move || vpnctl_host_fingerprint::fetch_via_keyscan(&addr, 22))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .context("The candidate SSH identity could not be retrieved. Check the VPS and resume.")
+}
+
+pub(super) fn digest(data: &str) -> String {
+    format!("{:x}", Sha256::digest(data.as_bytes()))
+}
+
+fn probe_user(secret: &str, job: &Job) -> User {
+    let value = digest(&format!(
+        "vpnctl:serverscamp:probe:v1:{secret}:{}",
+        job.create_key
+    ));
+    User {
+        id: UserId(format!("vpnctl-replacement-{}", &value[32..48])),
+        uuid: format!(
+            "{}-{}-4{}-a{}-{}",
+            &value[..8],
+            &value[8..12],
+            &value[13..16],
+            &value[17..20],
+            &value[20..32]
+        ),
+        tuic_password: None,
+        wireguard_pubkey: None,
+        wireguard_private: None,
+        sub_token: None,
+        vpn_router_device_id: None,
+        disabled: false,
+    }
+}
+
+struct Prepared<'a> {
+    kernel: &'a dyn Kernel,
+    protocols: Vec<&'a dyn Protocol>,
+    credential_path: &'static str,
+    unit: &'static str,
+    test: Vec<u8>,
+    clean: Vec<u8>,
+}
+
+async fn contains_probe(ssh: &dyn SshTransport, path: &str, uuid: &str) -> anyhow::Result<bool> {
+    let config = ssh
+        .read_file(path)
+        .await
+        .map_err(|_| anyhow!("The candidate credential configuration could not be read."))?;
+    Ok(config
+        .windows(uuid.len())
+        .any(|part| part == uuid.as_bytes()))
+}
+
+async fn stop_for_cleanup(ssh: &dyn SshTransport, path: &str, unit: &str) -> anyhow::Result<()> {
+    let remove = if unit == "sing-box" {
+        format!(
+            "install -o sing-box -g sing-box -m 0600 /dev/null {path}.probe-cleanup
+printf '%s\\n' '{{\"inbounds\":[],\"outbounds\":[{{\"type\":\"direct\",\"tag\":\"direct\"}}]}}' > {path}.probe-cleanup
+mv -f {path}.probe-cleanup {path}"
+        )
+    } else {
+        format!("rm -f {path}")
+    };
+    ssh.exec(&format!("set -eu\nsystemctl stop {unit}\n{remove}"))
+        .await
+        .map_err(|_| {
+            anyhow!("Could not stop the candidate {unit} service to revoke probe access.")
+        })?;
+    Ok(())
+}
+
+async fn stop_interrupted_probe(ssh: &dyn SshTransport, uuid: &str) -> anyhow::Result<()> {
+    let mut cleanup = Ok(());
+    for (_, path, unit) in CREDENTIAL_FILES {
+        let result = async {
+            let present = ssh
+                .exec(&format!("if test -f {path}; then printf present; fi"))
+                .await
+                .map_err(|_| anyhow!("Could not check for an interrupted VPN probe."))?;
+            if present == "present" && contains_probe(ssh, path, uuid).await? {
+                stop_for_cleanup(ssh, path, unit).await?;
+            } else {
+                // A crash can leave the clean file on disk while the service
+                // is still running its earlier configuration.
+                let action = if present == "present" {
+                    "restart"
+                } else {
+                    "stop"
+                };
+                ssh.exec(&format!(
+                    "if systemctl is-active --quiet {unit}; then systemctl {action} {unit}; fi"
+                ))
+                .await
+                .map_err(|_| {
+                    anyhow!("Could not confirm the running {unit} service dropped probe access.")
+                })?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            cleanup = result;
+        }
+    }
+    cleanup
+}
+
+fn candidate_transport(ip: Ipv4Addr, pin: &str) -> SubprocessSshTransport {
+    SubprocessSshTransport::new(ip.to_string(), "root", crate::app::deploy_key_path())
+        .timeout(Duration::from_secs(240))
+        .trusted_fingerprint(Some(pin.into()))
+}
+
+pub(super) async fn revoke_probe(secret: &str, job: &Job, ip: Ipv4Addr) -> anyhow::Result<()> {
+    let pin = job
+        .candidate_pin
+        .as_deref()
+        .context("Replacement pin is missing.")?;
+    let ssh = candidate_transport(ip, pin);
+    stop_interrupted_probe(&ssh, &probe_user(secret, job).uuid).await
+}
+
+pub(super) async fn prepare(
+    state: &AppState,
+    job: &Job,
+    ip: Ipv4Addr,
+    pin: &str,
+    published: bool,
+) -> anyhow::Result<String> {
+    let ssh = candidate_transport(ip, pin);
+    ssh.exec("true").await.map_err(|_| {
+        anyhow!("The controller deploy key could not authenticate on the candidate.")
+    })?;
+    let test_user = probe_user(&state.admin_session_secret, job);
+    // Stage is durable before any test profile can be installed. On replay
+    // stop leftover listeners before any validation can interrupt cleanup.
+    stop_interrupted_probe(&ssh, &test_user.uuid).await?;
+
+    let revision = state.inv.deploy_input_revision(&job.source.id).await?;
+    let mut server = state
+        .inv
+        .get_server(&job.source.id)
+        .await?
+        .context("The inventory node was removed.")?;
+    let expected_address = if job.phase == Phase::Retire {
+        ip.to_string()
+    } else {
+        job.source.address.clone()
+    };
+    ensure!(
+        server.address == expected_address
+            && server.jump_via.is_none()
+            && (job.phase != Phase::Retire
+                || server.trusted_host_fingerprint.as_deref() == Some(pin)),
+        "The original inventory endpoint changed."
+    );
+    ensure!(
+        validate_source(state, &server).await? == job.ws_domain,
+        "The WebSocket hostname changed after planning."
+    );
+    server.address = ip.to_string();
+    server.trusted_host_fingerprint = Some(pin.into());
+    let secrets = state.inv.list_server_secrets(&server.id).await?;
+    let users = state.inv.users_for_server(&server.id).await?;
+    let mut test_users = users.clone();
+    test_users.push(test_user.clone());
+    let denials = state.inv.enabled_protocol_denials(&server.id).await?;
+    let mut known = state.inv.known_user_uuids().await?;
+    known.insert(test_user.uuid.clone());
+    let reserved = state.inv.get_reserved_ports(&server.id).await?;
+    let clean_ctx =
+        RenderCtx::with_peers(&server, &secrets, &users).with_protocol_denials(denials.clone());
+    let test_ctx =
+        RenderCtx::with_peers(&server, &secrets, &test_users).with_protocol_denials(denials);
+    let mut prepared = Vec::new();
+    for kid in &server.kernels {
+        let kernel = state
+            .registry
+            .kernel(kid)
+            .context("An existing kernel is unavailable.")?;
+        let protocols: Vec<_> = server
+            .enabled_protocols
+            .iter()
+            .filter(|id| kernel.supported_protocols().contains(id))
+            .map(|id| {
+                state
+                    .registry
+                    .protocol(id)
+                    .context("An existing protocol is unavailable.")
+            })
+            .collect::<anyhow::Result<_>>()?;
+        if protocols.is_empty() {
+            continue;
+        }
+        let (_, credential_path, unit) = CREDENTIAL_FILES
+            .into_iter()
+            .find(|(id, _, _)| *id == kid.0)
+            .context("Could not identify the candidate credential file.")?;
+        kernel
+            .ensure_installed(&ssh)
+            .await
+            .map_err(|_| anyhow!("Installation of {} failed.", kid.0))?;
+        let render = |ctx: &RenderCtx<'_>, users: &[User]| -> anyhow::Result<Vec<u8>> {
+            let config = kernel.render_config(ctx, users, &protocols).map_err(|_| {
+                anyhow!(
+                    "The {} candidate configuration could not be rendered.",
+                    kid.0
+                )
+            })?;
+            if kid.0 == "caddy" && !published {
+                configure_certificate(
+                    config,
+                    job.ws_domain.as_deref().context("Missing TLS hostname.")?,
+                )
+            } else {
+                Ok(config)
+            }
+        };
+        let clean = render(&clean_ctx, &users)?;
+        let test = render(&test_ctx, &test_users)?;
+        if kid.0 == "sing-box" {
+            vpnctl_kernels::validate_config_excludes_ports(&test, &reserved).map_err(|_| {
+                anyhow!("The candidate configuration conflicts with reserved ports.")
+            })?;
+        }
+        prepared.push(Prepared {
+            kernel,
+            protocols,
+            credential_path,
+            unit,
+            test,
+            clean,
+        });
+    }
+    if let Some(host) = job.ws_domain.as_deref().filter(|_| !published) {
+        let certificate = probe::stage_certificate(host).await?;
+        install_certificate(&ssh, &certificate).await?;
+    }
+    let mut profiles = Vec::new();
+    for id in &server.enabled_protocols {
+        let protocol = state
+            .registry
+            .protocol(id)
+            .context("An existing protocol is unavailable.")?;
+        profiles.push(
+            protocol
+                .share_link(&test_ctx, &test_user)
+                .map_err(|_| anyhow!("A probe profile could not be rendered."))?,
+        );
+    }
+    let mut touched = 0;
+    let verified = async {
+        for setup in &prepared {
+            let name = setup.kernel.id();
+            touched += 1;
+            setup
+                .kernel
+                .apply_config_with_known_users(&ssh, &setup.test, &known)
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "The {} candidate configuration could not be applied.",
+                        name.0
+                    )
+                })?;
+            setup
+                .kernel
+                .open_firewall(&ssh, &test_ctx, &setup.protocols)
+                .await
+                .map_err(|_| anyhow!("The {} candidate listener did not open.", name.0))?;
+        }
+        probe::verify(ip, &profiles, published).await
+    }
+    .await;
+    let mut cleanup_error = None;
+    for setup in &prepared[..touched] {
+        let path = setup.credential_path;
+        let unit = setup.unit;
+        let cleaned = setup
+            .kernel
+            .apply_config_with_known_users(&ssh, &setup.clean, &known)
+            .await
+            .is_ok()
+            && contains_probe(&ssh, path, &test_user.uuid)
+                .await
+                .is_ok_and(|present| !present);
+        if !cleaned {
+            cleanup_error = Some(match stop_for_cleanup(&ssh, path, unit).await {
+                Ok(()) => anyhow!(
+                    "The candidate {unit} service was stopped because probe access could not be removed."
+                ),
+                Err(error) => error,
+            });
+        }
+    }
+    if let Some(error) = cleanup_error {
+        return Err(error);
+    }
+    verified?;
+    vpnctl_kernels::reconcile_firewall(&ssh, &state.registry, &clean_ctx, &reserved)
+        .await
+        .map_err(|_| anyhow!("The candidate firewall could not be reconciled."))?;
+    ensure!(
+        state.inv.deploy_input_revision(&server.id).await? == revision,
+        "Node settings changed during deployment. Resume to stage again."
+    );
+    Ok(digest(&revision))
+}
+
+fn configure_certificate(config: Vec<u8>, domain: &str) -> anyhow::Result<Vec<u8>> {
+    let text =
+        String::from_utf8(config).context("The candidate Caddy configuration is invalid.")?;
+    let opening = format!("{domain}:");
+    let mut candidate = String::new();
+    let mut count = 0;
+    let mut in_site = false;
+    for line in text.lines() {
+        if line.starts_with(&opening) && line.ends_with(" {") {
+            count += 1;
+            in_site = true;
+            candidate.push_str(line);
+            candidate.push_str(&format!("\n\ttls {CERT} {KEY}\n"));
+        } else if !(in_site && line.trim_start().starts_with("tls ")) {
+            candidate.push_str(line);
+            candidate.push('\n');
+        }
+        if line == "}" {
+            in_site = false;
+        }
+    }
+    ensure!(
+        count == 1,
+        "The expected Caddy TLS site is missing or duplicated."
+    );
+    Ok(candidate.into_bytes())
+}
+
+async fn install_certificate(
+    ssh: &dyn SshTransport,
+    tls: &probe::Certificate,
+) -> anyhow::Result<()> {
+    ssh.exec(CERT_SETUP)
+        .await
+        .map_err(|_| anyhow!("Could not prepare the candidate TLS files."))?;
+    ssh.upload(&format!("{CERT}.new"), tls.chain.as_bytes())
+        .await
+        .map_err(|_| anyhow!("Could not upload the candidate TLS chain."))?;
+    ssh.upload(&format!("{KEY}.new"), tls.key.as_bytes())
+        .await
+        .map_err(|_| anyhow!("Could not upload the candidate TLS key."))?;
+    ssh.exec(&format!(
+        "set -eu; mv -f {CERT}.new {CERT}; mv -f {KEY}.new {KEY}"
+    ))
+    .await
+    .map_err(|_| anyhow!("Could not stage the candidate TLS certificate."))?;
+    Ok(())
+}
+
+pub(super) async fn finalize_websocket(
+    state: &AppState,
+    job: &Job,
+    ip: Ipv4Addr,
+) -> anyhow::Result<()> {
+    let Some(host) = job.ws_domain.as_deref() else {
+        return Ok(());
+    };
+    let pin = job
+        .candidate_pin
+        .as_deref()
+        .context("Replacement pin is missing.")?;
+    let server = state
+        .inv
+        .get_server(&job.source.id)
+        .await?
+        .context("The inventory node was removed.")?;
+    let secrets = state.inv.list_server_secrets(&server.id).await?;
+    let users = state.inv.users_for_server(&server.id).await?;
+    let ctx = RenderCtx::with_peers(&server, &secrets, &users);
+    let caddy = state
+        .registry
+        .kernel(&vpnctl_core::KernelId("caddy".into()))
+        .context("Caddy is unavailable.")?;
+    let ws = state
+        .registry
+        .protocol(&ProtocolId(WS.into()))
+        .context("WebSocket is unavailable.")?;
+    let config = caddy
+        .render_config(&ctx, &users, &[ws])
+        .map_err(|_| anyhow!("WebSocket could not return to automatic certificate management."))?;
+    let ssh = candidate_transport(ip, pin);
+    caddy
+        .apply_config(&ssh, &config)
+        .await
+        .map_err(|_| anyhow!("Could not enable automatic WebSocket certificate renewal."))?;
+    if let Err(error) = probe::verify_tls(
+        host,
+        ip,
+        ws.effective_listen_ports(&secrets)
+            .first()
+            .context("WebSocket port missing.")?
+            .1,
+    )
+    .await
+    {
+        let fallback = configure_certificate(config, host)?;
+        caddy.apply_config(&ssh, &fallback).await.map_err(|_| {
+            anyhow!("WebSocket TLS verification and certificate fallback both failed.")
+        })?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) async fn remove_staged_certificate(job: &Job, ip: Ipv4Addr) -> anyhow::Result<()> {
+    if job.ws_domain.is_none() {
+        return Ok(());
+    }
+    let pin = job
+        .candidate_pin
+        .as_deref()
+        .context("Replacement pin is missing.")?;
+    candidate_transport(ip, pin)
+        .exec(&format!("rm -f {CERT} {KEY}"))
+        .await
+        .map_err(|_| anyhow!("Could not remove the staged TLS files."))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct InterruptedTransport(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl SshTransport for InterruptedTransport {
+        async fn exec(&self, command: &str) -> vpnctl_core::Result<String> {
+            self.0.lock().unwrap().push(command.into());
+            Ok(if command.contains("test -f /etc/sing-box/config.json") {
+                "present".into()
+            } else {
+                String::new()
+            })
+        }
+
+        async fn exec_unprivileged(&self, command: &str) -> vpnctl_core::Result<String> {
+            self.exec(command).await
+        }
+
+        async fn upload(&self, _: &str, _: &[u8]) -> vpnctl_core::Result<()> {
+            Ok(())
+        }
+
+        async fn read_file(&self, _: &str) -> vpnctl_core::Result<Vec<u8>> {
+            Ok(b"{}".to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn interruption_after_writing_clean_file_reloads_the_service() {
+        let ssh = InterruptedTransport::default();
+        stop_interrupted_probe(&ssh, "12345678-1234-4234-8234-123456789abc")
+            .await
+            .unwrap();
+        let commands = ssh.0.lock().unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.contains("systemctl restart sing-box"))
+        );
+    }
+
+    #[test]
+    fn staged_tls_only_overrides_the_selected_virtual_host() {
+        let original = b"====FILE: /etc/caddy/Caddyfile ====\n{\n}\nfixture.example:8443 {\n\ttls admin@example.invalid\n\tencode\n}\n====FILE: /etc/caddy/vlessws-singbox.json ====\n{}\n";
+        let result =
+            String::from_utf8(configure_certificate(original.to_vec(), "fixture.example").unwrap())
+                .unwrap();
+        assert!(result.contains(&format!(
+            "fixture.example:8443 {{\n\ttls {CERT} {KEY}\n\tencode"
+        )));
+        assert!(result.contains("====FILE: /etc/caddy/vlessws-singbox.json ====\n{}\n"));
+        assert!(!result.contains("admin@example.invalid"));
+        assert!(configure_certificate(original.to_vec(), "mismatch.example").is_err());
+    }
+
+    #[test]
+    fn certificate_staging_command_creates_restricted_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tls");
+        let setup = CERT_SETUP
+            .replace("-o root -g caddy ", "")
+            .replace("/etc/caddy/vpnctl-replacement", path.to_str().unwrap());
+        let result = std::process::Command::new("sh")
+            .args(["-c", &setup])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        for name in ["fullchain.pem.new", "key.pem.new"] {
+            let file = path.join(name).metadata().unwrap();
+            assert!(file.is_file());
+            assert_eq!(file.permissions().mode() & 0o777, 0o640);
+        }
+    }
+}

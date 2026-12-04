@@ -237,6 +237,7 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         dnstt_check_runner,
     };
     drop(crate::corp_egress::spawn_refresh(state.clone()));
+    crate::serverscamp::spawn(state.clone());
     Ok((router(state), writer_handle))
 }
 

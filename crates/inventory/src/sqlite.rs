@@ -12,6 +12,7 @@ mod p100_requests;
 mod reachability;
 mod server_security;
 mod servers;
+mod serverscamp;
 mod sessions;
 mod settings;
 mod ssh_access;
@@ -33,6 +34,7 @@ pub use servers::{
     ServerCallsignClaim, advance_date_by_cycle, convert_minor, monthly_equivalent,
     validate_due_date, validate_server_hoster,
 };
+pub use serverscamp::{ServersCampCutover, ServersCampJob};
 pub use subscription::SubscriptionServer;
 
 pub use stats::server_traffic_period;

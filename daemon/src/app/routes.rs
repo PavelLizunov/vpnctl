@@ -268,6 +268,10 @@ pub(crate) fn admin_router(state: AppState) -> Router {
         )
         .route("/admin/servers/{id}/setup", get(admin::server_detail_setup))
         .route(
+            "/admin/servers/{id}/serverscamp-replacement",
+            get(crate::serverscamp::web::view).post(crate::serverscamp::web::submit),
+        )
+        .route(
             "/admin/servers/{id}/ssh-check",
             post(admin::ssh_access::recheck),
         )

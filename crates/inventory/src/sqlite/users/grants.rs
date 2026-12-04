@@ -312,6 +312,8 @@ impl SqliteInventory {
             "SELECT g.server_id, s.desktop_subscription_core FROM grants g
              INNER JOIN servers s ON s.id = g.server_id
              WHERE g.user_id = ?1 AND s.role = 'vpn-exit'
+               AND NOT EXISTS (SELECT 1 FROM serverscamp_replacements r
+                               WHERE r.server_id = s.id AND r.held = 1)
              ORDER BY g.server_id",
         )
         .bind(&user.0)

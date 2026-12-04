@@ -2,12 +2,6 @@
 
 Deferred work items with enough context to pick up cold. Newest first.
 
-## ServersCamp Simple VPS replacement
-
-Implement an operator-started, resumable replacement in the Web admin. The
-[replacement runbook](docs/specs/serverscamp-replacement.md) records the
-current operational procedure, the one-slot case and acceptance checks.
-
 ## Editable Corp telephony
 
 P2 runtime limitation confirmed before portal guard: Corp currently forces

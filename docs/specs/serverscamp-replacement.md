@@ -79,13 +79,61 @@ wider routing or prefix check before paying for another attempt.
 
 ## Web automation contract and verification
 
-The current runbook uses the provider API and existing vpnctl Web actions.
-The proposed Web action starts one persisted replacement job per node and
-serializes allocation against the same provider account. It shows the plan,
-slot mode, expected outage and stage before starting. Restart or repeated
-submission resumes the same job and reconciles provider state before another
-mutation. An unavailable candidate leaves the job paused with the failed
-check visible. Monitoring may flag a candidate for operator review.
+In Setup → Replace ServersCamp VPS, an authenticated operator selects whether
+the account has room to create in parallel or must release the old slot first.
+The confirmation is bound to the original IPv4. The controller owns the job
+and shows the plan, current step and any required action. The browser may close.
+
+The job persists in SQLite and serializes provider allocation. The first
+replacement verifies the existing node with the controller deploy key and
+the inventory SSH fingerprint. Later replacements require its saved provider
+UUID to match the provider's record for the current IPv4. The provider UUID,
+create attempt and candidate are recorded in SQLite. Account tokens and client
+credentials are read separately from their configured sources. A repeat
+request or restart reconciles the same order before another mutation. If the
+credential file changes during an active order, the job pauses until the
+original credential is restored, keeping retries in the original account.
+Each order has a unique provider name containing `mini`. The existing node's
+display name and bandwidth settings are carried forward. If the 24-hour retry
+window expires, the operator can reconcile the previous order
+and explicitly authorize a new one if the VPS remains absent. A fresh verified
+inventory snapshot precedes destructive work. The one-slot job suspends
+subscription delivery before retiring the VPS. For WebSocket it also removes
+the old A record and checks that the configured probe resolver has stopped
+returning it before requesting deletion. The job saves the record settings
+to recreate it at cutover. Cancellation before the VPS deletion intent
+restores the record and delivery while the original VPS still owns its address.
+
+Deploy with the existing server ID and settings against a pinned candidate
+transport. Prove the declared transports on the configured probe route.
+Commit the endpoint and pin only while the rendered inputs are still current,
+in the same transaction as the stage and audit. The original ID, protocol
+credentials, grants, exceptions, caller-visible labels and topology stay in
+place. A failed verification leaves the job paused with the failed step
+visible. Monitoring can surface an incident for operator review.
+The job records DNS intent before PATCH. After a restart it reads the record
+before moving back to staging and conditionally restores the old address if
+the original VPS is still running at that address. Otherwise it withdraws
+the candidate's A record and checks the probe resolver before allowing
+candidate cleanup. If a temporary probe credential remains after a failure,
+the background job retries removal against the pinned candidate.
+
+Configure `VPNCTLD_SERVERSCAMP_TOKEN_FILE` with a daemon-readable account token
+file. Release deployment installs the verifier at
+`/opt/vpnctl/serverscamp-replacement-probe.py`. Set
+`VPNCTLD_SERVERSCAMP_HELPER` to a root-owned executable when the probe route
+requires a different entry point. The bundled verifier reads configuration from
+`VPNCTLD_SERVERSCAMP_PROBE_CONFIG` or `/etc/vpnctl/serverscamp-probe.json`.
+Use a probe running on the affected client route and configure its expected
+direct public IPv4 and HTTPS address-echo service. The probe confirms routed
+egress from the candidate. Treat that result as evidence for the tested route.
+For WebSocket, configure the managed, DNS-only Cloudflare A record and the
+DNS-01 ACME tooling. Staging verifies the existing hostname against the new
+IPv4 before publishing that address. After DNS cutover, the probe checks
+traffic using the public hostname and Caddy's automatic certificate
+configuration before the old VPS is retired. The action supports direct root/22
+nodes with REALITY, XHTTP and WebSocket. Reject unsupported routes, protocols
+and unsupported XHTTP/WS per-user exceptions during preflight.
 
 - The 2026-12-04 production run verified the one-slot quota failure, deletion,
   new IPv4, deploy-key login, migration of the original grant scope, the REALITY

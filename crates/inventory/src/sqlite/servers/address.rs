@@ -135,8 +135,15 @@ impl SqliteInventory {
     }
 
     pub async fn is_server_auto_suppressed(&self, sid: &ServerId) -> Result<bool> {
-        let (opt_in, suppressed_at) = self.server_auto_suppress_state(sid).await?;
-        Ok(opt_in && suppressed_at.is_some())
+        Ok(sqlx::query_scalar(
+            "SELECT (auto_suppress_when_unreachable = 1 AND suppressed_at IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM serverscamp_replacements WHERE server_id = ?1 AND held = 1)
+             FROM servers WHERE id = ?1",
+        )
+        .bind(&sid.0)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or(false))
     }
 
     pub async fn set_server_auto_suppress(&self, sid: &ServerId, enabled: bool) -> Result<()> {

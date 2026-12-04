@@ -33,6 +33,7 @@ pub mod rate_limit;
 pub mod real_ip;
 mod server_security;
 mod server_traffic;
+mod serverscamp;
 pub mod sharing_score;
 mod singbox_stats;
 pub mod snapshot_cache;

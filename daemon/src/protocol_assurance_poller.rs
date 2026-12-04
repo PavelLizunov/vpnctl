@@ -523,7 +523,7 @@ pub(crate) fn configured_dnstt_check_runner() -> Option<PathBuf> {
     }
 }
 
-fn trusted_runner(runner: &Path) -> Result<PathBuf, &'static str> {
+pub(crate) fn trusted_runner(runner: &Path) -> Result<PathBuf, &'static str> {
     if !runner.is_absolute() {
         tracing::warn!(
             target = "vpnctld::assurance",
@@ -625,6 +625,17 @@ fn run_runner_process_with_timeout(
     request: &[u8],
     runner_timeout: Duration,
 ) -> anyhow::Result<Option<RunnerResult>> {
+    run_bounded_process(runner, request, runner_timeout, 4096)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+        .transpose()
+}
+
+pub(crate) fn run_bounded_process(
+    runner: &Path,
+    request: &[u8],
+    runner_timeout: Duration,
+    max_output: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let deadline = Instant::now() + runner_timeout;
     // The daemon owns cleanup even when SIGKILL prevents the runner's finally block.
     let work = tempfile::Builder::new()
@@ -682,8 +693,8 @@ fn run_runner_process_with_timeout(
                 if read == 0 {
                     break;
                 }
-                if kept.len() <= 4096 {
-                    let remaining = 4097usize.saturating_sub(kept.len());
+                if kept.len() <= max_output {
+                    let remaining = (max_output + 1).saturating_sub(kept.len());
                     kept.extend_from_slice(&buf[..read.min(remaining)]);
                 }
             }
@@ -715,10 +726,10 @@ fn run_runner_process_with_timeout(
     let Some(output) = output else {
         return Ok(None);
     };
-    if !status.success() || output.len() > 4096 {
+    if !status.success() || output.len() > max_output {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_slice(&output)?))
+    Ok(Some(output))
 }
 
 fn wait_for_runner_exit(

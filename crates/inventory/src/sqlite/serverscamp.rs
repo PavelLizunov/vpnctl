@@ -1,0 +1,255 @@
+use std::{fmt, net::Ipv4Addr};
+
+use sqlx::{Sqlite, Transaction};
+use vpnctl_core::{Server, ServerId};
+
+use super::servers::DEPLOY_INPUT_REVISION_SQL;
+use super::{Result, SqliteInventory, SqliteInventoryError};
+
+pub struct ServersCampJob {
+    pub server_id: ServerId,
+    pub data: String,
+    pub active: bool,
+    pub held: bool,
+}
+
+pub struct ServersCampCutover<'a> {
+    pub original: &'a Server,
+    pub candidate_ipv4: Ipv4Addr,
+    pub fingerprint: &'a str,
+    pub deploy_revision: &'a str,
+    pub provider_vps_id: &'a str,
+}
+
+impl fmt::Debug for ServersCampJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServersCampJob")
+            .field("active", &self.active)
+            .field("held", &self.held)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ServersCampCutover<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServersCampCutover").finish_non_exhaustive()
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    server_id: String,
+    data: String,
+    active: bool,
+    held: bool,
+}
+
+impl From<Row> for ServersCampJob {
+    fn from(row: Row) -> Self {
+        Self {
+            server_id: ServerId(row.server_id),
+            data: row.data,
+            active: row.active,
+            held: row.held,
+        }
+    }
+}
+
+async fn audit(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &ServerId,
+    action: &str,
+    payload: serde_json::Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, target, payload) VALUES ('admin', ?1, ?2, ?3)",
+    )
+    .bind(action)
+    .bind(&id.0)
+    .bind(payload.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+impl SqliteInventory {
+    pub async fn serverscamp_provider_vps_id(&self, id: &ServerId) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar::<_, Option<String>>(
+            "SELECT provider_vps_id FROM serverscamp_replacements WHERE server_id = ?1",
+        )
+        .bind(&id.0)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    pub async fn serverscamp_job(&self, id: &ServerId) -> Result<Option<ServersCampJob>> {
+        Ok(sqlx::query_as::<_, Row>(
+            "SELECT server_id, data, active, held FROM serverscamp_replacements WHERE server_id = ?1",
+        ).bind(&id.0).fetch_optional(&self.pool).await?.map(Into::into))
+    }
+
+    pub async fn active_serverscamp_job(&self) -> Result<Option<ServersCampJob>> {
+        Ok(sqlx::query_as::<_, Row>(
+            "SELECT server_id, data, active, held FROM serverscamp_replacements WHERE active = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .map(Into::into))
+    }
+
+    pub async fn save_serverscamp_job(
+        &self,
+        job: &ServersCampJob,
+        prior: Option<&str>,
+    ) -> Result<bool> {
+        if !job.active && job.held {
+            return Err(SqliteInventoryError::Invalid(
+                "An inactive replacement cannot hold delivery.".into(),
+            ));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = sqlx::query_as::<_, Row>(
+            "SELECT server_id, data, active, held FROM serverscamp_replacements WHERE server_id = ?1",
+        )
+        .bind(&job.server_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.as_ref().map(|row| row.data.as_str()) != prior {
+            return Ok(false);
+        }
+        if job.active && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM serverscamp_replacements WHERE active = 1 AND server_id != ?1)",
+        ).bind(&job.server_id.0).fetch_one(&mut *tx).await? {
+            return Ok(false);
+        }
+        if current.as_ref().is_some_and(|row| {
+            row.data == job.data && row.held == job.held && row.active == job.active
+        }) {
+            return Ok(true);
+        }
+        sqlx::query(
+            "INSERT INTO serverscamp_replacements (server_id, data, active, held)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(server_id) DO UPDATE SET data = excluded.data,
+                 active = excluded.active, held = excluded.held",
+        )
+        .bind(&job.server_id.0)
+        .bind(&job.data)
+        .bind(job.active)
+        .bind(job.held)
+        .execute(&mut *tx)
+        .await?;
+        audit(
+            &mut tx,
+            &job.server_id,
+            "server.replacement.state",
+            serde_json::json!({"active": job.active, "delivery_held": job.held}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn commit_serverscamp_cutover(
+        &self,
+        job: &ServersCampJob,
+        prior: &str,
+        change: ServersCampCutover<'_>,
+    ) -> Result<bool> {
+        let original = change.original;
+        let address = change.candidate_ipv4.to_string();
+        if job.server_id != original.id
+            || job.held
+            || address == original.address
+            || !vpnctl_host_fingerprint::validate_shape(change.fingerprint)
+            || !vpnctl_crypto::is_valid_uuid(change.provider_vps_id)
+        {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM serverscamp_replacements
+             WHERE server_id = ?1 AND data = ?2 AND active = 1)",
+        )
+        .bind(&job.server_id.0)
+        .bind(prior)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !ready {
+            return Ok(false);
+        }
+        let revision: String = sqlx::query_scalar(DEPLOY_INPUT_REVISION_SQL)
+            .bind(&job.server_id.0)
+            .fetch_one(&mut *tx)
+            .await?;
+        if revision != change.deploy_revision {
+            return Ok(false);
+        }
+        let changed = sqlx::query(
+            "UPDATE servers SET address = ?1, trusted_host_fingerprint = ?2, suppressed_at = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%S', 'now')
+             WHERE id = ?3 AND address = ?4 AND ssh_user = ?5 AND ssh_port = ?6
+               AND trusted_host_fingerprint IS ?7 AND hoster = ?8 AND jump_via IS ?9
+               AND role = 'vpn-exit' AND client_detour_via IS NULL
+               AND NOT EXISTS (SELECT 1 FROM servers AS other WHERE other.id != ?3
+                   AND (other.address = ?1 OR other.jump_via = ?3 OR other.client_detour_via = ?3))
+               AND NOT EXISTS (SELECT 1 FROM server_resolved_addresses AS other
+                   WHERE other.address = ?1 AND other.server_id != ?3)",
+        )
+        .bind(&address)
+        .bind(change.fingerprint)
+        .bind(&original.id.0)
+        .bind(&original.address)
+        .bind(&original.ssh_user)
+        .bind(original.ssh_port)
+        .bind(original.trusted_host_fingerprint.as_deref())
+        .bind(&original.hoster)
+        .bind(original.jump_via.as_ref().map(|id| id.0.as_str()))
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Ok(false);
+        }
+        for statement in [
+            "DELETE FROM server_resolved_addresses WHERE server_id = ?1",
+            "DELETE FROM ssh_access_checks WHERE server_id = ?1",
+        ] {
+            sqlx::query(statement)
+                .bind(&original.id.0)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO server_resolved_addresses (server_id, address) VALUES (?1, ?2)")
+            .bind(&original.id.0)
+            .bind(&address)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE serverscamp_replacements SET data = ?1, held = 0, provider_vps_id = ?2,
+                            active = ?3 WHERE server_id = ?4",
+        )
+        .bind(&job.data)
+        .bind(change.provider_vps_id)
+        .bind(job.active)
+        .bind(&original.id.0)
+        .execute(&mut *tx)
+        .await?;
+        audit(
+            &mut tx,
+            &original.id,
+            "server.replacement.cutover",
+            serde_json::json!({"previous": original.address, "address": address}),
+        )
+        .await?;
+        audit(
+            &mut tx,
+            &original.id,
+            "server.deploy",
+            serde_json::json!({"via": "serverscamp-replacement", "inputs_changed": false}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+}
