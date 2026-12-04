@@ -305,8 +305,9 @@ pub(crate) async fn get(
             .await
             .map(|(uid, body)| (uid, body, "text/plain; charset=utf-8")),
         SubFormat::SingBox { stock_only } => {
-            let current_callsigns = ua.as_deref().is_some_and(is_vpnrouter_client_ua)
-                && has_client_capability(request.headers(), CALLSIGN_REFRESH_CAPABILITY);
+            let current_callsigns = state.current_subscription_callsigns
+                || (ua.as_deref().is_some_and(is_vpnrouter_client_ua)
+                    && has_client_capability(request.headers(), CALLSIGN_REFRESH_CAPABILITY));
             render_singbox(&state, &user, stock_only, ua.as_deref(), current_callsigns)
                 .await
                 .map(|(uid, cfg)| (uid, cfg.to_string(), "application/json"))

@@ -203,7 +203,7 @@ pub(crate) async fn get_config(
             &user.id,
             vpnrouter,
             desktop_core,
-            supports(CALLSIGN_REFRESH_CAPABILITY),
+            state.current_subscription_callsigns || supports(CALLSIGN_REFRESH_CAPABILITY),
         )
         .await
     {
