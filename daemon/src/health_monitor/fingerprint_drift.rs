@@ -95,7 +95,7 @@ pub async fn check_fingerprint_drift(
             "ip": server.address,
         });
         let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-        let subject = crate::node_probe_poller::server_subject(inv, &server.id).await;
+
         match inv
             .insert_alert_if_no_unacked(
                 &kind,
@@ -139,7 +139,7 @@ pub async fn check_fingerprint_drift(
                     inv,
                     &kind,
                     "warning",
-                    &subject,
+                    crate::node_probe_poller::AlertSubject::Server(&server.id),
                     &payload,
                     Some(alert_id),
                 )

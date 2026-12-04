@@ -25,7 +25,7 @@ const SHIPPED_KINDS: &[(&str, &str)] = &[
     ("server.traffic_limit", "warning"),
     ("server.traffic_exhausted", "critical"),
     ("server.attribution.stalled", "warning"),
-    ("user.sub_no_traffic", "warning"),
+    ("user.sub_no_traffic", "info"),
     ("sub_access.suspicious_local_ip", "warning"),
     ("boosty.sync.failed", "warning"),
 ];
@@ -215,6 +215,34 @@ fn kind_with_user_suffix_is_stripped() {
         r.title
     );
     assert!(r.body.contains("82%"));
+}
+
+#[test]
+fn subscription_observation_describes_recorded_traffic_and_renders_fetch_age() {
+    for (payload, en_age, ru_age) in [
+        (
+            json!({"fetch_age_minutes": 61, "minutes_since_fetch": 55, "minutes": 50}),
+            "61 min ago",
+            "61 мин назад",
+        ),
+        (
+            json!({"minutes_since_fetch": 55}),
+            "55 min ago",
+            "55 мин назад",
+        ),
+        (json!({"minutes": 50}), "50 min ago", "50 мин назад"),
+        (json!({}), "recently", "недавно"),
+    ] {
+        let kind = "user.sub_no_traffic:sample";
+        let en = render_alert(kind, "info", "sample", &payload, Locale::En);
+        let ru = render_alert(kind, "info", "sample", &payload, Locale::Ru);
+        assert!(en.body.contains(en_age), "{}", en.body);
+        assert!(ru.body.contains(ru_age), "{}", ru.body);
+        assert!(en.body.contains("No VPN traffic was recorded"));
+        assert!(ru.body.contains("VPN-трафик пользователя не зафиксирован"));
+        assert!(en.action.is_none());
+        assert!(ru.action.is_none());
+    }
 }
 
 #[test]

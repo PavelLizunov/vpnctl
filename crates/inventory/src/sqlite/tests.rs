@@ -372,12 +372,68 @@ async fn sub_fetch_without_traffic_flags_regression_then_clears() -> Result<()> 
         flagged[0].fetch_age_minutes
     );
 
+    fetch(&inv, "oleg", "198.51.100.7", 5).await;
+    sqlx::query(
+        "INSERT INTO vpn_connection_stats
+             (ts, server_id, user_id, upload_bytes, download_bytes, active_connections)
+         VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 's1', 'oleg', 0, 0, 1)",
+    )
+    .execute(inv.pool())
+    .await?;
+    let refreshed = inv.sub_fetch_without_traffic_users(45, 360, 7).await?;
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].user_id, flagged[0].user_id);
+    assert_eq!(refreshed[0].last_fetch, flagged[0].last_fetch);
+    assert_eq!(refreshed[0].last_traffic, flagged[0].last_traffic);
+
     traffic(&inv, "oleg", "+0 minutes").await;
     let after = inv.sub_fetch_without_traffic_users(45, 360, 7).await?;
     assert!(
         after.is_empty(),
         "oleg clears once traffic resumes: {after:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sub_fetch_without_traffic_uses_the_mature_fetch_window() -> Result<()> {
+    let inv = fresh().await;
+    inv.add_server(&sample_server("s1")).await?;
+    for uid in ["grace", "mature", "lookback", "expired", "same_time"] {
+        inv.add_user(&sample_user(uid)).await?;
+    }
+
+    sqlx::query(
+        "WITH fetches(user_id, age, ip, status) AS (
+             VALUES ('grace', '-44 minutes', '198.51.100.7', 200),
+                    ('mature', '-46 minutes', '198.51.100.7', 200),
+                    ('mature', '-60 minutes', '198.51.100.7', 200),
+                    ('lookback', '-359 minutes', '198.51.100.7', 200),
+                    ('lookback', '-120 minutes', '198.51.100.7', 404),
+                    ('lookback', '-90 minutes', '1.2.3.4', 200),
+                    ('expired', '-361 minutes', '198.51.100.7', 200),
+                    ('same_time', '-60 minutes', '198.51.100.7', 200)
+         )
+         INSERT INTO sub_access_log (ts, user_id, ip, status, bytes)
+         SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', age), user_id, ip, status, 900
+         FROM fetches",
+    )
+    .execute(inv.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO vpn_connection_stats (ts, server_id, user_id, download_bytes)
+         SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 days'), 's1', id, 1000 FROM users
+         UNION ALL
+         SELECT ts, 's1', user_id, 1000 FROM sub_access_log WHERE user_id = 'same_time'",
+    )
+    .execute(inv.pool())
+    .await?;
+
+    let flagged = inv.sub_fetch_without_traffic_users(45, 360, 7).await?;
+    let ids: Vec<&str> = flagged.iter().map(|u| u.user_id.0.as_str()).collect();
+    assert_eq!(ids, ["lookback", "mature"]);
+    assert!(flagged[0].fetch_age_minutes >= 358);
+    assert!(flagged[1].fetch_age_minutes < 50);
     Ok(())
 }
 
@@ -2024,6 +2080,77 @@ async fn telegram_pending_delivery_recovers_abandoned_claims_and_skips_closed_al
             .unwrap(),
         Some(1)
     );
+}
+
+#[tokio::test]
+async fn telegram_catch_up_skips_subscription_observations_before_the_batch_limit() -> Result<()> {
+    let inv = fresh().await;
+    let mut legacy_ids = Vec::new();
+    for subject in 0..21 {
+        let kind = format!("user.sub_no_traffic:{subject}");
+        let id = inv
+            .insert_alert(&kind, None, "warning", "test", None)
+            .await?;
+        legacy_ids.push(id);
+    }
+    let similar = inv
+        .insert_alert("user.subXnoYtraffic:sample", None, "warning", "test", None)
+        .await?;
+    let recovered = inv
+        .insert_alert_acked("server.path.recovered.1", None, "info", "test", None)
+        .await?;
+    let created = "2026-10-01T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    sqlx::query("UPDATE admin_alerts SET created_at = ?1")
+        .bind(created.to_rfc3339())
+        .execute(inv.pool())
+        .await?;
+    let ready = created + chrono::Duration::minutes(5);
+    sqlx::query("UPDATE admin_alerts SET telegram_next_attempt_at = ?1 WHERE id = ?2")
+        .bind(ready.to_rfc3339())
+        .bind(legacy_ids[0])
+        .execute(inv.pool())
+        .await?;
+
+    assert_eq!(
+        inv.pending_alert_telegram_deliveries(ready)
+            .await?
+            .iter()
+            .map(|alert| alert.id)
+            .collect::<Vec<_>>(),
+        [similar, recovered]
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(legacy_ids[0], created, false)
+            .await?,
+        None
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(legacy_ids[0], ready, true)
+            .await?,
+        None
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(recovered, ready, true)
+            .await?,
+        Some(1)
+    );
+    assert_eq!(
+        inv.expire_alert_telegram_deliveries(created + chrono::Duration::hours(24))
+            .await?,
+        1
+    );
+    let untouched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_alerts WHERE kind GLOB 'user.sub_no_traffic:*'
+           AND acked_at IS NULL AND telegram_attempts = 0
+           AND telegram_next_attempt_at IS NULL AND telegram_gave_up_at IS NULL
+           AND telegram_delivered_at IS NULL AND telegram_message_id IS NULL",
+    )
+    .fetch_one(inv.pool())
+    .await?;
+    assert_eq!(untouched, 21);
+    Ok(())
 }
 
 #[tokio::test]

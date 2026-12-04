@@ -837,12 +837,12 @@ async fn persist_and_alert(
         {
             crate::node_probe_poller::audit_alert_fire(inv, &sample.server_id, id, &kind, &summary)
                 .await;
-            let subject = crate::node_probe_poller::server_subject(inv, &sample.server_id).await;
+
             crate::node_probe_poller::push_alert(
                 inv,
                 &kind,
                 "warning",
-                &subject,
+                crate::node_probe_poller::AlertSubject::Server(&sample.server_id),
                 &payload,
                 Some(id),
             )
@@ -856,14 +856,13 @@ async fn persist_and_alert(
             "state": sample.state.as_str(),
             "latency_ms": sample.latency_ms,
         });
-        let subject = crate::node_probe_poller::server_subject(inv, &sample.server_id).await;
+
         crate::node_probe_poller::recover_alert(
             inv,
             &kind,
             &kind,
-            &subject,
             &payload,
-            Some(&sample.server_id),
+            &sample.server_id,
             None,
         )
         .await;

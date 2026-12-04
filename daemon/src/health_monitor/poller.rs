@@ -72,16 +72,7 @@ pub(super) async fn scan_once_inner(
             alert.server_id.as_ref() == Some(&server.id)
                 && Remediation::for_kind(&alert.kind).is_some()
         }) {
-            let subject = crate::node_probe_poller::server_subject(inv, &server.id).await;
-            remediate_if_due(
-                inv,
-                server,
-                alert.id,
-                &alert.kind,
-                &subject,
-                remediation_attempts,
-            )
-            .await;
+            remediate_if_due(inv, server, alert.id, &alert.kind, remediation_attempts).await;
         }
         let rows = match inv.recent_node_health_for_server(&server.id, 24).await {
             Ok(v) => v,
@@ -291,29 +282,21 @@ pub(super) async fn scan_once_inner(
                             "alert.fire audit row failed; admin_alerts row exists but timeline will be missing this entry"
                         );
                     }
-                    let subject = crate::node_probe_poller::server_subject(inv, &server.id).await;
+
                     if let Some(resolves) = ev.resolves {
                         crate::node_probe_poller::recover_alert(
                             inv,
                             ev.kind,
                             resolves,
-                            &subject,
                             &ev.payload,
-                            Some(&server.id),
+                            &server.id,
                             Some(alert_id),
                         )
                         .await;
                     } else {
                         let fixed = if auto_remediate {
-                            remediate_if_due(
-                                inv,
-                                server,
-                                alert_id,
-                                ev.kind,
-                                &subject,
-                                remediation_attempts,
-                            )
-                            .await
+                            remediate_if_due(inv, server, alert_id, ev.kind, remediation_attempts)
+                                .await
                         } else {
                             false
                         };
@@ -328,7 +311,7 @@ pub(super) async fn scan_once_inner(
                                 inv,
                                 ev.kind,
                                 ev.severity,
-                                &subject,
+                                crate::node_probe_poller::AlertSubject::Server(&server.id),
                                 &ev.payload,
                                 Some(alert_id),
                             )
@@ -394,7 +377,6 @@ async fn remediate_if_due(
     server: &Server,
     alert_id: i64,
     kind: &str,
-    subject: &str,
     attempts: &mut HashMap<i64, Instant>,
 ) -> bool {
     let Some(plan) = Remediation::for_kind(kind) else {
@@ -408,7 +390,7 @@ async fn remediate_if_due(
         return false;
     }
     attempts.insert(alert_id, now);
-    auto_remediate_alert(inv, server, alert_id, kind, plan, subject).await
+    auto_remediate_alert(inv, server, alert_id, kind, plan).await
 }
 
 pub(super) fn claim_one_shot_push(

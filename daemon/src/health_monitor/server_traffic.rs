@@ -54,12 +54,12 @@ pub(super) async fn check_server_traffic_limits(
             {
                 crate::node_probe_poller::audit_alert_fire(inv, &server.id, id, kind, &summary)
                     .await;
-                let subject = crate::node_probe_poller::server_subject(inv, &server.id).await;
+
                 crate::node_probe_poller::push_alert(
                     inv,
                     kind,
                     severity,
-                    &subject,
+                    crate::node_probe_poller::AlertSubject::Server(&server.id),
                     &payload,
                     Some(id),
                 )

@@ -1512,3 +1512,69 @@ async fn v2_alerts_ack_family_rejects_unknown_prefix() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn alerts_show_current_server_context_and_legacy_subscription_info() {
+    let dir = TempDir::new().unwrap();
+    let st = state(&dir).await;
+    seed(&st.inv, 2, 1, &[]).await;
+    let id = ServerId("s0".into());
+    st.inv
+        .set_server_display_name(&id, Some("Old name"))
+        .await
+        .unwrap();
+    for sid in [&id, &ServerId("s1".into())] {
+        st.inv
+            .insert_alert(
+                "server.unreachable",
+                Some(sid),
+                "warning",
+                "test outage",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    st.inv
+        .insert_alert("user.sub_no_traffic:u0", None, "warning", "legacy", None)
+        .await
+        .unwrap();
+    st.inv
+        .set_server_display_name(&id, Some("Current <node>"))
+        .await
+        .unwrap();
+    st.inv.set_server_hoster(&id, "Host & Co").await.unwrap();
+    st.inv
+        .set_server_billing(
+            &id,
+            &vpnctl_inventory::ServerBillingInput {
+                due_date: "2030-01-01".into(),
+                billing_cycle: vpnctl_inventory::BillingCycle::Monthly,
+                amount_cents: 0,
+                currency: "USD".into(),
+                auto_renew: false,
+                billing_url: Some("https://billing.example.invalid/hidden".into()),
+                notes: Some("private billing fixture".into()),
+                initial_payments_count: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let page = body_of(router(st), "GET", "/admin/alerts", None, None).await;
+    assert!(page.contains(r#"href="/admin/servers/s0""#));
+    assert!(page.contains(r#"data-server-id="s0" data-server-name="Current &lt;node&gt;""#));
+    assert!(page.contains("10.0.0.0 · Host &amp; Co · 0.00 USD / mo"));
+    assert!(page.contains("10.0.0.1"));
+    assert_eq!(page.matches("0.00 USD / mo").count(), 1);
+    assert!(!page.contains("Old name"));
+    assert!(!page.contains("private billing fixture"));
+    assert!(!page.contains("billing.example.invalid"));
+    let legacy = page
+        .split("<tr")
+        .find(|row| row.contains("user.sub_no_traffic"))
+        .unwrap();
+    assert!(legacy.contains(r#"aria-label="Information""#));
+    assert!(legacy.contains("No recorded traffic after subscription fetch"));
+    assert!(!legacy.contains(r#"aria-label="Warning""#));
+}

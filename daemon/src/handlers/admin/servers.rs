@@ -11,6 +11,15 @@ use super::helpers::{
 use crate::AppState;
 use crate::http_util::path_segment_encode;
 
+pub(crate) fn configured_hoster(hoster: &str) -> Option<&str> {
+    let trimmed = hoster.trim();
+    (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("generic")).then_some(trimmed)
+}
+
+pub(super) fn hoster_label(hoster: &str, lang: crate::i18n::Locale) -> &str {
+    configured_hoster(hoster).unwrap_or_else(|| crate::i18n::tr(lang, "not set", "не указан"))
+}
+
 pub(crate) fn fp_short(fp: &str) -> String {
     if let Some(hash) = fp.strip_prefix("SHA256:") {
         let chars: Vec<char> = hash.chars().collect();
@@ -109,7 +118,7 @@ fn server_row(
             }
             td { (super::path_availability::status_badge(path, lang)) }
             td.ed-grid__sm { (super::ssh_access::inline_status(s, ssh_access, lang)) }
-            td.ed-grid__mut { (s.hoster) }
+            td.ed-grid__mut { (hoster_label(&s.hoster, lang)) }
             td.num { b { (user_count) } " " (tr(lang, "users", "польз.")) }
             td.ed-grid__sm {
                 (visible_str)
@@ -384,4 +393,20 @@ pub(crate) async fn servers(
         }
     };
     Ok(render_page(&state, "servers", &theme, &accent, lang, body).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hoster_label;
+    use crate::i18n::Locale;
+
+    #[test]
+    fn hoster_label_localizes_blank_and_generic_providers() {
+        assert_eq!(hoster_label(" \t", Locale::En), "not set");
+        assert_eq!(hoster_label(" Generic ", Locale::Ru), "не указан");
+        assert_eq!(
+            hoster_label("Example Hosting", Locale::En),
+            "Example Hosting"
+        );
+    }
 }

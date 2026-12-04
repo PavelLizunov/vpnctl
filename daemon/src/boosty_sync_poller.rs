@@ -119,7 +119,7 @@ async fn note_sync_failure(inv: &SqliteInventory, err: &vpnctl_boosty_bridge::Br
                 inv,
                 SYNC_FAILED_ALERT_KIND,
                 "warning",
-                "boosty",
+                crate::node_probe_poller::AlertSubject::Text("boosty"),
                 &payload,
                 Some(alert_id),
             )

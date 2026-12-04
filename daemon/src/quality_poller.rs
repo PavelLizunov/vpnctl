@@ -392,12 +392,12 @@ async fn dispatch_quality_alert(
                     &summary,
                 )
                 .await;
-                let subject = crate::node_probe_poller::server_subject(inv, &server.id).await;
+
                 crate::node_probe_poller::push_alert(
                     inv,
                     "server.quality.degraded",
                     "warning",
-                    &subject,
+                    crate::node_probe_poller::AlertSubject::Server(&server.id),
                     &payload,
                     Some(id),
                 )
@@ -421,7 +421,6 @@ async fn dispatch_quality_alert(
                 }
             };
             if has_open {
-                let subject = crate::node_probe_poller::server_subject(inv, &server.id).await;
                 let payload = serde_json::json!({
                     "score": score.score,
                     "availability_pct": score.availability_pct,
@@ -440,9 +439,8 @@ async fn dispatch_quality_alert(
                     inv,
                     "server.quality.degraded",
                     "server.quality.degraded",
-                    &subject,
                     &payload,
-                    Some(&server.id),
+                    &server.id,
                     None,
                 )
                 .await;

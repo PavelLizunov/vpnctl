@@ -390,11 +390,13 @@ impl SqliteInventory {
         active_days: u32,
     ) -> Result<Vec<SubFetchStallUser>> {
         let sql = format!(
-            "WITH last_fetch AS (
+            "WITH matured_fetch AS (
                  SELECT user_id, MAX(ts) AS t
                  FROM sub_access_log
                  WHERE user_id IS NOT NULL AND is_vpn_egress = 0 AND status = 200
                    AND {pred}
+                   AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
+                   AND ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
                  GROUP BY user_id
              )
              SELECT lf.user_id AS user_id,
@@ -404,10 +406,8 @@ impl SqliteInventory {
                          AND (c.upload_bytes > 0 OR c.download_bytes > 0)) AS last_traffic,
                     CAST((julianday('now') - julianday(replace(lf.t, 'Z', ''))) * 24 * 60
                          AS INTEGER) AS age_min
-             FROM last_fetch lf
-             WHERE lf.t <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
-               AND lf.t >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
-               AND NOT EXISTS (
+             FROM matured_fetch lf
+             WHERE NOT EXISTS (
                    SELECT 1 FROM vpn_connection_stats c
                    WHERE c.user_id = lf.user_id AND c.ts >= lf.t
                      AND (c.upload_bytes > 0 OR c.download_bytes > 0))
