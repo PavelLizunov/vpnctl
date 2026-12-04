@@ -50,7 +50,7 @@ async fn collect_dashboard_data(state: &AppState) -> anyhow::Result<DashboardSta
 
 fn dashboard_summary_bar(
     stats: &DashboardStats,
-    flows: Markup,
+    flows: &Markup,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
@@ -375,7 +375,7 @@ async fn dashboard_render(
 
     let body = html! {
         div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageDashboard)) }
-        (dashboard_summary_bar(&stats, flows, lang))
+        (dashboard_summary_bar(&stats, &flows, lang))
         (detail_tabs(
             "/admin",
             tab.slug(),

@@ -126,9 +126,8 @@ pub(crate) async fn users(
 ) -> Result<Markup, Response> {
     let (theme, accent, lang) = theme_accent_lang(&headers);
 
-    let (user_rows, servers_list, grants_map, fleet_servers) = tokio::try_join!(
+    let (user_rows, grants_map, fleet_servers) = tokio::try_join!(
         state.inv.users_list_with_activity(),
-        state.inv.list_servers(),
         state.inv.servers_count_per_user(),
         state.inv.list_fleet_servers(),
     )

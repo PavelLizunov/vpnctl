@@ -935,6 +935,20 @@ mod tests {
         )
         .await;
 
+        // A further tick commits the unmatched bytes held for reconciliation.
+        persist_sources(
+            &inv,
+            &cache,
+            &server,
+            SourceReads {
+                clash: Err(TelemetryFailure::InvalidSnapshot),
+                stats: Ok(cumulative(4096, 8192)),
+            },
+            &HashSet::new(),
+            &verified(&["alice"]),
+        )
+        .await;
+
         let (live, clash, stats) = cache.observations(&server.id);
         assert!(live.is_none(), "no Clash measurement must be fabricated");
         assert!(matches!(

@@ -92,7 +92,7 @@ impl SnapshotCache {
                 .connections
                 .iter()
                 .all(|conn| connection_user(conn).is_none());
-        self.update(&server, |obs| {
+        self.update(server, |obs| {
             if obs
                 .snapshot
                 .as_ref()
@@ -129,16 +129,16 @@ impl SnapshotCache {
         });
     }
 
-    fn update(&self, server: &ServerId, f: impl FnOnce(&mut ServerObservations)) {
+    fn update(&self, server: ServerId, f: impl FnOnce(&mut ServerObservations)) {
         match self.inner.write() {
-            Ok(mut g) => f(g.entry(server.clone()).or_default()),
+            Ok(mut g) => f(g.entry(server).or_default()),
             Err(e) => tracing::warn!(target = "vpnctld::snapshot_cache", error = %e,
                 "could not update telemetry observations"),
         }
     }
 
     pub(crate) fn record_clash_failure(&self, server: &ServerId, failure: TelemetryFailure) {
-        self.update(server, |obs| {
+        self.update(server.clone(), |obs| {
             obs.clash_failure = Some((failure, Utc::now()));
             obs.unattributed_since = None;
         });
@@ -149,7 +149,7 @@ impl SnapshotCache {
         server: &ServerId,
         result: Result<(), TelemetryFailure>,
     ) {
-        self.update(server, |obs| obs.stats = Some((result, Utc::now())));
+        self.update(server.clone(), |obs| obs.stats = Some((result, Utc::now())));
     }
 
     pub fn forget(&self, server: &ServerId) {
@@ -171,7 +171,8 @@ impl SnapshotCache {
         let g = self.inner.read().ok()?;
         let obs = g.get(server)?;
         let entry = obs.snapshot.as_ref()?;
-        (obs.clash_failure.is_none() && !entry.is_stale(now, poll_interval)).then(|| entry.clone())
+        (obs.clash_failure.is_none() && !entry.is_stale(now, poll_interval))
+            .then(|| Arc::clone(entry))
     }
 
     pub fn get_live(&self, server: &ServerId) -> Option<Arc<ServerSnapshot>> {
@@ -552,19 +553,19 @@ mod tests {
             "1.1.1.1", "2.2.2.2", "443", "x", "tcp", 100, 200,
         )]);
 
-        c.store_at(sid.clone(), s.clone(), now);
+        c.store_at(sid.clone(), s, now);
         assert!(
             c.get_if_fresh(&sid, now, interval).is_some(),
             "a just-stored snapshot must be live"
         );
 
-        c.store_at(sid.clone(), s, now - chrono::Duration::seconds(3600));
+        let later = now + chrono::Duration::seconds(3600);
         assert!(
             c.get(&sid).is_some(),
             "raw get still sees the (stale) entry"
         );
         assert!(
-            c.get_if_fresh(&sid, now, interval).is_none(),
+            c.get_if_fresh(&sid, later, interval).is_none(),
             "a snapshot older than ~2 intervals must not be served as live"
         );
     }
