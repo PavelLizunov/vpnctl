@@ -1540,6 +1540,16 @@ async fn alerts_show_current_server_context_and_legacy_subscription_info() {
         .await
         .unwrap();
     st.inv
+        .insert_alert(
+            "sub_access.suspicious_local_ip:u0",
+            None,
+            "warning",
+            "test access event",
+            Some(r#"{"ip":"192.0.2.9","device_class":"Example client"}"#),
+        )
+        .await
+        .unwrap();
+    st.inv
         .set_server_display_name(&id, Some("Current <node>"))
         .await
         .unwrap();
@@ -1562,6 +1572,24 @@ async fn alerts_show_current_server_context_and_legacy_subscription_info() {
         .unwrap();
 
     let page = body_of(router(st), "GET", "/admin/alerts", None, None).await;
+    let mobile_tables: Vec<_> = page
+        .split(r#"<table class="ed-grid ed-alert-grid" role="table""#)
+        .skip(1)
+        .map(|part| part.split_once("</table>").unwrap().0)
+        .collect();
+    assert_eq!(mobile_tables.len(), 2);
+    for (table, extra_labels) in [
+        (mobile_tables[0], ["Source IP", "Client"]),
+        (mobile_tables[1], ["Kind", "Auto-resolve"]),
+    ] {
+        assert!(table.contains(r#"<tbody role="rowgroup">"#));
+        assert!(table.contains(r#"<td class="num" role="cell">"#));
+        for label in ["Opened", extra_labels[0], extra_labels[1]] {
+            assert!(table.contains(&format!(
+                r#"<span class="ed-alert-grid__label" aria-hidden="true">{label} · </span>"#
+            )));
+        }
+    }
     assert!(page.contains(r#"href="/admin/servers/s0""#));
     assert!(page.contains(r#"data-server-id="s0" data-server-name="Current &lt;node&gt;""#));
     assert!(page.contains("10.0.0.0 · Host &amp; Co · 0.00 USD / mo"));
