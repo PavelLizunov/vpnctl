@@ -8,8 +8,10 @@ use super::diff::{SINGBOX_LOG_TRIGGER_BYTES, diff_rows, is_one_shot_event};
 use super::fingerprint_drift::check_fingerprint_drift;
 use super::remediation::{Remediation, auto_remediate_alert};
 use super::specialized_checks::{
-    check_attribution_stall, check_sub_fetch_without_traffic, check_user_traffic_limits,
+    check_attribution_stall, check_sub_fetch_without_traffic_with_cache, check_user_traffic_limits,
 };
+
+use crate::snapshot_cache::SnapshotCache;
 
 const ONE_SHOT_PUSH_COOLDOWN: chrono::Duration = chrono::Duration::minutes(30);
 pub(super) const REMEDIATION_RETRY_INTERVAL: Duration = Duration::from_secs(60);
@@ -21,6 +23,13 @@ static LAST_ONE_SHOT_PUSH: std::sync::LazyLock<
 pub(crate) const DEFAULT_INTERVAL_SECS: u64 = 10 * 60;
 
 pub fn spawn_health_monitor(inv: SqliteInventory) -> tokio::task::JoinHandle<()> {
+    spawn_with_telemetry(inv, None)
+}
+
+pub(crate) fn spawn_with_telemetry(
+    inv: SqliteInventory,
+    cache: Option<SnapshotCache>,
+) -> tokio::task::JoinHandle<()> {
     use tokio::time::{MissedTickBehavior, interval};
 
     let interval_secs = crate::config::parse_positive_secs(
@@ -35,7 +44,9 @@ pub fn spawn_health_monitor(inv: SqliteInventory) -> tokio::task::JoinHandle<()>
         tick.tick().await;
         loop {
             tick.tick().await;
-            if let Err(e) = scan_once_inner(&inv, true, &mut remediation_attempts).await {
+            if let Err(e) =
+                scan_once_inner(&inv, true, &mut remediation_attempts, cache.as_ref()).await
+            {
                 tracing::warn!(
                     target = "vpnctld::health_monitor",
                     error = %e,
@@ -49,13 +60,14 @@ pub fn spawn_health_monitor(inv: SqliteInventory) -> tokio::task::JoinHandle<()>
 pub async fn scan_once(
     inv: &SqliteInventory,
 ) -> Result<(), vpnctl_inventory::SqliteInventoryError> {
-    scan_once_inner(inv, false, &mut HashMap::new()).await
+    scan_once_inner(inv, false, &mut HashMap::new(), None).await
 }
 
 pub(super) async fn scan_once_inner(
     inv: &SqliteInventory,
     auto_remediate: bool,
     remediation_attempts: &mut HashMap<i64, Instant>,
+    cache: Option<&SnapshotCache>,
 ) -> Result<(), vpnctl_inventory::SqliteInventoryError> {
     let servers = inv.list_fleet_servers().await?;
     let open_alerts = if auto_remediate {
@@ -355,14 +367,17 @@ pub(super) async fn scan_once_inner(
             "check_fingerprint_drift failed; fingerprint pass skipped this tick"
         );
     }
-    if let Err(e) = check_attribution_stall(inv, &servers).await {
+    if let Some(cache) = cache
+        && let Err(e) =
+            check_attribution_stall(inv, &servers, cache, &open_alerts, chrono::Utc::now()).await
+    {
         tracing::warn!(
             target = "vpnctld::health_monitor",
             error = %e,
             "check_attribution_stall failed; attribution pass skipped this tick"
         );
     }
-    if let Err(e) = check_sub_fetch_without_traffic(inv).await {
+    if let Err(e) = check_sub_fetch_without_traffic_with_cache(inv, cache).await {
         tracing::warn!(
             target = "vpnctld::health_monitor",
             error = %e,

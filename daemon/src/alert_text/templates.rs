@@ -611,22 +611,21 @@ pub fn render_alert(
             pick(
                 loc,
                 format!("Per-user attribution stalled — {subj}"),
-                format!("Не считается per-user трафик — {subj}"),
+                format!("Clash не определяет пользователей — {subj}"),
             ),
             pick(
                 loc,
                 format!(
-                    "{subj} has active connections but clash-api hasn't returned per-user attribution for a while — this node's per-user stats are temporarily blind."
+                    "Clash reported active sing-box flows without known usernames on {subj}. A fresh flow with a known username is required to clear the warning."
                 ),
                 format!(
-                    "На ноде {subj} есть активные соединения, но clash-api какое-то время не отдаёт привязку к юзерам — подушевая статистика по ноде временно слепа."
+                    "Clash видит активные потоки sing-box на {subj} без известных имён пользователей. Тревога снимется после свежего замера с известным именем."
                 ),
             ),
             Some(pick(
                 loc,
-                "Usually self-heals. If it persists, check clash-api / sing-box on the node."
-                    .into(),
-                "Обычно само чинится. Держится — проверь clash-api/sing-box на ноде.".into(),
+                "Open the server Activity tab to check the latest Clash observation.".into(),
+                "Последний замер Clash доступен на вкладке «Активность» сервера.".into(),
             )),
         ),
         "user.sub_no_traffic" => {
@@ -636,6 +635,30 @@ pub fn render_alert(
             let when = fetch_age
                 .map(|m| pick(loc, format!("{m} min ago"), format!("{m} мин назад")))
                 .unwrap_or_else(|| pick(loc, "recently".into(), "недавно".into()));
+            let coverage = match (
+                u(payload, "stats_nodes_fresh"),
+                u(payload, "stats_nodes_eligible"),
+            ) {
+                (Some(0), Some(0)) => pick(
+                    loc,
+                    " No granted nodes use the sing-box Stats collector.".into(),
+                    " У выданных узлов нет сборщика Stats sing-box.".into(),
+                ),
+                (Some(fresh), Some(total)) => pick(
+                    loc,
+                    format!(
+                        " At the time of the alert, {fresh}/{total} granted sing-box nodes had fresh Stats readings."
+                    ),
+                    format!(
+                        " На момент уведомления свежие замеры Stats были у {fresh}/{total} узлов sing-box с выданным доступом."
+                    ),
+                ),
+                _ => pick(
+                    loc,
+                    " Stats coverage was unavailable.".into(),
+                    " Покрытие Stats неизвестно.".into(),
+                ),
+            };
             (
                 pick(
                     loc,
@@ -645,10 +668,10 @@ pub fn render_alert(
                 pick(
                     loc,
                     format!(
-                        "This check used a subscription request for <b>{subj}</b> made {when}. No VPN traffic was recorded for this user after that request."
+                        "This check used a subscription request for <b>{subj}</b> made {when}. No VPN traffic was recorded for this user after that request. The check uses stored per-user byte counters, whose coverage depends on the protocol and the collector.{coverage}"
                     ),
                     format!(
-                        "Для этой проверки выбран запрос подписки пользователя <b>{subj}</b>, сделанный {when}. После этого запроса VPN-трафик пользователя не зафиксирован."
+                        "Для этой проверки выбран запрос подписки пользователя <b>{subj}</b>, сделанный {when}. После этого запроса VPN-трафик пользователя не зафиксирован. Проверка использует сохранённые байты пользователя. Покрытие зависит от протокола и работы сборщика.{coverage}"
                     ),
                 ),
                 None,

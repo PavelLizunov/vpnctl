@@ -204,7 +204,10 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
         vpnctl_core::ServerId,
         Option<vpnctl_inventory::NodeHealthRow>,
     )],
-    active_conns: &[(vpnctl_core::ServerId, Option<usize>)],
+    active_conns: &std::collections::HashMap<
+        vpnctl_core::ServerId,
+        crate::handlers::admin::live_telemetry::NodeTelemetry,
+    >,
     traffic_24h: &crate::handlers::admin::nic_traffic::NicWindow,
     kernel_versions: &[(vpnctl_core::ServerId, Option<String>)],
     current_paths: &std::collections::HashMap<
@@ -247,7 +250,7 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                             th { (tr(lang, "Availability", "Доступность")) }
                             th.num { (tr(lang, "disk", "диск")) }
                             th.num { (tr(lang, "mem", "память")) }
-                            th.num { (tr(lang, "conns", "подкл.")) }
+                            th { (tr(lang, "sing-box flows", "Потоки sing-box")) }
                             th.num { (tr(lang, "traffic 24h", "трафик 24ч")) }
                             th { (tr(lang, "share of traffic", "доля трафика")) }
                             th { (tr(lang, "kernel versions", "версии ядер")) }
@@ -262,10 +265,6 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                 .and_then(|(_, h)| h.as_ref());
                             @let probe_age = health.map(|h| now - h.ts);
                             @let probe_stale = probe_age.is_some_and(|age| age.num_seconds() > PROBE_STALE_SECONDS);
-                            @let conns = active_conns
-                                .iter()
-                                .find(|(id, _)| *id == s.id)
-                                .and_then(|(_, c)| *c);
                             @let kv_json = kernel_versions
                                 .iter()
                                 .find(|(id, _)| *id == s.id)
@@ -307,11 +306,8 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                         None => span.ed-grid__mut { (dash) },
                                     }
                                 }
-                                td.num {
-                                    @match conns {
-                                        Some(c) => @if busiest { b { (c) } } @else { (c) },
-                                        None => span.ed-grid__mut { (dash) },
-                                    }
+                                td {
+                                    @if let Some(telemetry) = active_conns.get(&s.id) { (telemetry.cell(lang)) }
                                 }
                                 td.num {
                                     @match traffic {

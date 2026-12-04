@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 607 (383 prod / 224 test)
-- **Total Rust LOC:** 241,940 (124,718 prod / 117,222 test)
+- **Tracked Rust Files:** 609 (385 prod / 224 test)
+- **Total Rust LOC:** 243,444 (126,139 prod / 117,305 test)
 - **Database Migrations:** 82
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 166
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib | 1,447 (13) | 0 (0) | **1,447** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 64 tests | 21,173 (68) | 30,713 (70) | **51,886** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 64 tests | 21,174 (68) | 30,724 (70) | **51,898** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 75,667 (219) | 71,316 (113) | **146,983** |
-| **Total** | | | | **124,718 (383)** | **117,222 (224)** | **241,940** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 77,087 (221) | 71,388 (113) | **148,475** |
+| **Total** | | | | **126,139 (385)** | **117,305 (224)** | **243,444** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -37,11 +37,11 @@
 | `daemon/src/handlers/p100_spec_tests.rs` | 2,197 | `daemon` | Test |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
 | `crates/kernels/src/sing_box/tests.rs` | 1,890 | `crates/kernels` | Prod |
+| `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
 | `crates/ssh/src/subprocess.rs` | 1,865 | `crates/ssh` | Prod |
-| `daemon/src/health_monitor/tests.rs` | 1,842 | `daemon` | Prod |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |
-| `daemon/tests/admin_smoke/users.rs` | 1,739 | `daemon` | Test |
+| `daemon/tests/admin_smoke/users.rs` | 1,742 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/servers.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,614 | `daemon` | Test |
@@ -54,7 +54,7 @@
 | `daemon/tests/spec_corp_policy_eligibility.rs` | 1,404 | `daemon` | Test |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,398 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,378 | `daemon` | Test |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,324 | `daemon` | Test |
+| `daemon/tests/admin_smoke/dashboard.rs` | 1,367 | `daemon` | Test |
 
 ## Database Migrations (82)
 

@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::IpAddr;
 
-use crate::handlers::admin::icons::{icon, status};
+use crate::handlers::admin::icons::status;
 use chrono::{DateTime, Utc};
 use maud::{Markup, html};
 
@@ -9,115 +9,21 @@ use crate::AppState;
 use crate::handlers::admin::helpers::{ServerNames, format_msk, format_msk_iso, named_server};
 use crate::i18n::{Locale, tr};
 
-pub(crate) async fn user_online_badge(
+pub(crate) fn user_online_badge(
     state: &AppState,
     uid: &vpnctl_core::UserId,
-    server_ids: &[vpnctl_core::ServerId],
-    last_seen: Option<DateTime<Utc>>,
+    servers: &[vpnctl_core::Server],
     names: &ServerNames,
     lang: Locale,
 ) -> Markup {
-    let mut conns_per_server: BTreeMap<String, u32> = BTreeMap::new();
-    let mut unresolved: HashMap<String, Vec<String>> = HashMap::new();
-    for sid in server_ids {
-        let Some(snap) = state.snapshot_cache.get_live(sid) else {
-            continue;
-        };
-        for c in &snap.snapshot.connections {
-            match c.metadata.user.as_deref() {
-                Some(u) if u == uid.0.as_str() => {
-                    *conns_per_server.entry(sid.0.clone()).or_insert(0) += 1;
-                }
-                Some(_) => {}
-                None => {
-                    if !c.metadata.source_ip.is_empty() {
-                        unresolved
-                            .entry(c.metadata.source_ip.clone())
-                            .or_default()
-                            .push(sid.0.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    if !unresolved.is_empty() {
-        let ips: Vec<String> = unresolved.keys().cloned().collect();
-        match state.inv.users_for_source_ips(&ips, 7).await {
-            Ok(map) => {
-                for (ip, candidates) in &map {
-                    let owner_is_user = candidates
-                        .first()
-                        .map(|(u, _)| u.0.as_str() == uid.0.as_str())
-                        .unwrap_or(false);
-                    if owner_is_user && let Some(servers) = unresolved.get(ip) {
-                        for s in servers {
-                            *conns_per_server.entry(s.clone()).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "users_for_source_ips (online badge fallback) failed");
-            }
-        }
-    }
-
-    let total_conns: u32 = conns_per_server.values().copied().sum();
-    let online = total_conns > 0;
-
+    let presence =
+        crate::handlers::admin::live_telemetry::Presence::collect(&state.snapshot_cache, servers);
     html! {
-        @if online {
-            @let server_count = conns_per_server.len();
-            span.ed-stat.ed-stat--active
-                title=(tr(
-                    lang,
-                    "Presence — live from each node's clash-api snapshot (≤5 min old). Connections without a known user are attributed by source IP; unseen IPs remain uncounted.",
-                    "Присутствие — live-снимок clash-api каждой ноды (не старше 5 мин). Соединения без известного юзера атрибутируются по source IP; незнакомые IP не учитываются.",
-                )) {
-                (icon("circle"))
-                b { (tr(lang, "online", "онлайн")) }
-                " · " (total_conns) " "
-                @if total_conns == 1 { (tr(lang, "conn", "соединение")) }
-                @else { (tr(lang, "conns", "соединений")) }
-                " "
-                @if server_count == 1 { (tr(lang, "on ", "на ")) }
-                @else { (tr(lang, "across ", "на ")) }
-                span.ed-mono {
-                    @for (index, sid) in conns_per_server.keys().enumerate() {
-                        @if index > 0 { ", " }
-                        (named_server(&vpnctl_core::ServerId(sid.clone()), names))
-                    }
-                }
-            }
-        } @else {
-            span.ed-stat.ed-stat--unknown
-                title=(tr(lang, "Presence — no live connection in the latest clash-api snapshots.", "Присутствие — в последних снимках clash-api нет активных соединений.")) {
-                (icon("circle-dashed"))
-                (tr(lang, "offline", "офлайн"))
-                " · "
-                @match last_seen {
-                    Some(ts) => {
-                        @let ago = humanize_since(ts, lang);
-                        (tr(lang, "last seen ", "последний раз ")) (ago)
-                    }
-                    None => (tr(lang, "never connected", "ни разу не подключался")),
-                }
-            }
+        (presence.badge(uid, lang))
+        @for (index, sid) in presence.nodes(uid).enumerate() {
+            (if index == 0 { " · " } else { ", " })
+            span.ed-mono { (named_server(&vpnctl_core::ServerId(sid.into()), names)) }
         }
-    }
-}
-
-fn humanize_since(ts: DateTime<Utc>, lang: Locale) -> String {
-    let secs = (Utc::now() - ts).num_seconds().max(0);
-    if secs < 60 {
-        tr(lang, "just now", "только что").to_string()
-    } else if secs < 3600 {
-        format!("{}{}", secs / 60, tr(lang, "m ago", "м назад"))
-    } else if secs < 86_400 {
-        format!("{}{}", secs / 3600, tr(lang, "h ago", "ч назад"))
-    } else {
-        format!("{}{}", secs / 86_400, tr(lang, "d ago", "д назад"))
     }
 }
 

@@ -136,18 +136,13 @@ async fn phase4b_server_detail_renders_live_activity_section_when_no_samples() {
         "section must explain full NIC coverage including unattributed traffic"
     );
     assert!(
-        html.contains("active now")
+        html.contains("sing-box flows")
             && html.contains("RX incoming 24h")
             && html.contains("TX outgoing 24h"),
         "all 4 tile labels must render"
     );
-    assert!(
-        html.contains("last poll: ") && html.contains("never"),
-        "empty-state must read «last poll: never»"
-    );
-    let tile = html.split_once("active now</div>").unwrap().1;
-    let value = tile.split_once('>').unwrap().1.split_once('<').unwrap().0;
-    assert_eq!(value, "—", "no sample must be shown as unknown, not zero");
+    assert!(html.contains("last stored sample: <b>never</b>"));
+    assert!(html.contains("Awaiting first sample"));
 }
 
 #[tokio::test]
@@ -156,24 +151,22 @@ async fn server_detail_active_now_clears_after_a_successful_empty_poll() {
     let s = state(&dir).await;
     seed(&s.inv, 1, 0, &[]).await;
     let sid = ServerId("s0".into());
-    for active_connections in [7, 0] {
-        s.inv
-            .record_vpn_stats(
-                &sid,
-                &[VpnStatsDelta {
-                    user_id: None,
-                    upload_bytes: 0,
-                    download_bytes: 0,
-                    active_connections,
-                }],
-            )
-            .await
-            .unwrap();
-    }
+    s.inv
+        .record_vpn_stats(
+            &sid,
+            &[VpnStatsDelta {
+                user_id: None,
+                upload_bytes: 0,
+                download_bytes: 0,
+                active_connections: 7,
+            }],
+        )
+        .await
+        .unwrap();
+    s.snapshot_cache.store(sid, Snapshot::default());
     let html = fetch_html(router(s), "/admin/servers/s0/activity").await;
-    let tile = html.split_once("active now</div>").unwrap().1;
-    let value = tile.split_once('>').unwrap().1.split_once('<').unwrap().0;
-    assert_eq!(value, "0", "the previous non-zero count must be cleared");
+    assert!(html.contains("<b>0</b> observed sing-box flows"));
+    assert!(html.contains("no active connections"));
 }
 
 #[tokio::test]
@@ -201,7 +194,7 @@ async fn phase4c_server_detail_renders_empty_state_when_no_snapshot() {
         "server-detail must surface the Phase 4c section eyebrow even without data"
     );
     assert!(
-        html.contains("No clash-api snapshot for this server yet"),
+        html.contains("Awaiting first sample"),
         "empty-state copy must explain the 5-minute poller cadence"
     );
 }
@@ -298,7 +291,7 @@ async fn phase4c_server_detail_renders_top_destinations_and_sources_from_snapsho
     assert!(html.contains(">tcp<") || html.contains("tcp"));
     assert!(html.contains("udp"));
     assert!(
-        html.contains("does not report the user of a connection"),
+        html.contains("Subscription requests"),
         "section must explain the per-user attribution caveat"
     );
 }
@@ -428,11 +421,11 @@ async fn phase4d_server_detail_falls_back_to_sub_access_when_no_log_attribution(
         "sub_access fallback must link the source IP to falluser when log attribution is empty"
     );
     assert!(
-        html.contains(">sub<"),
+        html.contains("Subscription requests"),
         "tag «sub» must indicate fallback-via-sub_access"
     );
     assert!(
-        !html.contains(">log<"),
+        !html.contains("observed in Clash"),
         "no «log» tag when log attribution map is empty"
     );
 }
@@ -491,8 +484,8 @@ async fn phase4d_server_detail_renders_dash_when_neither_log_nor_sub_has_attribu
         "orphan source IP must NOT link to any user-detail; window: …{window}…"
     );
     assert!(
-        window.contains("—"),
-        "«likely user» cell must render «—» for orphan IP, got window: …{window}…"
+        window.contains("1 unattributed flow"),
+        "the source cell must count anonymous flows, got window: …{window}…"
     );
 }
 
@@ -868,7 +861,7 @@ async fn server_detail_network_split_empty_state_when_no_snapshot() {
         "network-split eyebrow must render even with no snapshot"
     );
     assert!(
-        html.contains("No clash-api snapshot for this server yet"),
+        html.contains("Awaiting first sample"),
         "network-split must render an empty-state when no snapshot"
     );
 }

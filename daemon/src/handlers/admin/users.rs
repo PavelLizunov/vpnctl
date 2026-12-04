@@ -11,6 +11,7 @@ use super::helpers::{
     format_msk_iso, humanize_bytes, internal_error, named_server, render_page, server_names,
     theme_accent_lang,
 };
+use super::live_telemetry::Presence;
 use crate::AppState;
 use crate::http_util::path_segment_encode;
 
@@ -60,13 +61,14 @@ fn date_cell(date: Option<chrono::DateTime<chrono::Utc>>) -> Markup {
 fn user_row(
     idx: usize,
     row: &UserListRow<'_>,
-    live_conns: u32,
+    presence: &Presence,
     traffic_24h: u64,
     traffic_server: Option<&str>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
     let u = row.user;
+    let live_conns = presence.count(&u.id);
     let grants_count = row.grants_count;
     let sub_token_preview = u.sub_token.as_deref().map(mask_secret);
     let uuid_preview: String = u.uuid.chars().take(8).collect();
@@ -80,18 +82,7 @@ fn user_row(
         tr class=(if live_conns > 0 { "on-green" } else { "" }) {
             td.ed-grid__mut { (format!("{:02}", idx + 1)) }
             td { a.ed-grid__id href=(detail_href) { (u.id.0) } }
-            td {
-                @if live_conns > 0 {
-                    span.ed-stat.ed-stat--active {
-                        (icon("circle"))
-                        (tr(lang, "online", "онлайн")) " · " (live_conns) " "
-                        @if live_conns == 1 { (tr(lang, "conn", "соединение")) }
-                        @else { (tr(lang, "conns", "соединений")) }
-                    }
-                } @else {
-                    span.ed-grid__mut { "— " (tr(lang, "offline", "офлайн")) }
-                }
-            }
+            td { (presence.badge(&u.id, lang)) }
             (date_cell(row.created_at))
             (date_cell(row.last_activity))
             td.num {
@@ -201,17 +192,8 @@ pub(crate) async fn users(
     });
     let traffic_of = |id: &UserId| traffic_24h.get(id).copied().unwrap_or(0);
 
-    let presence_servers = selected_server.map_or(servers_list.as_slice(), std::slice::from_ref);
-    let mut live_conns_per_user: HashMap<String, u32> = HashMap::new();
-    for server in presence_servers {
-        if let Some(snap) = state.snapshot_cache.get_live(&server.id) {
-            for connection in &snap.snapshot.connections {
-                if let Some(user_id) = connection.metadata.user.as_deref() {
-                    *live_conns_per_user.entry(user_id.to_string()).or_default() += 1;
-                }
-            }
-        }
-    }
+    let presence_servers = selected_server.map_or(fleet_servers.as_slice(), std::slice::from_ref);
+    let presence = Presence::collect(&state.snapshot_cache, presence_servers);
 
     let q_lower = query
         .q
@@ -522,7 +504,7 @@ pub(crate) async fn users(
                             (user_row(
                                 display_idx,
                                 row,
-                                live_conns_per_user.get(&row.user.id.0).copied().unwrap_or(0),
+                                &presence,
                                 traffic_of(&row.user.id),
                                 selected_server.map(|server| server.id.0.as_str()),
                                 lang,
