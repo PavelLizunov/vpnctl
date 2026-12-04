@@ -146,7 +146,7 @@ async fn phase4b_dashboard_renders_vpn_activity_tile_with_per_server_breakdown()
             .expect("busy server link must render in the VPN-activity breakdown");
     let busy_row = &html[busy_pos..busy_pos.saturating_add(400)];
     assert!(
-        busy_row.contains(">—<") && !busy_row.contains(">7<"),
+        busy_row.contains("Awaiting first sample") && !busy_row.contains(">7<"),
         "without a fresh snapshot the historical peak must not appear as active now: …{busy_row}…"
     );
     assert!(
@@ -191,36 +191,79 @@ async fn dashboard_active_now_uses_only_fresh_snapshots_in_every_history_window(
     };
     for window in ["24h", "7d", "30d", "all"] {
         let uri = format!("/admin/activity?vpn_window={window}");
-        for (observed_at, expected) in [(Utc::now() - Duration::days(365), "—"), (Utc::now(), "1")]
-        {
-            cache.store_at(sid.clone(), snapshot.clone(), observed_at);
-            let html = fetch_html(app.clone(), &uri).await;
-            let activity = html.split_once("Full server traffic · ").unwrap().1;
-            let tile = activity.split_once("active now</div>").unwrap().1;
-            let value = tile.split_once('>').unwrap().1.split_once('<').unwrap().0;
-            assert_eq!(value, expected, "window={window}");
-            let row = activity
-                .split_once("href=\"/admin/servers/s0/activity\"")
-                .unwrap()
-                .1;
-            let active_cell = row.split_once("</td>").unwrap().1;
-            let value = active_cell
-                .split_once('>')
-                .unwrap()
-                .1
-                .split_once('<')
-                .unwrap()
-                .0;
-            assert_eq!(value, expected, "window={window}");
-        }
+        cache.forget(&sid);
+        cache.store_at(
+            sid.clone(),
+            snapshot.clone(),
+            Utc::now() - Duration::days(365),
+        );
+        let html = fetch_html(app.clone(), &uri).await;
+        assert!(
+            html.contains(
+                r#"data-fresh-nodes="0" data-total-nodes="1">No fresh sing-box snapshots"#
+            ),
+            "{window}"
+        );
+        assert!(html.contains(">Stale<"), "{window}");
+        cache.store(sid.clone(), snapshot.clone());
+        let html = fetch_html(app.clone(), &uri).await;
+        assert_eq!(
+            html.matches("<b>1</b> observed sing-box flow").count(),
+            2,
+            "{window}"
+        );
     }
     cache.store(sid, Snapshot::default());
     let html = fetch_html(app, "/admin/activity").await;
-    let activity = html.split_once("Full server traffic · ").unwrap().1;
-    let tile = activity.split_once("active now</div>").unwrap().1;
+    assert_eq!(html.matches("<b>0</b> observed sing-box flows").count(), 2);
+}
+
+#[tokio::test]
+async fn dashboard_flow_total_shows_partial_coverage_in_overview_and_activity() {
+    use vpnctld::clash_api::{Connection, ConnectionMeta, Snapshot};
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 4, 0, &[]).await;
+    let workload = ServerId("s3".into());
+    s.inv
+        .set_server_role(&workload, vpnctl_inventory::ServerRole::WorkloadOnly)
+        .await
+        .unwrap();
+    s.snapshot_cache.store(workload, Snapshot::default());
+    s.snapshot_cache
+        .store(ServerId("s0".into()), Snapshot::default());
+    let cache = s.snapshot_cache.clone();
+    let app = router(s);
+    let html = fetch_html(app.clone(), "/admin/").await;
+    assert!(html.contains("1 outside Clash coverage"));
+    assert!(
+        html.contains(
+            r#"data-fresh-nodes="1" data-total-nodes="3"><b>0</b> observed sing-box flows"#
+        )
+    );
+    cache.store(
+        ServerId("s1".into()),
+        Snapshot {
+            connections: vec![
+                Connection {
+                    id: "flow".into(),
+                    upload: 0,
+                    download: 0,
+                    start: String::new(),
+                    metadata: ConnectionMeta::default(),
+                };
+                3
+            ],
+            ..Snapshot::default()
+        },
+    );
+    let html = fetch_html(app, "/admin/activity").await;
     assert_eq!(
-        tile.split_once('>').unwrap().1.split_once('<').unwrap().0,
-        "0"
+        html.matches(
+            r#"data-fresh-nodes="2" data-total-nodes="3"><b>3</b> observed sing-box flows"#
+        )
+        .count(),
+        2
     );
 }
 

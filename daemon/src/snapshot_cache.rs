@@ -17,18 +17,52 @@ impl ServerSnapshot {
     pub fn is_stale(&self, now: DateTime<Utc>, poll_interval: Duration) -> bool {
         let threshold = chrono::Duration::from_std(poll_interval.saturating_mul(2))
             .unwrap_or(chrono::Duration::MAX);
-        now.signed_duration_since(self.observed_at) > threshold
+        let age = now.signed_duration_since(self.observed_at);
+        age < chrono::Duration::zero() || age > threshold
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TelemetryFailure {
+    Configuration,
+    Ssh,
+    InvalidSnapshot,
+    ReadStats,
+    StoreStats,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservationStatus {
+    Waiting,
+    Fresh(DateTime<Utc>),
+    Stale(DateTime<Utc>),
+    Failed(TelemetryFailure, DateTime<Utc>),
+}
+
+pub(crate) const ATTRIBUTION_MIN_FLOWS: usize = 5;
+pub(crate) const ATTRIBUTION_STALL_WINDOW: chrono::Duration = chrono::Duration::minutes(15);
+
 #[derive(Debug, Default)]
-struct CacheState {
-    snapshots: HashMap<ServerId, Arc<ServerSnapshot>>,
+struct ServerObservations {
+    snapshot: Option<Arc<ServerSnapshot>>,
+    clash_failure: Option<(TelemetryFailure, DateTime<Utc>)>,
+    stats: Option<(Result<(), TelemetryFailure>, DateTime<Utc>)>,
+    unattributed_since: Option<DateTime<Utc>>,
+    attribution_verified: bool,
+    last_round: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttributionObservation {
+    Unknown,
+    Attributed(DateTime<Utc>),
+    Observing,
+    Stalled,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotCache {
-    inner: Arc<RwLock<CacheState>>,
+    inner: Arc<RwLock<HashMap<ServerId, ServerObservations>>>,
 }
 
 impl SnapshotCache {
@@ -41,41 +75,91 @@ impl SnapshotCache {
     }
 
     pub fn store_at(&self, server: ServerId, snap: Snapshot, observed_at: DateTime<Utc>) {
-        let entry = Arc::new(ServerSnapshot {
-            snapshot: snap,
-            observed_at,
+        self.store_observation(server, snap, observed_at, true, None);
+    }
+
+    pub(crate) fn store_observation(
+        &self,
+        server: ServerId,
+        snap: Snapshot,
+        observed_at: DateTime<Utc>,
+        attribution_verified: bool,
+        round: Option<u64>,
+    ) {
+        let unattributed = attribution_verified
+            && snap.connections.len() >= ATTRIBUTION_MIN_FLOWS
+            && snap
+                .connections
+                .iter()
+                .all(|conn| connection_user(conn).is_none());
+        self.update(server, |obs| {
+            if obs
+                .snapshot
+                .as_ref()
+                .is_some_and(|prev| prev.observed_at >= observed_at)
+                || obs.clash_failure.is_some_and(|(_, at)| at > observed_at)
+            {
+                return;
+            }
+            obs.unattributed_since = if unattributed {
+                let previous_is_fresh = obs
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|prev| !prev.is_stale(observed_at, poll_interval()));
+                let consecutive_round = match (obs.last_round, round) {
+                    (Some(last), Some(current)) => last.checked_add(1) == Some(current),
+                    (None, None) => true,
+                    _ => false,
+                };
+                Some(if previous_is_fresh && consecutive_round {
+                    obs.unattributed_since.unwrap_or(observed_at)
+                } else {
+                    observed_at
+                })
+            } else {
+                None
+            };
+            obs.snapshot = Some(Arc::new(ServerSnapshot {
+                snapshot: snap,
+                observed_at,
+            }));
+            obs.clash_failure = None;
+            obs.attribution_verified = attribution_verified;
+            obs.last_round = round;
         });
+    }
+
+    fn update(&self, server: ServerId, f: impl FnOnce(&mut ServerObservations)) {
         match self.inner.write() {
-            Ok(mut g) => {
-                g.snapshots.insert(server, entry);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target = "vpnctld::snapshot_cache",
-                    error = %e,
-                    "snapshot cache RwLock poisoned — skipping store; next tick recovers"
-                );
-            }
+            Ok(mut g) => f(g.entry(server).or_default()),
+            Err(e) => tracing::warn!(target = "vpnctld::snapshot_cache", error = %e,
+                "could not update telemetry observations"),
         }
     }
 
+    pub(crate) fn record_clash_failure(&self, server: &ServerId, failure: TelemetryFailure) {
+        self.update(server.clone(), |obs| {
+            obs.clash_failure = Some((failure, Utc::now()));
+            obs.unattributed_since = None;
+        });
+    }
+
+    pub(crate) fn record_stats_result(
+        &self,
+        server: &ServerId,
+        result: Result<(), TelemetryFailure>,
+    ) {
+        self.update(server.clone(), |obs| obs.stats = Some((result, Utc::now())));
+    }
+
     pub fn forget(&self, server: &ServerId) {
-        match self.inner.write() {
-            Ok(mut g) => {
-                g.snapshots.remove(server);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target = "vpnctld::snapshot_cache",
-                    error = %e,
-                    "snapshot cache RwLock poisoned — skipping forget; next tick recovers"
-                );
-            }
+        if let Ok(mut g) = self.inner.write() {
+            g.remove(server);
         }
     }
 
     pub fn get(&self, server: &ServerId) -> Option<Arc<ServerSnapshot>> {
-        self.inner.read().ok()?.snapshots.get(server).cloned()
+        self.inner.read().ok()?.get(server)?.snapshot.clone()
     }
 
     pub fn get_if_fresh(
@@ -84,17 +168,106 @@ impl SnapshotCache {
         now: DateTime<Utc>,
         poll_interval: Duration,
     ) -> Option<Arc<ServerSnapshot>> {
-        let entry = self.get(server)?;
-        (!entry.is_stale(now, poll_interval)).then_some(entry)
+        let g = self.inner.read().ok()?;
+        let obs = g.get(server)?;
+        let entry = obs.snapshot.as_ref()?;
+        (obs.clash_failure.is_none() && !entry.is_stale(now, poll_interval))
+            .then(|| Arc::clone(entry))
     }
 
     pub fn get_live(&self, server: &ServerId) -> Option<Arc<ServerSnapshot>> {
-        self.get_if_fresh(
-            server,
-            Utc::now(),
-            Duration::from_secs(crate::clash_poller::poll_interval_secs()),
-        )
+        self.get_if_fresh(server, Utc::now(), poll_interval())
     }
+
+    pub(crate) fn observations(
+        &self,
+        server: &ServerId,
+    ) -> (
+        Option<Arc<ServerSnapshot>>,
+        ObservationStatus,
+        ObservationStatus,
+    ) {
+        let Some(g) = self.inner.read().ok() else {
+            return (None, ObservationStatus::Waiting, ObservationStatus::Waiting);
+        };
+        let Some(obs) = g.get(server) else {
+            return (None, ObservationStatus::Waiting, ObservationStatus::Waiting);
+        };
+        let now = Utc::now();
+        let snapshot = obs.snapshot.as_ref();
+        let clash = match (obs.clash_failure, snapshot) {
+            (Some((error, at)), _) => ObservationStatus::Failed(error, at),
+            (None, Some(snap)) if snap.is_stale(now, poll_interval()) => {
+                ObservationStatus::Stale(snap.observed_at)
+            }
+            (None, Some(snap)) => ObservationStatus::Fresh(snap.observed_at),
+            _ => ObservationStatus::Waiting,
+        };
+        let stats = match obs.stats {
+            Some((Err(error), at)) => ObservationStatus::Failed(error, at),
+            Some((Ok(()), at)) if now >= at && now - at <= fresh_window() => {
+                ObservationStatus::Fresh(at)
+            }
+            Some((Ok(()), at)) => ObservationStatus::Stale(at),
+            None => ObservationStatus::Waiting,
+        };
+        let live = snapshot
+            .filter(|_| matches!(clash, ObservationStatus::Fresh(_)))
+            .cloned();
+        (live, clash, stats)
+    }
+
+    pub(crate) fn attribution(
+        &self,
+        server: &ServerId,
+        now: DateTime<Utc>,
+    ) -> AttributionObservation {
+        let Some(g) = self.inner.read().ok() else {
+            return AttributionObservation::Unknown;
+        };
+        let Some(obs) = g.get(server) else {
+            return AttributionObservation::Unknown;
+        };
+        let Some(snap) = obs.snapshot.as_ref() else {
+            return AttributionObservation::Unknown;
+        };
+        if !obs.attribution_verified
+            || obs.clash_failure.is_some()
+            || snap.is_stale(now, poll_interval())
+        {
+            return AttributionObservation::Unknown;
+        }
+        if snap
+            .snapshot
+            .connections
+            .iter()
+            .any(|conn| connection_user(conn).is_some())
+        {
+            return AttributionObservation::Attributed(snap.observed_at);
+        }
+        if obs
+            .unattributed_since
+            .is_some_and(|since| snap.observed_at - since >= ATTRIBUTION_STALL_WINDOW)
+        {
+            return AttributionObservation::Stalled;
+        }
+        AttributionObservation::Observing
+    }
+}
+
+fn poll_interval() -> Duration {
+    Duration::from_secs(crate::clash_poller::poll_interval_secs())
+}
+
+fn fresh_window() -> chrono::Duration {
+    chrono::Duration::from_std(poll_interval().saturating_mul(2)).unwrap_or(chrono::Duration::MAX)
+}
+
+pub(crate) fn connection_user(conn: &crate::clash_api::Connection) -> Option<&str> {
+    conn.metadata
+        .user
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -279,6 +452,61 @@ mod tests {
         assert!(c.get(&ServerId("never-stored".into())).is_none());
     }
 
+    #[test]
+    fn clash_and_byte_collection_have_independent_observation_states() {
+        let cache = SnapshotCache::new();
+        let node = ServerId("test".into());
+        cache.store(node.clone(), Snapshot::default());
+        cache.record_stats_result(&node, Err(TelemetryFailure::ReadStats));
+
+        let (live, clash, stats) = cache.observations(&node);
+        assert_eq!(live.unwrap().snapshot.connections.len(), 0);
+        assert!(matches!(clash, ObservationStatus::Fresh(_)));
+        assert!(matches!(
+            stats,
+            ObservationStatus::Failed(TelemetryFailure::ReadStats, _)
+        ));
+
+        cache.record_clash_failure(&node, TelemetryFailure::InvalidSnapshot);
+        cache.record_stats_result(&node, Ok(()));
+        let (live, clash, stats) = cache.observations(&node);
+        assert!(live.is_none());
+        assert!(matches!(
+            clash,
+            ObservationStatus::Failed(TelemetryFailure::InvalidSnapshot, _)
+        ));
+        assert!(matches!(stats, ObservationStatus::Fresh(_)));
+    }
+
+    #[test]
+    fn skipped_poll_round_resets_attribution_streak_before_freshness_expires() {
+        let cache = SnapshotCache::new();
+        let node = ServerId("test".into());
+        let first = Utc::now() - ATTRIBUTION_STALL_WINDOW;
+        let snapshot = snap(vec![
+            conn(
+                "192.0.2.1",
+                "198.51.100.1",
+                "443",
+                "",
+                "tcp",
+                0,
+                0
+            );
+            5
+        ]);
+        for round in 0..30 {
+            let at = first + chrono::Duration::seconds(round * 30);
+            cache.store_observation(node.clone(), snapshot.clone(), at, true, Some(round as u64));
+        }
+        let now = first + ATTRIBUTION_STALL_WINDOW;
+        cache.store_observation(node.clone(), snapshot, now, true, Some(31));
+        assert_eq!(
+            cache.attribution(&node, now),
+            AttributionObservation::Observing
+        );
+    }
+
     fn clock() -> (chrono::DateTime<chrono::Utc>, std::time::Duration) {
         use chrono::TimeZone;
         (
@@ -325,19 +553,19 @@ mod tests {
             "1.1.1.1", "2.2.2.2", "443", "x", "tcp", 100, 200,
         )]);
 
-        c.store_at(sid.clone(), s.clone(), now);
+        c.store_at(sid.clone(), s, now);
         assert!(
             c.get_if_fresh(&sid, now, interval).is_some(),
             "a just-stored snapshot must be live"
         );
 
-        c.store_at(sid.clone(), s, now - chrono::Duration::seconds(3600));
+        let later = now + chrono::Duration::seconds(3600);
         assert!(
             c.get(&sid).is_some(),
             "raw get still sees the (stale) entry"
         );
         assert!(
-            c.get_if_fresh(&sid, now, interval).is_none(),
+            c.get_if_fresh(&sid, later, interval).is_none(),
             "a snapshot older than ~2 intervals must not be served as live"
         );
     }

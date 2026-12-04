@@ -50,7 +50,7 @@ async fn collect_dashboard_data(state: &AppState) -> anyhow::Result<DashboardSta
 
 fn dashboard_summary_bar(
     stats: &DashboardStats,
-    conns_now: usize,
+    flows: &Markup,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
@@ -93,7 +93,7 @@ fn dashboard_summary_bar(
                 b { (stats.distinct_protocols) } " "
                 (crate::i18n::noun_for(lang, stats.distinct_protocols as u64, "protocol", "protocols", "протокол", "протокола", "протоколов"))
             }
-            span.ed-sumbar__stat { b { (conns_now) } " " (tr(lang, "conns now", "подкл. сейчас")) }
+            span.ed-sumbar__stat { (flows) }
             span.ed-sumbar__live {
                 (icon("circle"))
                 "vpnctld " b { (vpnctl_core::build_version()) } " "
@@ -316,14 +316,25 @@ async fn dashboard_render(
             .collect()
     };
 
-    let active_conns_now: Vec<(vpnctl_core::ServerId, Option<usize>)> = server_list_fleet
+    let vpn_exits: std::collections::HashSet<_> = state
+        .inv
+        .list_fleet_servers()
+        .await
+        .map_err(|error| internal_error(error.into()))?
+        .into_iter()
+        .map(|server| server.id)
+        .collect();
+    let active_conns_now: std::collections::HashMap<_, _> = server_list_fleet
         .iter()
-        .map(|s| {
-            let n = state
-                .snapshot_cache
-                .get_live(&s.id)
-                .map(|snap| snap.snapshot.connections.len());
-            (s.id.clone(), n)
+        .map(|server| {
+            (
+                server.id.clone(),
+                crate::handlers::admin::live_telemetry::NodeTelemetry::read(
+                    &state.snapshot_cache,
+                    server,
+                    vpn_exits.contains(&server.id),
+                ),
+            )
         })
         .collect();
     let recent_alerts = state.inv.recent_alerts(5, false).await.unwrap_or_else(|e| {
@@ -360,11 +371,11 @@ async fn dashboard_render(
         .map_err(|e| internal_error(anyhow::Error::new(e)))?
     };
 
-    let conns_now: usize = active_conns_now.iter().filter_map(|(_, c)| *c).sum();
+    let flows = crate::handlers::admin::live_telemetry::flow_total(active_conns_now.values(), lang);
 
     let body = html! {
         div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageDashboard)) }
-        (dashboard_summary_bar(&stats, conns_now, lang))
+        (dashboard_summary_bar(&stats, &flows, lang))
         (detail_tabs(
             "/admin",
             tab.slug(),

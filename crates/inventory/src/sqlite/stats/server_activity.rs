@@ -80,9 +80,10 @@ impl SqliteInventory {
                 COALESCE((SELECT SUM(upload_bytes)   FROM win), 0) AS bytes_up,
                 COALESCE((SELECT SUM(download_bytes) FROM win), 0) AS bytes_dn,
                 (SELECT MAX(ts) FROM win)                           AS last_ts,
-                (SELECT COUNT(DISTINCT user_id) FROM win WHERE user_id IS NOT NULL) AS attributed,
+                (SELECT COUNT(DISTINCT NULLIF(trim(user_id), '')) FROM win) AS attributed,
                 (SELECT active_connections FROM vpn_connection_stats
                  WHERE server_id = ?1 AND user_id IS NULL
+                   AND (active_connections > 0 OR (upload_bytes = 0 AND download_bytes = 0))
                    AND ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?3)
                  ORDER BY ts DESC, rowid DESC LIMIT 1)              AS active_now",
         )

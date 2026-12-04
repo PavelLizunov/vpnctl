@@ -304,7 +304,10 @@ async fn admin_users_selected_server_scopes_traffic_sort_links_and_presence() {
     let u1 = table.split("</tr>").find(|r| r.contains(">u1<")).unwrap();
     assert!(u0.contains("4.0 KiB"));
     assert!(u0.contains("online · 1 "));
-    assert!(u1.contains("offline") && !u1.contains("/admin/users/u1/traffic"));
+    assert!(
+        u1.contains("No user flows observed in sing-box")
+            && !u1.contains("/admin/users/u1/traffic")
+    );
     let traffic_href = u0
         .split("href=\"")
         .skip(1)

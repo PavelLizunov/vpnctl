@@ -1033,7 +1033,10 @@ async fn check_user_traffic_limits_auto_recovers_when_usage_drops_below() {
 }
 
 #[tokio::test]
-async fn check_attribution_stall_fires_then_auto_recovers() {
+async fn attribution_alert_needs_a_streak_and_stays_open_until_a_named_clash_flow() {
+    use crate::clash_api::{Connection, ConnectionMeta, Snapshot};
+    use crate::snapshot_cache::{SnapshotCache, TelemetryFailure};
+
     let (_dir, inv) = fresh_inv().await;
     let de = vpnctl_core::Server {
         id: ServerId("de".into()),
@@ -1051,54 +1054,86 @@ async fn check_attribution_stall_fires_then_auto_recovers() {
     inv.add_user(&user_with_id("alice")).await.unwrap();
     let servers = vec![de.clone()];
 
-    inv.record_vpn_stats(
-        &ServerId("de".into()),
-        &[vpnctl_inventory::VpnStatsDelta {
-            user_id: None,
-            upload_bytes: 1000,
-            download_bytes: 2000,
-            active_connections: 10,
-        }],
-    )
-    .await
-    .unwrap();
-    check_attribution_stall(&inv, &servers).await.unwrap();
-    let fired: Vec<_> = inv
-        .recent_alerts(10, true)
+    let cache = SnapshotCache::new();
+    let snapshot = |user: &str| Snapshot {
+        connections: vec![
+            Connection {
+                id: "flow".into(),
+                upload: 0,
+                download: 0,
+                start: String::new(),
+                metadata: ConnectionMeta {
+                    user: Some(user.into()),
+                    ..ConnectionMeta::default()
+                },
+            };
+            5
+        ],
+        ..Snapshot::default()
+    };
+    let now = Utc::now();
+    let first = now - chrono::Duration::minutes(15);
+    cache.store_at(de.id.clone(), snapshot(" "), first);
+    check_attribution_stall(&inv, &servers, &cache, &[], first)
         .await
-        .unwrap()
-        .into_iter()
-        .filter(|a| a.acked_at.is_none() && a.kind == "server.attribution.stalled")
-        .collect();
-    assert_eq!(
-        fired.len(),
-        1,
-        "tick 1: a node with conns but 0 attributed users must fire exactly one stall alert; got {fired:?}"
-    );
+        .unwrap();
+    assert!(inv.recent_alerts(-1, false).await.unwrap().is_empty());
+
+    for offset in (30..=900).step_by(30) {
+        cache.store_at(
+            de.id.clone(),
+            snapshot(""),
+            first + chrono::Duration::seconds(offset),
+        );
+    }
+    check_attribution_stall(&inv, &servers, &cache, &[], now)
+        .await
+        .unwrap();
+    let open = inv.recent_alerts(-1, false).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].kind, "server.attribution.stalled");
 
     inv.record_vpn_stats(
-        &ServerId("de".into()),
+        &de.id,
         &[vpnctl_inventory::VpnStatsDelta {
             user_id: Some(UserId("alice".into())),
-            upload_bytes: 10,
-            download_bytes: 20,
-            active_connections: 3,
+            upload_bytes: 30,
+            download_bytes: 2,
+            active_connections: 0,
         }],
     )
     .await
     .unwrap();
-    check_attribution_stall(&inv, &servers).await.unwrap();
-    let still_open: Vec<_> = inv
-        .recent_alerts(10, true)
+    check_attribution_stall(
+        &inv,
+        &servers,
+        &cache,
+        &open,
+        now + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv.recent_alerts(-1, false).await.unwrap().len(), 1);
+
+    cache.record_clash_failure(&de.id, TelemetryFailure::Ssh);
+    check_attribution_stall(&inv, &servers, &cache, &open, Utc::now())
         .await
-        .unwrap()
-        .into_iter()
-        .filter(|a| a.acked_at.is_none() && a.kind == "server.attribution.stalled")
-        .collect();
-    assert!(
-        still_open.is_empty(),
-        "tick 2: attribution resumed → the open stall alert must auto-ack; got {still_open:?}"
-    );
+        .unwrap();
+    assert_eq!(inv.recent_alerts(-1, false).await.unwrap().len(), 1);
+
+    let next = Utc::now() + chrono::Duration::seconds(1);
+    cache.store_at(de.id.clone(), Snapshot::default(), next);
+    check_attribution_stall(&inv, &servers, &cache, &open, next)
+        .await
+        .unwrap();
+    assert_eq!(inv.recent_alerts(-1, false).await.unwrap().len(), 1);
+
+    let recovered = next + chrono::Duration::seconds(1);
+    cache.store_at(de.id.clone(), snapshot("alice"), recovered);
+    check_attribution_stall(&inv, &servers, &cache, &open, recovered)
+        .await
+        .unwrap();
+    assert!(inv.recent_alerts(-1, false).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1500,13 +1535,17 @@ async fn scan_retries_busy_remediation_without_duplicate_alerts() {
     let held = crate::wizard_bootstrap::DeployGuard::try_acquire(&server.id.0).unwrap();
     let mut attempts = std::collections::HashMap::new();
 
-    scan_once_inner(&inv, true, &mut attempts).await.unwrap();
+    scan_once_inner(&inv, true, &mut attempts, None)
+        .await
+        .unwrap();
     let alerts = inv.recent_alerts(10, false).await.unwrap();
     assert_eq!(alerts.len(), 1);
     let alert_id = alerts[0].id;
     let first_attempt = attempts[&alert_id];
 
-    scan_once_inner(&inv, true, &mut attempts).await.unwrap();
+    scan_once_inner(&inv, true, &mut attempts, None)
+        .await
+        .unwrap();
     assert_eq!(attempts[&alert_id], first_attempt, "retry is rate limited");
 
     let expired = std::time::Instant::now() - REMEDIATION_RETRY_INTERVAL;
@@ -1514,7 +1553,9 @@ async fn scan_retries_busy_remediation_without_duplicate_alerts() {
     // Retry even after the original transition leaves retained history.
     inv.purge_node_health_older_than(0).await.unwrap();
     record_singbox_health(&inv, &server.id, false).await;
-    scan_once_inner(&inv, true, &mut attempts).await.unwrap();
+    scan_once_inner(&inv, true, &mut attempts, None)
+        .await
+        .unwrap();
     assert!(attempts[&alert_id] > expired, "open alert must be retried");
     assert_eq!(inv.recent_alerts(10, true).await.unwrap().len(), 1);
     let audit = inv.recent_audit(20).await.unwrap();
@@ -1530,7 +1571,9 @@ async fn scan_retries_busy_remediation_without_duplicate_alerts() {
     drop(prepared);
     record_singbox_health(&inv, &server.id, true).await;
     attempts.insert(alert_id, expired);
-    scan_once_inner(&inv, true, &mut attempts).await.unwrap();
+    scan_once_inner(&inv, true, &mut attempts, None)
+        .await
+        .unwrap();
     assert_eq!(inv.unacked_alert_count().await.unwrap(), 0);
     assert!(
         !inv.recent_audit(20)

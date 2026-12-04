@@ -21,6 +21,7 @@ use crate::handlers::admin::legacy::dashboard::{
     server_detail_kernel_inventory_section, server_detail_quality_section,
 };
 use crate::handlers::admin::legacy::user_sections::pick_vpn_sparkline_window;
+use crate::handlers::admin::live_telemetry::{NodeTelemetry, Presence, source_status};
 use crate::handlers::admin::servers::fp_short;
 use crate::http_util::path_segment_encode;
 
@@ -83,6 +84,7 @@ pub(super) async fn server_detail_render(
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let granted_user_ids: HashSet<vpnctl_core::UserId> =
         users.iter().map(|u| u.id.clone()).collect();
+    let known_user_ids: HashSet<&str> = all_users.iter().map(|user| user.id.0.as_str()).collect();
 
     let latest = state
         .inv
@@ -114,9 +116,24 @@ pub(super) async fn server_detail_render(
     .await;
     let deploy_view = super::deploy_panel::view(&deploy_facts, lang);
 
-    let clash_ok = state.snapshot_cache.get_live(&sid).is_some();
+    let server_role = state
+        .inv
+        .get_server_role(&sid)
+        .await
+        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let telemetry = NodeTelemetry::read(
+        &state.snapshot_cache,
+        &server,
+        server_role == vpnctl_inventory::ServerRole::VpnExit,
+    );
+    let clash_ok = telemetry.snapshot.is_some();
+    let grants_presence = if tab == ServerTab::Grants && telemetry.clash.is_some() {
+        Presence::collect(&state.snapshot_cache, [&server])
+    } else {
+        Presence::default()
+    };
 
-    let (grant_dates, pending_users, pending_users_known, grants_presence, grants_traffic) =
+    let (grant_dates, pending_users, pending_users_known, grants_traffic) =
         if tab == ServerTab::Grants {
             let dates: HashMap<vpnctl_core::UserId, Option<chrono::DateTime<chrono::Utc>>> = state
                 .inv
@@ -129,14 +146,6 @@ pub(super) async fn server_detail_render(
             let pending_known = pending_result.is_ok() && deploy_facts.pending_raw.is_some();
             let pending: HashSet<vpnctl_core::UserId> =
                 pending_result.unwrap_or_default().into_iter().collect();
-            let mut presence: HashMap<String, u32> = HashMap::new();
-            if let Some(snap) = state.snapshot_cache.get_live(&sid) {
-                for c in &snap.snapshot.connections {
-                    if let Some(uid) = c.metadata.user.as_deref() {
-                        *presence.entry(uid.to_string()).or_default() += 1;
-                    }
-                }
-            }
             let traffic: HashMap<vpnctl_core::UserId, u64> = state
                 .inv
                 .top_users_by_traffic_for_server(&sid, 24, 1000)
@@ -144,7 +153,7 @@ pub(super) async fn server_detail_render(
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            (dates, pending, pending_known, presence, traffic)
+            (dates, pending, pending_known, traffic)
         } else {
             Default::default()
         };
@@ -262,7 +271,7 @@ pub(super) async fn server_detail_render(
         nic_iface: traffic.nic_iface,
     };
 
-    let last_server_snap = state.snapshot_cache.get_live(&sid);
+    let last_server_snap = &telemetry.snapshot;
     let dns_ptr_map = if let Some(s) = last_server_snap.as_ref() {
         let mut dst_ips: HashSet<String> = HashSet::new();
         for c in &s.snapshot.connections {
@@ -346,11 +355,6 @@ pub(super) async fn server_detail_render(
         .await
         .err()
         .map(|e| e.to_string());
-    let server_role = state
-        .inv
-        .get_server_role(&sid)
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let grant_readiness =
         crate::handlers::admin::grant_targets::evaluate(&server, server_role, ssh_access.as_ref());
     let routing_candidates = state
@@ -704,11 +708,11 @@ pub(super) async fn server_detail_render(
                 }
             }
             (server_detail_audit_section(&server_audit, lang))
-            (server_detail_live_activity_section(&live_activity, nic_day.as_ref(), lang))
+            (server_detail_live_activity_section(&live_activity, &telemetry, nic_day.as_ref(), lang))
             (server_detail_gap_section(&traffic, lang))
             (crate::handlers::admin::traffic::server_section(&sid, &traffic_month, lang))
-            (server_detail_live_connections_section(last_server_snap.as_deref(), &source_user_map, &dns_ptr_map, lang))
-            (server_detail_traffic_section(&traffic_chart, traffic_window, &server.id, live_activity.active_now, lang))
+            (server_detail_live_connections_section(&telemetry, &known_user_ids, &source_user_map, &dns_ptr_map, lang))
+            (server_detail_traffic_section(&traffic_chart, traffic_window, &server.id, &telemetry, lang))
             (server_detail_top_users_section(&top_users, traffic_window, &server.id, lang))
             (server_detail_network_split_section(last_server_snap.as_deref(), lang))
         }
@@ -933,8 +937,8 @@ pub(super) async fn server_detail_render(
                 v.sort_by(|a, b| {
                     let pa = pending_users.contains(&a.id);
                     let pb = pending_users.contains(&b.id);
-                    let ca = grants_presence.get(&a.id.0).copied().unwrap_or(0);
-                    let cb = grants_presence.get(&b.id.0).copied().unwrap_or(0);
+                    let ca = grants_presence.count(&a.id);
+                    let cb = grants_presence.count(&b.id);
                     let ta = grants_traffic.get(&a.id).copied().unwrap_or(0);
                     let tb = grants_traffic.get(&b.id).copied().unwrap_or(0);
                     let by_metric = match grant_sort {
@@ -961,22 +965,13 @@ pub(super) async fn server_detail_render(
                 tbody {
                     @for (idx, u) in granted_rows.iter().enumerate() {
                         @let uid_enc = path_segment_encode(&u.id.0);
-                        @let conns = grants_presence.get(&u.id.0).copied().unwrap_or(0);
+                        @let conns = grants_presence.count(&u.id);
                         @let bytes = grants_traffic.get(&u.id).copied().unwrap_or(0);
                         @let is_pending = pending_users.contains(&u.id);
                         tr class=(if is_pending { "on-warn" } else if conns > 0 { "on-green" } else { "" }) {
                             td.ed-grid__mut { (format!("{:02}", idx + 1)) }
                             td { a.ed-grid__id href=(format!("/admin/users/{uid_enc}")) { (u.id.0) } }
-                            td.ed-grid__sm {
-                                @if conns > 0 {
-                                    span.ed-stat.ed-stat--active {
-                                        (icon("circle"))
-                                        (crate::i18n::tr(lang, "online", "онлайн")) " · " (conns)
-                                    }
-                                } @else {
-                                    span.ed-grid__mut { "— " (crate::i18n::tr(lang, "offline", "офлайн")) }
-                                }
-                            }
+                            td.ed-grid__sm { (grants_presence.badge(&u.id, lang)) }
                             td.num {
                                 @if bytes > 0 { (humanize_bytes(bytes)) }
                                 @else { span.ed-grid__mut { "—" } }
@@ -1114,11 +1109,13 @@ pub(super) async fn server_detail_render(
                     }
                     tr {
                         td { (ok(clash_ok)) }
-                        td { b { "clash api " (crate::i18n::tr(lang, "reachable · traffic attribution", "доступен · атрибуция трафика")) } }
-                        td.num.ed-grid__mut.ed-grid__sm {
-                            @if clash_ok { (crate::i18n::tr(lang, "snapshot in cache", "снимок в кеше")) }
-                            @else { (crate::i18n::tr(lang, "no snapshot — poller can't reach it", "нет снимка — поллер не достучался")) }
-                        }
+                        td { b { (crate::i18n::tr(lang, "Clash · sing-box flows", "Clash · потоки sing-box")) } }
+                        td.ed-grid__mut.ed-grid__sm { (source_status(telemetry.clash, lang)) }
+                    }
+                    tr {
+                        td { (ok(matches!(telemetry.stats, Some(crate::snapshot_cache::ObservationStatus::Fresh(_))))) }
+                        td { b { (crate::i18n::tr(lang, "Stats · sing-box bytes", "Stats · байты sing-box")) } }
+                        td.ed-grid__mut.ed-grid__sm { (source_status(telemetry.stats, lang)) }
                     }
                     tr {
                         @let log_ok = latest.as_ref().and_then(|h| h.sing_box_log_bytes).is_none_or(|b| b <= 500 * 1024 * 1024);

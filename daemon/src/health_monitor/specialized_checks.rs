@@ -1,4 +1,11 @@
-use vpnctl_inventory::SqliteInventory;
+use std::collections::HashSet;
+
+use vpnctl_inventory::{AdminAlert, SqliteInventory};
+
+use crate::snapshot_cache::{
+    ATTRIBUTION_MIN_FLOWS, ATTRIBUTION_STALL_WINDOW, AttributionObservation, ObservationStatus,
+    SnapshotCache,
+};
 
 pub async fn check_user_traffic_limits(
     inv: &SqliteInventory,
@@ -107,47 +114,49 @@ pub async fn check_user_traffic_limits(
     Ok(())
 }
 
-pub async fn check_attribution_stall(
+pub(super) async fn check_attribution_stall(
     inv: &SqliteInventory,
     servers: &[vpnctl_core::Server],
+    cache: &SnapshotCache,
+    open_alerts: &[AdminAlert],
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), vpnctl_inventory::SqliteInventoryError> {
     const KIND: &str = "server.attribution.stalled";
-    const WINDOW_MINUTES: u32 = 15;
-    const MIN_ACTIVE: u32 = 5;
+    let window_minutes = ATTRIBUTION_STALL_WINDOW.num_minutes();
 
-    let stalled = inv
-        .attribution_stall_servers(WINDOW_MINUTES, MIN_ACTIVE)
-        .await?;
-    let stalled: std::collections::HashSet<&str> = stalled.iter().map(|s| s.0.as_str()).collect();
+    let eligible: HashSet<_> = servers
+        .iter()
+        .filter(|s| s.kernels.iter().any(|k| k.0 == "sing-box"))
+        .map(|server| &server.id)
+        .collect();
+    for alert in open_alerts.iter().filter(|alert| alert.kind == KIND) {
+        let Some(server) = &alert.server_id else {
+            continue;
+        };
+        let attribution = cache.attribution(server, now);
+        if (!eligible.contains(server)
+            || matches!(attribution, AttributionObservation::Attributed(at) if at > alert.created_at))
+            && let Err(error) = inv.ack_alert(alert.id).await
+        {
+            tracing::warn!(
+                target = "vpnctld::health_monitor", server = %server.0, %error,
+                "could not close attribution warning"
+            );
+        }
+    }
 
-    for server in servers {
-        let sid = &server.id;
-        if !stalled.contains(sid.0.as_str()) {
-            match inv.ack_open_alerts(KIND, Some(sid)).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(
-                    target = "vpnctld::health_monitor",
-                    server = %sid.0,
-                    acked = n,
-                    "auto-recovered server.attribution.stalled — attribution resumed"
-                ),
-                Err(e) => tracing::warn!(
-                    target = "vpnctld::health_monitor",
-                    server = %sid.0,
-                    error = %e,
-                    "auto-recovery ack failed for server.attribution.stalled"
-                ),
-            }
+    for sid in eligible {
+        if cache.attribution(sid, now) != AttributionObservation::Stalled {
             continue;
         }
         let summary = format!(
-            "per-user attribution stalled on {} — connections are active but the sing-box log scrape attributed 0 users for \u{2265}{WINDOW_MINUTES}m (likely an orphaned sing-box log fd; per-user stats + abuse views go blank for this node until the log is reopened)",
-            sid.0
+            "Clash reported active sing-box flows without known usernames for at least {window_minutes} minutes on {}.",
+            sid.0,
         );
         let payload = serde_json::json!({
             "server_id": sid.0,
-            "window_minutes": WINDOW_MINUTES,
-            "min_active": MIN_ACTIVE,
+            "window_minutes": window_minutes,
+            "min_active": ATTRIBUTION_MIN_FLOWS,
         });
         let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
         match inv
@@ -209,6 +218,13 @@ pub async fn check_attribution_stall(
 pub async fn check_sub_fetch_without_traffic(
     inv: &SqliteInventory,
 ) -> Result<(), vpnctl_inventory::SqliteInventoryError> {
+    check_sub_fetch_without_traffic_with_cache(inv, None).await
+}
+
+pub(super) async fn check_sub_fetch_without_traffic_with_cache(
+    inv: &SqliteInventory,
+    cache: Option<&SnapshotCache>,
+) -> Result<(), vpnctl_inventory::SqliteInventoryError> {
     const KIND_PREFIX: &str = "user.sub_no_traffic:";
     const GRACE_MINUTES: u32 = 45;
     const LOOKBACK_MINUTES: u32 = 360;
@@ -251,7 +267,28 @@ pub async fn check_sub_fetch_without_traffic(
             "This check used a subscription request for {} made {} minutes ago. No VPN traffic was recorded for this user after that request.",
             u.user_id.0, u.fetch_age_minutes
         );
+        let coverage = match cache {
+            Some(cache) => inv
+                .subscription_servers_for_user(&u.user_id)
+                .await
+                .ok()
+                .map(|nodes| {
+                    nodes
+                        .iter()
+                        .filter(|node| node.kernels.iter().any(|k| k.0 == "sing-box"))
+                        .fold((0, 0), |(fresh, total), node| {
+                            let reported = matches!(
+                                cache.observations(&node.id).2,
+                                ObservationStatus::Fresh(_)
+                            );
+                            (fresh + usize::from(reported), total + 1)
+                        })
+                }),
+            None => None,
+        };
         let payload = serde_json::json!({
+            "stats_nodes_fresh": coverage.map(|(fresh, _)| fresh),
+            "stats_nodes_eligible": coverage.map(|(_, total)| total),
             "user_id": u.user_id.0,
             "last_fetch": u.last_fetch,
             "last_traffic": u.last_traffic,

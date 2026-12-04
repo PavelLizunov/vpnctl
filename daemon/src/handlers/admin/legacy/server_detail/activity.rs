@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use maud::{Markup, html};
 
@@ -6,13 +6,16 @@ use super::telemetry::status_tile;
 use crate::handlers::admin::audit::{action_kind, summarize_audit_payload};
 use crate::handlers::admin::helpers::{format_msk_iso, humanize_bytes};
 use crate::handlers::admin::legacy::user_sections::{VpnSparklineWindow, window_picker_section};
+use crate::handlers::admin::live_telemetry::{NodeTelemetry, source_status};
 use crate::http_util::path_segment_encode;
 use crate::snapshot_cache::{
-    ServerSnapshot, aggregate_by_destination, aggregate_by_source, network_breakdown,
+    ServerSnapshot, aggregate_by_destination, aggregate_by_source, connection_user,
+    network_breakdown,
 };
 
 pub(super) fn server_detail_live_activity_section(
     activity: &vpnctl_inventory::ServerLiveActivity,
+    telemetry: &NodeTelemetry,
     nic: Option<&vpnctl_inventory::NodeNicUsage>,
     lang: crate::i18n::Locale,
 ) -> Markup {
@@ -32,7 +35,10 @@ pub(super) fn server_detail_live_activity_section(
             "Full interface traffic: every VPN protocol, OS traffic and GAP. Connection counts and per-user attribution are shown separately.",
             "Весь трафик интерфейса: все протоколы VPN, трафик ОС и ГЭП. Соединения и атрибуция по пользователям показаны отдельно.")) }
         div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 12px 0 8px;" {
-            (status_tile(tr(lang, "active now", "активных сейчас"), &activity.active_now.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), "var(--ink)"))
+            div {
+                (tr(lang, "sing-box flows", "Потоки sing-box"))
+                " · " (telemetry.cell(lang))
+            }
             (status_tile(tr(lang, "NIC total 24h", "NIC всего 24ч"), &bytes(|u| u.total_bytes), "var(--ink)"))
             (status_tile(tr(lang, "RX incoming 24h", "RX входящий 24ч"), &bytes(|u| u.rx_bytes), "var(--ink)"))
             (status_tile(tr(lang, "TX outgoing 24h", "TX исходящий 24ч"), &bytes(|u| u.tx_bytes), "var(--ink)"))
@@ -42,7 +48,8 @@ pub(super) fn server_detail_live_activity_section(
                 " · " (if chrono::Utc::now().timestamp().saturating_sub(u.last_sample_ts.timestamp()) as u64 > crate::server_traffic::max_gap_seconds() { tr(lang, "stale / partial; observed minimum", "устарело / неполно; измеренный минимум") } else if u.complete { tr(lang, "complete coverage", "полное покрытие") } else { tr(lang, "partial coverage; observed minimum", "неполное покрытие; измеренный минимум") })
             }
         } @else { p { (tr(lang, "NIC data unavailable", "Нет данных NIC")) } }
-        p { (tr(lang, "last poll: ", "последний поллинг: ")) b { (last_seen_str) }
+        p { (tr(lang, "sing-box Stats: ", "Stats sing-box: ")) (source_status(telemetry.stats, lang)) }
+        p { (tr(lang, "last stored sample: ", "последний сохранённый замер: ")) b { (last_seen_str) }
             " · " (activity.distinct_users_attributed) (tr(lang, " users attributed", " пользователей атрибутировано"))
         }
     }
@@ -113,7 +120,8 @@ pub(super) fn server_detail_gap_section(
 }
 
 pub(super) fn server_detail_live_connections_section(
-    server_snap: Option<&ServerSnapshot>,
+    telemetry: &NodeTelemetry,
+    known_users: &HashSet<&str>,
     source_user_map: &HashMap<String, Vec<(vpnctl_core::UserId, u64)>>,
     dns_ptr_map: &HashMap<String, Option<String>>,
     lang: crate::i18n::Locale,
@@ -121,17 +129,11 @@ pub(super) fn server_detail_live_connections_section(
     use crate::i18n::tr;
     const TOP_N: usize = 10;
 
-    let Some(server_snap) = server_snap else {
+    let Some(server_snap) = telemetry.snapshot.as_deref() else {
         return html! {
             div.ed-rule {}
-            div.ed-art-eyebrow { (tr(lang, "Live connections", "Активные соединения")) }
-            p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
-                (tr(
-                    lang,
-                    "No clash-api snapshot for this server yet. The poller fires every 5 minutes; refresh after the next tick. Empty also if the deploy key isn't authorised on this node (see Settings → Deploy SSH key).",
-                    "Снимка clash-api по этому серверу ещё нет. Поллер запускается каждые 5 минут; обнови после следующего тика. Также пусто если deploy-ключ ещё не авторизован на этой ноде (см. Settings → Deploy SSH key).",
-                ))
-            }
+            div.ed-art-eyebrow { (tr(lang, "Live connections · sing-box", "Активные соединения · sing-box")) }
+            p { (source_status(telemetry.clash, lang)) }
         };
     };
 
@@ -139,46 +141,25 @@ pub(super) fn server_detail_live_connections_section(
     let nb = network_breakdown(snap);
     let top_dests = aggregate_by_destination(snap, TOP_N, dns_ptr_map);
     let top_sources = aggregate_by_source(snap, TOP_N);
-    let total_conns = snap.connections.len();
 
-    let mut ip_to_log_user: HashMap<&str, HashMap<&str, u32>> = HashMap::new();
-    for c in &snap.connections {
-        if let Some(user) = c.metadata.user.as_deref()
-            && !c.metadata.source_ip.is_empty()
-        {
-            *ip_to_log_user
-                .entry(c.metadata.source_ip.as_str())
-                .or_default()
-                .entry(user)
-                .or_insert(0) += 1;
+    let mut named_by_ip: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    let mut unattributed_by_ip: HashMap<&str, usize> = HashMap::new();
+    for flow in &snap.connections {
+        let ip = flow.metadata.source_ip.as_str();
+        if ip.is_empty() {
+            continue;
+        }
+        if let Some(user) = connection_user(flow).filter(|user| known_users.contains(user)) {
+            named_by_ip.entry(ip).or_default().insert(user);
+        } else {
+            *unattributed_by_ip.entry(ip).or_default() += 1;
         }
     }
-    let log_ip_winner: HashMap<&str, &str> = ip_to_log_user
-        .iter()
-        .filter_map(|(ip, users)| {
-            users
-                .iter()
-                .max_by_key(|(_, cnt)| **cnt)
-                .map(|(user, _)| (*ip, *user))
-        })
-        .collect();
 
     html! {
         div.ed-rule {}
-        div.ed-art-eyebrow {
-            (tr(lang, "Live connections", "Активные соединения"))
-            span style="color: var(--mute); margin-left: 12px; font-family: var(--mono); font-size: 11px; letter-spacing: 0;" {
-                "· " (total_conns) " "
-                (tr(lang, "connections in the last 5-min snapshot", "соединений в последнем 5-минутном снимке"))
-            }
-        }
-        p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
-            (tr(
-                lang,
-                "Per-connection detail from clash-api. sing-box does not report the user of a connection, so we attribute connections to users via the source-IP ↔ subscription-fetch IP correlation (last 7 days). Best-effort — accuracy drops for NAT collisions.",
-                "Деталь по соединениям из clash-api. sing-box не сообщает юзера соединения, поэтому атрибуция идёт через корреляцию source IP ↔ IP запроса подписки (последние 7 дней). Best-effort — точность падает при коллизии NAT.",
-            ))
-        }
+        div.ed-art-eyebrow { (tr(lang, "Live connections · sing-box", "Активные соединения · sing-box")) }
+        p { (telemetry.cell(lang)) " · " (source_status(telemetry.clash, lang)) }
         div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 12px 0 18px;" {
             (status_tile(
                 tr(lang, "tcp", "tcp"),
@@ -240,7 +221,7 @@ pub(super) fn server_detail_live_connections_section(
         }
 
         h4 style="font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--mute); margin: 16px 0 6px;" {
-            (tr(lang, "top sources · this snapshot · likely user", "топ source IP · этот снимок · вероятный юзер"))
+            (tr(lang, "Top sources in this snapshot", "Источники в этом снимке"))
         }
         @if top_sources.is_empty() {
             p style="font-family: var(--serif); font-style: italic; color: var(--mute);" {
@@ -254,9 +235,7 @@ pub(super) fn server_detail_live_connections_section(
                             (tr(lang, "source ip", "source ip"))
                         }
                         th style="text-align: left; padding: 5px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;"
-                           title=(tr(lang, "Most-likely user_id based on which user has hit subscription URL from this IP in the last 7 days (sub_access_log JOIN). «—» = no match.", "Наиболее вероятный user_id на основе того, какой юзер за последние 7 дней дёргал subscription URL с этого IP (JOIN на sub_access_log). «—» = совпадений нет.")) {
-                            (tr(lang, "likely user", "вероятный юзер"))
-                        }
+                        { (tr(lang, "Users and requests", "Пользователи и запросы")) }
                         th style="text-align: right; padding: 5px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" {
                             (tr(lang, "conns", "соед."))
                         }
@@ -276,58 +255,25 @@ pub(super) fn server_detail_live_connections_section(
                         tr style="border-bottom: 1px dotted var(--rule);" {
                             td style="padding: 4px 8px;" { (s.label) }
                             td style="padding: 4px 8px;" {
-                                @if let Some(log_user) = log_ip_winner.get(s.label.as_str()) {
-                                    a href=(format!("/admin/users/{}", path_segment_encode(log_user)))
-                                      style="color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--ink);"
-                                      title=(tr(
-                                          lang,
-                                          "Matched from VPN server log — this user authenticated from that IP.",
-                                          "Совпадение из лога VPN-сервера — этот юзер аутентифицировался с этого IP.",
-                                      )) {
-                                        (*log_user)
+                                @if let Some(users) = named_by_ip.get(s.label.as_str()) {
+                                    @for (i, user) in users.iter().enumerate() {
+                                        @if i > 0 { ", " }
+                                        a href=(format!("/admin/users/{}", path_segment_encode(user))) { (*user) }
                                     }
-                                    span style="color: var(--mute); margin-left: 6px; font-size: 10px;"
-                                         title=(tr(lang, "Source: VPN server log. Direct, high-confidence match.", "Источник: лог VPN-сервера. Прямое сопоставление с высокой точностью.")) {
-                                        (tr(lang, "log", "лог"))
+                                    small.ed-grid__mut { " · " (tr(lang, "observed in Clash", "видны в Clash")) }
+                                }
+                                @if let Some(users) = source_user_map.get(&s.label).filter(|users| !users.is_empty()) {
+                                    div {
+                                        (tr(lang, "Subscription requests", "Запросы подписки")) " · "
+                                        @for (i, (user, _)) in users.iter().take(TOP_N).enumerate() {
+                                            @if i > 0 { ", " }
+                                            a href=(format!("/admin/users/{}", path_segment_encode(&user.0))) { (user.0) }
+                                        }
+                                        @if users.len() > TOP_N { " +" (users.len() - TOP_N) }
                                     }
-                                } @else if let Some(users) = source_user_map.get(&s.label) {
-                                    @if !users.is_empty() {
-                                        @let (top_uid, top_hits) = &users[0];
-                                        a href=(format!("/admin/users/{}", path_segment_encode(&top_uid.0)))
-                                          style="color: var(--ink); text-decoration: none; border-bottom: 1px dotted var(--rule);"
-                                          title=(tr(
-                                              lang,
-                                              "Best-guess match — this user fetched their subscription URL from this IP in the last 7 days.",
-                                              "Предположительное совпадение — этот юзер запрашивал свою подписку с этого IP за последние 7 дней.",
-                                          )) {
-                                            (top_uid.0)
-                                        }
-                                        span style="color: var(--mute); margin-left: 6px; font-size: 10px;"
-                                             title=(format!(
-                                                "{} ({} {})",
-                                                tr(lang, "Source: subscription fetches over the last 7 days. Best-guess (NAT can collide).", "Источник: запросы подписки за 7 дней. Эвристика (NAT может коллидировать)."),
-                                                top_hits,
-                                                tr(lang, "fetches from this IP", "запросов с этого IP"),
-                                             )) {
-                                            (tr(lang, "sub", "подп"))
-                                        }
-                                        @if users.len() > 1 {
-                                            span style="color: var(--mute); margin-left: 6px;" {
-                                                "+" (users.len() - 1) " "
-                                                (tr(lang, "more", "ещё"))
-                                            }
-                                        }
-                                    } @else {
-                                        span style="color: var(--mute);"
-                                             title=(tr(lang, "No match in VPN server log and no recent subscription fetch from this IP.", "Нет совпадения в логе VPN-сервера и нет недавних запросов подписки с этого IP.")) {
-                                            "—"
-                                        }
-                                    }
-                                } @else {
-                                    span style="color: var(--mute);"
-                                         title=(tr(lang, "No match in VPN server log and no recent subscription fetch from this IP.", "Нет совпадения в логе VPN-сервера и нет недавних запросов подписки с этого IP.")) {
-                                        "—"
-                                    }
+                                }
+                                @if let Some(count) = unattributed_by_ip.get(s.label.as_str()) {
+                                    div.ed-grid__mut { (count) " " (crate::i18n::noun_for(lang, *count as u64, "unattributed flow", "unattributed flows", "поток без имени", "потока без имени", "потоков без имени")) }
                                 }
                             }
                             td style="padding: 4px 8px; text-align: right;" { (s.conns) }
@@ -420,7 +366,7 @@ pub(super) fn server_detail_traffic_section(
     data: &crate::handlers::admin::nic_traffic::NicWindow,
     window: VpnSparklineWindow,
     server_id: &vpnctl_core::ServerId,
-    active_now: Option<u32>,
+    telemetry: &NodeTelemetry,
     lang: crate::i18n::Locale,
 ) -> Markup {
     let base_url = format!(
@@ -430,7 +376,7 @@ pub(super) fn server_detail_traffic_section(
     html! {
         section id="server-traffic" style="margin-top:28px;" {
             (window_picker_section(&base_url, window.slug, lang))
-            (crate::handlers::admin::nic_traffic::panel(data, &[(server_id.clone(), active_now.and_then(|n| usize::try_from(n).ok()))], lang))
+            (crate::handlers::admin::nic_traffic::panel(data, &HashMap::from([(server_id.clone(), telemetry.clone())]), lang))
         }
     }
 }

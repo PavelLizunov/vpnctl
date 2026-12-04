@@ -165,24 +165,57 @@ async fn pr_user_online_badge_green_when_snapshot_attributes_connection() {
 }
 
 #[tokio::test]
-async fn pr_user_online_badge_offline_when_no_snapshot() {
+async fn user_presence_reports_missing_snapshot_as_no_data() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    let html = fetch_html(router(s), "/admin/users/u0").await;
-    assert!(html.contains("Presence"), "presence eyebrow missing");
-    assert!(
-        html.contains("offline"),
-        "badge must read 'offline' with an empty snapshot cache"
+    let app = router(s);
+    for path in [
+        "/admin/users/u0",
+        "/admin/users",
+        "/admin/servers/s0/grants",
+    ] {
+        let html = fetch_html(app.clone(), path).await;
+        assert!(html.contains("No fresh sing-box data"), "{path}");
+        assert!(
+            !html.contains(r#"class="ed-stat ed-stat--active""#),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_fetch_from_a_shared_ip_does_not_confirm_presence() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 2, &[(0, 0), (1, 0)]).await;
+    for user in ["u0", "u1"] {
+        s.inv
+            .log_sub_access(&UserId(user.into()), "203.0.113.7", None, 200, 100)
+            .await
+            .unwrap();
+    }
+    let mut named = pr_user_conn("203.0.113.7", "40000");
+    named.metadata.user = Some("u1".into());
+    let mut blank = pr_user_conn("203.0.113.7", "40001");
+    blank.metadata.user = Some(" ".into());
+    let anonymous = pr_user_conn("203.0.113.7", "40002");
+    s.snapshot_cache.store(
+        ServerId("s0".into()),
+        vpnctld::clash_api::Snapshot {
+            connections: vec![named, blank, anonymous],
+            ..Default::default()
+        },
     );
-    assert!(
-        html.contains("never connected"),
-        "offline badge must say 'never connected' for a user with no history"
-    );
-    assert!(
-        !html.contains("🟢"),
-        "must not show the green dot when offline"
-    );
+    let app = router(s);
+    let user0 = fetch_html(app.clone(), "/admin/users/u0").await;
+    assert!(user0.contains("No user flows observed in sing-box"));
+    let user1 = fetch_html(app.clone(), "/admin/users/u1").await;
+    assert!(user1.contains("online · 1 sing-box flow"));
+    let node = fetch_html(app, "/admin/servers/s0/activity").await;
+    assert!(node.contains("2 unattributed flows"));
+    assert!(node.contains("observed in Clash"));
+    assert!(node.contains("Subscription requests"));
 }
 
 #[tokio::test]

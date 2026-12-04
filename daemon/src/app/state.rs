@@ -148,7 +148,10 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         ),
     );
 
-    drop(crate::health_monitor::spawn_health_monitor(inv.clone()));
+    drop(crate::health_monitor::spawn_with_telemetry(
+        inv.clone(),
+        Some(snapshot_cache.clone()),
+    ));
 
     drop(spawn_digest_scheduler(inv.clone()));
 

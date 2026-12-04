@@ -37,7 +37,9 @@ pub struct Snapshot {
     pub download_total: u64,
     #[serde(default)]
     pub upload_total: u64,
-    #[serde(default)]
+    // Deliberately NOT defaulted: a response without a `connections` array is a
+    // collection error, not a measured zero. Only an explicit empty array is a
+    // measurement of zero flows.
     pub connections: Vec<Connection>,
 }
 
@@ -53,6 +55,18 @@ pub const POLL_CONNECTIONS_CMD: &str = concat!(
     "curl -fsS --max-time 5 ",
     "http://127.0.0.1:9090/connections",
 );
+
+/// Parse one Clash `/connections` response body.
+///
+/// Empty or whitespace-only stdout, non-JSON output, a JSON document that is
+/// not an object, or an object without a `connections` array are all collection
+/// errors. `{"connections": []}` is a valid measurement of zero flows.
+fn parse_snapshot(raw: &str) -> Result<Snapshot, ClashApiError> {
+    if !raw.trim_start().starts_with('{') {
+        return Err(ClashApiError::Parse("expected a Clash JSON object".into()));
+    }
+    serde_json::from_str(raw).map_err(|error| ClashApiError::Parse(error.to_string()))
+}
 
 #[allow(clippy::double_must_use)]
 #[async_trait]
@@ -79,10 +93,7 @@ impl ClashClient for SshClashClient<'_> {
             .exec(POLL_CONNECTIONS_CMD)
             .await
             .map_err(|e| ClashApiError::Transport(e.to_string()))?;
-        if raw.trim().is_empty() {
-            return Ok(Snapshot::default());
-        }
-        serde_json::from_str(&raw).map_err(|e| ClashApiError::Parse(e.to_string()))
+        parse_snapshot(&raw)
     }
 }
 
@@ -171,13 +182,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_with_empty_response_is_default_quiet_node() {
+    async fn snapshot_with_empty_stdout_is_a_collection_error() {
         let ssh = MockTransport::new();
         ssh.expect(POLL_CONNECTIONS_CMD, "");
         let client = SshClashClient::new(&ssh);
-        let snap = client.snapshot().await.unwrap();
-        assert_eq!(snap.connections.len(), 0);
-        assert_eq!(snap.upload_total, 0);
+        let err = client.snapshot().await.unwrap_err();
+        assert!(
+            matches!(err, ClashApiError::Parse(_)),
+            "empty stdout must not become a fresh zero snapshot, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_with_whitespace_stdout_is_a_collection_error() {
+        let ssh = MockTransport::new();
+        ssh.expect(POLL_CONNECTIONS_CMD, " \n\t\n");
+        let client = SshClashClient::new(&ssh);
+        let err = client.snapshot().await.unwrap_err();
+        assert!(matches!(err, ClashApiError::Parse(_)), "got {err:?}");
     }
 
     #[tokio::test]
@@ -190,6 +212,50 @@ mod tests {
             matches!(err, ClashApiError::Parse(_)),
             "expected ClashApiError::Parse, got {err:?}"
         );
+    }
+
+    #[test]
+    fn parse_rejects_object_without_connections() {
+        for body in ["{}", r#"{"uploadTotal": 5}"#, r#"{"foo": 1}"#] {
+            let error = parse_snapshot(body).unwrap_err();
+            assert!(
+                matches!(error, ClashApiError::Parse(_)),
+                "{body} must be a collection error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_non_object_json_and_null_connections() {
+        for body in ["[]", "null", "42", r#"{"connections": null}"#] {
+            assert!(
+                matches!(parse_snapshot(body), Err(ClashApiError::Parse(_))),
+                "{body} must be a collection error"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_accepts_explicit_empty_connections_as_measured_zero() {
+        let snapshot = parse_snapshot(r#"{"connections": []}"#).unwrap();
+        assert!(snapshot.connections.is_empty());
+        assert_eq!(snapshot.download_total, 0);
+        assert_eq!(snapshot.upload_total, 0);
+    }
+
+    #[test]
+    fn parse_rejects_empty_and_whitespace_bodies() {
+        for body in ["", "   ", "\n\t"] {
+            assert!(
+                matches!(parse_snapshot(body), Err(ClashApiError::Parse(_))),
+                "{body:?} must be a collection error"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_deserialization_requires_connections_field() {
+        assert!(serde_json::from_str::<Snapshot>(r#"{"uploadTotal": 1}"#).is_err());
     }
 
     #[test]

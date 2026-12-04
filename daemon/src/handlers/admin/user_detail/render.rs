@@ -483,16 +483,6 @@ pub(crate) async fn user_detail_render(
         }
     };
 
-    let presence_server_ids: Vec<vpnctl_core::ServerId> = {
-        let mut seen: HashSet<vpnctl_core::ServerId> = HashSet::new();
-        let mut out = Vec::new();
-        for s in servers.iter().chain(all_servers.iter()) {
-            if seen.insert(s.id.clone()) {
-                out.push(s.id.clone());
-            }
-        }
-        out
-    };
     let true_last_seen = last_seen_result
         .unwrap_or_else(|e| {
             tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "user_last_seen failed");
@@ -500,15 +490,7 @@ pub(crate) async fn user_detail_render(
         })
         .or(access_aggregates.last_seen);
 
-    let online_badge = user_online_badge(
-        &state,
-        &uid,
-        &presence_server_ids,
-        true_last_seen,
-        &names,
-        lang,
-    )
-    .await;
+    let online_badge = user_online_badge(&state, &uid, &all_servers, &names, lang);
 
     const LOG_PAGE_SIZE: i64 = 25;
     let log_page = query.log_page();

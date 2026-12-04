@@ -424,6 +424,17 @@ async fn server_live_activity_expires_counts_without_losing_window_bytes() {
         Some(7)
     );
 
+    inv.record_vpn_stats(&sid, &[ud(None, 200, 100, 0)])
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.server_live_activity(&sid, 24, 600)
+            .await
+            .unwrap()
+            .active_now,
+        None,
+        "a byte-only sample cannot establish a fresh flow count"
+    );
     inv.record_vpn_stats(&sid, &[ud(None, 0, 0, 0)])
         .await
         .unwrap();
