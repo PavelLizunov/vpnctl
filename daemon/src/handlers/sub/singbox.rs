@@ -44,7 +44,14 @@ pub(super) async fn render_singbox_for_mihomo(
     user: &User,
     quic_pinning: bool,
 ) -> Result<(UserId, Value), SubError> {
-    render_singbox_with(state, user, Compatibility::Mihomo, quic_pinning, false).await
+    render_singbox_with(
+        state,
+        user,
+        Compatibility::Mihomo,
+        quic_pinning,
+        state.current_subscription_callsigns,
+    )
+    .await
 }
 
 async fn render_singbox_with(
@@ -308,7 +315,7 @@ fn outbound_supports_udp(value: &Value) -> bool {
     }
 }
 
-fn protocol_display_name(protocol_id: &str) -> String {
+pub(super) fn protocol_display_name(protocol_id: &str) -> String {
     match protocol_id {
         "vless+reality" => "VLESS".into(),
         "vmess" => "VMess".into(),

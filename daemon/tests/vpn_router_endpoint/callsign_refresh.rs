@@ -77,6 +77,81 @@ fn app_body_without_timestamp(body: &str) -> &str {
 }
 
 #[tokio::test]
+async fn controller_switch_uses_inventory_names_in_all_formats() {
+    let dir = TempDir::new().unwrap();
+    let mut state = seed_state(&dir).await;
+    state.rate_limiter = Arc::new(RateLimiter::new(30.0, 1.0, Duration::from_secs(60)));
+    let token = state
+        .inv
+        .regenerate_sub_token(&UserId("tester-1".into()))
+        .await
+        .unwrap();
+    let compatibility = router(state.clone());
+    rename(
+        &compatibility,
+        "display_name=Atlas&preserve_subscription_label=1",
+    )
+    .await;
+    state.current_subscription_callsigns = true;
+    let current = router(state.clone());
+    let token_path = format!("/sub/{token}");
+    let app_path = format!("/api/v1/app/config/{TEST_DEVICE_ID}");
+
+    for (path, ua) in [
+        (token_path.clone(), VPNROUTER_UA),
+        (format!("{token_path}?format=sing-box"), "sing-box/1.13.0"),
+        (format!("/api/v1/sub/{token}"), "Mihomo/1.19.0"),
+        (format!("{token_path}?format=mihomo"), VPNROUTER_UA),
+    ] {
+        let before = fetch(&compatibility, &path, ua, None).await;
+        assert!(before.contains("Germany VLESS ~tester-1"));
+        assert_eq!(
+            fetch(&current, &path, ua, None).await,
+            before.replace("Germany VLESS ~tester-1", "Atlas VLESS ~tester-1")
+        );
+    }
+    for (ua, raw) in [(VPNROUTER_UA, false), ("v2rayN/6.62", true)] {
+        let get_config = |body: &str| {
+            if raw {
+                String::from_utf8(STANDARD.decode(body).unwrap()).unwrap()
+            } else {
+                app_config(body)
+            }
+        };
+        let before = get_config(&fetch(&compatibility, &app_path, ua, None).await);
+        assert!(before.contains("#Germany%20VLESS%20~tester-1"));
+        assert_eq!(
+            get_config(&fetch(&current, &app_path, ua, None).await),
+            before.replace("#Germany%20VLESS%20~tester-1", "#Atlas%20VLESS%20~tester-1")
+        );
+    }
+
+    let decode = |body: &str| String::from_utf8(STANDARD.decode(body).unwrap()).unwrap();
+    let v2ray = "v2rayN/6.62";
+    let before = fetch(&compatibility, &token_path, v2ray, None).await;
+    let legacy = decode(&before);
+    let now = decode(&fetch(&current, &token_path, v2ray, None).await);
+    let expected = legacy
+        .lines()
+        .map(|line| {
+            if line.contains("@de.example.com:443?") {
+                let (link, _) = line.rsplit_once('#').unwrap();
+                format!("{link}#Atlas%20VLESS%20~tester-1")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(expected, legacy);
+    assert_eq!(now, expected);
+
+    state.current_subscription_callsigns = false;
+    let restored = router(state);
+    assert_eq!(fetch(&restored, &token_path, v2ray, None).await, before);
+}
+
+#[tokio::test]
 async fn preserving_callsign_rename_keeps_legacy_subscriptions_byte_equal() {
     let dir = TempDir::new().unwrap();
     let mut state = seed_state(&dir).await;

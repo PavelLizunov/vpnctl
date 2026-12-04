@@ -23,6 +23,7 @@ pub struct AppState {
     pub corp_diagnostics: Option<Arc<crate::corp_portal::diagnostics::Client>>,
     pub corp_egress: Arc<crate::corp_egress::EgressController>,
     pub inv: SqliteInventory,
+    pub current_subscription_callsigns: bool,
     pub(crate) admin_session_secret: Arc<String>,
     pub registry: Arc<Registry>,
     pub access_log_tx: mpsc::Sender<AccessLogRecord>,
@@ -214,6 +215,9 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         corp_diagnostics: crate::corp_portal::diagnostics::Client::from_env().map(Arc::new),
         corp_egress: Arc::new(corp_egress),
         inv,
+        current_subscription_callsigns: std::env::var("VPNCTLD_CURRENT_SUBSCRIPTION_CALLSIGNS")
+            .as_deref()
+            == Ok("1"),
         admin_session_secret,
         registry,
         access_log_tx,
@@ -251,6 +255,7 @@ pub fn make_app_state_with_rate_limiter(
             corp_diagnostics: None,
             corp_egress: Arc::new(crate::corp_egress::EgressController::disabled()),
             inv,
+            current_subscription_callsigns: false,
             admin_session_secret: Arc::new("test-only-session-secret".into()),
             registry,
             access_log_tx,
