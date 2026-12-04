@@ -805,6 +805,10 @@ async fn user_traffic_tab_separates_measured_from_weighted_and_keeps_node_period
         .set_server_display_name(&ServerId("s0".into()), Some("West & North"))
         .await
         .unwrap();
+    s.inv
+        .set_server_hoster(&ServerId("s0".into()), "Example Host")
+        .await
+        .unwrap();
     let pool =
         sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("inv.db").display()))
             .await
@@ -869,10 +873,10 @@ async fn user_traffic_tab_separates_measured_from_weighted_and_keeps_node_period
         "period links must preserve the selected node"
     );
     assert!(
-        html.contains(r#"value="s0" selected>West &amp; North · ID: s0 · ×2.00</option>"#),
-        "selector must display the name while keeping the selected ID and multiplier"
+        html.contains(r#"value="s0" selected>Example Host · 10.0.0.0 · Name in panel · West &amp; North · ×2.00</option>"#),
+        "selector must display the operator identity and multiplier while keeping the selected ID"
     );
-    assert!(html.contains(r#"value="s1">S1 · ID: s1</option>"#));
+    assert!(html.contains(r#"value="s1">10.0.0.1</option>"#));
     let node_link = html
         .split_once(r#"href="/admin/servers/s0/activity?vpn_window=24h#server-traffic""#)
         .unwrap()
@@ -881,7 +885,9 @@ async fn user_traffic_tab_separates_measured_from_weighted_and_keeps_node_period
         .unwrap()
         .0;
     assert!(node_link.contains(r#"data-server-id="s0" data-server-name="West &amp; North""#));
-    assert_eq!(node_link.matches("ID: s0").count(), 1);
+    assert!(node_link.contains(">Example Host · 10.0.0.0</span>"));
+    assert!(node_link.contains("Name in panel · West &amp; North"));
+    assert!(!node_link.contains("ID: s0"));
     let trend_heading = html
         .split_once("traffic trend · ")
         .unwrap()
@@ -889,7 +895,7 @@ async fn user_traffic_tab_separates_measured_from_weighted_and_keeps_node_period
         .split_once("</div>")
         .unwrap()
         .0;
-    assert!(trend_heading.contains("West &amp; North"));
+    assert!(trend_heading.contains(">Example Host · 10.0.0.0</span>"));
 }
 
 #[tokio::test]

@@ -339,11 +339,13 @@ pub(super) fn fleet_summary(
                 div style="display:flex;flex-wrap:wrap;gap:12px 24px;margin-top:12px;" {
                     @for status in statuses {
                         @for server in servers.iter().filter(|s| attention_status(paths.get(&s.id)) == Some(status)) {
-                            div data-path-server=(server.id.0) {
+                            div data-path-server=(server.id.0) style="min-width:0;max-width:100%;" {
                                 a.ed-grid__id href=(format!("/admin/servers/{}/status#current-path-availability", path_segment_encode(&server.id.0))) {
-                                    (crate::handlers::admin::helpers::named_server(&server.id, names))
+                                    (crate::handlers::admin::helpers::operator_server_identity(
+                                        &server.id, names.configured(&server.id), &server.address, &server.hoster, lang,
+                                    ))
                                 }
-                                " · " (status_badge(paths.get(&server.id), lang))
+                                div { (status_badge(paths.get(&server.id), lang)) }
                             }
                         }
                     }

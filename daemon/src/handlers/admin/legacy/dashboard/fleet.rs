@@ -4,7 +4,7 @@ use maud::{Markup, html};
 use super::telemetry::humanize_age;
 use crate::handlers::admin::helpers::{
     fleet_majority_version, humanize_bytes, kernel_observations_of, kernel_versions_inline,
-    ordered_kernel_ids, sing_box_version_of,
+    operator_server_identity, ordered_kernel_ids, sing_box_version_of,
 };
 use crate::http_util::path_segment_encode;
 
@@ -277,7 +277,9 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                             @let mem_pct = health.and_then(pct_mem);
                             tr {
                                 td {
-                                    a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&s.id.0))) { (crate::handlers::admin::helpers::named_server(&s.id, names)) }
+                                    a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&s.id.0))) {
+                                        (operator_server_identity(&s.id, names.configured(&s.id), &s.address, &s.hoster, lang))
+                                    }
                                     (topology.badges(&s.id, names, lang))
                                 }
                                 td.ed-grid__sm {

@@ -8,15 +8,16 @@ for a fresh delivery. The alert payload still describes the original event.
 
 ## Interface and data
 
-- Admin alert rows and Telegram initial, retry, and recovery messages show the
-  current display name, technical ID, address, local GeoIP city or country when
-  known, configured hoster, and recorded amount, currency, and billing period.
-  Telegram digest uses the same fields on each server alert line.
-- Keep a recorded zero amount visible. Omit unavailable metadata and fall back
-  to the existing server-label convention when the inventory row is unavailable.
+- Admin alert rows and Telegram initial, retry, and recovery messages identify
+  the server by configured hoster and address. The current panel name helps
+  match a client label. Show local GeoIP city or country when known, and the
+  recorded amount, currency, and billing period. Telegram digest uses the same
+  server context. Admin links retain the technical ID.
+- Keep a recorded zero amount visible. If inventory context is unavailable,
+  show the address recorded in an event or a stable reference for follow-up.
   The context excludes billing links, notes, and credentials.
 - Global server search matches current and preserved legacy names, hoster,
-  stable ID, and address. Results show the current display name and stable ID.
+  stable ID, and address. Results show hoster, address, and the current panel name.
 - Subscription fetches without recorded traffic appear as informational in the
   admin panel, including legacy warning rows. They are excluded before the
   Telegram digest limit and from initial sends and retry processing.

@@ -1154,9 +1154,11 @@ async fn kernel_quality_release_renders_all_kernel_versions() {
         2,
         "kernel panel and inventory row must show the same identity"
     );
-    assert_eq!(list.matches("ID: all-kernels").count(), 2);
+    assert_eq!(list.matches(">203.0.113.50</span>").count(), 2);
+    assert_eq!(list.matches("Name in panel · Kernel lab").count(), 2);
+    assert!(!list.contains("ID: all-kernels"));
+    assert!(!list.contains("generic · 203.0.113.50"));
     assert!(list.contains("203.0.113.50:22"));
-    assert!(list.contains(r#"<td class="ed-grid__mut">not set</td>"#));
     let order = ["sing-box", "xray", "amneziawg", "caddy"].map(|kernel| {
         fleet_versions
             .find(kernel)
@@ -1221,14 +1223,19 @@ async fn admin_servers_billing_page_and_actions() {
     assert!(html.contains("Server rental &amp; payment schedule"));
     let identity = r#"data-server-id="srv-bill-1" data-server-name="Rental &amp; Relay""#;
     assert_eq!(html.matches(identity).count(), 2);
-    assert_eq!(html.matches("ID: srv-bill-1").count(), 2);
+    assert_eq!(html.matches(">203.0.113.101</span>").count(), 2);
+    assert_eq!(
+        html.matches("Name in panel · Rental &amp; Relay").count(),
+        2
+    );
+    assert!(!html.contains("ID: srv-bill-1"));
+    assert!(!html.contains("generic · 203.0.113.101"));
     assert!(html.contains(r#"href="/admin/servers/srv-bill-1""#));
-    assert!(html.contains(r#"<td class="ed-grid__sm">not set</td>"#));
-    assert!(html.contains(" · not set · "));
+    assert!(html.contains(r#"action="/admin/servers/srv-bill-1/billing""#));
     assert!(html.contains("unconfigured"));
     let html_ru =
         fetch_html_with_cookie(app.clone(), "/admin/servers/billing", "vpnctl_lang=ru").await;
-    assert!(html_ru.contains(" · не указан · "));
+    assert!(html_ru.contains("Имя в панели · Rental &amp; Relay"));
     inv.set_server_hoster(&sid, "Example Hosting")
         .await
         .unwrap();
@@ -1251,8 +1258,13 @@ async fn admin_servers_billing_page_and_actions() {
 
     let html_after = fetch_html(app.clone(), "/admin/servers/billing").await;
     assert_eq!(html_after.matches(identity).count(), 3);
-    assert_eq!(html_after.matches("ID: srv-bill-1").count(), 3);
-    assert!(html_after.contains(" · Example Hosting · "));
+    assert_eq!(
+        html_after
+            .matches(">Example Hosting · 203.0.113.101</span>")
+            .count(),
+        3
+    );
+    assert!(!html_after.contains("ID: srv-bill-1"));
     assert!(html_after.contains("5.50 €"), "amount missing in html");
     assert!(html_after.contains("Order123"), "notes missing in html");
     assert!(

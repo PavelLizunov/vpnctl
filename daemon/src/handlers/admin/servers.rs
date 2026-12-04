@@ -5,8 +5,8 @@ use axum::response::Response;
 use maud::{Markup, html};
 
 use super::helpers::{
-    internal_error, kernel_versions_inline, render_page, server_identity, server_names,
-    theme_accent_lang,
+    internal_error, kernel_versions_inline, operator_server_identity, render_page, server_names,
+    ssh_endpoint, theme_accent_lang,
 };
 use crate::AppState;
 use crate::http_util::path_segment_encode;
@@ -14,10 +14,6 @@ use crate::http_util::path_segment_encode;
 pub(crate) fn configured_hoster(hoster: &str) -> Option<&str> {
     let trimmed = hoster.trim();
     (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("generic")).then_some(trimmed)
-}
-
-pub(super) fn hoster_label(hoster: &str, lang: crate::i18n::Locale) -> &str {
-    configured_hoster(hoster).unwrap_or_else(|| crate::i18n::tr(lang, "not set", "не указан"))
 }
 
 pub(crate) fn fp_short(fp: &str) -> String {
@@ -106,7 +102,7 @@ fn server_row(
         tr class=(if has_health_warning { "on-warn" } else { "" }) {
             td.ed-grid__mut { (format!("{:02}", idx + 1)) }
             td {
-                a.ed-grid__id href=(detail_href) { (server_identity(&s.id, name)) }
+                a.ed-grid__id href=(detail_href) { (operator_server_identity(&s.id, name, &s.address, &s.hoster, lang)) }
                 @if has_health_warning {
                     " " span.ed-grid__flag title=(health_warnings.join(" · ")) { (status("triangle-alert", lang, "Health warning", "Предупреждение здоровья")) }
                 }
@@ -114,11 +110,10 @@ fn server_row(
             }
             td {
                 span.ed-grid__mut { (s.ssh_user) "@" }
-                (s.address) ":" (s.ssh_port)
+                (ssh_endpoint(s))
             }
             td { (super::path_availability::status_badge(path, lang)) }
             td.ed-grid__sm { (super::ssh_access::inline_status(s, ssh_access, lang)) }
-            td.ed-grid__mut { (hoster_label(&s.hoster, lang)) }
             td.num { b { (user_count) } " " (tr(lang, "users", "польз.")) }
             td.ed-grid__sm {
                 (visible_str)
@@ -251,7 +246,9 @@ pub(crate) async fn servers(
                 div style="display:grid;gap:5px;margin-top:6px;font-family:var(--mono);font-size:11px;" {
                     @for server in &server_list {
                         div style="display:flex;justify-content:space-between;gap:16px;border-bottom:1px dotted var(--rule);padding:3px 0;" {
-                            a href=(format!("/admin/servers/{}", path_segment_encode(&server.id.0))) style="color:var(--ink);" { (server_identity(&server.id, names.get(&server.id).map(String::as_str))) }
+                            a href=(format!("/admin/servers/{}", path_segment_encode(&server.id.0))) style="color:var(--ink);" {
+                                (operator_server_identity(&server.id, names.configured(&server.id), &server.address, &server.hoster, lang))
+                            }
                             (kernel_versions_inline(
                                 server,
                                 latest_health
@@ -364,10 +361,9 @@ pub(crate) async fn servers(
                         tr {
                             th style="width: 34px;" { "№" }
                             th { (crate::i18n::tr(lang, "server", "сервер")) }
-                            th { (crate::i18n::tr(lang, "endpoint", "адрес")) }
+                            th { (crate::i18n::tr(lang, "SSH endpoint", "Адрес SSH")) }
                             th { (crate::i18n::tr(lang, "Availability now", "Доступность сейчас")) }
                             th { (crate::i18n::tr(lang, "SSH access", "SSH-доступ")) }
-                            th { (crate::i18n::tr(lang, "hoster", "хостер")) }
                             th.num { (crate::i18n::tr(lang, "grants", "гранты")) }
                             th { (crate::i18n::tr(lang, "protocols", "протоколы")) }
                             th { (crate::i18n::tr(lang, "fingerprint", "отпечаток")) }
@@ -383,7 +379,7 @@ pub(crate) async fn servers(
                                 user_counts.get(&s.id).copied().unwrap_or(0),
                                 &hidden_matrix,
                                 (latest_health.get(&s.id), paths.get(&s.id), ssh_access.get(&s.id)),
-                                (names.get(&s.id).map(String::as_str), topology.badges(&s.id, &names, lang)),
+                                (names.configured(&s.id), topology.badges(&s.id, &names, lang)),
                                 lang,
                             ))
                         }
@@ -393,20 +389,4 @@ pub(crate) async fn servers(
         }
     };
     Ok(render_page(&state, "servers", &theme, &accent, lang, body).await)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::hoster_label;
-    use crate::i18n::Locale;
-
-    #[test]
-    fn hoster_label_localizes_blank_and_generic_providers() {
-        assert_eq!(hoster_label(" \t", Locale::En), "not set");
-        assert_eq!(hoster_label(" Generic ", Locale::Ru), "не указан");
-        assert_eq!(
-            hoster_label("Example Hosting", Locale::En),
-            "Example Hosting"
-        );
-    }
 }

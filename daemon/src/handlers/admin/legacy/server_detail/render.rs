@@ -13,7 +13,8 @@ use super::types::*;
 use crate::AppState;
 use crate::handlers::admin::helpers::ordered_kernel_ids;
 use crate::handlers::admin::helpers::{
-    format_msk_iso, humanize_bytes, internal_error, not_found, render_page, theme_accent_lang,
+    format_msk_iso, humanize_bytes, internal_error, not_found, operator_server_identity,
+    render_page, ssh_endpoint, theme_accent_lang,
 };
 use crate::handlers::admin::legacy::dashboard::{
     humanize_age, kernel_floor_rollup, server_detail_assurance_section,
@@ -505,7 +506,7 @@ pub(super) async fn server_detail_render(
         }
         div.ed-headrow {
             h1.ed-sumbar__h {
-                (crate::handlers::admin::helpers::server_identity(&server.id, Some(&effective_name)))
+                (operator_server_identity(&server.id, display_name.as_deref(), &server.address, &server.hoster, lang))
             }
             @if let Some(h) = latest.as_ref() {
                 @if h.sing_box_active == Some(true) {
@@ -589,7 +590,7 @@ pub(super) async fn server_detail_render(
             }
         }
         div.ed-detail-meta {
-            (server.address) ":" (server.ssh_port)
+            (ssh_endpoint(&server))
             " · " (crate::i18n::tr(lang, "ssh as ", "ssh как ")) (server.ssh_user)
             " · "
             @if server.kernels.is_empty() {
@@ -599,7 +600,6 @@ pub(super) async fn server_detail_render(
                 @else { (crate::i18n::tr(lang, "kernels ", "ядра ")) }
                 (ordered_kernel_ids(&server).iter().map(|k| k.0.clone()).collect::<Vec<_>>().join("+"))
             }
-            " · " (crate::i18n::tr(lang, "hoster ", "хостер ")) (server.hoster)
             (topology.badges(&sid, &names, lang))
         }
 
