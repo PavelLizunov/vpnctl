@@ -4,7 +4,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId};
 
-use crate::common::{fetch_html, state};
+use crate::common::{add_same_origin, fetch_html, state};
 
 #[tokio::test]
 async fn sends_the_operator_to_replacement_only_for_serverscamp() {
@@ -43,9 +43,10 @@ async fn sends_the_operator_to_replacement_only_for_serverscamp() {
     )
     .await;
     assert!(generic.contains("This action is for ServersCamp Simple VPS."));
+    let request = Request::post("/admin/servers/scamp/serverscamp-replacement");
     let stale = router
         .oneshot(
-            Request::post("/admin/servers/scamp/serverscamp-replacement")
+            add_same_origin(request)
                 .body(Body::from("action=start&source=203.0.113.12"))
                 .unwrap(),
         )
