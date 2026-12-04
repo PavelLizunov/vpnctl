@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 607 (383 prod / 224 test)
-- **Total Rust LOC:** 241,646 (124,510 prod / 117,136 test)
+- **Total Rust LOC:** 241,940 (124,718 prod / 117,222 test)
 - **Database Migrations:** 82
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 166
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 75,459 (219) | 71,230 (113) | **146,689** |
-| **Total** | | | | **124,510 (383)** | **117,136 (224)** | **241,646** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 75,667 (219) | 71,316 (113) | **146,983** |
+| **Total** | | | | **124,718 (383)** | **117,222 (224)** | **241,940** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -43,8 +43,8 @@
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |
 | `daemon/tests/admin_smoke/users.rs` | 1,739 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
-| `daemon/tests/admin_smoke/servers.rs` | 1,651 | `daemon` | Test |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,608 | `daemon` | Test |
+| `daemon/tests/admin_smoke/servers.rs` | 1,663 | `daemon` | Test |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,614 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
@@ -54,7 +54,7 @@
 | `daemon/tests/spec_corp_policy_eligibility.rs` | 1,404 | `daemon` | Test |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,398 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,378 | `daemon` | Test |
-| `crates/inventory/tests/spec_full_node_traffic.rs` | 1,313 | `crates/inventory` | Test |
+| `daemon/tests/admin_smoke/dashboard.rs` | 1,324 | `daemon` | Test |
 
 ## Database Migrations (82)
 

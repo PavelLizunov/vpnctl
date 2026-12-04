@@ -225,8 +225,12 @@ async fn telegram_alert_text(
     let rendered = match subject {
         AlertSubject::Server(id) => {
             let context = ServerContext::load(inv, &TELEGRAM_GEO, id).await;
-            let mut alert = alert_text::render_alert(kind, severity, &context.name, payload, loc);
-            alert.body = format!("{}\n\n{}", context.telegram_line(loc), alert.body);
+            let title = context.event_title(payload, loc);
+            let mut alert = alert_text::render_alert(kind, severity, &title, payload, loc);
+            let details = context.telegram_details(&title, loc);
+            if !details.is_empty() {
+                alert.body = format!("{details}\n\n{}", alert.body);
+            }
             alert
         }
         AlertSubject::Text(subject) => {
@@ -535,19 +539,24 @@ async fn digest_titles(
         .into_iter()
         .map(|a| {
             let context = a.server_id.as_ref().and_then(|id| contexts.get(id));
-            let subject = context.map_or_else(|| row_subject(&a.kind), |ctx| ctx.name.as_str());
-            let rendered =
-                alert_text::render_alert(&a.kind, &a.severity, subject, &row_payload(&a), loc);
-            if let Some(context) = context {
-                format!(
-                    "{} {} · {}",
-                    rendered.icon,
-                    rendered.title,
-                    context.telegram_line(loc)
+            let payload = row_payload(&a);
+            let title = a.server_id.as_ref().map(|id| {
+                context.map_or_else(
+                    || crate::handlers::admin::helpers::operator_server_reference(id, loc),
+                    |ctx| ctx.event_title(&payload, loc),
                 )
-            } else {
-                format!("{} {}", rendered.icon, rendered.title)
+            });
+            let subject = title.as_deref().unwrap_or_else(|| row_subject(&a.kind));
+            let rendered = alert_text::render_alert(&a.kind, &a.severity, subject, &payload, loc);
+            let mut line = format!("{} {}", rendered.icon, rendered.title);
+            if let Some(context) = context {
+                let details = context.telegram_details(subject, loc);
+                if !details.is_empty() {
+                    line.push_str(" · ");
+                    line.push_str(&details);
+                }
             }
+            line
         })
         .collect())
 }
@@ -845,11 +854,25 @@ mod tests {
             now,
         )
         .await;
-        assert!(
-            original
-                .contains("Previous name · <code>demo-node</code> · 192.0.2.9 · Demo &amp; Host")
-        );
+        let operator_title = "Demo &amp; Host · 192.0.2.9";
+        assert!(original.contains(&format!("<b>Node unreachable — {operator_title}</b>")));
+        assert_eq!(original.matches("Name in panel · Previous name").count(), 1);
+        assert!(!original.contains("demo-node"));
         assert!(!original.contains("0.00"));
+        let missing = telegram_alert_text(
+            &inv,
+            "server.unreachable",
+            "warning",
+            AlertSubject::Server(&ServerId("missing-node".into())),
+            &payload,
+            Locale::En,
+            now,
+        )
+        .await;
+        assert!(missing.contains("<b>Node unreachable — 192.0.2.8</b>"));
+        assert!(missing.contains("<code>192.0.2.8</code> is not responding"));
+        assert!(!missing.contains("missing-node"));
+        assert!(!missing.contains("Name in panel"));
 
         inv.set_server_display_name(&id, Some("Current <node>"))
             .await
@@ -932,7 +955,7 @@ mod tests {
         assert_eq!(retries.len(), 3);
         let retry = retries
             .iter()
-            .find(|msg| msg.contains("<code>demo-node</code>"))
+            .find(|msg| msg.contains(operator_title))
             .unwrap();
         let recovery = telegram_alert_text(
             &inv,
@@ -951,10 +974,14 @@ mod tests {
         assert_eq!(titles.len(), 3);
         let digest = titles
             .iter()
-            .find(|line| line.contains("<code>demo-node</code>"))
+            .find(|line| line.contains(operator_title))
             .unwrap();
         for rendered in [retry, &recovery, digest] {
-            assert!(rendered.contains("Current &lt;node&gt; · <code>demo-node</code> · 192.0.2.9 · Demo &amp; Host · 0.00 USD / quarter"));
+            assert!(rendered.contains(operator_title));
+            assert!(rendered.contains("Name in panel · Current &lt;node&gt;"));
+            assert_eq!(rendered.matches("Current &lt;node&gt;").count(), 1);
+            assert!(rendered.contains("0.00 USD / quarter"));
+            assert!(!rendered.contains("demo-node"));
             assert!(!rendered.contains("Previous name"));
             assert!(!rendered.contains("billing.example.invalid"));
             assert!(!rendered.contains("private billing fixture"));

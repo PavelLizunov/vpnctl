@@ -1592,9 +1592,15 @@ async fn alerts_show_current_server_context_and_legacy_subscription_info() {
     }
     assert!(page.contains(r#"href="/admin/servers/s0""#));
     assert!(page.contains(r#"data-server-id="s0" data-server-name="Current &lt;node&gt;""#));
-    assert!(page.contains("10.0.0.0 · Host &amp; Co · 0.00 USD / mo"));
-    assert!(page.contains("10.0.0.1"));
+    assert!(page.contains(">Host &amp; Co · 10.0.0.0</span>"));
+    assert_eq!(page.matches("Host &amp; Co · 10.0.0.0").count(), 1);
+    assert_eq!(
+        page.matches("Name in panel · Current &lt;node&gt;").count(),
+        1
+    );
+    assert!(page.contains(">10.0.0.1</span>"));
     assert_eq!(page.matches("0.00 USD / mo").count(), 1);
+    assert!(!page.contains("ID: s0"));
     assert!(!page.contains("Old name"));
     assert!(!page.contains("private billing fixture"));
     assert!(!page.contains("billing.example.invalid"));

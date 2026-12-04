@@ -5,7 +5,8 @@ use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 
 use super::helpers::{
-    bad_request, humanize_age, internal_error, render_page, server_identity, theme_accent_lang,
+    bad_request, humanize_age, internal_error, operator_server_identity, render_page,
+    theme_accent_lang,
 };
 use crate::AppState;
 use crate::alert_text::server_context::ServerContext;
@@ -77,7 +78,10 @@ pub(crate) async fn alerts(
                 let context = contexts.get(sid);
                 html! {
                     a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&sid.0))) {
-                        (server_identity(sid, context.map(|ctx| ctx.name.as_str())))
+                        (context.map_or_else(
+                            || operator_server_identity(sid, None, "", "", lang),
+                            |ctx| ctx.operator_identity(lang),
+                        ))
                     }
                     @if let Some(ctx) = context {
                         @let details = ctx.details(lang);
@@ -439,6 +443,22 @@ pub(super) fn localized_alert(
     context: Option<&ServerContext>,
     lang: crate::i18n::Locale,
 ) -> alert_text::RenderedAlert {
-    let subject = context.map_or_else(|| row_subject(&a.kind), |ctx| ctx.name.as_str());
-    alert_text::render_alert(&a.kind, display_severity(a), subject, &row_payload(a), lang)
+    let title = context.map(|ctx| ctx.operator_title(lang));
+    let subject = title.as_deref().unwrap_or_else(|| {
+        if a.server_id.is_some() {
+            crate::i18n::tr(lang, "Server", "Сервер")
+        } else {
+            row_subject(&a.kind)
+        }
+    });
+    let mut rendered =
+        alert_text::render_alert(&a.kind, display_severity(a), subject, &row_payload(a), lang);
+    if context.is_some()
+        && let Some(summary) = rendered
+            .title
+            .strip_suffix(&format!(" — {}", alert_text::esc(subject)))
+    {
+        rendered.title = summary.to_owned();
+    }
+    rendered
 }

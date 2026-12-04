@@ -5,7 +5,9 @@ use axum::response::Response;
 use maud::{Markup, html};
 
 use super::alerts::{display_severity, localized_alert};
-use super::helpers::{internal_error, named_server, render_page, server_names, theme_accent_lang};
+use super::helpers::{
+    internal_error, operator_server_identity, render_page, server_names, theme_accent_lang,
+};
 use super::users::mask_secret;
 use crate::AppState;
 use crate::alert_text::server_context::ServerContext;
@@ -153,10 +155,7 @@ pub(crate) async fn search(
                         li style="display: flex; gap: 10px; padding: 2px 0; border-bottom: 1px dotted var(--rule);" {
                             a href=(format!("/admin/servers/{}", path_segment_encode(&s.id.0)))
                               style="color: var(--ink); text-decoration: none; border-bottom: 1px dotted var(--ink);" {
-                                (named_server(&s.id, &names))
-                            }
-                            span style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                                (s.address) ":" (s.ssh_port)
+                                (operator_server_identity(&s.id, names.configured(&s.id), &s.address, &s.hoster, lang))
                             }
                         }
                     }
@@ -187,9 +186,9 @@ pub(crate) async fn search(
                                     }
                                 }
                                 " · " (crate::alert_text::to_plain(&rendered.body))
-                                @if let (Some(id), Some(ctx)) = (&a.server_id, context) {
-                                    div {
-                                        (super::helpers::server_identity(id, Some(&ctx.name)))
+                                @if let Some(ctx) = context {
+                                    span {
+                                        " · " (ctx.operator_identity(lang))
                                         @let details = ctx.details(lang);
                                         @if !details.is_empty() { " · " (details) }
                                     }

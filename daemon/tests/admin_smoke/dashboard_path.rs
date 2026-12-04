@@ -1,4 +1,5 @@
 use tempfile::TempDir;
+use vpnctl_core::ServerId;
 use vpnctl_inventory::SqliteInventory;
 use vpnctld::router;
 
@@ -44,6 +45,14 @@ async fn current_availability_precedes_fleet_and_links_problems_in_priority_orde
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     seed(&s.inv, 6, 1, &[(0, 0)]).await;
+    for (id, label) in [("s0", "West & relay"), ("s1", "East")] {
+        let id = ServerId(id.into());
+        s.inv
+            .set_server_display_name(&id, Some(label))
+            .await
+            .unwrap();
+        s.inv.set_server_hoster(&id, "Same Hosting").await.unwrap();
+    }
     rounds(&s.inv, "s0", &[(60, 0), (30, 0)]).await;
     rounds(&s.inv, "s1", &[(30, 1)]).await;
     rounds(&s.inv, "s2", &[(90, 0), (60, 0), (30, 3)]).await;
@@ -81,6 +90,11 @@ async fn current_availability_precedes_fleet_and_links_problems_in_priority_orde
         }
         assert!(!panel.contains("data-path-server=\"s3\""));
         assert!(panel.contains("/admin/servers/s0/status#current-path-availability"));
+        assert!(panel.contains("/admin/servers/s1/status#current-path-availability"));
+        assert!(panel.contains("Same Hosting · 10.0.0.0"));
+        assert!(panel.contains("Same Hosting · 10.0.0.1"));
+        assert!(panel.contains("Name in panel · West &amp; relay"));
+        assert!(!panel.contains("ID: s0"));
         assert!(panel.contains("fixture &lt;network&gt;") && !panel.contains("fixture <network>"));
         assert!(panel.contains("TCP results show port reachability"));
         assert!(panel.contains("UDP results come from external VPN client tests"));
@@ -95,6 +109,7 @@ async fn current_availability_precedes_fleet_and_links_problems_in_priority_orde
             .0;
         assert!(row.contains(">up</span>") && row.contains("data-path-status=\"unreachable\""));
         assert!(row.contains("TCP unreachable") && row.contains("fixture &lt;network&gt;"));
+        assert!(row.contains("Same Hosting · 10.0.0.0"));
     }
 }
 

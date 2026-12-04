@@ -292,6 +292,12 @@ async fn search_matches_current_and_legacy_server_names_and_configured_hoster() 
             page.contains(r#"data-server-id="s0" data-server-name="Current &lt;node&gt;""#),
             "{query}"
         );
+        assert!(page.contains("Example Hosting · 10.0.0.0"), "{query}");
+        assert!(
+            page.contains("Name in panel · Current &lt;node&gt;"),
+            "{query}"
+        );
+        assert!(!page.contains("ID: s0"), "{query}");
     }
     let page = body_of(app, "GET", "/admin/search?q=Previous_name", None, None).await;
     assert!(!page.contains(r#"href="/admin/servers/s0""#));

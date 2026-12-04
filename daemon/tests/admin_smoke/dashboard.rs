@@ -614,6 +614,10 @@ async fn dashboard_fleet_table_renders_row_per_server() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     seed(&s.inv, 2, 1, &[(0, 0)]).await;
+    s.inv
+        .set_server_display_name(&ServerId("s0".into()), Some("Fixture & relay"))
+        .await
+        .unwrap();
     seed_dashboard_signals(&s.inv).await;
     let pool =
         sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("inv.db").display()))
@@ -626,6 +630,10 @@ async fn dashboard_fleet_table_renders_row_per_server() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query("UPDATE servers SET address = 'edge.example.invalid' WHERE id = 's1'")
+        .execute(&pool)
+        .await
+        .unwrap();
     pool.close().await;
     let html = fetch_html(router(s), "/admin/").await;
 
@@ -658,6 +666,10 @@ async fn dashboard_fleet_table_renders_row_per_server() {
         .unwrap()
         .0;
     assert!(row.contains(r#"class="ed-stat ed-stat--active""#));
+    assert!(row.contains(r#"data-server-id="s0" data-server-name="Fixture &amp; relay""#));
+    assert!(row.contains(">10.0.0.0</span>"));
+    assert!(row.contains("Name in panel · Fixture &amp; relay"));
+    assert!(!row.contains("ID: s0"));
     assert!(
         row.contains(r#"<td class="num">20%</td>"#),
         "s0 disk% cell must stay plain"
@@ -682,6 +694,8 @@ async fn dashboard_fleet_table_renders_row_per_server() {
         .unwrap()
         .0;
     assert!(stale_row.contains("stale</span>"));
+    assert!(stale_row.contains(">edge.example.invalid</span>"));
+    assert!(!stale_row.contains("ID: s1"));
     assert!(!stale_row.contains(r#"class="ed-stat ed-stat--active""#));
     assert!(stale_row.contains("1h ago</td>"));
 }

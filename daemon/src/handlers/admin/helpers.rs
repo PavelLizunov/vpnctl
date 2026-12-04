@@ -12,34 +12,134 @@ const VALID_THEMES: &[&str] = &["default", "newsprint", "foxed", "ink"];
 const VALID_ACCENTS: &[&str] = &["default", "rust", "forest", "plum"];
 const VALID_LANGS: &[&str] = &["en", "ru"];
 
-pub(crate) type ServerNames = std::collections::HashMap<vpnctl_core::ServerId, String>;
+pub(crate) struct ServerNames(std::collections::HashMap<vpnctl_core::ServerId, ServerName>);
+
+struct ServerName {
+    effective: String,
+    configured: Option<String>,
+}
+
+impl ServerNames {
+    pub(crate) fn get(&self, id: &vpnctl_core::ServerId) -> Option<&String> {
+        self.0.get(id).map(|name| &name.effective)
+    }
+
+    pub(crate) fn configured(&self, id: &vpnctl_core::ServerId) -> Option<&str> {
+        self.0.get(id).and_then(|name| name.configured.as_deref())
+    }
+}
 
 pub(crate) async fn server_names(
     inv: &vpnctl_inventory::SqliteInventory,
     servers: &[vpnctl_core::Server],
 ) -> Result<ServerNames, Response> {
-    let mut names = ServerNames::new();
+    let mut names = std::collections::HashMap::with_capacity(servers.len());
     for server in servers {
-        let custom = inv
+        let configured = inv
             .server_display_name(&server.id)
             .await
             .map_err(|error| internal_error(anyhow::Error::new(error)))?;
+        let effective =
+            crate::handlers::vpn_router::server_display_label(&server.id.0, configured.as_deref());
         names.insert(
             server.id.clone(),
-            crate::handlers::vpn_router::server_display_label(&server.id.0, custom.as_deref()),
+            ServerName {
+                effective,
+                configured,
+            },
         );
     }
-    Ok(names)
+    Ok(ServerNames(names))
 }
 
 pub(crate) fn server_identity(id: &vpnctl_core::ServerId, name: Option<&str>) -> Markup {
     let name = name.unwrap_or(&id.0);
+    server_identity_markup(
+        id,
+        name,
+        name,
+        (name != id.0).then_some(("ID: ", id.0.as_str())),
+    )
+}
+
+pub(crate) fn operator_server_title(address: &str, hoster: &str) -> String {
+    let address = address.trim();
+    match super::servers::configured_hoster(hoster) {
+        Some(hoster) if !address.is_empty() => format!("{hoster} · {address}"),
+        Some(hoster) => hoster.to_owned(),
+        None => address.to_owned(),
+    }
+}
+
+pub(crate) fn operator_server_reference(
+    id: &vpnctl_core::ServerId,
+    lang: crate::i18n::Locale,
+) -> String {
+    format!(
+        "{} · {id}",
+        crate::i18n::tr(lang, "Server reference", "Ключ записи сервера")
+    )
+}
+
+pub(crate) fn ssh_endpoint(server: &vpnctl_core::Server) -> String {
+    match server.address.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, server.ssh_port).to_string(),
+        Err(_) => format!("{}:{}", server.address, server.ssh_port),
+    }
+}
+
+pub(crate) fn operator_panel_name<'a>(
+    id: &vpnctl_core::ServerId,
+    name: Option<&'a str>,
+    address: &str,
+) -> Option<&'a str> {
+    name.map(str::trim).filter(|name| {
+        !name.is_empty()
+            && !name.eq_ignore_ascii_case(&id.0)
+            && !name.eq_ignore_ascii_case(address.trim())
+    })
+}
+
+pub(crate) fn operator_server_identity(
+    id: &vpnctl_core::ServerId,
+    name: Option<&str>,
+    address: &str,
+    hoster: &str,
+    lang: crate::i18n::Locale,
+) -> Markup {
+    let title = operator_server_title(address, hoster);
+    let panel_name = operator_panel_name(id, name, address);
+    let (primary, detail) = if title.is_empty() {
+        match panel_name {
+            Some(name) => (name, None),
+            None => (
+                crate::i18n::tr(lang, "Server", "Сервер"),
+                Some((
+                    crate::i18n::tr(lang, "Reference · ", "Ключ записи · "),
+                    id.0.as_str(),
+                )),
+            ),
+        }
+    } else {
+        let label = crate::i18n::tr(lang, "Name in panel · ", "Имя в панели · ");
+        (title.as_str(), panel_name.map(|name| (label, name)))
+    };
+    let effective_name = crate::handlers::vpn_router::server_display_label(&id.0, name);
+    server_identity_markup(id, &effective_name, primary, detail)
+}
+
+fn server_identity_markup(
+    id: &vpnctl_core::ServerId,
+    name: &str,
+    primary: &str,
+    detail: Option<(&str, &str)>,
+) -> Markup {
     html! {
         span data-server-id=(id.0) data-server-name=(name)
              style="display:inline-flex;flex-direction:column;align-items:flex-start;min-width:0;" {
-            span style="overflow-wrap:anywhere;" { (name) }
-            @if name != id.0 {
-                small.ed-grid__mut style="font-size:11px;font-weight:400;" { "ID: " (id.0) }
+            span style="overflow-wrap:anywhere;white-space:normal;" { (primary) }
+            @if let Some((label, value)) = detail {
+                small.ed-grid__mut style="font-size:11px;font-weight:400;" { (label) (value) }
             }
         }
     }
@@ -759,6 +859,25 @@ pub(crate) async fn html_error_pages(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn operator_identity_has_an_address_or_a_useful_fallback() {
+        use crate::i18n::Locale;
+        let id = vpnctl_core::ServerId("fixture-node".into());
+        let unnamed =
+            operator_server_identity(&id, Some("FIXTURE-NODE"), " ", " Generic ", Locale::Ru);
+        assert!(unnamed.into_string().contains(">Сервер</span>"));
+
+        let named = operator_server_identity(&id, Some("Relay & Lab"), "", "", Locale::En);
+        assert!(named.into_string().contains(">Relay &amp; Lab</span>"));
+
+        let ipv6 =
+            operator_server_identity(&id, Some("Relay"), "2001:db8::5", "generic", Locale::En);
+        let ipv6 = ipv6.into_string();
+        assert!(ipv6.contains(">2001:db8::5</span>"));
+        assert!(ipv6.contains("Name in panel · Relay"));
+        assert!(!ipv6.contains("ID: fixture-node"));
+    }
 
     #[test]
     fn cookie_handles_multiple_headers_and_first_match() {
