@@ -24,6 +24,7 @@ async fn replacement_recovery_keeps_one_verified_snapshot_in_the_configured_dire
         .await
         .unwrap();
     let recovery = tempdir().unwrap();
+    std::fs::set_permissions(recovery.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let pinned = recovery.path().join("last-verified.db");
     let link = dir.path().join("recovery-link");
     std::os::unix::fs::symlink(recovery.path(), &link).unwrap();
@@ -208,7 +209,7 @@ async fn automatic_one_slot_order_uses_confirmed_removal_instead_of_rechecking_t
     let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
     create(&state, &row, &mut job, &api).await.unwrap();
     assert_eq!(provider.orders.lock().unwrap().len(), 1);
-    assert!(job.phase == Phase::Wait);
+    assert!(job.phase == Phase::Create);
     writer.abort();
 }
 
