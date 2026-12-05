@@ -481,7 +481,7 @@ pub(crate) async fn submit(
     let id = ServerId(id);
     let action = form_field(&body, "action");
     if action.as_deref() == Some("disable-auto") {
-        return match disable_automatic(state, &id).await {
+        return match disable_automatic(&state, &id).await {
             Ok(()) => Redirect::to(&path(&id)).into_response(),
             Err(error) => bad_request(&error.to_string()),
         };
