@@ -25,6 +25,69 @@ pub fn render_alert(
     let base = kind.split(':').next().unwrap_or(kind);
 
     let (title, body, action): (String, String, Option<String>) = match base {
+        "server.serverscamp.auto_started" => {
+            let rounds = u(payload, "rounds").unwrap_or(0);
+            let traffic = match ps(payload, "traffic") {
+                Some("zero") => pick(
+                    loc,
+                    "Recent traffic samples show zero.".into(),
+                    "Последние замеры трафика показывают ноль.".into(),
+                ),
+                _ => pick(
+                    loc,
+                    "Recent traffic measurements are missing.".into(),
+                    "Свежих замеров трафика нет.".into(),
+                ),
+            };
+            let mode = if payload.get("delete_first").and_then(Value::as_bool) == Some(true) {
+                pick(
+                    loc,
+                    "The approved one-slot mode releases the old VPS before ordering.".into(),
+                    "По разрешению на один слот прежний VPS будет удалён до заказа.".into(),
+                )
+            } else {
+                pick(
+                    loc,
+                    "The worker will order alongside the original VPS.".into(),
+                    "Новый VPS будет заказан параллельно с прежним.".into(),
+                )
+            };
+            (
+                pick(
+                    loc,
+                    format!("ServersCamp replacement started — {subj}"),
+                    format!("Запущена автозамена ServersCamp — {subj}"),
+                ),
+                pick(
+                    loc,
+                    format!(
+                        "SSH and VPN ports timed out in {rounds} consecutive client-route checks. The route control passed. {traffic} {mode}"
+                    ),
+                    format!(
+                        "SSH и порты VPN не ответили в {rounds} проверках подряд с клиентского маршрута. Контроль маршрута прошёл. {traffic} {mode}"
+                    ),
+                ),
+                Some(pick(
+                    loc,
+                    "See the VPS replacement status in Admin.".into(),
+                    "Ход замены виден в настройках сервера в админке.".into(),
+                )),
+            )
+        }
+        "server.serverscamp.auto_rate_limited" => (
+            pick(loc, format!("ServersCamp replacement limit reached — {subj}"),
+                format!("Достигнут лимит автозамены ServersCamp — {subj}")),
+            pick(loc, "The client route is still timing out. The node already started three automatic replacements within 24 hours.".into(),
+                "Клиентский маршрут по-прежнему не отвечает. За последние 24 часа узел уже запустил три автозамены.".into()),
+            None,
+        ),
+        "server.serverscamp.auto_paused" => (
+            pick(loc, format!("Automatic ServersCamp replacement stopped — {subj}"),
+                format!("Автозамена ServersCamp остановилась — {subj}")),
+            pick(loc, "See the VPS replacement status in Admin.".into(),
+                "Проверьте статус замены VPS в админке.".into()),
+            None,
+        ),
         "server.singbox.down" => {
             let ip = ps(payload, "ip").map(code).unwrap_or_default();
             (

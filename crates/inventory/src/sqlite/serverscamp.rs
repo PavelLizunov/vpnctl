@@ -1,10 +1,26 @@
 use std::{fmt, net::Ipv4Addr};
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::{Sqlite, Transaction};
 use vpnctl_core::{Server, ServerId};
 
 use super::servers::DEPLOY_INPUT_REVISION_SQL;
 use super::{Result, SqliteInventory, SqliteInventoryError};
+
+const AUTO_COOLDOWN_SECS: i64 = 3600;
+const AUTO_WINDOW_SECS: i64 = 24 * 60 * 60;
+const AUTO_START_LIMIT: i64 = 3;
+const AUTO_POLICY_SELECT: &str = "SELECT p.server_id, p.data, p.last_started_at,
+    (SELECT started_at + ?1 FROM serverscamp_auto_starts WHERE server_id = p.server_id
+     ORDER BY started_at DESC LIMIT 1 OFFSET ?2 - 1) AS rate_limited_until
+    FROM serverscamp_auto_policies p";
+
+pub struct ServersCampAutoPolicy {
+    pub server_id: ServerId,
+    pub data: String,
+    pub last_started_at: Option<i64>,
+    pub rate_limited_until: Option<i64>,
+}
 
 pub struct ServersCampJob {
     pub server_id: ServerId,
@@ -19,6 +35,15 @@ pub struct ServersCampCutover<'a> {
     pub fingerprint: &'a str,
     pub deploy_revision: &'a str,
     pub provider_vps_id: &'a str,
+}
+
+impl fmt::Debug for ServersCampAutoPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServersCampAutoPolicy")
+            .field("server_id", &self.server_id)
+            .field("last_started_at", &self.last_started_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ServersCampJob {
@@ -55,6 +80,25 @@ impl From<Row> for ServersCampJob {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct AutoPolicyRow {
+    server_id: String,
+    data: String,
+    last_started_at: Option<i64>,
+    rate_limited_until: Option<i64>,
+}
+
+impl From<AutoPolicyRow> for ServersCampAutoPolicy {
+    fn from(row: AutoPolicyRow) -> Self {
+        Self {
+            server_id: ServerId(row.server_id),
+            data: row.data,
+            last_started_at: row.last_started_at,
+            rate_limited_until: row.rate_limited_until,
+        }
+    }
+}
+
 async fn audit(
     tx: &mut Transaction<'_, Sqlite>,
     id: &ServerId,
@@ -72,7 +116,196 @@ async fn audit(
     Ok(())
 }
 
+async fn upsert_job(tx: &mut Transaction<'_, Sqlite>, job: &ServersCampJob) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO serverscamp_replacements (server_id, data, active, held)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(server_id) DO UPDATE SET data = excluded.data,
+             active = excluded.active, held = excluded.held",
+    )
+    .bind(&job.server_id.0)
+    .bind(&job.data)
+    .bind(job.active)
+    .bind(job.held)
+    .execute(&mut **tx)
+    .await?;
+    audit(
+        tx,
+        &job.server_id,
+        "server.replacement.state",
+        serde_json::json!({"active": job.active, "delivery_held": job.held}),
+    )
+    .await
+}
+
 impl SqliteInventory {
+    pub async fn serverscamp_auto_policy(
+        &self,
+        id: &ServerId,
+    ) -> Result<Option<ServersCampAutoPolicy>> {
+        let sql = format!("{AUTO_POLICY_SELECT} WHERE p.server_id = ?3 AND p.data IS NOT NULL");
+        Ok(sqlx::query_as::<_, AutoPolicyRow>(&sql)
+            .bind(AUTO_WINDOW_SECS)
+            .bind(AUTO_START_LIMIT)
+            .bind(&id.0)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(Into::into))
+    }
+
+    pub async fn serverscamp_auto_policies(&self) -> Result<Vec<ServersCampAutoPolicy>> {
+        let sql = format!("{AUTO_POLICY_SELECT} WHERE p.data IS NOT NULL ORDER BY p.server_id");
+        Ok(sqlx::query_as::<_, AutoPolicyRow>(&sql)
+            .bind(AUTO_WINDOW_SECS)
+            .bind(AUTO_START_LIMIT)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn set_serverscamp_auto_policy(
+        &self,
+        id: &ServerId,
+        data: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = if let Some(data) = data {
+            sqlx::query(
+                "INSERT INTO serverscamp_auto_policies (server_id, data)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(server_id) DO UPDATE SET data = excluded.data
+                 WHERE serverscamp_auto_policies.data IS NOT excluded.data",
+            )
+            .bind(&id.0)
+            .bind(data)
+            .execute(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE serverscamp_auto_policies SET data = NULL
+                 WHERE server_id = ?1 AND data IS NOT NULL",
+            )
+            .bind(&id.0)
+            .execute(&mut *tx)
+            .await?
+        };
+        if changed.rows_affected() != 0 {
+            audit(
+                &mut tx,
+                id,
+                "server.replacement.auto_policy",
+                serde_json::json!({"enabled": data.is_some()}),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Queue an eligible automatic replacement and return its warning ID.
+    /// The cooldown clock uses Unix seconds.
+    pub async fn enqueue_serverscamp_auto_job(
+        &self,
+        job: &ServersCampJob,
+        policy_data: &str,
+        now: i64,
+        summary: &str,
+        payload: &str,
+    ) -> Result<Option<i64>> {
+        if !job.active || job.held {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let sql = format!(
+            "{AUTO_POLICY_SELECT} WHERE p.server_id = ?3 AND p.data = ?4
+             AND NOT EXISTS (SELECT 1 FROM serverscamp_replacements WHERE active = 1)"
+        );
+        let policy = sqlx::query_as::<_, AutoPolicyRow>(&sql)
+            .bind(AUTO_WINDOW_SECS)
+            .bind(AUTO_START_LIMIT)
+            .bind(&job.server_id.0)
+            .bind(policy_data)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(policy) = policy else {
+            return Ok(None);
+        };
+        if policy
+            .last_started_at
+            .is_some_and(|last| now.saturating_sub(last) < AUTO_COOLDOWN_SECS)
+            || policy.rate_limited_until.is_some_and(|until| now < until)
+        {
+            return Ok(None);
+        }
+
+        upsert_job(&mut tx, job).await?;
+        sqlx::query(
+            "UPDATE serverscamp_auto_policies SET last_started_at = ?1 WHERE server_id = ?2",
+        )
+        .bind(now)
+        .bind(&job.server_id.0)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM serverscamp_auto_starts WHERE server_id = ?1 AND started_at <= ?2",
+        )
+        .bind(&job.server_id.0)
+        .bind(now.saturating_sub(AUTO_WINDOW_SECS))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO serverscamp_auto_starts (server_id, started_at) VALUES (?1, ?2)")
+            .bind(&job.server_id.0)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE admin_alerts SET acked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE server_id = ?1 AND acked_at IS NULL
+               AND kind IN ('server.serverscamp.auto_rate_limited', 'server.serverscamp.auto_paused')",
+        )
+        .bind(&job.server_id.0)
+        .execute(&mut *tx)
+        .await?;
+        let alert = sqlx::query(
+            "INSERT INTO admin_alerts (kind, server_id, severity, summary, payload_json)
+             VALUES ('server.serverscamp.auto_started', ?1, 'warning', ?2, ?3)",
+        )
+        .bind(&job.server_id.0)
+        .bind(summary)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await?;
+        let alert_id = alert.last_insert_rowid();
+        tx.commit().await?;
+        Ok(Some(alert_id))
+    }
+
+    /// Report whether the inclusive window contains activity, or `None` without samples.
+    pub async fn serverscamp_recent_traffic(
+        &self,
+        id: &ServerId,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<bool>> {
+        // Use the timestamp index to select whole seconds, then compare precise bounds.
+        let samples = sqlx::query_as::<_, (DateTime<Utc>, bool)>(
+            "SELECT ts, upload_bytes > 0 OR download_bytes > 0 OR active_connections > 0
+             FROM vpn_connection_stats WHERE server_id = ?1 AND ts BETWEEN ?2 AND ?3",
+        )
+        .bind(&id.0)
+        .bind(since.format("%Y-%m-%dT%H:%M:%S").to_string())
+        .bind(now.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(samples
+            .into_iter()
+            .filter(|(ts, _)| *ts >= since && *ts <= now)
+            .map(|(_, active)| active)
+            .reduce(|recent, active| recent || active))
+    }
+
     pub async fn serverscamp_provider_vps_id(&self, id: &ServerId) -> Result<Option<String>> {
         Ok(sqlx::query_scalar::<_, Option<String>>(
             "SELECT provider_vps_id FROM serverscamp_replacements WHERE server_id = ?1",
@@ -128,25 +361,7 @@ impl SqliteInventory {
         }) {
             return Ok(true);
         }
-        sqlx::query(
-            "INSERT INTO serverscamp_replacements (server_id, data, active, held)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(server_id) DO UPDATE SET data = excluded.data,
-                 active = excluded.active, held = excluded.held",
-        )
-        .bind(&job.server_id.0)
-        .bind(&job.data)
-        .bind(job.active)
-        .bind(job.held)
-        .execute(&mut *tx)
-        .await?;
-        audit(
-            &mut tx,
-            &job.server_id,
-            "server.replacement.state",
-            serde_json::json!({"active": job.active, "delivery_held": job.held}),
-        )
-        .await?;
+        upsert_job(&mut tx, job).await?;
         tx.commit().await?;
         Ok(true)
     }

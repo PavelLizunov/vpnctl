@@ -7,6 +7,7 @@ The daemon sends only a short-lived probe profile through stdin.
 """
 
 import ipaddress
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -136,6 +137,30 @@ class Probe:
             "id": record["id"], "ip": ip, "ttl": record["ttl"],
             "comment": record.get("comment"), "tags": record.get("tags") or [],
         }}
+
+    def outage(self, request):
+        require(self.config.get("outage_probe") is True,
+                "This runner is not the designated client outage probe")
+        ip = ipv4(request["ip"])
+        ports = request["vpn_ports"]
+        require(isinstance(ports, list) and ports, "Expected configured TCP VPN ports")
+        endpoints = [request["ssh_port"], *ports]
+        require(all(type(port) is int and 1 <= port <= 65535 for port in endpoints),
+                "Invalid port for outage check")
+        self.control()
+
+        def timed_out(port):
+            try:
+                with socket.create_connection((ip, port), timeout=3):
+                    return False
+            except TimeoutError:
+                return True
+            except OSError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            all_timed_out = all(pool.map(timed_out, set(endpoints)))
+        return {"control_ok": True, "route_ipv4": self.client_ipv4, "all_timed_out": all_timed_out}
 
     def certificate(self, request):
         domain = hostname(request["domain"])
@@ -333,7 +358,7 @@ def main():
     request = json.loads(payload)
     probe = Probe(config)
     operations = {
-        "preflight": probe.preflight, "certificate": probe.certificate,
+        "preflight": probe.preflight, "outage": probe.outage, "certificate": probe.certificate,
         "verify": probe.verify, "dns": probe.publish_dns, "dns_address": probe.dns_address,
         "suspend_dns": probe.suspend_dns,
         "withdraw_candidate_dns": probe.withdraw_candidate_dns,

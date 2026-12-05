@@ -13,6 +13,11 @@ enum Request<'a> {
         domain: Option<&'a str>,
         old_ip: Ipv4Addr,
     },
+    Outage {
+        ip: Ipv4Addr,
+        ssh_port: u16,
+        vpn_ports: &'a [u16],
+    },
     Certificate {
         domain: &'a str,
     },
@@ -48,6 +53,13 @@ enum Request<'a> {
 #[derive(Deserialize)]
 struct Ack {
     ok: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Outage {
+    control_ok: bool,
+    pub(super) route_ipv4: Ipv4Addr,
+    pub(super) all_timed_out: bool,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +169,25 @@ pub(super) async fn verify(
         100,
     )
     .await
+}
+
+pub(super) async fn outage(
+    ip: Ipv4Addr,
+    ssh_port: u16,
+    vpn_ports: &[u16],
+) -> anyhow::Result<Outage> {
+    let result: Outage = run(
+        Request::Outage {
+            ip,
+            ssh_port,
+            vpn_ports,
+        },
+        "Client route outage probe",
+        30,
+    )
+    .await?;
+    ensure!(result.control_ok, "The client route control did not pass.");
+    Ok(result)
 }
 
 pub(super) async fn stage_certificate(domain: &str) -> anyhow::Result<Certificate> {
