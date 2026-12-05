@@ -12,7 +12,8 @@ use crate::i18n::{Locale, tr};
 use crate::wizard_bootstrap::DeployGuard;
 
 use super::{
-    Job, Phase, client, decode, order_expired, plan, reconcile_order, reset_order, save, source_for,
+    Job, Phase, automatic, client, decode, order_expired, plan, reconcile_order, reset_order, save,
+    source_for,
 };
 
 pub(crate) fn path(id: &ServerId) -> String {
@@ -173,6 +174,10 @@ pub(crate) async fn view(
 ) -> Response {
     let id = ServerId(id);
     let (theme, accent, lang) = theme_accent_lang(&headers);
+    let automatic_enabled = match state.inv.serverscamp_auto_policy(&id).await {
+        Ok(policy) => policy.is_some(),
+        Err(_) => return bad_request("Could not read automatic replacement settings."),
+    };
     let existing = match state.inv.serverscamp_job(&id).await {
         Ok(Some(row)) => match decode(&row) {
             Ok(job) => Some((job, row)),
@@ -197,6 +202,14 @@ pub(crate) async fn view(
                 "Замените VPS с сохранением текущих подписок и доступов узла."))
         }
         @if let Some((job, row)) = existing.as_ref() { (status(job, row, lang)) }
+        @if automatic_enabled {
+            p { (tr(lang, "Automatic replacement is enabled.", "Автоматическая замена включена.")) }
+            form method="post" action=(path(&id)) {
+                button.ed-abtn.ed-abtn--secondary type="submit" name="action" value="disable-auto" {
+                    (tr(lang, "Disable automatic starts", "Выключить автозапуск"))
+                }
+            }
+        }
         @if let Some(Ok(quote)) = quoted.as_ref() {
             p {
                 (quote.source.address) " · " (quote.plan) " · " (quote.image) " · "
@@ -204,7 +217,6 @@ pub(crate) async fn view(
                 (tr(lang, "per month, billed hourly", "в месяц, оплата почасовая"))
             }
             form.ed-form method="post" action=(path(&id)) {
-                input type="hidden" name="action" value="start";
                 input type="hidden" name="source" value=(&quote.source.address);
                 input type="hidden" name="provider_vps" value=(&quote.source_vps);
                 input type="hidden" name="monthly" value=(quote.monthly_eur);
@@ -219,8 +231,17 @@ pub(crate) async fn view(
                     (tr(lang, "With one slot, expect downtime during setup. ServersCamp deletes the old disk and provider backups.",
                         "При одном слоте будет простой. ServersCamp удалит диск и резервные копии старого VPS."))
                 }
-                button.ed-abtn.ed-abtn--primary type="submit" {
+                button.ed-abtn.ed-abtn--primary type="submit" name="action" value="start" {
                     (tr(lang, "Start replacement", "Начать замену"))
+                }
+                @if !automatic_enabled {
+                    p.ed-form-hint {
+                        (tr(lang, "Enable future paid replacements at this price and in the selected mode after a confirmed outage. With one slot, this also allows deleting the original VPS before ordering.",
+                            "Разрешите будущие платные замены по этой цене и в выбранном режиме после подтверждённого сбоя. При одном слоте это также разрешает удалить прежний VPS до заказа."))
+                    }
+                    button.ed-abtn.ed-abtn--secondary type="submit" name="action" value="enable-auto" {
+                        (tr(lang, "Enable automatic replacement", "Включить автозамену"))
+                    }
                 }
             }
         }
@@ -244,6 +265,13 @@ pub(crate) async fn submit(
     body: String,
 ) -> Response {
     let id = ServerId(id);
+    let action = form_field(&body, "action");
+    if action.as_deref() == Some("disable-auto") {
+        return match state.inv.set_serverscamp_auto_policy(&id, None).await {
+            Ok(()) => Redirect::to(&path(&id)).into_response(),
+            Err(_) => bad_request("Could not disable automatic replacement."),
+        };
+    }
     let Some(_guard) = DeployGuard::try_acquire(&id.0) else {
         return Redirect::to(&path(&id)).into_response();
     };
@@ -251,8 +279,8 @@ pub(crate) async fn submit(
         Ok(row) => row,
         Err(_) => return bad_request("Could not read replacement status."),
     };
-    match form_field(&body, "action").as_deref() {
-        Some("start") => {
+    match action.as_deref() {
+        Some(action @ ("start" | "enable-auto")) => {
             if existing.as_ref().is_some_and(|row| row.active) {
                 return Redirect::to(&path(&id)).into_response();
             }
@@ -275,6 +303,12 @@ pub(crate) async fn submit(
                 || form_field(&body, "image").as_deref() != Some(&job.image)
             {
                 return bad_request("The VPS or quoted plan changed. Open a new replacement plan.");
+            }
+            if action == "enable-auto" {
+                if let Err(error) = automatic::enable(&state, &job).await {
+                    return bad_request(&error.to_string());
+                }
+                return Redirect::to(&path(&id)).into_response();
             }
             let Ok(data) = serde_json::to_string(&job) else {
                 return bad_request("Could not encode the replacement plan.");
@@ -348,11 +382,7 @@ async fn recover(
     job.error = None;
     match action {
         "cancel" => {
-            job.phase = if row.held && job.ws_domain.is_some() {
-                Phase::RestoreDns
-            } else {
-                Phase::Cancelled
-            };
+            job.phase = super::cancellation_phase(job);
         }
         "one-slot" => {
             job.delete_first = true;

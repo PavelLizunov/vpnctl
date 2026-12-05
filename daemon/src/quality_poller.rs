@@ -131,7 +131,7 @@ pub fn spawn_quality_poller(
     })
 }
 
-fn declared_tcp_ports(
+pub(crate) fn declared_tcp_ports(
     registry: &Registry,
     server: &Server,
     secrets: &HashMap<String, String>,

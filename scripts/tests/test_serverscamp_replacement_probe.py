@@ -123,6 +123,43 @@ class ReplacementProbeTest(unittest.TestCase):
         with patch.object(suite, "egress", return_value="198.51.100.11"), self.assertRaises(ValueError):
             suite.control()
 
+    def test_outage_requires_a_positive_control_before_testing_ports(self):
+        suite = self.make_probe()
+        suite.config["outage_probe"] = True
+        request = {"ip": "203.0.113.10", "ssh_port": 22, "vpn_ports": [443, 8443]}
+        with patch.object(suite, "control", side_effect=ValueError), \
+             patch.object(probe.socket, "create_connection") as connect, self.assertRaises(ValueError):
+            suite.outage(request)
+        connect.assert_not_called()
+
+    def test_outage_distinguishes_all_timeouts_from_a_tcp_refusal(self):
+        suite = self.make_probe()
+        suite.config["outage_probe"] = True
+        request = {"ip": "203.0.113.10", "ssh_port": 22, "vpn_ports": [443, 8443, 9443, 10443]}
+        with patch.object(suite, "control"), \
+             patch.object(probe.socket, "create_connection", side_effect=TimeoutError) as connect:
+            self.assertEqual(suite.outage(request), {
+                "control_ok": True, "route_ipv4": "198.51.100.10", "all_timed_out": True,
+            })
+        self.assertEqual({call.args[0][1] for call in connect.call_args_list}, {22, 443, 8443, 9443, 10443})
+
+        def mixed(address, timeout):
+            if address[1] == 10443:
+                raise ConnectionRefusedError
+            raise TimeoutError
+
+        with patch.object(suite, "control"), \
+             patch.object(probe.socket, "create_connection", side_effect=mixed):
+            self.assertEqual(suite.outage(request), {
+                "control_ok": True, "route_ipv4": "198.51.100.10", "all_timed_out": False,
+            })
+
+    def test_outage_is_denied_on_an_unconfigured_control_runner(self):
+        suite = self.make_probe()
+        with patch.object(suite, "control") as control, self.assertRaises(ValueError):
+            suite.outage({"ip": "203.0.113.10", "ssh_port": 22, "vpn_ports": [443]})
+        control.assert_not_called()
+
     @staticmethod
     def make_probe():
         return probe.Probe({"client_ipv4": "198.51.100.10", "egress_url": "https://egress.example/"})

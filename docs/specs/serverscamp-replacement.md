@@ -97,7 +97,12 @@ Each order has a unique provider name containing `mini`. The existing node's
 display name and bandwidth settings are carried forward. If the 24-hour retry
 window expires, the operator can reconcile the previous order
 and explicitly authorize a new one if the VPS remains absent. A fresh verified
-inventory snapshot precedes destructive work. The one-slot job suspends
+inventory snapshot precedes destructive work. On a controller that needs a
+separate recovery destination, set `VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR` to an
+existing absolute directory owned by the daemon account with mode `0700`.
+Each replacement verifies its inventory copy in isolation and atomically
+publishes `last-verified.db` in that directory. The backup scheduler continues
+using `VPNCTLD_BACKUP_DIR`. The one-slot job suspends
 subscription delivery before retiring the VPS. For WebSocket it also removes
 the old A record and checks that the configured probe resolver has stopped
 returning it before requesting deletion. The job saves the record settings
@@ -110,7 +115,8 @@ Commit the endpoint and pin only while the rendered inputs are still current,
 in the same transaction as the stage and audit. The original ID, protocol
 credentials, grants, exceptions, caller-visible labels and topology stay in
 place. A failed verification leaves the job paused with the failed step
-visible. Monitoring can surface an incident for operator review.
+visible. Enable [automatic starts](serverscamp-autoreplacement.md) on the
+same page to queue a replacement after a corroborated client-route outage.
 The job records DNS intent before PATCH. After a restart it reads the record
 before moving back to staging and conditionally restores the old address if
 the original VPS is still running at that address. Otherwise it withdraws
@@ -127,8 +133,8 @@ requires a different entry point. The bundled verifier reads configuration from
 Use a probe running on the affected client route and configure its expected
 direct public IPv4 and HTTPS address-echo service. The probe confirms routed
 egress from the candidate. Treat that result as evidence for the tested route.
-For WebSocket, configure the managed, DNS-only Cloudflare A record and the
-DNS-01 ACME tooling. Staging verifies the existing hostname against the new
+For WebSocket, configure the managed, DNS-only Cloudflare A record and
+lego v4 for DNS-01 ACME. Staging verifies the existing hostname against the new
 IPv4 before publishing that address. After DNS cutover, the probe checks
 traffic using the public hostname and Caddy's automatic certificate
 configuration before the old VPS is retired. The action supports direct root/22

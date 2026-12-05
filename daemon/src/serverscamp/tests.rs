@@ -17,6 +17,32 @@ use super::*;
 const SOURCE: &str = "12345678-1234-4234-8234-123456789abc";
 const CANDIDATE: &str = "22345678-1234-4234-8234-123456789abc";
 
+#[tokio::test]
+async fn replacement_recovery_keeps_one_verified_snapshot_in_the_configured_directory() {
+    let dir = tempdir().unwrap();
+    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
+        .await
+        .unwrap();
+    let recovery = tempdir().unwrap();
+    let pinned = recovery.path().join("last-verified.db");
+    let link = dir.path().join("recovery-link");
+    std::os::unix::fs::symlink(recovery.path(), &link).unwrap();
+    assert!(prepare_inventory_recovery(&inv, Some(link)).await.is_err());
+    prepare_inventory_recovery(&inv, Some(recovery.path().to_path_buf()))
+        .await
+        .unwrap();
+    prepare_inventory_recovery(&inv, Some(recovery.path().to_path_buf()))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        pinned.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(recovery.path().read_dir().unwrap().count(), 1);
+    verify_inventory_snapshot(&pinned).await.unwrap();
+}
+
 #[derive(Default)]
 struct Provider {
     orders: Mutex<Vec<(String, Value)>>,
@@ -70,6 +96,7 @@ async fn fixture_provider(visible_after_order: bool) -> (Api, Arc<Provider>) {
 
 fn queued_job() -> Job {
     let mut job = Job {
+        automatic_route: None,
         source: Server {
             id: ServerId("fixture-edge".into()),
             address: "192.0.2.10".into(),
@@ -160,6 +187,32 @@ async fn lost_order_response_reconciles_after_restart_or_replays_identical_reque
 }
 
 #[tokio::test]
+async fn automatic_one_slot_order_uses_confirmed_removal_instead_of_rechecking_the_old_vps() {
+    let (api, provider) = fixture_provider(false).await;
+    let dir = tempdir().unwrap();
+    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
+        .await
+        .unwrap();
+    let mut job = queued_job();
+    job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+    job.delete_first = true;
+    job.source_delete_intent = true;
+    inv.add_server(&job.source).await.unwrap();
+    let row = ServersCampJob {
+        server_id: job.source.id.clone(),
+        data: serde_json::to_string(&job).unwrap(),
+        active: true,
+        held: true,
+    };
+    assert!(inv.save_serverscamp_job(&row, None).await.unwrap());
+    let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
+    create(&state, &row, &mut job, &api).await.unwrap();
+    assert_eq!(provider.orders.lock().unwrap().len(), 1);
+    assert!(job.phase == Phase::Wait);
+    writer.abort();
+}
+
+#[tokio::test]
 async fn expired_order_requires_reconciliation_before_a_new_paid_request() {
     let (api, provider) = fixture_provider(false).await;
     let dir = tempdir().unwrap();
@@ -216,4 +269,54 @@ fn reused_source_address_cannot_authorize_deletion_of_another_vps() {
     assert!(!source_matches_vps(&job, &vm));
     vm.id = SOURCE.into();
     assert!(source_matches_vps(&job, &vm));
+}
+
+#[tokio::test]
+async fn recovered_one_slot_job_restores_dns_only_before_committing_deletion() {
+    let dir = tempdir().unwrap();
+    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
+        .await
+        .unwrap();
+    let mut job = queued_job();
+    inv.add_server(&job.source).await.unwrap();
+    job.first_request = None;
+    job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+    job.ws_domain = Some("edge.example.test".into());
+    job.suspended_record = Some(
+        serde_json::from_value(json!({
+            "id": "00000000000000000000000000000001",
+            "ip": job.source.address,
+            "ttl": 60,
+            "tags": [],
+        }))
+        .unwrap(),
+    );
+    assert!(cancellation_phase(&job) == Phase::Cancelled);
+    job.delete_first = true;
+    job.phase = Phase::DeleteSource;
+    let mut row = ServersCampJob {
+        server_id: job.source.id.clone(),
+        data: serde_json::to_string(&job).unwrap(),
+        active: true,
+        held: true,
+    };
+    assert!(inv.save_serverscamp_job(&row, None).await.unwrap());
+    let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
+    job.source_delete_intent = true;
+    row = persist(&state, &row, &job, true).await.unwrap();
+    assert!(
+        cancel_before_provider_mutation(&state, &row, &mut job)
+            .await
+            .is_err()
+    );
+    assert!(decode(&row).unwrap().phase == Phase::DeleteSource);
+
+    job.source_delete_intent = false;
+    row = persist(&state, &row, &job, true).await.unwrap();
+    cancel_before_provider_mutation(&state, &row, &mut job)
+        .await
+        .unwrap();
+    let stored = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    assert!(stored.held && decode(&stored).unwrap().phase == Phase::RestoreDns);
+    writer.abort();
 }

@@ -5,9 +5,9 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 618 (392 prod / 226 test)
-- **Total Rust LOC:** 246,941 (129,285 prod / 117,656 test)
-- **Database Migrations:** 83
+- **Tracked Rust Files:** 620 (393 prod / 227 test)
+- **Total Rust LOC:** 248,354 (130,276 prod / 118,078 test)
+- **Database Migrations:** 84
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 168
 
 ## Workspace Crates & Targets
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib | 1,447 (13) | 0 (0) | **1,447** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 65 tests | 21,454 (69) | 31,009 (71) | **52,463** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 66 tests | 21,669 (69) | 31,431 (72) | **53,100** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 79,953 (227) | 71,454 (114) | **151,407** |
-| **Total** | | | | **129,285 (392)** | **117,656 (226)** | **246,941** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 80,729 (228) | 71,454 (114) | **152,183** |
+| **Total** | | | | **130,276 (393)** | **118,078 (227)** | **248,354** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -56,7 +56,7 @@
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,378 | `daemon` | Test |
 | `daemon/tests/admin_smoke/dashboard.rs` | 1,367 | `daemon` | Test |
 
-## Database Migrations (83)
+## Database Migrations (84)
 
 | Version | Migration Name | File | Lines |
 |---|---|---|---|
@@ -143,6 +143,7 @@
 | `0081` | suflyor p100 requests | `crates/inventory/migrations/0081_suflyor_p100_requests.sql` | 94 |
 | `0082` | server legacy subscription label | `crates/inventory/migrations/0082_server_legacy_subscription_label.sql` | 1 |
 | `0083` | serverscamp replacement | `crates/inventory/migrations/0083_serverscamp_replacement.sql` | 10 |
+| `0084` | serverscamp auto policy | `crates/inventory/migrations/0084_serverscamp_auto_policy.sql` | 17 |
 
 ## `daemon/src/app/routes.rs` `.route(...)` Registrations (168)
 
