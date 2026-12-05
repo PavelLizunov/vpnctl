@@ -2,7 +2,7 @@ use std::{fmt, net::Ipv4Addr};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::{Sqlite, Transaction};
-use vpnctl_core::{Server, ServerId};
+use vpnctl_core::{Server, ServerId, valid_clouding_id};
 
 use super::servers::DEPLOY_INPUT_REVISION_SQL;
 use super::{Result, SqliteInventory, SqliteInventoryError};
@@ -35,6 +35,17 @@ pub struct ServersCampCutover<'a> {
     pub fingerprint: &'a str,
     pub deploy_revision: &'a str,
     pub provider_vps_id: &'a str,
+}
+
+fn valid_provider_vps_id(hoster: &str, id: &str) -> bool {
+    if hoster.eq_ignore_ascii_case("serverscamp") {
+        vpnctl_crypto::is_valid_uuid(id)
+    } else if hoster.eq_ignore_ascii_case("clouding") || hoster.eq_ignore_ascii_case("clouding.io")
+    {
+        valid_clouding_id(id)
+    } else {
+        false
+    }
 }
 
 impl fmt::Debug for ServersCampAutoPolicy {
@@ -378,7 +389,7 @@ impl SqliteInventory {
             || job.held
             || address == original.address
             || !vpnctl_host_fingerprint::validate_shape(change.fingerprint)
-            || !vpnctl_crypto::is_valid_uuid(change.provider_vps_id)
+            || !valid_provider_vps_id(&original.hoster, change.provider_vps_id)
         {
             return Ok(false);
         }

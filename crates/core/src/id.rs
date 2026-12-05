@@ -13,6 +13,14 @@ pub struct UserId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ServerId(pub String);
 
+/// Validate an opaque Clouding API identifier for use as a URL path segment.
+pub fn valid_clouding_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 /// Validate an operator-created user ID for URLs and protocol configurations.
 pub fn valid_user_id(id: &str) -> bool {
     let len = id.len();

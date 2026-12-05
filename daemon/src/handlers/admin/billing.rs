@@ -13,6 +13,8 @@ use crate::http_util::path_segment_encode;
 use crate::i18n::Locale;
 use vpnctl_inventory::{BillingCycle, ServerBillingItem};
 
+mod provider_balances;
+
 pub(crate) async fn servers_billing(
     headers: HeaderMap,
     State(state): State<AppState>,
@@ -26,7 +28,11 @@ pub(crate) async fn servers_billing(
     )
     .map_err(|e| internal_error(anyhow::Error::new(e)))?;
 
-    let boosty_report_opt = state.inv.boosty_last_report().await.ok().flatten();
+    let (boosty_report, provider_balances) = tokio::join!(
+        state.inv.boosty_last_report(),
+        provider_balances::Balances::fetch(),
+    );
+    let boosty_report_opt = boosty_report.ok().flatten();
 
     let today = Utc::now().date_naive();
     let display_cur = &settings.display_currency;
@@ -200,6 +206,8 @@ pub(crate) async fn servers_billing(
                 "Сроки следующей оплаты, периоды продления, стоимость и мультивалютный пересчёт по всем арендованным серверам.",
             )) { (icon("info")) }
         }
+
+        (provider_balances.render(lang))
 
         div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 0 16px; padding: 10px 14px; background: var(--paper-2); border: 1px solid var(--rule); font-family: var(--mono); font-size: 11px;" {
             form method="post" action="/admin/servers/billing/settings" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0;" {

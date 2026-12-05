@@ -13,6 +13,7 @@ use crate::AppState;
 use crate::node_probe_poller::{AlertSubject, push_alert};
 use crate::wizard_bootstrap::DeployGuard;
 
+use super::{CloudingProfile, Provider};
 use super::{
     Job, client, plan, probe, same_source, source_for, source_matches_vps, verify_source_key,
 };
@@ -31,6 +32,12 @@ struct Policy {
     plan: String,
     image: String,
     monthly: f64,
+    #[serde(default)]
+    hourly: Option<f64>,
+    #[serde(default)]
+    clouding: Option<CloudingProfile>,
+    #[serde(default)]
+    bootstrap_key_fingerprint: Option<String>,
     credential: String,
     route_ipv4: Ipv4Addr,
     delete_first: bool,
@@ -64,13 +71,13 @@ impl Evidence {
 
 pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
     verify_source_key(&job.source).await?;
-    let api = client()?;
+    let api = client(&job.source)?;
     super::check_credential(job, &api)?;
     ensure!(
         api.get(&job.source_vps)
             .await?
             .is_some_and(|vm| { vm.status == "running" && source_matches_vps(job, &vm) }),
-        "ServersCamp must confirm the original running VPS after SSH verification."
+        "The provider must confirm the original running VPS after SSH verification."
     );
     let route = observe_route(state, &job.source).await?;
     let policy = Policy {
@@ -80,6 +87,9 @@ pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
         plan: job.plan.clone(),
         image: job.image.clone(),
         monthly: job.monthly_eur,
+        hourly: job.hourly_eur,
+        clouding: job.clouding.clone(),
+        bootstrap_key_fingerprint: job.bootstrap_key_fingerprint.clone(),
         credential: job.credential_id.clone(),
         route_ipv4: route.route_ipv4,
         delete_first: job.delete_first,
@@ -122,10 +132,24 @@ pub(super) async fn require_outage(state: &AppState, job: &Job) -> anyhow::Resul
     Ok(())
 }
 
-async fn notify_once(state: &AppState, id: &ServerId, kind: &str, severity: &str, summary: &str) {
+async fn notify_once(
+    state: &AppState,
+    id: &ServerId,
+    provider: Provider,
+    kind: &str,
+    severity: &str,
+    summary: &str,
+) {
+    let payload = serde_json::json!({"provider": provider.name()});
     match state
         .inv
-        .insert_alert_if_no_unacked(kind, Some(id), severity, summary, None)
+        .insert_alert_if_no_unacked(
+            kind,
+            Some(id),
+            severity,
+            summary,
+            Some(&payload.to_string()),
+        )
         .await
     {
         Ok(Some(alert_id)) => {
@@ -134,26 +158,32 @@ async fn notify_once(state: &AppState, id: &ServerId, kind: &str, severity: &str
                 kind,
                 severity,
                 AlertSubject::Server(id),
-                &serde_json::Value::Null,
+                &payload,
                 Some(alert_id),
             )
             .await;
         }
         Ok(None) => {}
         Err(error) => {
-            tracing::warn!(%error, "Could not record ServersCamp automatic replacement alert")
+            tracing::warn!(%error, "Could not record automatic VPS replacement alert")
         }
     }
 }
 
 pub(super) async fn notify_paused(state: &AppState, job: &Job) {
-    if job.automatic_route.is_some() {
+    if job.automatic_route.is_some()
+        && let Some(provider) = Provider::from_hoster(&job.source.hoster)
+    {
         notify_once(
             state,
             &job.source.id,
+            provider,
             PAUSE_ALERT,
             "warning",
-            "Automatic ServersCamp replacement stopped. See the replacement status in Admin.",
+            &format!(
+                "Automatic {} replacement stopped. See the replacement status in Admin.",
+                provider.name()
+            ),
         )
         .await;
     }
@@ -167,6 +197,12 @@ async fn consider(
     let policy: Policy =
         serde_json::from_str(&row.data).context("Invalid automatic replacement policy.")?;
     let source = source_for(state, &row.server_id).await?;
+    let provider =
+        Provider::from_hoster(&source.hoster).context("The VPS provider is unsupported.")?;
+    ensure!(
+        Provider::from_hoster(&policy.initial_source.hoster) == Some(provider),
+        "The approved provider changed."
+    );
     let bound = state
         .inv
         .serverscamp_provider_vps_id(&row.server_id)
@@ -204,9 +240,10 @@ async fn consider(
         notify_once(
             state,
             &row.server_id,
+            provider,
             LIMIT_ALERT,
             "critical",
-            "ServersCamp reached the limit of three automatic starts per 24 hours. The client route is still timing out.",
+            &format!("{} reached the limit of three automatic starts per 24 hours. The client route is still timing out.", provider.name()),
         )
         .await;
         return Ok(());
@@ -220,16 +257,19 @@ async fn consider(
             && policy.plan == job.plan
             && policy.image == job.image
             && policy.monthly == job.monthly_eur
+            && policy.hourly == job.hourly_eur
+            && policy.clouding == job.clouding
+            && policy.bootstrap_key_fingerprint == job.bootstrap_key_fingerprint
             && policy.credential == job.credential_id,
-        "The approved ServersCamp VPS or pricing changed. Review the automatic policy."
+        "The approved provider VPS, access or pricing changed. Review the automatic policy."
     );
-    let api = client()?;
+    let api = client(&job.source)?;
     super::check_credential(&job, &api)?;
     ensure!(
         api.get(&job.source_vps)
             .await?
             .is_some_and(|vm| { vm.status == "running" && source_matches_vps(&job, &vm) }),
-        "ServersCamp did not confirm the original running VPS."
+        "The provider did not confirm the original running VPS."
     );
     job.source_confirmed = true;
     job.automatic_route = Some(policy.route_ipv4);
@@ -238,15 +278,16 @@ async fn consider(
         None => "missing",
         Some(true) => return Ok(()),
     };
-    let summary = match observed_traffic {
-        Some(false) => {
-            "Automatic ServersCamp replacement started after repeated SSH and VPN timeouts; recent traffic samples show zero."
-        }
-        _ => {
-            "Automatic ServersCamp replacement started after repeated SSH and VPN timeouts; recent traffic measurements are missing."
-        }
+    let traffic_reason = match observed_traffic {
+        Some(false) => "Recent traffic samples show zero.",
+        _ => "Recent traffic measurements are missing.",
     };
+    let summary = format!(
+        "Automatic {} replacement started after repeated SSH and VPN timeouts. {traffic_reason}",
+        provider.name()
+    );
     let payload = serde_json::json!({
+        "provider": provider.name(),
         "rounds": REQUIRED,
         "traffic": traffic_label,
         "delete_first": job.delete_first,
@@ -263,7 +304,7 @@ async fn consider(
             &queued,
             &row.data,
             Utc::now().timestamp(),
-            summary,
+            &summary,
             &payload.to_string(),
         )
         .await?

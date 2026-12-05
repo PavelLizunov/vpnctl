@@ -23,6 +23,7 @@
   `/var/lib/vpnctl/backups`). It starts after 60 seconds and runs hourly.
   These snapshots are plaintext, mode 0600, in a mode-0700 directory. They
   contain inventory data, not the env file, deploy key or other host files.
+  The pre-replacement inventory snapshot also contains SQLite data only.
 - Retention: 24 newest snapshots + one per day for 30 days represented in
   the directory + one per month for 12 months represented in the directory.
   These are count limits, not expiry ages. A failed or un-runnable self-test
@@ -49,6 +50,21 @@
   rules, then compresses with `zstd -3` and encrypts with `age`. The deploy
   key must be a nonempty, readable regular file, not a symlink (exit 13 on
   failure); public key and known_hosts are included when present.
+- The standard backup service reads provider settings from
+  `/etc/vpnctl/vpnctld.env`. If either `VPNCTLD_CLOUDING_TOKEN_FILE` or
+  `VPNCTLD_CLOUDING_BOOTSTRAP_KEY` is set, supply both. Set
+  `VPNCTLD_SERVERSPACE_TOKEN_FILE` independently when using Serverspace.
+  `VPNCTLD_SERVERSPACE_PROJECT_ID`, when set, is already in the archived env
+  file. Credential paths must be absolute without `..` components, and each
+  must point to a nonempty, readable regular file with no group or other
+  permissions and no symlink at the file path. The bundle includes the full
+  files at their configured paths under `vpnctl-snap/`. Exit 13 reports the
+  invalid setting and reason without logging its value or the file contents.
+- The custom production backup service already archives `/var/lib/vpnctl/.ssh`
+  recursively. Place new provider credential files under
+  `/var/lib/vpnctl/.ssh/provider-credentials` with directory mode `0700` and
+  file mode `0600`, owned by the daemon service account. Verify a scheduled
+  backup and restore before relying on those bundles for recovery.
 - Retention is independent of hourly snapshots: local encrypted archives in
   `BACKUP_DIR` and the primary LAN copy in `TARGET_DIR` use
   `RETENTION_DAYS` (default 14); the off-site copy in `OFFSITE_DIR` uses
@@ -86,7 +102,11 @@
   Pass the extracted `vpnctl-snap/inv.db` to the full inventory restore command
   above, then restore env, assets, deploy key, known_hosts, GeoIP, systemd units and
   firewall rules to their configured paths, preserving ownership and
-  permissions. Start vpnctld only after these files are in place.
+  permissions. Verify that the extracted provider credential files are nonempty
+  regular files and install them at the absolute paths recorded in the recovered
+  env file, readable by the service account with mode `0600`. Restore the original
+  Clouding files to resume a replacement bound to their fingerprints. Restore the
+  Serverspace project ID from the env file. Start vpnctld after these files are in place.
 - Web self-test (`POST /admin/backup/self-test`) copies a snapshot, runs
   `PRAGMA integrity_check` (exactly one `ok` row) and `PRAGMA foreign_key_check`
   (no rows) on that isolated copy before migration replay, then checks counts
@@ -115,6 +135,9 @@
       service DB explicitly.
 - [ ] Backup bundle contains the deploy key (hard invariant — verify in the
       archive listing, not just the script).
+- [ ] Restore any configured provider credentials at their recorded paths and
+      compare their bytes and private modes with the source files. For a
+      Serverspace-only configuration, also verify the restored project ID.
 - [ ] Self-test returns PASS on prod after any backup-path change.
 - [ ] Broken foreign keys and integrity-check violations make self-test FAIL.
 - [ ] `restore_e2e` green: byte-stability of the subscription endpoint after

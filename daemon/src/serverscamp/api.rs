@@ -8,10 +8,49 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+mod clouding;
+pub(super) use clouding::Profile as CloudingProfile;
+
 const BASE: &str = "https://platform.serverscamp.com/api/v1";
+const CLOUDING_BASE: &str = "https://api.clouding.io";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Provider {
+    ServersCamp,
+    Clouding,
+}
+
+impl Provider {
+    pub(crate) fn from_hoster(hoster: &str) -> Option<Self> {
+        if hoster.eq_ignore_ascii_case("serverscamp") {
+            Some(Self::ServersCamp)
+        } else if hoster.eq_ignore_ascii_case("clouding")
+            || hoster.eq_ignore_ascii_case("clouding.io")
+        {
+            Some(Self::Clouding)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::ServersCamp => "ServersCamp",
+            Self::Clouding => "Clouding",
+        }
+    }
+
+    pub(super) fn valid_id(self, id: &str) -> bool {
+        match self {
+            Self::ServersCamp => vpnctl_crypto::is_valid_uuid(id),
+            Self::Clouding => clouding::valid_id(id),
+        }
+    }
+}
+
 pub(super) struct Api {
+    pub(super) provider: Provider,
     http: Client,
     base: String,
     credential_id: String,
@@ -26,10 +65,38 @@ pub(super) struct Vps {
     pub(super) image: String,
     pub(super) status: String,
     pub(super) ipv4: Option<Ipv4Addr>,
+    #[serde(skip)]
+    pub(super) disk_gb: Option<u32>,
+    #[serde(skip)]
+    pub(super) clouding: Option<CloudingProfile>,
 }
 
 pub(super) struct Quote {
     pub(super) monthly_eur: f64,
+    pub(super) hourly_eur: Option<f64>,
+}
+
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum SshKeyId {
+    ServersCamp(u64),
+    Clouding(String),
+}
+
+pub(super) struct Order {
+    pub(super) id: String,
+    pub(super) action_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum ActionStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Errored,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,13 +111,13 @@ pub(super) enum CreateError {
 impl std::fmt::Display for CreateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Quota => "ServersCamp reports that the account has no available VPS slot.",
-            Self::Stock => "ServersCamp reports that the VPS plan is out of stock.",
-            Self::Funds => "ServersCamp requires enough balance for a full month of the plan.",
+            Self::Quota => "The provider reports that the account has no available VPS slot.",
+            Self::Stock => "The provider reports that the VPS plan is out of stock.",
+            Self::Funds => "The provider requires more account balance for this order.",
             Self::Ambiguous => {
-                "ServersCamp did not confirm the result. Resume to reconcile the same order."
+                "The provider did not confirm the result. Resume to reconcile the same order."
             }
-            Self::Rejected => "ServersCamp rejected the order. Check the API access and plan.",
+            Self::Rejected => "The provider rejected the order. Check the API access and plan.",
         })
     }
 }
@@ -130,30 +197,48 @@ fn classify(status: StatusCode, body: &[u8]) -> CreateError {
 }
 
 impl Api {
-    pub(super) fn new(token: &str) -> anyhow::Result<Self> {
-        ensure!(
-            token.starts_with("sc_"),
-            "ServersCamp API token is invalid."
-        );
-        let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| anyhow!("ServersCamp API token is invalid."))?;
-        auth.set_sensitive(true);
+    pub(super) fn new(provider: Provider, token: &str) -> anyhow::Result<Self> {
         let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, auth);
+        let (auth_header, auth_value, base) = match provider {
+            Provider::ServersCamp => {
+                ensure!(
+                    token.starts_with("sc_"),
+                    "ServersCamp API token is invalid."
+                );
+                (AUTHORIZATION, format!("Bearer {token}"), BASE)
+            }
+            Provider::Clouding => {
+                ensure!(!token.is_empty(), "Clouding API key is empty.");
+                (
+                    reqwest::header::HeaderName::from_static("x-api-key"),
+                    token.to_owned(),
+                    CLOUDING_BASE,
+                )
+            }
+        };
+        let mut auth =
+            HeaderValue::from_str(&auth_value).context("Provider credential is invalid.")?;
+        auth.set_sensitive(true);
+        headers.insert(auth_header, auth);
         headers.insert(
             reqwest::header::ACCEPT,
             HeaderValue::from_static("application/json"),
         );
+        let mut builder = Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(12))
+            .default_headers(headers);
+        if provider == Provider::Clouding {
+            builder = builder.retry(reqwest::retry::never());
+        }
         Ok(Self {
-            http: Client::builder()
-                .https_only(true)
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(12))
-                .default_headers(headers)
+            provider,
+            http: builder
                 .build()
-                .map_err(|_| anyhow!("The ServersCamp HTTPS client could not be initialized."))?,
-            base: BASE.into(),
+                .map_err(|_| anyhow!("The provider HTTPS client could not be initialized."))?,
+            base: base.into(),
             credential_id: super::stage::digest(token),
         })
     }
@@ -164,9 +249,19 @@ impl Api {
 
     #[cfg(test)]
     pub(super) fn fixture(address: std::net::SocketAddr) -> anyhow::Result<Self> {
+        Self::fixture_for(Provider::ServersCamp, address)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_for(
+        provider: Provider,
+        address: std::net::SocketAddr,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
+            provider,
             http: Client::builder()
                 .no_proxy()
+                .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(3))
                 .build()?,
             base: format!("http://{address}"),
@@ -193,17 +288,18 @@ impl Api {
         let mut response = request
             .send()
             .await
-            .map_err(|_| anyhow!("ServersCamp API connection failed."))?;
+            .map_err(|_| anyhow!("{} API connection failed.", self.provider.name()))?;
         let status = response.status();
         let mut data = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| anyhow!("ServersCamp API response was interrupted."))?
+            .map_err(|_| anyhow!("{} API response was interrupted.", self.provider.name()))?
         {
             ensure!(
                 data.len() + chunk.len() <= MAX_BODY,
-                "ServersCamp API response exceeded its limit."
+                "{} API response exceeded its limit.",
+                self.provider.name()
             );
             data.extend_from_slice(&chunk);
         }
@@ -214,17 +310,25 @@ impl Api {
         let (status, data) = self.send(Method::GET, path, None, None).await?;
         ensure!(
             status.is_success(),
-            "ServersCamp API read returned HTTP {}.",
+            "{} API read returned HTTP {}.",
+            self.provider.name(),
             status.as_u16()
         );
-        parse(&data)
+        serde_json::from_slice(&data)
+            .map_err(|_| anyhow!("{} returned an unexpected response.", self.provider.name()))
     }
 
     pub(super) async fn list(&self) -> anyhow::Result<Vec<Vps>> {
+        if self.provider == Provider::Clouding {
+            return clouding::list(self).await;
+        }
         Ok(self.read::<List<Vps>>("/vps").await?.into_vec())
     }
 
     pub(super) async fn get(&self, id: &str) -> anyhow::Result<Option<Vps>> {
+        if self.provider == Provider::Clouding {
+            return clouding::get(self, id).await;
+        }
         let (status, data) = self
             .send(Method::GET, &detail_path(id)?, None, None)
             .await?;
@@ -239,7 +343,22 @@ impl Api {
         Ok(Some(parse(&data)?))
     }
 
-    pub(super) async fn preflight(&self, plan: &str, image: &str) -> anyhow::Result<Quote> {
+    pub(super) async fn preflight(
+        &self,
+        plan: &str,
+        image: &str,
+        profile: Option<&CloudingProfile>,
+    ) -> anyhow::Result<Quote> {
+        if self.provider == Provider::Clouding {
+            return clouding::quote(
+                self,
+                plan,
+                image,
+                profile.context("Clouding source settings are incomplete.")?,
+                true,
+            )
+            .await;
+        }
         #[derive(Deserialize)]
         struct Plan {
             id: String,
@@ -276,13 +395,15 @@ impl Api {
         );
         ensure!(
             summary.paid_balance_eur.is_finite() && summary.paid_balance_eur >= monthly_eur,
-            "{0}",
-            CreateError::Funds
+            "ServersCamp requires enough balance for a full month of the plan."
         );
-        Ok(Quote { monthly_eur })
+        Ok(Quote {
+            monthly_eur,
+            hourly_eur: None,
+        })
     }
 
-    pub(super) async fn ssh_key(&self, public_key: &str) -> anyhow::Result<u64> {
+    pub(super) async fn ssh_key(&self, public_key: &str) -> anyhow::Result<SshKeyId> {
         let parts = |value: &str| {
             value
                 .split_ascii_whitespace()
@@ -291,13 +412,18 @@ impl Api {
                 .join(" ")
         };
         let normalized = parts(public_key);
+        if self.provider == Provider::Clouding {
+            return clouding::ssh_key(self, &normalized)
+                .await
+                .map(SshKeyId::Clouding);
+        }
         ensure!(
             normalized.starts_with("ssh-ed25519 "),
             "The deploy public key is not Ed25519."
         );
         let keys = self.read::<List<SshKey>>("/ssh-keys").await?.into_vec();
         if let Some(key) = keys.iter().find(|key| parts(&key.public_key) == normalized) {
-            return Ok(key.id);
+            return Ok(SshKeyId::ServersCamp(key.id));
         }
         let (status, data) = self
             .send(
@@ -312,12 +438,12 @@ impl Api {
             .await?;
         if status.is_success() {
             let key: SshKey = parse(&data)?;
-            return Ok(key.id);
+            return Ok(SshKeyId::ServersCamp(key.id));
         }
         let keys = self.read::<List<SshKey>>("/ssh-keys").await?.into_vec();
         keys.into_iter()
             .find(|key| parts(&key.public_key) == normalized)
-            .map(|key| key.id)
+            .map(|key| SshKeyId::ServersCamp(key.id))
             .with_context(|| {
                 format!(
                     "ServersCamp could not register the controller deploy key (HTTP {}).",
@@ -326,23 +452,25 @@ impl Api {
             })
     }
 
-    pub(super) async fn create(
-        &self,
-        name: &str,
-        plan: &str,
-        image: &str,
-        ssh_key: u64,
-        key: &str,
-    ) -> Result<String, CreateError> {
+    pub(super) async fn create(&self, job: &super::Job) -> Result<Order, CreateError> {
+        let ssh_key = job.ssh_key.as_ref().ok_or(CreateError::Rejected)?;
+        let ssh_key = match (self.provider, ssh_key) {
+            (Provider::Clouding, SshKeyId::Clouding(id)) => {
+                let profile = job.clouding.as_ref().ok_or(CreateError::Rejected)?;
+                return clouding::create(self, &job.name, &job.plan, &job.image, profile, id).await;
+            }
+            (Provider::ServersCamp, SshKeyId::ServersCamp(id)) => id,
+            _ => return Err(CreateError::Rejected),
+        };
         let (status, data) = self
             .send(
                 Method::POST,
                 "/vps",
                 Some(json!({
-                    "name": name, "plan_id": plan, "image": image, "backups": false,
+                    "name": job.name, "plan_id": job.plan, "image": job.image, "backups": false,
                     "ssh_key_ids": [ssh_key],
                 })),
-                Some(key),
+                Some(&job.create_key),
             )
             .await
             .map_err(|_| CreateError::Ambiguous)?;
@@ -357,10 +485,43 @@ impl Api {
             .ok()
             .map(|order| order.vps_uuid)
             .filter(|id| vpnctl_crypto::is_valid_uuid(id))
+            .map(|id| Order {
+                id,
+                action_id: None,
+            })
             .ok_or(CreateError::Ambiguous)
     }
 
-    pub(super) async fn delete(&self, id: &str) -> anyhow::Result<()> {
+    pub(super) async fn action_status(
+        &self,
+        id: &str,
+        kind: &str,
+        server_id: &str,
+    ) -> anyhow::Result<Option<ActionStatus>> {
+        ensure!(
+            self.provider == Provider::Clouding,
+            "Provider action lookup is unsupported."
+        );
+        clouding::action_status(self, id, kind, server_id).await
+    }
+
+    pub(super) async fn delete_action_since(
+        &self,
+        server_id: &str,
+        requested_at: i64,
+        previously_failed: &[String],
+    ) -> anyhow::Result<Option<(String, ActionStatus)>> {
+        ensure!(
+            self.provider == Provider::Clouding,
+            "Provider action lookup is unsupported."
+        );
+        clouding::delete_action_since(self, server_id, requested_at, previously_failed).await
+    }
+
+    pub(super) async fn delete(&self, id: &str) -> anyhow::Result<Option<String>> {
+        if self.provider == Provider::Clouding {
+            return clouding::delete(self, id).await;
+        }
         let (status, _) = self
             .send(Method::DELETE, &detail_path(id)?, None, None)
             .await?;
@@ -372,7 +533,7 @@ impl Api {
             "ServersCamp VPS deletion returned HTTP {}.",
             status.as_u16()
         );
-        Ok(())
+        Ok(None)
     }
 }
 

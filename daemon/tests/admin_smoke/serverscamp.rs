@@ -1,4 +1,4 @@
-use axum::body::Body;
+use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -6,31 +6,31 @@ use vpnctl_core::{KernelId, ProtocolId, Server, ServerId};
 
 use crate::common::{add_same_origin, fetch_html, state};
 
+async fn add_server(state: &vpnctld::AppState, id: &str, address: &str, hoster: &str) {
+    state
+        .inv
+        .add_server(&Server {
+            id: ServerId(id.into()),
+            address: address.into(),
+            ssh_port: 22,
+            ssh_user: "root".into(),
+            kernels: vec![KernelId("sing-box".into())],
+            enabled_protocols: vec![ProtocolId("vless+reality".into())],
+            trusted_host_fingerprint: None,
+            hoster: hoster.into(),
+            jump_via: None,
+            usage_coefficient: 1.0,
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
-async fn sends_the_operator_to_replacement_only_for_serverscamp() {
+async fn preserves_serverscamp_replacement_for_serverscamp_and_rejects_generic_servers() {
     let dir = TempDir::new().unwrap();
     let state = state(&dir).await;
-    for (id, address, provider) in [
-        ("scamp", "203.0.113.10", "ServersCamp"),
-        ("generic", "203.0.113.11", "generic"),
-    ] {
-        state
-            .inv
-            .add_server(&Server {
-                id: ServerId(id.into()),
-                address: address.into(),
-                ssh_port: 22,
-                ssh_user: "root".into(),
-                kernels: vec![KernelId("sing-box".into())],
-                enabled_protocols: vec![ProtocolId("vless+reality".into())],
-                trusted_host_fingerprint: None,
-                hoster: provider.into(),
-                jump_via: None,
-                usage_coefficient: 1.0,
-            })
-            .await
-            .unwrap();
-    }
+    add_server(&state, "scamp", "203.0.113.10", "ServersCamp").await;
+    add_server(&state, "generic", "203.0.113.11", "generic").await;
     let router = vpnctld::router(state.clone());
     let setup = fetch_html(router.clone(), "/admin/servers/scamp/setup").await;
     assert!(setup.contains("Replace ServersCamp VPS"));
@@ -42,7 +42,7 @@ async fn sends_the_operator_to_replacement_only_for_serverscamp() {
         "/admin/servers/generic/serverscamp-replacement",
     )
     .await;
-    assert!(generic.contains("This action is for ServersCamp Simple VPS."));
+    assert!(generic.contains("This VPS provider does not support managed replacement."));
     let request = Request::post("/admin/servers/scamp/serverscamp-replacement");
     let stale = router
         .oneshot(
@@ -57,6 +57,76 @@ async fn sends_the_operator_to_replacement_only_for_serverscamp() {
         state
             .inv
             .serverscamp_job(&ServerId("scamp".into()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+const CLOUDING_REPLACEMENT: &str = "/admin/servers/cloud-node/serverscamp-replacement";
+
+async fn clouding_state_without_token(dir: &TempDir) -> vpnctld::AppState {
+    assert!(
+        std::env::var_os("VPNCTLD_CLOUDING_TOKEN_FILE").is_none(),
+        "the offline Clouding fixture requires VPNCTLD_CLOUDING_TOKEN_FILE to be unset"
+    );
+    let state = state(dir).await;
+    add_server(&state, "cloud-node", "203.0.113.20", "clouding").await;
+    state
+}
+
+fn assert_clouding_credential_required(body: &str) {
+    assert!(
+        body.contains("Clouding API access is not configured.")
+            || body.contains("VPNCTLD_CLOUDING_TOKEN_FILE")
+            || body.to_ascii_lowercase().contains("clouding token"),
+        "expected a message explaining the missing Clouding credential"
+    );
+}
+
+#[tokio::test]
+async fn clouding_setup_links_to_clouding_replacement_without_a_token() {
+    let dir = TempDir::new().unwrap();
+    let router = vpnctld::router(clouding_state_without_token(&dir).await);
+
+    let setup = fetch_html(router.clone(), "/admin/servers/cloud-node/setup").await;
+    assert!(setup.contains("Replace Clouding VPS"));
+    assert!(setup.contains(&format!("href=\"{CLOUDING_REPLACEMENT}\"")));
+
+    let alias = router
+        .clone()
+        .oneshot(
+            Request::get("/admin/servers/cloud-node/replace-serverscamp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias.status(), StatusCode::NOT_FOUND);
+    let page = fetch_html(router, CLOUDING_REPLACEMENT).await;
+    assert!(page.contains("Replace Clouding VPS"));
+    assert_clouding_credential_required(&page);
+}
+
+#[tokio::test]
+async fn clouding_start_without_a_token_leaves_no_replacement_job() {
+    let dir = TempDir::new().unwrap();
+    let state = clouding_state_without_token(&dir).await;
+    let router = vpnctld::router(state.clone());
+    let server_id = ServerId("cloud-node".into());
+
+    let request = add_same_origin(Request::post(CLOUDING_REPLACEMENT))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("action=start&source=203.0.113.20"))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    assert_clouding_credential_required(std::str::from_utf8(&body).unwrap());
+    assert!(
+        state
+            .inv
+            .serverscamp_job(&server_id)
             .await
             .unwrap()
             .is_none()
