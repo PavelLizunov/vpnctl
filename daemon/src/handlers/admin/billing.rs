@@ -122,20 +122,20 @@ pub(crate) async fn servers_billing(
             }
         }
 
-        if let Some(b) = &item.billing {
-            if let Ok(due) = vpnctl_inventory::validate_due_date(&b.due_date) {
-                let days = (due - today).num_days();
-                if days < 0 {
-                    overdue_count += 1;
-                } else if days <= 7 {
-                    due_soon_count += 1;
-                }
+        if let Some(b) = &item.billing
+            && let Ok(due) = vpnctl_inventory::validate_due_date(&b.due_date)
+        {
+            let days = (due - today).num_days();
+            if days < 0 {
+                overdue_count += 1;
+            } else if days <= 7 {
+                due_soon_count += 1;
+            }
 
-                if next_due.is_none()
-                    || days < next_due.as_ref().map(|(_, d, _)| *d).unwrap_or(i64::MAX)
-                {
-                    next_due = Some((item, days, due));
-                }
+            if next_due.is_none()
+                || days < next_due.as_ref().map(|(_, d, _)| *d).unwrap_or(i64::MAX)
+            {
+                next_due = Some((item, days, due));
             }
         }
 
