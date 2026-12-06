@@ -28,6 +28,7 @@ pub mod ip_kind;
 pub mod node_probe;
 pub mod node_probe_poller;
 pub mod protocol_assurance_poller;
+mod provider_first_vps;
 pub mod quality_poller;
 pub mod rate_limit;
 pub mod real_ip;

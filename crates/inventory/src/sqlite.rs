@@ -9,6 +9,7 @@ mod health;
 mod models;
 mod p100;
 mod p100_requests;
+mod provider_vps;
 mod reachability;
 mod server_security;
 mod servers;
@@ -29,6 +30,7 @@ pub use health::sum_nic_deltas;
 pub use models::*;
 pub use p100::*;
 pub use p100_requests::*;
+pub use provider_vps::ProviderVpsOrder;
 pub use server_security::ServerSecurityReport;
 pub use servers::{
     ServerCallsignClaim, advance_date_by_cycle, convert_minor, monthly_equivalent,

@@ -276,6 +276,9 @@ pub(crate) async fn servers(
             a.ed-abtn.ed-abtn--primary href="/admin/servers/new" style="margin-left: auto;" {
                 (icon("rocket")) (crate::i18n::tr(lang, "start wizard", "запустить мастер")) " " (icon("arrow-right"))
             }
+            a.ed-abtn.ed-abtn--secondary href=(crate::provider_first_vps::web::ORDERS_PATH) {
+                (crate::i18n::tr(lang, "Order a VPS", "Заказать VPS"))
+            }
             span.ed-tip
                 title=(crate::i18n::tr(
                     lang,

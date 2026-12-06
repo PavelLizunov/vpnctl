@@ -218,6 +218,19 @@ pub(crate) fn admin_router(state: AppState) -> Router {
         .route("/admin/servers", get(admin::servers))
         .route("/admin/servers/", get(admin::servers))
         .route(
+            crate::provider_first_vps::web::ORDERS_PATH,
+            get(crate::provider_first_vps::web::index)
+                .post(crate::provider_first_vps::web::approve),
+        )
+        .route(
+            crate::provider_first_vps::web::QUOTE_PATH,
+            post(crate::provider_first_vps::web::quote),
+        )
+        .route(
+            "/admin/servers/order-vps/{id}",
+            get(crate::provider_first_vps::web::view).post(crate::provider_first_vps::web::recover),
+        )
+        .route(
             "/admin/monitoring/security",
             get(admin::server_security::fleet),
         )

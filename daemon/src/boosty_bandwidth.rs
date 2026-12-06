@@ -38,6 +38,24 @@ pub(crate) async fn register_new_server(
     roster_url: &str,
     callsign: Option<&vpnctl_inventory::sqlite::ServerCallsignClaim>,
 ) -> Result<bool, SqliteInventoryError> {
+    register_with_visibility(inv, server, roster_url, callsign, false).await
+}
+
+pub(crate) async fn register_new_unlisted_server(
+    inv: &SqliteInventory,
+    server: &Server,
+    roster_url: &str,
+) -> Result<bool, SqliteInventoryError> {
+    register_with_visibility(inv, server, roster_url, None, true).await
+}
+
+async fn register_with_visibility(
+    inv: &SqliteInventory,
+    server: &Server,
+    roster_url: &str,
+    callsign: Option<&vpnctl_inventory::sqlite::ServerCallsignClaim>,
+    hidden: bool,
+) -> Result<bool, SqliteInventoryError> {
     let mut settings = vec![
         (
             "vless.sni",
@@ -83,6 +101,9 @@ pub(crate) async fn register_new_server(
         .collect::<Vec<_>>();
     if let Some(claim) = callsign {
         claim.register(server, "admin", &values).await?;
+    } else if hidden {
+        inv.register_unlisted_server_with_secrets(server, "admin", &values)
+            .await?;
     } else {
         inv.register_server_with_secrets(server, "admin", &values)
             .await?;

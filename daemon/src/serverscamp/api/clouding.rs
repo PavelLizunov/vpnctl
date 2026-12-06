@@ -12,6 +12,8 @@ pub(super) use vpnctl_core::valid_clouding_id as valid_id;
 
 use super::{ActionStatus, Api, CreateError, Order, Quote, Vps};
 
+pub(crate) mod first_order;
+
 const SERVERS: &str = "/v1/servers";
 const KEYPAIRS: &str = "/v1/keypairs";
 const PAGE_SIZE: usize = 200;
@@ -79,7 +81,7 @@ struct PageMeta {
 async fn pages<T, E: DeserializeOwned>(
     api: &Api,
     path: &str,
-    entries: impl Fn(E) -> Vec<T>,
+    mut entries: impl FnMut(E) -> Vec<T>,
     id: impl Fn(&T) -> &str,
 ) -> Result<Vec<T>> {
     let mut all = Vec::new();
