@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
 use vpnctl_inventory::{
@@ -15,6 +16,7 @@ const NEW_PIN: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
 const CLIENT_UUID: &str = "12345678-1234-4234-8234-123456789abc";
 const SERVERSCAMP_VPS_ID: &str = "a1234567-1234-4234-8234-123456789abc";
 const CLOUDING_VPS_ID: &str = "srv_Clouding-42";
+const SERVERSPACE_VPS_ID: &str = "VPS:Eu-West_42.v1";
 
 fn server(id: &str, address: &str) -> Server {
     Server {
@@ -286,6 +288,95 @@ async fn cutover_binds_opaque_ids_for_both_clouding_hoster_names() {
 }
 
 #[tokio::test]
+async fn serverspace_cutover_moves_the_direct_endpoint_and_keeps_identity_and_billing() {
+    let (dir, inv, original, user) = fixture("SeRvErSpAcE.IO").await;
+    let metered = inv
+        .set_server_metered_billing(
+            &original.id,
+            &ServerMeteredBillingInput {
+                currency: "USD".into(),
+                monthly_estimate_micros: 5_765_431,
+                hourly_rate_micros: None,
+                cadence: MeteredBillingCadence::TenMinutes,
+            },
+        )
+        .await
+        .unwrap();
+    assert_delivery(&inv, &user, &original.id, Some(&original.address)).await;
+
+    let held = job(&original, "held", true, true);
+    assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+    let done = job(&original, "done", false, false);
+    let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+    let cutover = || ServersCampCutover {
+        provider_vps_id: SERVERSPACE_VPS_ID,
+        ..endpoint(&original, &revision)
+    };
+    let audit_count = inv.recent_audit(100).await.unwrap().len();
+
+    let mut conn = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(dir.path().join("inventory.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_cutover_audit BEFORE INSERT ON audit_log
+         BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let rejected = inv
+        .commit_serverscamp_cutover(&done, &held.data, cutover())
+        .await;
+    assert!(!matches!(rejected, Ok(true)));
+    let saved = inv.get_server(&original.id).await.unwrap().unwrap();
+    assert_eq!(saved.address, original.address);
+    assert_eq!(saved.trusted_host_fingerprint.as_deref(), Some(OLD_PIN));
+    assert_eq!(
+        inv.serverscamp_provider_vps_id(&original.id).await.unwrap(),
+        None
+    );
+    assert_job(inv.active_serverscamp_job().await.unwrap(), &held);
+    assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit_count);
+    assert_delivery(&inv, &user, &original.id, None).await;
+
+    sqlx::query("DROP TRIGGER reject_cutover_audit")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        inv.commit_serverscamp_cutover(&done, &held.data, cutover())
+            .await
+            .unwrap()
+    );
+
+    let updated = inv.get_server(&original.id).await.unwrap().unwrap();
+    assert_eq!(updated.id, original.id);
+    assert_eq!(updated.hoster, original.hoster);
+    assert_eq!(updated.address, CANDIDATE.to_string());
+    assert_eq!(updated.trusted_host_fingerprint.as_deref(), Some(NEW_PIN));
+    assert_eq!(updated.jump_via, None);
+    assert_eq!(
+        inv.serverscamp_provider_vps_id(&original.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(SERVERSPACE_VPS_ID)
+    );
+    assert_job(inv.serverscamp_job(&original.id).await.unwrap(), &done);
+    assert!(inv.active_serverscamp_job().await.unwrap().is_none());
+    assert!(inv.recent_audit(100).await.unwrap().len() > audit_count);
+    assert_delivery(&inv, &user, &original.id, Some(&updated.address)).await;
+    assert_identity(&inv, &user, &original).await;
+    assert_eq!(
+        inv.get_server_metered_billing(&original.id).await.unwrap(),
+        Some(metered)
+    );
+}
+
+#[tokio::test]
 async fn clouding_jump_cutover_keeps_identity_and_billing_on_the_direct_candidate() {
     for hoster in ["ClOuDiNg", "Clouding.IO"] {
         let (_dir, inv, original, user) = fixture(hoster).await;
@@ -367,6 +458,8 @@ async fn cutover_requires_explicit_intent_and_an_eligible_route_to_clear_the_jum
         ("Clouding", CLOUDING_VPS_ID, true, false, true),
         ("Clouding.io", CLOUDING_VPS_ID, false, true, false),
         ("ServersCamp", SERVERSCAMP_VPS_ID, true, true, false),
+        ("SeRvErSpAcE", SERVERSPACE_VPS_ID, true, false, false),
+        ("SeRvErSpAcE", SERVERSPACE_VPS_ID, true, true, false),
     ] {
         let (_dir, inv, original, _) = fixture(hoster).await;
         let original = if has_jump {
@@ -518,6 +611,8 @@ async fn cutover_rejects_invalid_provider_identities_without_mutation() {
         ("Clouding", "srv_имя"),
         ("Clouding", oversized.as_str()),
         ("ServersCamp", CLOUDING_VPS_ID),
+        ("SeRvErSpAcE", "node%2Fid"),
+        ("SeRvErSpAcE", ".."),
         ("unknown", SERVERSCAMP_VPS_ID),
     ] {
         let (_dir, inv, original, _) = fixture(hoster).await;

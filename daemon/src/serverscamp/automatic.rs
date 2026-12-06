@@ -13,7 +13,7 @@ use crate::AppState;
 use crate::node_probe_poller::{AlertSubject, push_alert};
 use crate::wizard_bootstrap::DeployGuard;
 
-use super::{CloudingProfile, Provider};
+use super::{CloudingProfile, Provider, serverspace, vstack};
 use super::{
     Job, client, original_source, plan, probe, same_source, source_for, source_matches_vps,
     verify_source_key,
@@ -37,6 +37,10 @@ struct Policy {
     hourly: Option<f64>,
     #[serde(default)]
     clouding: Option<CloudingProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serverspace_profile: Option<vstack::Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serverspace_monthly: Option<String>,
     #[serde(default)]
     bootstrap_key_fingerprint: Option<String>,
     credential: String,
@@ -77,7 +81,7 @@ pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
         "The original SSH endpoint changed."
     );
     verify_source_key(&source, None).await?;
-    let api = client(&job.source)?;
+    let api = client(&job.source).await?;
     super::check_credential(job, &api)?;
     ensure!(
         api.get(&job.source_vps)
@@ -85,6 +89,11 @@ pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
             .is_some_and(|vm| { vm.status == "running" && source_matches_vps(job, &vm) }),
         "The provider must confirm the original running VPS after SSH verification."
     );
+    if api.provider == Provider::Serverspace {
+        serverspace::verify_source(&api, job).await?;
+        serverspace::verify_quote(&api, job).await?;
+        serverspace::verify_deploy_key(job)?;
+    }
     let route = observe_route(state, &job.source).await?;
     let policy = Policy {
         revision: vpnctl_crypto::gen_uuid(),
@@ -95,6 +104,8 @@ pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
         monthly: job.monthly_eur,
         hourly: job.hourly_eur,
         clouding: job.clouding.clone(),
+        serverspace_profile: job.serverspace_profile.clone(),
+        serverspace_monthly: job.serverspace_monthly.clone(),
         bootstrap_key_fingerprint: job.bootstrap_key_fingerprint.clone(),
         credential: job.credential_id.clone(),
         route_ipv4: route.route_ipv4,
@@ -266,11 +277,13 @@ async fn consider(
             && policy.monthly == job.monthly_eur
             && policy.hourly == job.hourly_eur
             && policy.clouding == job.clouding
+            && policy.serverspace_profile == job.serverspace_profile
+            && policy.serverspace_monthly == job.serverspace_monthly
             && policy.bootstrap_key_fingerprint == job.bootstrap_key_fingerprint
             && policy.credential == job.credential_id,
         "The approved provider VPS, access or pricing changed. Review the automatic policy."
     );
-    let api = client(&job.source)?;
+    let api = client(&job.source).await?;
     super::check_credential(&job, &api)?;
     ensure!(
         api.get(&job.source_vps)

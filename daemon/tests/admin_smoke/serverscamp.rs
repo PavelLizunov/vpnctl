@@ -65,6 +65,52 @@ async fn preserves_serverscamp_replacement_for_serverscamp_and_rejects_generic_s
 
 const CLOUDING_REPLACEMENT: &str = "/admin/servers/cloud-node/serverscamp-replacement";
 
+#[tokio::test]
+async fn serverspace_setup_links_to_parallel_replacement_and_rejects_delete_first() {
+    assert!(std::env::var_os("VPNCTLD_SERVERSPACE_TOKEN_FILE").is_none());
+    let dir = TempDir::new().unwrap();
+    let state = state(&dir).await;
+    let id = ServerId("vstack-node".into());
+    add_server(&state, &id.0, "93.184.216.35", "Serverspace").await;
+    state
+        .inv
+        .update_trusted_fingerprint(&id, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        .await
+        .unwrap();
+    let router = vpnctld::router(state.clone());
+    let page = "/admin/servers/vstack-node/serverscamp-replacement";
+    let setup = fetch_html(router.clone(), "/admin/servers/vstack-node/setup").await;
+    assert!(setup.contains("Replace Serverspace VPS"));
+    assert!(setup.contains(&format!("href=\"{page}\"")));
+    let replacement = fetch_html(router.clone(), page).await;
+    assert!(replacement.contains("Serverspace requires room for a second VPS"));
+    assert!(!replacement.contains("name=\"delete_first\""));
+
+    let request = add_same_origin(Request::post(page))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "action=enable-auto&source=93.184.216.35&delete_first=1",
+        ))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Serverspace replacement requires a free slot for parallel setup.")
+    );
+    assert!(state.inv.serverscamp_job(&id).await.unwrap().is_none());
+    assert!(
+        state
+            .inv
+            .serverscamp_auto_policy(&id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 async fn clouding_state_without_token(dir: &TempDir) -> vpnctld::AppState {
     assert!(
         std::env::var_os("VPNCTLD_CLOUDING_TOKEN_FILE").is_none(),

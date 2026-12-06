@@ -43,7 +43,7 @@ struct Step {
     request: Option<Value>,
     status: StatusCode,
     body: String,
-    redirect_to: Option<&'static str>,
+    response_header: Option<(&'static str, &'static str)>,
 }
 
 impl Step {
@@ -54,13 +54,25 @@ impl Step {
             request: None,
             status: StatusCode::OK,
             body: body.into(),
-            redirect_to: None,
+            response_header: None,
         }
     }
 
     fn with_status(mut self, status: StatusCode) -> Self {
         self.status = status;
         self
+    }
+
+    fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.response_header = Some((name, value));
+        self
+    }
+
+    fn delete(path: &'static str, status: StatusCode, body: impl Into<String>) -> Self {
+        Self {
+            method: Method::DELETE,
+            ..Self::get(path, body).with_status(status)
+        }
     }
 
     fn post(
@@ -75,7 +87,7 @@ impl Step {
             request: Some(request),
             status,
             body: body.into(),
-            redirect_to: None,
+            response_header: None,
         }
     }
 }
@@ -100,10 +112,17 @@ impl Fixture {
                 assert_eq!(request.headers()[CONTENT_TYPE], "application/json");
                 let request = to_bytes(request.into_body(), 4096).await.unwrap();
                 assert_eq!(serde_json::from_slice::<Value>(&request).unwrap(), expected);
+            } else {
+                assert!(
+                    to_bytes(request.into_body(), 4096)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
             }
             let mut response = FixtureResponse::builder().status(step.status);
-            if let Some(target) = step.redirect_to {
-                response = response.header("location", target);
+            if let Some((name, value)) = step.response_header {
+                response = response.header(name, value);
             }
             response.body(Body::from(step.body)).unwrap()
         }
@@ -307,6 +326,276 @@ fn ready_server() -> Value {
     })
 }
 
+#[test]
+fn replacement_profile_requires_the_exact_supported_shape() {
+    let mut wire = ready_server();
+    wire["volumes"][0]["sector_size"] = json!(512);
+    wire["application_installations"] = json!([]);
+    wire["tags"] = Value::Null;
+    wire["affinity_group_id"] = Value::Null;
+    let parse = |wire: &Value| serde_json::from_str::<Server>(&wire.to_string()).unwrap();
+    assert_eq!(parse(&wire).replacement_profile(), Some(profile()));
+
+    for (pointer, changed) in [
+        ("/id", json!("../server-1")),
+        ("/location_id", json!("")),
+        ("/image_id", json!("Debian/12")),
+        ("/cpu", json!(0)),
+        ("/ram_mb", json!(-1)),
+        ("/volumes", json!([{}, {}])),
+        ("/volumes/0/name", json!("data")),
+        ("/volumes/0/size_mb", json!(0)),
+        ("/volumes/0/sector_size", json!(4096)),
+        ("/volumes/0/sector_size", Value::Null),
+        ("/nics", json!([{}, {}])),
+        ("/nics/0/network_type", json!("Private")),
+        ("/nics/0/bandwidth_mbps", json!(0)),
+        ("/tags", json!(["managed-elsewhere"])),
+        ("/affinity_group_id", json!("group-1")),
+        ("/application_ids", json!(["example"])),
+        ("/application_installations", json!([{}])),
+    ] {
+        let mut unsupported = wire.clone();
+        *unsupported.pointer_mut(pointer).unwrap() = changed;
+        assert!(
+            parse(&unsupported).replacement_profile().is_none(),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn first_order_readback_tolerates_fields_used_only_for_replacement() {
+    let mut wire = ready_server();
+    wire["volumes"][0]["sector_size"] = json!("unexpected");
+    wire["tags"] = json!({"unexpected":"shape"});
+    wire["affinity_group_id"] = json!("group-1");
+    let server: Server = serde_json::from_str(&wire.to_string()).unwrap();
+    assert_eq!(server.matches_order(&profile(), ATTEMPT, 4), Some(true));
+    assert_eq!(server.replacement_profile(), None);
+    assert!(!format!("{server:?}").contains("do-not-retain"));
+}
+
+const RECOVERY_PATHS: [&str; 3] = [
+    "/api/v1/servers/server-1/backup",
+    "/api/v1/servers/server-1/backup/restore-points",
+    "/api/v1/servers/server-1/snapshots",
+];
+const NO_RECOVERY: [&str; 3] = [
+    r#"{"enabled":false}"#,
+    r#"{"restore_points":[]}"#,
+    r#"{"snapshots":[]}"#,
+];
+
+#[tokio::test]
+async fn recovery_checks_accept_explicit_empty_or_null_lists() {
+    for responses in [
+        NO_RECOVERY,
+        [
+            r#"{"enabled":false,"schedule":null}"#,
+            r#"{"restore_points":null}"#,
+            r#"{"snapshots":null}"#,
+        ],
+    ] {
+        let steps = RECOVERY_PATHS
+            .into_iter()
+            .zip(responses)
+            .map(|(path, body)| Step::get(path, body));
+        let fixture = Fixture::start(
+            [Step::get("/api/v1/project", PROJECT)]
+                .into_iter()
+                .chain(steps),
+        )
+        .await;
+        let api = fixture.api().await;
+        assert_eq!(
+            api.verify_no_recovery_data("../server-1").await,
+            Err(Error::InvalidId)
+        );
+        assert_eq!(api.verify_no_recovery_data("server-1").await, Ok(()));
+        fixture.done();
+    }
+}
+
+#[tokio::test]
+async fn recovery_checks_reject_data_and_ambiguous_responses() {
+    for (index, body, status, header, expected) in [
+        (
+            0,
+            r#"{"enabled":true}"#,
+            StatusCode::OK,
+            None,
+            Error::RecoveryData,
+        ),
+        (
+            0,
+            r#"{"enabled":false,"schedule":{}}"#,
+            StatusCode::OK,
+            None,
+            Error::RecoveryData,
+        ),
+        (
+            0,
+            r#"{"enabled":"false"}"#,
+            StatusCode::OK,
+            None,
+            Error::Response,
+        ),
+        (0, "[false,null]", StatusCode::OK, None, Error::Response),
+        (
+            0,
+            NO_RECOVERY[0],
+            StatusCode::NOT_FOUND,
+            None,
+            Error::Http(StatusCode::NOT_FOUND),
+        ),
+        (
+            1,
+            r#"{"restore_points":[{}]}"#,
+            StatusCode::OK,
+            None,
+            Error::RecoveryData,
+        ),
+        (
+            1,
+            r#"{"restore_points":[],"next":"page-2"}"#,
+            StatusCode::OK,
+            None,
+            Error::Response,
+        ),
+        (1, "{}", StatusCode::OK, None, Error::Response),
+        (
+            1,
+            NO_RECOVERY[1],
+            StatusCode::OK,
+            Some(("link", "<page-2>; rel=next")),
+            Error::Response,
+        ),
+        (
+            2,
+            r#"{"snapshots":[null]}"#,
+            StatusCode::OK,
+            None,
+            Error::RecoveryData,
+        ),
+        (
+            2,
+            r#"{"snapshots":{}}"#,
+            StatusCode::OK,
+            None,
+            Error::Response,
+        ),
+        (2, r#"{"items":[]}"#, StatusCode::OK, None, Error::Response),
+        (2, "[null]", StatusCode::OK, None, Error::Response),
+        (
+            2,
+            NO_RECOVERY[2],
+            StatusCode::PARTIAL_CONTENT,
+            None,
+            Error::Http(StatusCode::PARTIAL_CONTENT),
+        ),
+        (
+            2,
+            NO_RECOVERY[2],
+            StatusCode::OK,
+            Some(("content-range", "items 0-0/2")),
+            Error::Response,
+        ),
+    ] {
+        let mut rejected = Step::get(RECOVERY_PATHS[index], body).with_status(status);
+        if let Some((name, value)) = header {
+            rejected = rejected.with_header(name, value);
+        }
+        let prior = RECOVERY_PATHS
+            .into_iter()
+            .zip(NO_RECOVERY)
+            .take(index)
+            .map(|(path, body)| Step::get(path, body));
+        let fixture = Fixture::start(
+            [Step::get("/api/v1/project", PROJECT)]
+                .into_iter()
+                .chain(prior)
+                .chain([rejected]),
+        )
+        .await;
+        assert_eq!(
+            fixture
+                .api()
+                .await
+                .verify_no_recovery_data("server-1")
+                .await,
+            Err(expected)
+        );
+        fixture.done();
+    }
+}
+
+const SERVER_DELETE: &str = "/api/v1/servers/server-1?return_task=true";
+
+#[tokio::test]
+async fn delete_requests_a_task_and_surfaces_not_found_for_readback() {
+    let fixture = Fixture::start([
+        Step::get("/api/v1/project", PROJECT),
+        Step::delete(SERVER_DELETE, StatusCode::OK, r#"{"task_id":"task-1"}"#),
+        Step::get(
+            "/api/v1/tasks/task-1",
+            r#"{"task":{"id":"task-1","type":"DeleteServer","is_completed":"Completed",
+                        "resources":[{"type":"Server","id":"server-1"}]}}"#,
+        ),
+        Step::delete(SERVER_DELETE, StatusCode::NOT_FOUND, ""),
+    ])
+    .await;
+    let api = fixture.api().await;
+    assert_eq!(api.delete("../server-1").await, Err(Error::InvalidId));
+    let receipt = api.delete("server-1").await.unwrap().unwrap();
+    assert_eq!(receipt, "task-1");
+    let task = api.task(&receipt).await.unwrap().unwrap();
+    assert_eq!(task.id, receipt);
+    assert_eq!(task.server_id.as_deref(), Some("server-1"));
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(api.delete("server-1").await, Ok(None));
+    fixture.done();
+}
+
+#[tokio::test]
+async fn delete_rejects_malformed_receipts_and_does_not_retry() {
+    for (status, body, expected) in [
+        (StatusCode::OK, "{}", Error::Response),
+        (
+            StatusCode::OK,
+            r#"{"task":{"id":"task-1"}}"#,
+            Error::Response,
+        ),
+        (StatusCode::OK, r#"{"task_id":null}"#, Error::Response),
+        (StatusCode::OK, r#"{"task_id":".."}"#, Error::Response),
+        (StatusCode::OK, r#"["task-1"]"#, Error::Response),
+        (
+            StatusCode::NO_CONTENT,
+            "",
+            Error::Http(StatusCode::NO_CONTENT),
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "",
+            Error::Http(StatusCode::SERVICE_UNAVAILABLE),
+        ),
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            "",
+            Error::Http(StatusCode::TEMPORARY_REDIRECT),
+        ),
+    ] {
+        let fixture = Fixture::start([
+            Step::get("/api/v1/project", PROJECT),
+            Step::delete(SERVER_DELETE, status, body).with_header("location", SERVER_DELETE),
+            Step::delete(SERVER_DELETE, StatusCode::OK, r#"{"task_id":"unexpected"}"#),
+        ])
+        .await;
+        assert_eq!(fixture.api().await.delete("server-1").await, Err(expected));
+        assert_eq!(fixture.script.lock().unwrap().len(), 1);
+    }
+}
+
 fn approval(api: &Api) -> OrderApproval {
     OrderApproval {
         nonce: "10000000-0000-4000-8000-000000000001".into(),
@@ -392,13 +681,13 @@ async fn single_create_is_followed_by_exact_task_and_server_readback() {
 
 #[tokio::test]
 async fn create_redirect_is_ambiguous_and_never_followed() {
-    let mut redirect = Step::post(
+    let redirect = Step::post(
         "/api/v1/servers",
         create_request(),
         StatusCode::TEMPORARY_REDIRECT,
         "",
-    );
-    redirect.redirect_to = Some("/api/v1/unexpected-retry");
+    )
+    .with_header("location", "/api/v1/unexpected-retry");
     let fixture = Fixture::start(
         [
             Step::get("/api/v1/project", PROJECT),

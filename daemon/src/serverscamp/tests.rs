@@ -96,7 +96,7 @@ async fn fixture_provider(visible_after_order: bool) -> (Api, Arc<ServersCampFix
     (api, provider)
 }
 
-fn queued_job() -> Job {
+pub(super) fn queued_job() -> Job {
     let mut job = Job {
         automatic_route: None,
         source_jump: None,
@@ -121,6 +121,11 @@ fn queued_job() -> Job {
         monthly_eur: 1.50,
         hourly_eur: None,
         clouding: None,
+        serverspace_profile: None,
+        serverspace_monthly: None,
+        serverspace_source: None,
+        serverspace_create_vps: None,
+        serverspace_create_rejected: false,
         bootstrap_key_fingerprint: None,
         name: String::new(),
         create_key: String::new(),
@@ -278,6 +283,7 @@ fn reused_source_address_cannot_authorize_deletion_of_another_vps() {
         ipv4: Some(job.source.address.parse().unwrap()),
         disk_gb: None,
         clouding: None,
+        serverspace: None,
     };
     assert!(!source_matches_vps(&job, &vm));
     vm.id = SOURCE.into();
@@ -532,7 +538,7 @@ fn fixture_resource(resource: Option<&Value>) -> (StatusCode, Json<Value>) {
     })
 }
 
-async fn job_state(
+pub(super) async fn job_state(
     path: &FsPath,
     job: &Job,
 ) -> (AppState, ServersCampJob, tokio::task::JoinHandle<()>) {
@@ -1247,6 +1253,11 @@ fn legacy_serverscamp_job_keeps_its_numeric_key_and_retry_state() {
     for field in [
         "hourly_eur",
         "clouding",
+        "serverspace_profile",
+        "serverspace_monthly",
+        "serverspace_source",
+        "serverspace_create_vps",
+        "serverspace_create_rejected",
         "bootstrap_key_fingerprint",
         "create_action_id",
         "retire_action_id",
@@ -1266,4 +1277,5 @@ fn legacy_serverscamp_job_keeps_its_numeric_key_and_retry_state() {
     assert!(job.first_request.is_some() && job.phase == Phase::Create);
     assert!(job.clouding.is_none() && job.hourly_eur.is_none() && job.source_jump.is_none());
     assert!(job.retire_retry == RetireRetry::Available);
+    assert!(job.serverspace_profile.is_none() && job.serverspace_monthly.is_none());
 }

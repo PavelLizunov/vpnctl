@@ -2,12 +2,14 @@
 
 ## Intent and invariants
 
-An operator can enable automatic starts for one ServersCamp node from its
-replacement page. Enabling verifies the original provider UUID against pinned
+An operator can enable automatic starts for an eligible node from its
+replacement page. Enabling verifies the original provider VPS ID against pinned
 SSH while the original is reachable. The policy approves the current plan,
-image, credential fingerprint, price and either parallel or one-slot mode.
-One-slot approval expressly covers deleting the original and the resulting
-outage. A quota error in parallel mode does not change the approved mode.
+image, credential fingerprint and price. ServersCamp offers parallel or
+one-slot mode. One-slot approval covers deleting the original and the resulting
+outage. [Clouding](clouding-replacement.md) and
+[Serverspace](serverspace-vps-replacement.md) use parallel mode. A quota error
+in parallel mode does not change the approved mode.
 
 Every two minutes, a trusted helper first verifies its direct egress and then
 checks SSH and every configured TCP VPN port on the original IPv4 from the
@@ -30,7 +32,7 @@ can continue when both the provider and DNS confirm the old endpoint is gone.
   job page controls an already queued or running job.
 - The dashboard Fleet row shows whether auto-replacement is enabled, off
   or unavailable, below the node's name. The enabled and off states link
-  to the ServersCamp or Clouding replacement page.
+  to the node's replacement page.
 - A SQLite transaction ties the still-enabled policy to a single existing
   replacement job, a one-hour interval between automatic starts per node,
   a cap of three automatic starts per node in a rolling 24-hour window, and

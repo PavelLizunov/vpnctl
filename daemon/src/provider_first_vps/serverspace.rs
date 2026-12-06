@@ -6,12 +6,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderValue, LINK};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, Response, StatusCode, Url};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
+use vpnctl_core::valid_serverspace_id as valid_id;
 use zeroize::Zeroizing;
 
 const BASE: &str = "https://api.serverspace.io/api/v1/";
@@ -25,7 +26,7 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const CHARGE_INTERVAL_MINUTES: u32 = 10;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     #[error("Configure the Serverspace token file and project ID.")]
     NotConfigured,
     #[error("The Serverspace token file could not be read.")]
@@ -56,17 +57,19 @@ pub(super) enum Error {
     InvalidId,
     #[error("Serverspace returned a conflicting resource or task identity.")]
     ResourceMismatch,
+    #[error("Serverspace reports backup service or recovery data for this server.")]
+    RecoveryData,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub(super) enum CreateError {
+pub(crate) enum CreateError {
     #[error("{0}")]
     Rejected(Error),
     #[error("Serverspace did not confirm the create result. Reconcile the saved attempt.")]
     Ambiguous,
 }
 
-pub(super) struct Api {
+pub(crate) struct Api {
     http: Client,
     base: Url,
     project_id: i32,
@@ -74,11 +77,11 @@ pub(super) struct Api {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Project {
-    pub(super) id: i32,
-    pub(super) currency: String,
-    pub(super) balance: String,
-    pub(super) active: bool,
+pub(crate) struct Project {
+    pub(crate) id: i32,
+    pub(crate) currency: String,
+    pub(crate) balance: String,
+    pub(crate) active: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,39 +112,39 @@ pub(super) struct Image {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) struct Profile {
-    pub(super) location_id: String,
-    pub(super) image_id: String,
-    pub(super) cpu: i32,
-    pub(super) ram_mb: i32,
-    pub(super) boot_mb: i32,
-    pub(super) bandwidth_mbps: i32,
+pub(crate) struct Profile {
+    pub(crate) location_id: String,
+    pub(crate) image_id: String,
+    pub(crate) cpu: i32,
+    pub(crate) ram_mb: i32,
+    pub(crate) boot_mb: i32,
+    pub(crate) bandwidth_mbps: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) struct Quote {
-    pub(super) month_equivalent: String,
-    pub(super) currency: String,
-    pub(super) charge_interval_minutes: u32,
+pub(crate) struct Quote {
+    pub(crate) month_equivalent: String,
+    pub(crate) currency: String,
+    pub(crate) charge_interval_minutes: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Submission {
-    pub(super) task_id: String,
-    pub(super) server_id: Option<String>,
+pub(crate) struct Submission {
+    pub(crate) task_id: String,
+    pub(crate) server_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Task {
-    pub(super) id: String,
-    pub(super) server_id: Option<String>,
-    pub(super) location_id: Option<String>,
-    pub(super) kind: String,
-    pub(super) state: TaskState,
+pub(crate) struct Task {
+    pub(crate) id: String,
+    pub(crate) server_id: Option<String>,
+    pub(crate) location_id: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) state: TaskState,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-pub(super) enum TaskState {
+pub(crate) enum TaskState {
     New,
     InProgress,
     Completed,
@@ -150,25 +153,34 @@ pub(super) enum TaskState {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct Server {
-    pub(super) id: String,
-    pub(super) name: Option<String>,
-    pub(super) location_id: Option<String>,
-    pub(super) image_id: Option<String>,
-    pub(super) cpu: Option<i32>,
-    pub(super) ram_mb: Option<i32>,
-    pub(super) login: Option<String>,
+pub(crate) struct Server {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    location_id: Option<String>,
+    image_id: Option<String>,
+    cpu: Option<i32>,
+    ram_mb: Option<i32>,
+    pub(crate) login: Option<String>,
     #[serde(default)]
-    pub(super) state: ServerState,
-    pub(super) is_power_on: Option<bool>,
-    pub(super) ssh_key_ids: Option<Vec<i32>>,
+    pub(crate) state: ServerState,
+    pub(crate) is_power_on: Option<bool>,
+    pub(crate) ssh_key_ids: Option<Vec<i32>>,
     application_ids: Option<Vec<String>>,
-    pub(super) volumes: Option<Vec<Volume>>,
-    pub(super) nics: Option<Vec<Nic>>,
+    #[serde(
+        default,
+        rename = "application_installations",
+        deserialize_with = "has_items"
+    )]
+    has_application_installations: bool,
+    #[serde(default, rename = "tags", deserialize_with = "has_items")]
+    has_tags: bool,
+    affinity_group_id: Option<IgnoredAny>,
+    volumes: Option<Vec<Volume>>,
+    nics: Option<Vec<Nic>>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
-pub(super) enum ServerState {
+pub(crate) enum ServerState {
     New,
     Active,
     Busy,
@@ -179,26 +191,32 @@ pub(super) enum ServerState {
 }
 
 #[derive(Debug)]
-pub(super) struct ServerListing {
-    pub(super) servers: Vec<Server>,
-    pub(super) complete: bool,
+pub(crate) struct ServerListing {
+    pub(crate) servers: Vec<Server>,
+    pub(crate) complete: bool,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct Volume {
-    pub(super) name: Option<String>,
-    pub(super) size_mb: Option<i32>,
+struct Volume {
+    name: Option<String>,
+    size_mb: Option<i32>,
+    #[serde(
+        default,
+        rename = "sector_size",
+        deserialize_with = "is_default_sector"
+    )]
+    default_sector: bool,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct Nic {
+struct Nic {
     network_type: Option<String>,
     ip_address: Option<String>,
-    pub(super) bandwidth_mbps: Option<i32>,
+    bandwidth_mbps: Option<i32>,
 }
 
 impl Nic {
-    pub(super) fn public_ipv4(&self) -> Option<Ipv4Addr> {
+    fn public_ipv4(&self) -> Option<Ipv4Addr> {
         if self.network_type.as_deref() != Some("PublicShared") {
             return None;
         }
@@ -225,7 +243,7 @@ impl Nic {
 }
 
 impl Server {
-    pub(super) fn public_ipv4(&self) -> Option<Ipv4Addr> {
+    pub(crate) fn public_ipv4(&self) -> Option<Ipv4Addr> {
         let mut addresses = self.nics.as_ref()?.iter().filter_map(Nic::public_ipv4);
         let ip = addresses.next()?;
         addresses.next().is_none().then_some(ip)
@@ -233,7 +251,7 @@ impl Server {
 
     /// Reconciliation by name requires the entire ordered profile to be visible.
     /// Completion still requires a detail read and pinned deploy-key login.
-    pub(super) fn matches_order(
+    pub(crate) fn matches_order(
         &self,
         profile: &Profile,
         name: &str,
@@ -256,6 +274,50 @@ impl Server {
                 && nic.bandwidth_mbps? == profile.bandwidth_mbps,
         )
     }
+
+    pub(crate) fn replacement_profile(&self) -> Option<Profile> {
+        let ([boot], [nic]) = (self.volumes.as_deref()?, self.nics.as_deref()?) else {
+            return None;
+        };
+        let location_id = self.location_id.as_deref().filter(|id| valid_id(id))?;
+        let image_id = self.image_id.as_deref().filter(|id| valid_id(id))?;
+        if !valid_id(&self.id)
+            || self.has_tags
+            || self.affinity_group_id.is_some()
+            || self.has_application_installations
+            || self
+                .application_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            || boot.name.as_deref() != Some("boot")
+            || !boot.default_sector
+            || nic.network_type.as_deref() != Some("PublicShared")
+        {
+            return None;
+        }
+        Some(Profile {
+            location_id: location_id.to_owned(),
+            image_id: image_id.to_owned(),
+            cpu: self.cpu.filter(|cpu| *cpu > 0)?,
+            ram_mb: self.ram_mb.filter(|ram| *ram > 0)?,
+            boot_mb: boot.size_mb.filter(|size| *size > 0)?,
+            bandwidth_mbps: nic.bandwidth_mbps.filter(|bandwidth| *bandwidth > 0)?,
+        })
+    }
+}
+
+// Additional profile fields are only used to decide replacement eligibility.
+// Keep malformed values ineligible without affecting first-order read-back.
+fn has_items<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let field = <&RawValue>::deserialize(deserializer)?;
+    Ok(
+        !serde_json::from_str::<Option<Vec<IgnoredAny>>>(field.get())
+            .is_ok_and(|items| items.is_none_or(|items| items.is_empty())),
+    )
+}
+
+fn is_default_sector<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(<&RawValue>::deserialize(deserializer)?.get() == "512")
 }
 
 impl Profile {
@@ -288,7 +350,7 @@ impl Profile {
 }
 
 impl Api {
-    pub(super) async fn from_env() -> Result<Self, Error> {
+    pub(crate) async fn from_env() -> Result<Self, Error> {
         let path = std::env::var_os(TOKEN_FILE).ok_or(Error::NotConfigured)?;
         let project_id = std::env::var(PROJECT_ID)
             .map_err(|_| Error::NotConfigured)?
@@ -344,11 +406,15 @@ impl Api {
         Ok(api)
     }
 
-    pub(super) fn credential_id(&self) -> &str {
+    pub(crate) fn credential_id(&self) -> &str {
         &self.credential_id
     }
 
-    pub(super) async fn project(&self) -> Result<Project, Error> {
+    pub(crate) fn project_id(&self) -> i32 {
+        self.project_id
+    }
+
+    pub(crate) async fn project(&self) -> Result<Project, Error> {
         #[derive(Deserialize)]
         struct WireProject {
             id: i32,
@@ -476,7 +542,7 @@ impl Api {
         Ok(())
     }
 
-    pub(super) async fn quote(&self, profile: &Profile) -> Result<Quote, Error> {
+    pub(crate) async fn quote(&self, profile: &Profile) -> Result<Quote, Error> {
         #[derive(Deserialize)]
         struct Price {
             price: Box<RawValue>,
@@ -505,7 +571,7 @@ impl Api {
         })
     }
 
-    pub(super) async fn ensure_ssh_key(&self, name: &str, public_key: &str) -> Result<i32, Error> {
+    pub(crate) async fn ensure_ssh_key(&self, name: &str, public_key: &str) -> Result<i32, Error> {
         #[derive(Deserialize)]
         struct Envelope {
             ssh_keys: Vec<SshKey>,
@@ -568,7 +634,27 @@ impl Api {
 
     /// Invoke once, after durably recording the intent with this exact attempt
     /// name, configuration and SSH key. An ambiguous result needs read-back.
-    pub(super) async fn create(
+    pub(crate) async fn create(
+        &self,
+        profile: &Profile,
+        name: &str,
+        ssh_key_id: i32,
+    ) -> Result<Submission, CreateError> {
+        validate_order_identity(name, ssh_key_id)?;
+        let project = self.project().await.map_err(CreateError::Rejected)?;
+        if !project.active {
+            return Err(CreateError::Rejected(Error::ProjectBlocked));
+        }
+        self.validate_profile(profile)
+            .await
+            .map_err(CreateError::Rejected)?;
+        self.submit_confirmed_create(profile, name, ssh_key_id)
+            .await
+    }
+
+    /// The caller has verified the project and exact profile immediately before
+    /// persisting the order intent. Send the single POST without another preflight.
+    pub(crate) async fn submit_confirmed_create(
         &self,
         profile: &Profile,
         name: &str,
@@ -580,16 +666,7 @@ impl Api {
             server_id: Option<String>,
         }
 
-        if !valid_order_name(name) || ssh_key_id <= 0 {
-            return Err(CreateError::Rejected(Error::InvalidOrder));
-        }
-        let project = self.project().await.map_err(CreateError::Rejected)?;
-        if !project.active {
-            return Err(CreateError::Rejected(Error::ProjectBlocked));
-        }
-        self.validate_profile(profile)
-            .await
-            .map_err(CreateError::Rejected)?;
+        validate_order_identity(name, ssh_key_id)?;
         let response = self
             .post(&["servers"], profile.create_body(name, ssh_key_id))
             .await
@@ -617,7 +694,7 @@ impl Api {
         })
     }
 
-    pub(super) async fn task(&self, id: &str) -> Result<Option<Task>, Error> {
+    pub(crate) async fn task(&self, id: &str) -> Result<Option<Task>, Error> {
         #[derive(Deserialize)]
         struct Resource {
             #[serde(rename = "type")]
@@ -673,7 +750,7 @@ impl Api {
         }))
     }
 
-    pub(super) async fn server(&self, id: &str) -> Result<Option<Server>, Error> {
+    pub(crate) async fn server(&self, id: &str) -> Result<Option<Server>, Error> {
         #[derive(Deserialize)]
         struct Envelope {
             server: Server,
@@ -687,7 +764,7 @@ impl Api {
         Ok(server)
     }
 
-    pub(super) async fn servers(&self) -> Result<ServerListing, Error> {
+    pub(crate) async fn servers(&self) -> Result<ServerListing, Error> {
         // Pagination or an unexpected envelope prevents an absence claim.
         #[derive(Deserialize)]
         struct Envelope {
@@ -697,8 +774,7 @@ impl Api {
         }
 
         let response = self.request(Method::GET, &["servers"], &[], None).await?;
-        let paginated =
-            response.headers().contains_key(LINK) || response.headers().contains_key(CONTENT_RANGE);
+        let paginated = has_pagination(response.headers());
         let response: Envelope = decode(response, StatusCode::OK).await?;
         unique_ids(response.servers.iter().map(|server| server.id.as_str()))
             .map_err(|_| Error::ResourceMismatch)?;
@@ -706,6 +782,89 @@ impl Api {
             complete: !paginated && response.extra.is_empty(),
             servers: response.servers,
         })
+    }
+
+    pub(crate) async fn verify_no_recovery_data(&self, id: &str) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Backup {
+            enabled: bool,
+            schedule: Option<IgnoredAny>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RestorePoints {
+            #[serde(deserialize_with = "Deserialize::deserialize")]
+            restore_points: Option<Vec<IgnoredAny>>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Snapshots {
+            #[serde(deserialize_with = "Deserialize::deserialize")]
+            snapshots: Option<Vec<IgnoredAny>>,
+        }
+
+        if !valid_id(id) {
+            return Err(Error::InvalidId);
+        }
+        let backup: Backup = self.recovery_detail(&["servers", id, "backup"]).await?;
+        if backup.enabled || backup.schedule.is_some() {
+            return Err(Error::RecoveryData);
+        }
+        let restore_points: RestorePoints = self
+            .recovery_detail(&["servers", id, "backup", "restore-points"])
+            .await?;
+        if restore_points
+            .restore_points
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Err(Error::RecoveryData);
+        }
+        let snapshots: Snapshots = self.recovery_detail(&["servers", id, "snapshots"]).await?;
+        if snapshots.snapshots.is_some_and(|items| !items.is_empty()) {
+            return Err(Error::RecoveryData);
+        }
+        Ok(())
+    }
+
+    async fn recovery_detail<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T, Error> {
+        let response = self.request(Method::GET, path, &[], None).await?;
+        if response.status() == StatusCode::OK && has_pagination(response.headers()) {
+            return Err(Error::Response);
+        }
+        let JsonObject(data) = decode(response, StatusCode::OK).await?;
+        Ok(data)
+    }
+
+    /// Send one removal request. A 404 still requires caller read-back.
+    pub(crate) async fn delete(&self, id: &str) -> Result<Option<String>, Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TaskRef {
+            task_id: String,
+        }
+
+        if !valid_id(id) {
+            return Err(Error::InvalidId);
+        }
+        let response = self
+            .request(
+                Method::DELETE,
+                &["servers", id],
+                &[("return_task", "true")],
+                None,
+            )
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let JsonObject(task): JsonObject<TaskRef> = decode(response, StatusCode::OK).await?;
+        if !valid_id(&task.task_id) {
+            return Err(Error::Response);
+        }
+        Ok(Some(task.task_id))
     }
 
     async fn detail<T: DeserializeOwned>(
@@ -761,9 +920,25 @@ impl Api {
     }
 
     #[cfg(test)]
-    pub(super) async fn fixture(base: Url, token: &str, project_id: i32) -> Result<Self, Error> {
+    pub(crate) async fn fixture(base: Url, token: &str, project_id: i32) -> Result<Self, Error> {
         Self::connect(base, token, project_id, false).await
     }
+}
+
+fn has_pagination(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        matches!(
+            name.as_str(),
+            "link"
+                | "content-range"
+                | "x-pagination"
+                | "x-page"
+                | "x-per-page"
+                | "x-next-page"
+                | "x-total-count"
+                | "x-total-pages"
+        )
+    })
 }
 
 fn read_token(path: &Path) -> Result<Zeroizing<String>, Error> {
@@ -798,6 +973,21 @@ struct SshKey {
     public_key: Option<String>,
 }
 
+struct JsonObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Serde also accepts positional arrays for derived structs.
+        let raw = <&RawValue>::deserialize(deserializer)?.get();
+        if !raw.starts_with('{') {
+            return Err(serde::de::Error::custom("expected a JSON object"));
+        }
+        serde_json::from_str(raw)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 async fn decode<T: DeserializeOwned>(
     mut response: Response,
     expected: StatusCode,
@@ -823,20 +1013,19 @@ async fn decode<T: DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|_| Error::Response)
 }
 
-fn valid_id(id: &str) -> bool {
-    !matches!(id, "" | "." | "..")
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-}
-
 fn unique_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Result<(), Error> {
     let mut seen = HashSet::new();
     for id in ids {
         if !valid_id(id) || !seen.insert(id) {
             return Err(Error::Response);
         }
+    }
+    Ok(())
+}
+
+fn validate_order_identity(name: &str, ssh_key_id: i32) -> Result<(), CreateError> {
+    if !valid_order_name(name) || ssh_key_id <= 0 {
+        return Err(CreateError::Rejected(Error::InvalidOrder));
     }
     Ok(())
 }

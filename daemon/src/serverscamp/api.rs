@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::provider_first_vps::serverspace as vstack;
+
 pub(crate) mod clouding;
 pub(super) use clouding::Profile as CloudingProfile;
 
@@ -19,6 +21,7 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 pub(crate) enum Provider {
     ServersCamp,
     Clouding,
+    Serverspace,
 }
 
 impl Provider {
@@ -29,6 +32,10 @@ impl Provider {
             || hoster.eq_ignore_ascii_case("clouding.io")
         {
             Some(Self::Clouding)
+        } else if hoster.eq_ignore_ascii_case("serverspace")
+            || hoster.eq_ignore_ascii_case("serverspace.io")
+        {
+            Some(Self::Serverspace)
         } else {
             None
         }
@@ -38,6 +45,7 @@ impl Provider {
         match self {
             Self::ServersCamp => "ServersCamp",
             Self::Clouding => "Clouding",
+            Self::Serverspace => "Serverspace",
         }
     }
 
@@ -45,15 +53,20 @@ impl Provider {
         match self {
             Self::ServersCamp => vpnctl_crypto::is_valid_uuid(id),
             Self::Clouding => clouding::valid_id(id),
+            Self::Serverspace => vpnctl_core::valid_serverspace_id(id),
         }
     }
 }
 
 pub(super) struct Api {
     pub(super) provider: Provider,
-    http: Client,
-    base: String,
+    backend: Backend,
     credential_id: String,
+}
+
+enum Backend {
+    Legacy { http: Client, base: String },
+    Serverspace(vstack::Api),
 }
 
 #[derive(Deserialize)]
@@ -69,6 +82,36 @@ pub(super) struct Vps {
     pub(super) disk_gb: Option<u32>,
     #[serde(skip)]
     pub(super) clouding: Option<CloudingProfile>,
+    #[serde(skip)]
+    pub(super) serverspace: Option<vstack::Server>,
+}
+
+impl From<vstack::Server> for Vps {
+    fn from(server: vstack::Server) -> Self {
+        use vstack::ServerState;
+        let status = match (&server.state, server.is_power_on) {
+            (ServerState::Active, Some(true)) => "running",
+            (ServerState::Active, Some(false)) => "stopped",
+            (ServerState::New | ServerState::Busy, _) => "creating",
+            (ServerState::Blocked, _) => "error",
+            _ => "unknown",
+        };
+        let (plan_id, image) = server
+            .replacement_profile()
+            .map(|profile| (profile.location_id, profile.image_id))
+            .unwrap_or_default();
+        Self {
+            id: server.id.clone(),
+            name: server.name.clone().unwrap_or_default(),
+            plan_id,
+            image,
+            status: status.into(),
+            ipv4: server.public_ipv4(),
+            disk_gb: None,
+            clouding: None,
+            serverspace: Some(server),
+        }
+    }
 }
 
 pub(super) struct Quote {
@@ -81,6 +124,7 @@ pub(super) struct Quote {
 pub(super) enum SshKeyId {
     ServersCamp(u64),
     Clouding(String),
+    Serverspace { serverspace: i32 },
 }
 
 pub(super) struct Order {
@@ -215,6 +259,7 @@ impl Api {
                     CLOUDING_BASE,
                 )
             }
+            Provider::Serverspace => bail!("Serverspace requires a configured project."),
         };
         let mut auth =
             HeaderValue::from_str(&auth_value).context("Provider credential is invalid.")?;
@@ -238,12 +283,29 @@ impl Api {
         }
         Ok(Self {
             provider,
-            http: builder
-                .build()
-                .map_err(|_| anyhow!("The provider HTTPS client could not be initialized."))?,
-            base: base.into(),
+            backend: Backend::Legacy {
+                http: builder
+                    .build()
+                    .map_err(|_| anyhow!("The provider HTTPS client could not be initialized."))?,
+                base: base.into(),
+            },
             credential_id: super::stage::digest(token),
         })
+    }
+
+    pub(super) fn from_serverspace(api: vstack::Api) -> Self {
+        Self {
+            provider: Provider::Serverspace,
+            credential_id: format!("{}:{}", api.project_id(), api.credential_id()),
+            backend: Backend::Serverspace(api),
+        }
+    }
+
+    pub(super) fn serverspace(&self) -> anyhow::Result<&vstack::Api> {
+        match &self.backend {
+            Backend::Serverspace(api) => Ok(api),
+            Backend::Legacy { .. } => bail!("The replacement requires a Serverspace project."),
+        }
     }
 
     pub(super) fn credential_id(&self) -> &str {
@@ -262,12 +324,14 @@ impl Api {
     ) -> anyhow::Result<Self> {
         Ok(Self {
             provider,
-            http: Client::builder()
-                .no_proxy()
-                .retry(reqwest::retry::never())
-                .timeout(Duration::from_secs(3))
-                .build()?,
-            base: format!("http://{address}"),
+            backend: Backend::Legacy {
+                http: Client::builder()
+                    .no_proxy()
+                    .retry(reqwest::retry::never())
+                    .timeout(Duration::from_secs(3))
+                    .build()?,
+                base: format!("http://{address}"),
+            },
             credential_id: "fixture-credential".into(),
         })
     }
@@ -279,7 +343,10 @@ impl Api {
         body: Option<Value>,
         idempotency_key: Option<&str>,
     ) -> anyhow::Result<(StatusCode, Vec<u8>)> {
-        let mut request = self.http.request(method, format!("{}{path}", self.base));
+        let Backend::Legacy { http, base } = &self.backend else {
+            bail!("This provider operation requires ServersCamp or Clouding.");
+        };
+        let mut request = http.request(method, format!("{base}{path}"));
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -322,15 +389,27 @@ impl Api {
     }
 
     pub(super) async fn list(&self) -> anyhow::Result<Vec<Vps>> {
-        if self.provider == Provider::Clouding {
-            return clouding::list(self).await;
+        match self.provider {
+            Provider::Clouding => clouding::list(self).await,
+            Provider::ServersCamp => Ok(self.read::<List<Vps>>("/vps").await?.into_vec()),
+            Provider::Serverspace => {
+                let listing = self.serverspace()?.servers().await?;
+                ensure!(
+                    listing.complete,
+                    "Serverspace returned an incomplete VPS list."
+                );
+                Ok(listing.servers.into_iter().map(Vps::from).collect())
+            }
         }
-        Ok(self.read::<List<Vps>>("/vps").await?.into_vec())
     }
 
     pub(super) async fn get(&self, id: &str) -> anyhow::Result<Option<Vps>> {
-        if self.provider == Provider::Clouding {
-            return clouding::get(self, id).await;
+        match self.provider {
+            Provider::Clouding => return clouding::get(self, id).await,
+            Provider::Serverspace => {
+                return Ok(self.serverspace()?.server(id).await?.map(Vps::from));
+            }
+            Provider::ServersCamp => {}
         }
         let (status, data) = self
             .send(Method::GET, &detail_path(id)?, None, None)
@@ -415,6 +494,13 @@ impl Api {
                 .join(" ")
         };
         let normalized = parts(public_key);
+        if self.provider == Provider::Serverspace {
+            let serverspace = self
+                .serverspace()?
+                .ensure_ssh_key("vpnctl-deploy", &normalized)
+                .await?;
+            return Ok(SshKeyId::Serverspace { serverspace });
+        }
         if self.provider == Provider::Clouding {
             return clouding::ssh_key(self, &normalized)
                 .await
@@ -522,8 +608,10 @@ impl Api {
     }
 
     pub(super) async fn delete(&self, id: &str) -> anyhow::Result<Option<String>> {
-        if self.provider == Provider::Clouding {
-            return clouding::delete(self, id).await;
+        match self.provider {
+            Provider::Clouding => return clouding::delete(self, id).await,
+            Provider::Serverspace => return Ok(self.serverspace()?.delete(id).await?),
+            Provider::ServersCamp => {}
         }
         let (status, _) = self
             .send(Method::DELETE, &detail_path(id)?, None, None)
