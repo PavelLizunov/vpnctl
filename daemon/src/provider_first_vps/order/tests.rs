@@ -307,9 +307,17 @@ async fn approval_and_intent_are_durable_before_the_single_paid_send() {
     let (left, left_row) = stored(&db, order_id).await.unwrap();
     let (right, right_row) = stored(&other_connection, order_id).await.unwrap();
     // Exercise the SQLite CAS independently of the same-process run guard.
+    let now = Utc::now().timestamp();
     let (first, second) = tokio::join!(
-        submit(&db, &left_row, left, &provider, &platform),
-        submit(&other_connection, &right_row, right, &provider, &platform)
+        submit(&db, &left_row, left, &provider, &platform, || now),
+        submit(
+            &other_connection,
+            &right_row,
+            right,
+            &provider,
+            &platform,
+            || now
+        )
     );
     assert_ne!(first.is_ok(), second.is_ok());
     assert!(

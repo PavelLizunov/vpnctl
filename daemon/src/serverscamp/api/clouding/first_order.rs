@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -972,6 +972,7 @@ mod tests {
     use axum::body::to_bytes;
     use axum::extract::{Request, State};
     use axum::{Json, Router};
+    use serde_json::Value;
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 

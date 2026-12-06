@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 637 (407 prod / 230 test)
-- **Total Rust LOC:** 260,612 (141,028 prod / 119,584 test)
+- **Total Rust LOC:** 260,621 (141,037 prod / 119,584 test)
 - **Database Migrations:** 85
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 170
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 91,257 (241) | 72,428 (116) | **163,685** |
-| **Total** | | | | **141,028 (407)** | **119,584 (230)** | **260,612** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 91,266 (241) | 72,428 (116) | **163,694** |
+| **Total** | | | | **141,037 (407)** | **119,584 (230)** | **260,621** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -49,7 +49,7 @@
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
-| `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,552 | `daemon` | Prod |
+| `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,553 | `daemon` | Prod |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,482 | `daemon` | Prod |
 | `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,421 | `daemon` | Prod |

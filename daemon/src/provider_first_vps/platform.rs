@@ -108,8 +108,8 @@ async fn find_host_key(ip: Ipv4Addr, gateway: Option<&Server>) -> Result<String,
             .exec(&format!("ssh-keyscan -T 5 -t ed25519 {ip}"))
             .await
             .map_err(|_| StepError::SshUnavailable)?;
-        let lines = std::str::from_utf8(&lines).map_err(|_| StepError::SshUnavailable)?;
-        let key = vpnctl_host_fingerprint::pick_key_line(lines).ok_or(StepError::SshUnavailable)?;
+        let key =
+            vpnctl_host_fingerprint::pick_key_line(&lines).ok_or(StepError::SshUnavailable)?;
         let mut fields = key.split_ascii_whitespace();
         let ip = ip.to_string();
         if fields.next() != Some(ip.as_str()) || fields.next() != Some("ssh-ed25519") {
