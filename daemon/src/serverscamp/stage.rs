@@ -1,4 +1,7 @@
 use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, ensure};
@@ -193,6 +196,77 @@ fn candidate_transport(ip: Ipv4Addr, pin: &str) -> SubprocessSshTransport {
     SubprocessSshTransport::new(ip.to_string(), "root", crate::app::deploy_key_path())
         .timeout(Duration::from_secs(240))
         .trusted_fingerprint(Some(pin.into()))
+}
+
+pub(super) async fn clouding_key() -> anyhow::Result<(PathBuf, String)> {
+    let path = std::env::var_os(super::CLOUDING_BOOTSTRAP_KEY)
+        .map(PathBuf::from)
+        .context("The Clouding bootstrap key is not configured.")?;
+    let metadata = path
+        .symlink_metadata()
+        .context("The Clouding bootstrap key is unavailable.")?;
+    ensure!(
+        path.is_absolute() && metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
+        "The Clouding bootstrap key must be an absolute private file."
+    );
+    let key = tokio::process::Command::new("ssh-keygen")
+        .args(["-y", "-P", "", "-f"])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("The Clouding bootstrap public key could not be derived.")?;
+    let public = std::str::from_utf8(&key.stdout).unwrap_or_default();
+    let mut parts = public.split_whitespace();
+    ensure!(
+        key.status.success() && parts.next() == Some("ssh-rsa"),
+        "Clouding bootstrap requires an RSA key."
+    );
+    let material = parts
+        .next()
+        .context("The Clouding bootstrap RSA key is empty.")?;
+    Ok((path, format!("ssh-rsa {material}")))
+}
+
+pub(super) async fn clouding_handoff(job: &Job, ip: Ipv4Addr, pin: &str) -> anyhow::Result<()> {
+    let (path, public) = clouding_key().await?;
+    ensure!(
+        job.bootstrap_key_fingerprint.as_deref() == Some(digest(&public).as_str()),
+        "The Clouding bootstrap key changed. Restore the key recorded for this order."
+    );
+    let ssh = candidate_transport(ip, pin);
+    if ssh.exec("true").await.is_err() {
+        let deploy_key = crate::ssh_subprocess::read_public_key(&crate::app::deploy_key_path())
+            .context("The controller deploy public key is unavailable.")?;
+        SubprocessSshTransport::new(ip.to_string(), "root", path)
+            .trusted_fingerprint(Some(pin.to_owned()))
+            .exec(&crate::wizard_bootstrap::authorized_key_push_cmd(
+                &deploy_key,
+            ))
+            .await
+            .map_err(|_| {
+                anyhow!("The Clouding bootstrap key could not install the controller deploy key.")
+            })?;
+        ssh.exec("true").await.map_err(|_| {
+            anyhow!("The controller deploy key was not accepted after Clouding bootstrap.")
+        })?;
+    }
+    let material = public
+        .strip_prefix("ssh-rsa ")
+        .context("The Clouding bootstrap RSA key is invalid.")?;
+    ssh.exec(&format!(
+        "set -eu; umask 077; file=\"$HOME/.ssh/authorized_keys\"; \
+         tmp=$(mktemp \"$HOME/.ssh/.vpnctl-keys.XXXXXX\"); trap 'rm -f -- \"$tmp\"' EXIT; \
+         awk -v key={} '$1 != \"ssh-rsa\" || $2 != key' \"$file\" > \"$tmp\"; \
+         mv -f -- \"$tmp\" \"$file\"",
+        vpnctl_core::shell::single_quote(material),
+    ))
+    .await
+    .map_err(|_| anyhow!("The Clouding bootstrap key could not be retired from the candidate."))?;
+    ssh.exec("true").await.map_err(|_| {
+        anyhow!("The controller deploy key was not accepted after bootstrap key removal.")
+    })?;
+    Ok(())
 }
 
 pub(super) async fn revoke_probe(secret: &str, job: &Job, ip: Ipv4Addr) -> anyhow::Result<()> {

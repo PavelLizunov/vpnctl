@@ -23,6 +23,10 @@ pub fn render_alert(
     let subj = esc(subject);
     let icon = icon_for(kind, severity);
     let base = kind.split(':').next().unwrap_or(kind);
+    let replacement_provider = match ps(payload, "provider") {
+        Some("Clouding") => "Clouding",
+        _ => "ServersCamp",
+    };
 
     let (title, body, action): (String, String, Option<String>) = match base {
         "server.serverscamp.auto_started" => {
@@ -55,8 +59,8 @@ pub fn render_alert(
             (
                 pick(
                     loc,
-                    format!("ServersCamp replacement started — {subj}"),
-                    format!("Запущена автозамена ServersCamp — {subj}"),
+                    format!("{replacement_provider} replacement started — {subj}"),
+                    format!("Запущена автозамена {replacement_provider} — {subj}"),
                 ),
                 pick(
                     loc,
@@ -75,15 +79,15 @@ pub fn render_alert(
             )
         }
         "server.serverscamp.auto_rate_limited" => (
-            pick(loc, format!("ServersCamp replacement limit reached — {subj}"),
-                format!("Достигнут лимит автозамены ServersCamp — {subj}")),
+            pick(loc, format!("{replacement_provider} replacement limit reached — {subj}"),
+                format!("Достигнут лимит автозамены {replacement_provider} — {subj}")),
             pick(loc, "The client route is still timing out. The node already started three automatic replacements within 24 hours.".into(),
                 "Клиентский маршрут по-прежнему не отвечает. За последние 24 часа узел уже запустил три автозамены.".into()),
             None,
         ),
         "server.serverscamp.auto_paused" => (
-            pick(loc, format!("Automatic ServersCamp replacement stopped — {subj}"),
-                format!("Автозамена ServersCamp остановилась — {subj}")),
+            pick(loc, format!("Automatic {replacement_provider} replacement stopped — {subj}"),
+                format!("Автозамена {replacement_provider} остановилась — {subj}")),
             pick(loc, "See the VPS replacement status in Admin.".into(),
                 "Проверьте статус замены VPS в админке.".into()),
             None,

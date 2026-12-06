@@ -10,6 +10,8 @@ const CANDIDATE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 23);
 const OLD_PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const NEW_PIN: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
 const CLIENT_UUID: &str = "12345678-1234-4234-8234-123456789abc";
+const SERVERSCAMP_VPS_ID: &str = "a1234567-1234-4234-8234-123456789abc";
+const CLOUDING_VPS_ID: &str = "srv_Clouding-42";
 
 fn server(id: &str, address: &str) -> Server {
     Server {
@@ -26,12 +28,15 @@ fn server(id: &str, address: &str) -> Server {
     }
 }
 
-async fn fixture() -> (TempDir, SqliteInventory, Server, User) {
+async fn fixture(hoster: &str) -> (TempDir, SqliteInventory, Server, User) {
     let dir = tempfile::tempdir().unwrap();
     let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
         .await
         .unwrap();
-    let original = server("edge", "192.0.2.10");
+    let original = Server {
+        hoster: hoster.into(),
+        ..server("edge", "192.0.2.10")
+    };
     let user = User {
         id: UserId("fixture-user".into()),
         uuid: "23456789-1234-4234-8234-123456789abc".into(),
@@ -66,7 +71,7 @@ fn endpoint<'a>(original: &'a Server, revision: &'a str) -> ServersCampCutover<'
         candidate_ipv4: CANDIDATE,
         fingerprint: NEW_PIN,
         deploy_revision: revision,
-        provider_vps_id: "a1234567-1234-4234-8234-123456789abc",
+        provider_vps_id: SERVERSCAMP_VPS_ID,
     }
 }
 
@@ -123,7 +128,7 @@ async fn assert_identity(inv: &SqliteInventory, user: &User, server: &Server) {
 
 #[tokio::test]
 async fn only_one_server_can_own_the_active_job_and_stale_writers_cannot_release_it() {
-    let (_dir, inv, original, _) = fixture().await;
+    let (_dir, inv, original, _) = fixture("serverscamp").await;
     let other = server("other", "192.0.2.11");
     inv.add_server(&other).await.unwrap();
     let first = job(&original, "held", true, true);
@@ -150,7 +155,7 @@ async fn only_one_server_can_own_the_active_job_and_stale_writers_cannot_release
 
 #[tokio::test]
 async fn hold_then_cutover_restores_delivery_at_new_address_with_existing_identity() {
-    let (_dir, inv, original, user) = fixture().await;
+    let (_dir, inv, original, user) = fixture("SeRvErScAmP").await;
     assert_delivery(&inv, &user, &original.id, Some(&original.address)).await;
     let held = job(&original, "held", true, true);
     assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
@@ -177,7 +182,7 @@ async fn hold_then_cutover_restores_delivery_at_new_address_with_existing_identi
 
 #[tokio::test]
 async fn provider_vps_binding_tracks_successful_cutover_and_survives_job_replacement() {
-    let (_dir, inv, original, _) = fixture().await;
+    let (_dir, inv, original, _) = fixture("serverscamp").await;
     let missing = ServerId("missing".into());
     assert_eq!(
         inv.serverscamp_provider_vps_id(&missing).await.unwrap(),
@@ -237,9 +242,83 @@ async fn provider_vps_binding_tracks_successful_cutover_and_survives_job_replace
 }
 
 #[tokio::test]
+async fn cutover_binds_opaque_ids_for_both_clouding_hoster_names() {
+    for hoster in ["ClOuDiNg", "Clouding.IO"] {
+        let (_dir, inv, original, _) = fixture(hoster).await;
+        let held = job(&original, "held", true, true);
+        assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+        let done = job(&original, "done", false, false);
+        let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+        let cutover = ServersCampCutover {
+            provider_vps_id: CLOUDING_VPS_ID,
+            ..endpoint(&original, &revision)
+        };
+
+        assert!(
+            inv.commit_serverscamp_cutover(&done, &held.data, cutover)
+                .await
+                .unwrap(),
+            "cutover failed for {hoster}"
+        );
+        assert_eq!(
+            inv.serverscamp_provider_vps_id(&original.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(CLOUDING_VPS_ID)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cutover_rejects_invalid_provider_identities_without_mutation() {
+    let oversized = "a".repeat(129);
+    for (hoster, provider_vps_id) in [
+        ("Clouding", ""),
+        ("Clouding.io", "srv%2Fid"),
+        ("Clouding", "srv_имя"),
+        ("Clouding", oversized.as_str()),
+        ("ServersCamp", CLOUDING_VPS_ID),
+        ("unknown", SERVERSCAMP_VPS_ID),
+    ] {
+        let (_dir, inv, original, _) = fixture(hoster).await;
+        let held = job(&original, "held", true, true);
+        assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+        let done = job(&original, "done", false, false);
+        let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+        let audit_count = inv.recent_audit(100).await.unwrap().len();
+        let cutover = ServersCampCutover {
+            provider_vps_id,
+            ..endpoint(&original, &revision)
+        };
+
+        assert!(
+            !inv.commit_serverscamp_cutover(&done, &held.data, cutover)
+                .await
+                .unwrap(),
+            "accepted {provider_vps_id:?} for {hoster}"
+        );
+        let current = inv.get_server(&original.id).await.unwrap().unwrap();
+        assert_eq!(current.address, original.address);
+        assert_eq!(
+            current.trusted_host_fingerprint,
+            original.trusted_host_fingerprint
+        );
+        assert_job(inv.active_serverscamp_job().await.unwrap(), &held);
+        assert!(
+            inv.serverscamp_provider_vps_id(&original.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit_count);
+    }
+}
+
+#[tokio::test]
 async fn cutover_rolls_back_for_stale_revision_duplicate_address_or_stale_job() {
     for cause in ["revision", "address", "job"] {
-        let (_dir, inv, original, user) = fixture().await;
+        let (_dir, inv, original, user) = fixture("serverscamp").await;
         let held = job(&original, "held", true, true);
         assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
         if cause == "address" {

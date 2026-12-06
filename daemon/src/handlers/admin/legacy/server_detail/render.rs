@@ -1148,10 +1148,10 @@ pub(super) async fn server_detail_render(
             (server_detail_auto_suppress_section(&server, auto_suppress_optin, suppressed_at.as_deref(), lang))
             (server_detail_push_deploy_key_section(&server, lang))
 
-            @if server.hoster.eq_ignore_ascii_case("serverscamp") {
+            @if let Some(provider) = crate::serverscamp::Provider::from_hoster(&server.hoster) {
                 div.ed-rule {}
                 a.ed-abtn.ed-abtn--secondary href=(crate::serverscamp::web::path(&server.id)) {
-                    (crate::i18n::tr(lang, "Replace ServersCamp VPS", "Заменить VPS ServersCamp"))
+                    (crate::serverscamp::web::title(lang, Some(provider)))
                 }
             }
 

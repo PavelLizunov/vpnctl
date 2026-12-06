@@ -39,6 +39,24 @@ mkdir -p "$TMPDIR" "$BACKUP_DIR"
 WORK=$(mktemp -d "${TMPDIR}/vpnctl-backup-${STAMP}.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
+PROVIDER_SETTINGS=()
+if [[ -v VPNCTLD_CLOUDING_TOKEN_FILE || -v VPNCTLD_CLOUDING_BOOTSTRAP_KEY ]]; then
+    PROVIDER_SETTINGS+=(VPNCTLD_CLOUDING_TOKEN_FILE VPNCTLD_CLOUDING_BOOTSTRAP_KEY)
+fi
+if [[ -v VPNCTLD_SERVERSPACE_TOKEN_FILE ]]; then
+    PROVIDER_SETTINGS+=(VPNCTLD_SERVERSPACE_TOKEN_FILE)
+fi
+
+PROVIDER_PATHS=()
+for setting in "${PROVIDER_SETTINGS[@]}"; do
+    path=${!setting:-}
+    [[ "$path" = /* && "$path" != */../* && "$path" != */.. ]] \
+        || fail "$setting must specify an absolute path without parent traversal" 13
+    [[ ! -L "$path" && -f "$path" && -r "$path" && -s "$path" ]] \
+        || fail "$setting must point to a nonempty, readable regular file and cannot be a symlink" 13
+    PROVIDER_PATHS+=("${path#"${path%%[!/]*}"}")
+done
+
 log "snapshotting $DB_PATH"
 sqlite3 "$DB_PATH" ".backup '${WORK}/inv.db'" \
     || fail "sqlite3 .backup failed" 10
@@ -75,15 +93,34 @@ for p in "${OPTIONAL[@]}"; do
     fi
 done
 
-log "tarring ${#TAR_PATHS[@]} paths"
+PROVIDER_TAR_ARGS=()
+if (( ${#PROVIDER_PATHS[@]} > 0 )); then
+    # Validate the private copies that tar will read, even if a source is rotated.
+    for setting in "${PROVIDER_SETTINGS[@]}"; do
+        path=${!setting}
+        staged="$WORK/provider-credentials/${path#/}"
+        mkdir -p -- "${staged%/*}" 2>/dev/null \
+            && cp --no-dereference --preserve=mode -T -- "$path" "$staged" 2>/dev/null \
+            || fail "$setting file could not be copied for backup" 13
+        [[ ! -L "$staged" && -f "$staged" && -r "$staged" && -s "$staged" ]] \
+            || fail "$setting did not produce a nonempty, readable regular backup copy" 13
+        mode=$(stat -c %a -- "$staged" 2>/dev/null) \
+            || fail "$setting backup copy permissions could not be read" 13
+        (( (8#$mode & 077) == 0 )) \
+            || fail "$setting file must have no group or other permissions" 13
+    done
+    PROVIDER_TAR_ARGS=(-C "$WORK/provider-credentials" -- "${PROVIDER_PATHS[@]}")
+fi
+
+log "tarring $((${#TAR_PATHS[@]} + ${#PROVIDER_PATHS[@]})) paths"
 tar -C "$WORK" \
     --transform='s|^|vpnctl-snap/|' \
     --absolute-names \
     -cf "${WORK}/snap.tar" \
-    "${TAR_PATHS[@]}"
+    "${TAR_PATHS[@]}" "${PROVIDER_TAR_ARGS[@]}"
 zstd -q -3 -o "${WORK}/snap.tar.zst" "${WORK}/snap.tar" \
     || fail "zstd compress failed" 10
-rm -f "${WORK}/snap.tar"
+rm -rf -- "${WORK}/snap.tar" "${WORK}/provider-credentials"
 
 [ -f "$RECIPIENT_FILE" ] || fail "recipient file missing: $RECIPIENT_FILE" 12
 RECIPIENT=$(awk '/^Public key:/ {print $3}' "$RECIPIENT_FILE")

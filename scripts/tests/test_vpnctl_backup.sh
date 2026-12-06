@@ -5,6 +5,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT_PATH="${REPO_ROOT}/scripts/vpnctl-backup.sh"
 SERVICE_PATH="${REPO_ROOT}/scripts/vpnctl-backup.service"
+RESTORE_PATH="${REPO_ROOT}/scripts/vpnctl-restore.sh"
+
+unset VPNCTLD_CLOUDING_TOKEN_FILE VPNCTLD_CLOUDING_BOOTSTRAP_KEY
+unset VPNCTLD_SERVERSPACE_TOKEN_FILE VPNCTLD_SERVERSPACE_PROJECT_ID
 
 PASSED=0
 FAILED=0
@@ -298,6 +302,120 @@ check_result missing-key 13 "$KEY_DIR/missing" root@remote.offsite
 check_result empty-key 13 "$KEY_DIR/empty" root@remote.offsite
 ln -s "$DEPLOY_KEY_FILE" "$KEY_DIR/symlink"
 check_result symlink-key 13 "$KEY_DIR/symlink" root@remote.offsite
+
+echo "Test 9: Provider credential archive and restore"
+# Use real SQLite, tar and zstd. Pass the compressed bundle through the age
+# fixture so the existing restore script can verify and extract it in CI.
+rm "$MOCK_BIN/sqlite3"
+cat <<'EOF' > "$MOCK_BIN/age"
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+    -r) cp -- "$5" "$4" ;;
+    -d) cp -- "$6" "$5" ;;
+    *) exit 1 ;;
+esac
+EOF
+sqlite3 "$DB_FILE" '
+    CREATE TABLE users (id INTEGER);
+    CREATE TABLE servers (id INTEGER);
+    CREATE TABLE grants (id INTEGER);
+    CREATE TABLE sub_access_log (id INTEGER);
+    CREATE TABLE _sqlx_migrations (id INTEGER);
+'
+
+CLOUDING_DIR="$TMP_TEST_DIR/clouding credentials"
+mkdir -m 0700 "$CLOUDING_DIR"
+CLOUDING_TOKEN="$CLOUDING_DIR/token"
+CLOUDING_KEY="$CLOUDING_DIR/bootstrap_rsa"
+(umask 077; printf 'fixture-token-marker\n\n' > "$CLOUDING_TOKEN")
+(umask 077; printf 'fixture-bootstrap-marker\nfixture-second-line' > "$CLOUDING_KEY")
+SERVERSPACE_TOKEN="$TMP_TEST_DIR/serverspace credentials/api-token"
+mkdir -m 0700 "${SERVERSPACE_TOKEN%/*}"
+(umask 077; printf 'fixture-serverspace-token-marker\n\n' > "$SERVERSPACE_TOKEN")
+
+check_provider_credentials() {
+    local case_name="$1" expected="$2" reason="$3"
+    shift 3
+    local dest="$TMP_TEST_DIR/provider-$case_name" status=0 leaked=no
+    OUTPUT=$(env PATH="$MOCK_BIN:$PATH" COMPRESSION_LOG="$TMP_TEST_DIR/compression.log" \
+        DB_PATH="$DB_FILE" ENV_FILE="$ENV_FILE" ASSETS_DIR="$ASSETS_DIR" \
+        RECIPIENT_FILE="$RECIPIENT_FILE" BACKUP_DIR="$dest" DEPLOY_KEY="$DEPLOY_KEY_FILE" \
+        TARGET_HOST="user@remote.primary" OFFSITE_HOST="" TMPDIR="$TMP_TEST_DIR/tmp" \
+        "$@" bash "$SCRIPT_PATH" 2>&1) || status=$?
+    assert_eq "$expected" "$status" "$case_name exit status"
+    if [[ "$OUTPUT" = *fixture-token-marker* || "$OUTPUT" = *fixture-bootstrap-marker* ||
+          "$OUTPUT" = *fixture-serverspace-token-marker* || "$OUTPUT" = *"$SERVERSPACE_TOKEN"* ]]; then
+        leaked=yes
+    fi
+    assert_eq no "$leaked" "$case_name keeps fixture values out of logs"
+
+    if [ "$expected" != 0 ]; then
+        assert_contains "$OUTPUT" "$reason" "$case_name reports the invalid setting and reason"
+        assert_eq 0 "$(find "$dest" -name '*.tar.zst.age' | wc -l)" "$case_name produces no archive"
+        return
+    fi
+    if [ "$status" != 0 ]; then
+        return
+    fi
+
+    local restore_output scratch source
+    restore_output=$(PATH="$MOCK_BIN:$PATH" COMPRESSION_LOG="$TMP_TEST_DIR/compression.log" \
+        TMPDIR="$TMP_TEST_DIR/tmp" bash "$RESTORE_PATH" "$dest"/*.tar.zst.age "$RECIPIENT_FILE")
+    assert_contains "$restore_output" 'restore verified' "$case_name restores verified inventory"
+    scratch=$(sed -n 's/^  scratch: *//p' <<< "$restore_output")
+    local snapshot="$scratch/vpnctl-snap" sources=()
+    if [ "$case_name" = configured ]; then
+        sources=("$CLOUDING_TOKEN" "$CLOUDING_KEY")
+    else
+        local absent_status=0
+        [ ! -e "$snapshot$CLOUDING_DIR" ] || absent_status=$?
+        assert_eq 0 "$absent_status" "$case_name archive contains no Clouding credential paths"
+    fi
+    if [ "$case_name" = serverspace-only ]; then
+        sources=("$SERVERSPACE_TOKEN")
+        local env_status=0
+        cmp -s -- "$ENV_FILE" "$snapshot$ENV_FILE" || env_status=$?
+        assert_eq 0 "$env_status" 'Restored env retains the Serverspace settings'
+    fi
+    for source in "${sources[@]}"; do
+        local extracted="$snapshot$source" compare_status=0
+        cmp -s -- "$source" "$extracted" || compare_status=$?
+        assert_eq 0 "$compare_status" "Restored ${source##*/} retains all original bytes"
+        assert_eq 'regular file:600' "$(LC_ALL=C stat -c '%F:%a' -- "$extracted")" \
+            "Restored ${source##*/} is a private regular file"
+    done
+}
+
+TOKEN_SETTING="VPNCTLD_CLOUDING_TOKEN_FILE=$CLOUDING_TOKEN"
+KEY_SETTING="VPNCTLD_CLOUDING_BOOTSTRAP_KEY=$CLOUDING_KEY"
+check_provider_credentials unconfigured 0 ''
+check_provider_credentials configured 0 '' "$TOKEN_SETTING" "$KEY_SETTING"
+check_provider_credentials token-only 13 'VPNCTLD_CLOUDING_BOOTSTRAP_KEY must specify an absolute path' "$TOKEN_SETTING"
+check_provider_credentials key-only 13 'VPNCTLD_CLOUDING_TOKEN_FILE must specify an absolute path' "$KEY_SETTING"
+check_provider_credentials empty-setting 13 'VPNCTLD_CLOUDING_TOKEN_FILE must specify an absolute path' VPNCTLD_CLOUDING_TOKEN_FILE= "$KEY_SETTING"
+check_provider_credentials literal-token 13 'VPNCTLD_CLOUDING_TOKEN_FILE must specify an absolute path' VPNCTLD_CLOUDING_TOKEN_FILE=fixture-token-marker "$KEY_SETTING"
+check_provider_credentials parent-traversal 13 'without parent traversal' \
+    "VPNCTLD_CLOUDING_TOKEN_FILE=$CLOUDING_DIR/../${CLOUDING_DIR##*/}/token" "$KEY_SETTING"
+check_provider_credentials missing-token 13 'VPNCTLD_CLOUDING_TOKEN_FILE must point to a nonempty, readable regular file' \
+    "VPNCTLD_CLOUDING_TOKEN_FILE=$CLOUDING_DIR/missing" "$KEY_SETTING"
+check_provider_credentials directory-key 13 'VPNCTLD_CLOUDING_BOOTSTRAP_KEY must point to a nonempty, readable regular file' \
+    "$TOKEN_SETTING" "VPNCTLD_CLOUDING_BOOTSTRAP_KEY=$CLOUDING_DIR"
+check_provider_credentials empty-key 13 'VPNCTLD_CLOUDING_BOOTSTRAP_KEY must point to a nonempty, readable regular file' \
+    "$TOKEN_SETTING" "VPNCTLD_CLOUDING_BOOTSTRAP_KEY=$KEY_DIR/empty"
+ln -s "$CLOUDING_KEY" "$CLOUDING_DIR/symlink"
+check_provider_credentials symlink-key 13 'cannot be a symlink' "$TOKEN_SETTING" "VPNCTLD_CLOUDING_BOOTSTRAP_KEY=$CLOUDING_DIR/symlink"
+chmod 0640 "$CLOUDING_TOKEN"
+check_provider_credentials shared-token 13 'VPNCTLD_CLOUDING_TOKEN_FILE file must have no group or other permissions' "$TOKEN_SETTING" "$KEY_SETTING"
+
+SERVERSPACE_SETTING="VPNCTLD_SERVERSPACE_TOKEN_FILE=$SERVERSPACE_TOKEN"
+PROJECT_SETTING=VPNCTLD_SERVERSPACE_PROJECT_ID=12345
+printf 'VPNCTLD_SERVERSPACE_TOKEN_FILE="%s"\n%s\n' "$SERVERSPACE_TOKEN" "$PROJECT_SETTING" >> "$ENV_FILE"
+check_provider_credentials serverspace-only 0 '' "$SERVERSPACE_SETTING" "$PROJECT_SETTING"
+check_provider_credentials serverspace-literal-token 13 'VPNCTLD_SERVERSPACE_TOKEN_FILE must specify an absolute path' \
+    VPNCTLD_SERVERSPACE_TOKEN_FILE=fixture-serverspace-token-marker "$PROJECT_SETTING"
+check_provider_credentials serverspace-with-incomplete-clouding 13 'VPNCTLD_CLOUDING_TOKEN_FILE must specify an absolute path' \
+    "$SERVERSPACE_SETTING" "$PROJECT_SETTING" "$KEY_SETTING"
 
 echo ""
 echo "=== Test Summary: $PASSED passed, $FAILED failed ==="
