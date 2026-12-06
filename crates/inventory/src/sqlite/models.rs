@@ -565,6 +565,63 @@ pub struct ServerBillingInput {
     pub initial_payments_count: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MeteredBillingCadence {
+    Hourly,
+    TenMinutes,
+}
+
+impl MeteredBillingCadence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hourly => "hourly",
+            Self::TenMinutes => "ten-minutes",
+        }
+    }
+}
+
+impl std::str::FromStr for MeteredBillingCadence {
+    type Err = SqliteInventoryError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "hourly" => Ok(Self::Hourly),
+            "ten-minutes" => Ok(Self::TenMinutes),
+            _ => Err(SqliteInventoryError::Invalid(
+                "billing cadence must be hourly or ten-minutes".into(),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerMeteredBillingInput {
+    pub currency: String,
+    pub monthly_estimate_micros: i64,
+    pub hourly_rate_micros: Option<i64>,
+    pub cadence: MeteredBillingCadence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerMeteredBilling {
+    pub server_id: ServerId,
+    pub currency: String,
+    pub monthly_estimate_micros: i64,
+    pub hourly_rate_micros: Option<i64>,
+    pub cadence: MeteredBillingCadence,
+}
+
+impl ServerMeteredBilling {
+    pub fn monthly_estimate_cents(&self) -> i64 {
+        metered_micros_to_cents(self.monthly_estimate_micros)
+    }
+}
+
+pub(crate) fn metered_micros_to_cents(micros: i64) -> i64 {
+    micros / 10_000 + i64::from(micros % 10_000 >= 5_000)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerBillingItem {
     pub server_id: ServerId,
@@ -572,6 +629,8 @@ pub struct ServerBillingItem {
     pub hoster: String,
     pub address: String,
     pub billing: Option<ServerBilling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metered_billing: Option<ServerMeteredBilling>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -691,6 +750,7 @@ pub struct ServerBillingSummaryItem {
     pub display_name: Option<String>,
     pub source_amount_minor: i64,
     pub source_currency: String,
+    /// The source amount's period. Metered source amounts are monthly estimates.
     pub billing_cycle: BillingCycle,
     pub converted_monthly_minor: Option<i64>,
     pub total_spend_minor: i64,

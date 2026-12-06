@@ -1330,6 +1330,164 @@ async fn admin_servers_billing_page_and_actions() {
 }
 
 #[tokio::test]
+async fn admin_metered_billing_shows_exact_terms_without_calendar_controls() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 0, &[]).await;
+    s.inv
+        .set_currency_settings(&vpnctl_inventory::CurrencySettingsInput {
+            display_currency: Some("RUB".into()),
+            default_markup_bps: Some(10_000),
+            markup_overrides: None,
+            rate_overrides: None,
+            auto_refresh: None,
+        })
+        .await
+        .unwrap();
+    s.inv
+        .upsert_currency_rate(&vpnctl_inventory::CurrencyRate {
+            base_currency: "EUR".into(),
+            target_currency: "RUB".into(),
+            rate_micros: 2_000_000,
+            source: "test".into(),
+            fetched_at: "2026-10-25T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+
+    let inv = s.inv.clone();
+    let app = router(s);
+    let setup_path = "/admin/servers/s0/setup";
+    let billing_path = "/admin/servers/billing";
+    for path in [setup_path, billing_path] {
+        let page = fetch_html(app.clone(), path).await;
+        assert!(page.contains("Fixed-term billing"));
+        assert!(page.contains("Metered billing"));
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            add_same_origin(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/servers/s0/billing")
+                    .header("content-type", "application/x-www-form-urlencoded"),
+            )
+            .body(Body::from(concat!(
+                "billing_mode=metered&cadence=hourly&currency=EUR",
+                "&monthly_estimate=12%2C345678&hourly_rate=0.000001",
+                "&return_to=%2Fadmin%2Fservers%2Fs0%2Fsetup",
+            )))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers().get("location").unwrap(), setup_path);
+
+    for path in [setup_path, billing_path] {
+        let page = fetch_html(app.clone(), path).await;
+        assert!(page.contains("12.345678 EUR"));
+        assert!(page.contains("0.000001 EUR"));
+        assert!(page.contains(r#"name="billing_mode" value="metered""#));
+        assert!(!page.contains(r#"name="due_date""#));
+        assert!(!page.contains("/billing/advance"));
+    }
+    let status = fetch_html(app.clone(), "/admin/servers/s0/status").await;
+    assert!(!status.contains(r#"id="rental-billing""#));
+    let billing = fetch_html_with_cookie(app, billing_path, "vpnctl_lang=ru").await;
+    assert!(billing.contains("Почасовая оплата"));
+    assert!(billing.contains("24.70 ₽"));
+    let summary = inv.get_fleet_billing_summary().await.unwrap();
+    assert_eq!(summary.monthly_burn_minor, 2470);
+    assert_eq!(summary.total_spend_minor, 0);
+}
+
+#[tokio::test]
+async fn admin_can_clear_billing_and_switch_modes_without_losing_payments() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 0, &[]).await;
+    let inv = s.inv.clone();
+    let sid = ServerId("s0".into());
+    let app = router(s);
+    let setup_path = "/admin/servers/s0/setup";
+    let billing_path = "/admin/servers/billing";
+    let post_billing = |body: &'static str| {
+        app.clone().oneshot(
+            add_same_origin(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/servers/s0/billing")
+                    .header("content-type", "application/x-www-form-urlencoded"),
+            )
+            .body(Body::from(body))
+            .unwrap(),
+        )
+    };
+
+    let calendar = concat!(
+        "billing_mode=calendar&due_date=2026-11-15&billing_cycle=monthly",
+        "&amount=10.00&currency=EUR&initial_payments_count=1",
+    );
+    assert_eq!(
+        post_billing(calendar).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    let payments = inv.list_server_payments(&sid).await.unwrap();
+    assert_eq!(payments.len(), 1);
+
+    for (body, redirect, clear_mode) in [
+        (
+            "billing_mode=clear-metered",
+            billing_path,
+            Some("clear-calendar"),
+        ),
+        (
+            "billing_mode=clear-calendar&return_to=%2Fadmin%2Fservers%2Fs0%2Fsetup",
+            setup_path,
+            None,
+        ),
+        (
+            "billing_mode=metered&cadence=ten-minutes&monthly_estimate=12.345678&currency=EUR",
+            billing_path,
+            Some("clear-metered"),
+        ),
+        (
+            "billing_mode=clear-metered&return_to=https%3A%2F%2Fexample.com",
+            billing_path,
+            None,
+        ),
+        (calendar, billing_path, Some("clear-calendar")),
+    ] {
+        let response = post_billing(body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(response.headers().get("location").unwrap(), redirect);
+
+        let setup = fetch_html(app.clone(), setup_path).await;
+        let billing = fetch_html(app.clone(), billing_path).await;
+        for page in [&setup, &billing] {
+            assert_eq!(
+                page.contains(r#"name="billing_mode" value="clear-calendar""#),
+                clear_mode == Some("clear-calendar")
+            );
+            assert_eq!(
+                page.contains(r#"name="billing_mode" value="clear-metered""#),
+                clear_mode == Some("clear-metered")
+            );
+        }
+        let (_, table) = billing.split_once(r#"<table class="ed-grid">"#).unwrap();
+        let (_, table) = table.split_once("<thead>").unwrap();
+        let (headers, table) = table.split_once("</thead>").unwrap();
+        let (rows, _) = table.split_once("</tbody>").unwrap();
+        assert_eq!(headers.matches("<th").count(), 11);
+        assert_eq!(rows.matches("<td").count(), 11);
+        assert_eq!(inv.list_server_payments(&sid).await.unwrap(), payments);
+    }
+}
+
+#[tokio::test]
 async fn admin_billing_flags_spend_without_matching_payment_snapshots() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;

@@ -1,6 +1,7 @@
 use sqlx::Row;
 use vpnctl_core::ServerId;
 
+use crate::sqlite::models::metered_micros_to_cents;
 use crate::sqlite::{
     BillingCycle, ConversionResult, CurrencyRate, CurrencySettings, CurrencySettingsInput,
     FleetBillingSummary, Result, ServerBillingSummaryItem, ServerPayment, ServerPaymentInput,
@@ -419,15 +420,23 @@ impl SqliteInventory {
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM servers WHERE id = ?1")
-            .bind(&sid.0)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if exists.is_none() {
+        let metered: Option<bool> = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM server_metered_billing WHERE server_id = ?1)
+             FROM servers WHERE id = ?1",
+        )
+        .bind(&sid.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if metered.is_none() {
             return Err(SqliteInventoryError::Invalid(format!(
                 "server '{}' not found",
                 sid.0
             )));
+        }
+        if metered == Some(true) {
+            return Err(SqliteInventoryError::Invalid(
+                "server uses metered billing".into(),
+            ));
         }
 
         let (conv_minor, disp_cur, rate_used, markup_used) = match &conversion {
@@ -585,10 +594,12 @@ impl SqliteInventory {
         let rows = sqlx::query(
             "SELECT s.id, s.display_name,
                     b.amount_cents, b.currency, b.billing_cycle,
+                    m.monthly_estimate_micros, m.currency AS metered_currency,
                     COALESCE(p.total_spend, 0) AS total_spend,
                     COALESCE(p.payment_count, 0) AS payment_count
              FROM servers s
              LEFT JOIN server_billing b ON b.server_id = s.id
+             LEFT JOIN server_metered_billing m ON m.server_id = s.id
              LEFT JOIN (
                  SELECT server_id,
                         SUM(CASE
@@ -622,22 +633,29 @@ impl SqliteInventory {
             let currency: Option<String> = r.try_get("currency")?;
             let cycle_str: Option<String> = r.try_get("billing_cycle")?;
 
-            let (src_amount, src_currency, cycle) = match (amount_cents, currency, cycle_str) {
-                (Some(a), Some(c), Some(cy)) => (a, c, cy.parse::<BillingCycle>()?),
-                _ => {
-                    servers.push(ServerBillingSummaryItem {
-                        server_id: ServerId(sid),
-                        display_name,
-                        source_amount_minor: 0,
-                        source_currency: String::new(),
-                        billing_cycle: BillingCycle::Monthly,
-                        converted_monthly_minor: None,
-                        total_spend_minor: spend,
-                        payment_count: pcount,
-                    });
-                    continue;
-                }
-            };
+            let metered_micros: Option<i64> = r.try_get("monthly_estimate_micros")?;
+            let (src_amount, src_currency, cycle) =
+                match (amount_cents, currency, cycle_str, metered_micros) {
+                    (Some(a), Some(c), Some(cy), _) => (a, c, cy.parse::<BillingCycle>()?),
+                    (_, _, _, Some(micros)) => (
+                        metered_micros_to_cents(micros),
+                        r.try_get("metered_currency")?,
+                        BillingCycle::Monthly,
+                    ),
+                    _ => {
+                        servers.push(ServerBillingSummaryItem {
+                            server_id: ServerId(sid),
+                            display_name,
+                            source_amount_minor: 0,
+                            source_currency: String::new(),
+                            billing_cycle: BillingCycle::Monthly,
+                            converted_monthly_minor: None,
+                            total_spend_minor: spend,
+                            payment_count: pcount,
+                        });
+                        continue;
+                    }
+                };
 
             let monthly_src = monthly_equivalent(src_amount, cycle);
 

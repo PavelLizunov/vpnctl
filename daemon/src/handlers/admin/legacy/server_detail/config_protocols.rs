@@ -1,3 +1,6 @@
+use crate::handlers::admin::billing::{
+    clear_billing_form, metered_billing_editor, metered_billing_terms,
+};
 use crate::handlers::admin::icons::icon;
 use crate::handlers::vpn_router::server_display_label;
 use crate::http_util::path_segment_encode;
@@ -565,6 +568,7 @@ pub(crate) fn server_detail_display_name_section(
 pub(crate) fn server_detail_billing_section(
     server: &vpnctl_core::Server,
     current: Option<&vpnctl_inventory::ServerBilling>,
+    metered: Option<&vpnctl_inventory::ServerMeteredBilling>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
@@ -574,11 +578,11 @@ pub(crate) fn server_detail_billing_section(
 
     html! {
         div.ed-rule {}
-        div.ed-art-eyebrow
+        div.ed-art-eyebrow id="rental-billing"
             title=(tr(
                 lang,
-                "Server rental billing parameters — due date, recurring cycle, cost, hoster portal link, and renewal terms.",
-                "Параметры аренды сервера — срок следующей оплаты, период, стоимость, ссылка на биллинг хостера и статус автопродления.",
+                "Fixed-term rental or billing by usage.",
+                "Аренда на определённый срок или оплата по потреблению.",
             )) {
             (tr(lang, "RENTAL & BILLING", "АРЕНДА И ОПЛАТА"))
         }
@@ -628,93 +632,112 @@ pub(crate) fn server_detail_billing_section(
                     }
                 }
             }
+        } @else if let Some(billing) = metered {
+            p {
+                (tr(lang, "Metered billing", "Оплата по потреблению"))
+                br;
+                (metered_billing_terms(billing, lang))
+            }
         } @else {
             p.ed-form-hint {
-                (tr(lang, "No billing terms configured for this server yet. Set due date and pricing below.", "Параметры оплаты для этого сервера ещё не заданы. Укажи дату и стоимость ниже."))
+                (tr(lang, "Choose a billing mode to set up rental terms.", "Выберите способ оплаты, чтобы указать условия аренды."))
             }
         }
 
-        form.ed-form method="post"
-             action=(format!("/admin/servers/{sid_enc}/billing")) {
-            input type="hidden" name="return_to" value=(return_to) {}
+        @if current.is_none() {
+            (metered_billing_editor(&sid_enc, &return_to, metered, lang))
+        }
 
-            div.ed-form-grid {
-                div.ed-form-row {
-                    label.ed-form-label for="billing-due-date" {
-                        (tr(lang, "Due date", "Дата оплаты"))
-                    }
-                    input.ed-field id="billing-due-date" type="date" name="due_date" required
-                           value=(current.map(|b| b.due_date.as_str()).unwrap_or("")) {}
-                }
+        @if metered.is_none() {
+            details open[current.is_some()] {
+                summary { (tr(lang, "Fixed-term billing", "Оплата за период")) }
+                form.ed-form method="post"
+                     action=(format!("/admin/servers/{sid_enc}/billing")) {
+                    input type="hidden" name="return_to" value=(return_to) {}
+                    input type="hidden" name="billing_mode" value="calendar" {}
 
-                div.ed-form-row {
-                    label.ed-form-label for="billing-cycle" {
-                        (tr(lang, "Billing cycle", "Период"))
-                    }
-                    select.ed-field id="billing-cycle" name="billing_cycle" {
-                        @let cur_c = current.map(|b| b.billing_cycle).unwrap_or(BillingCycle::Monthly);
-                        option value="monthly" selected[cur_c == BillingCycle::Monthly] { (tr(lang, "Monthly", "1 месяц")) }
-                        option value="quarterly" selected[cur_c == BillingCycle::Quarterly] { (tr(lang, "Quarterly (3 mo)", "3 месяца")) }
-                        option value="semi-annual" selected[cur_c == BillingCycle::SemiAnnual] { (tr(lang, "Semi-annual (6 mo)", "6 месяцев")) }
-                        option value="annual" selected[cur_c == BillingCycle::Annual] { (tr(lang, "Annual (12 mo)", "1 год")) }
-                    }
-                }
+                    div.ed-form-grid {
+                        div.ed-form-row {
+                            label.ed-form-label for="billing-due-date" {
+                                (tr(lang, "Due date", "Дата оплаты"))
+                            }
+                            input.ed-field id="billing-due-date" type="date" name="due_date" required
+                                   value=(current.map(|b| b.due_date.as_str()).unwrap_or("")) {}
+                        }
 
-                div.ed-form-row {
-                    label.ed-form-label for="billing-amount" {
-                        (tr(lang, "Amount", "Стоимость"))
-                    }
-                    input.ed-field id="billing-amount" type="text" name="amount" placeholder="0.00"
-                           value=(current.map(|b| format!("{:.2}", b.amount_cents as f64 / 100.0)).unwrap_or_default()) {}
-                }
+                        div.ed-form-row {
+                            label.ed-form-label for="billing-cycle" {
+                                (tr(lang, "Billing cycle", "Период"))
+                            }
+                            select.ed-field id="billing-cycle" name="billing_cycle" {
+                                @let cur_c = current.map(|b| b.billing_cycle).unwrap_or(BillingCycle::Monthly);
+                                option value="monthly" selected[cur_c == BillingCycle::Monthly] { (tr(lang, "Monthly", "1 месяц")) }
+                                option value="quarterly" selected[cur_c == BillingCycle::Quarterly] { (tr(lang, "Quarterly (3 mo)", "3 месяца")) }
+                                option value="semi-annual" selected[cur_c == BillingCycle::SemiAnnual] { (tr(lang, "Semi-annual (6 mo)", "6 месяцев")) }
+                                option value="annual" selected[cur_c == BillingCycle::Annual] { (tr(lang, "Annual (12 mo)", "1 год")) }
+                            }
+                        }
 
-                div.ed-form-row {
-                    label.ed-form-label for="billing-currency" {
-                        (tr(lang, "Currency", "Валюта"))
-                    }
-                    input.ed-field id="billing-currency" list="currency_list" name="currency" maxlength="8"
-                           value=(current.map(|b| b.currency.as_str()).unwrap_or("EUR"))
-                           style="text-transform: uppercase;" {}
-                }
+                        div.ed-form-row {
+                            label.ed-form-label for="billing-amount" {
+                                (tr(lang, "Amount", "Стоимость"))
+                            }
+                            input.ed-field id="billing-amount" type="text" name="amount" placeholder="0.00"
+                                   value=(current.map(|b| format!("{:.2}", b.amount_cents as f64 / 100.0)).unwrap_or_default()) {}
+                        }
 
-                div.ed-form-row {
-                    label.ed-form-label for="billing-past-paid"
-                          title=(tr(lang, "Past cycles already paid (history record)", "Сколько циклов было оплачено ранее (запись в историю)")) {
-                        (tr(lang, "Past paid", "Оплачено ранее"))
-                    }
-                    input.ed-field id="billing-past-paid" type="number" min="0" max="120" name="initial_payments_count" placeholder="0" {}
-                }
+                        div.ed-form-row {
+                            label.ed-form-label for="billing-currency" {
+                                (tr(lang, "Currency", "Валюта"))
+                            }
+                            input.ed-field id="billing-currency" list="currency_list" name="currency" maxlength="8"
+                                   value=(current.map(|b| b.currency.as_str()).unwrap_or("EUR"))
+                                   style="text-transform: uppercase;" {}
+                        }
 
-                div.ed-form-row {
-                    label.ed-form-check {
-                        @let auto = current.map(|b| b.auto_renew).unwrap_or(false);
-                        input type="checkbox" name="auto_renew" value="1" checked[auto] {}
-                        (tr(lang, "Auto-renewal (card charge)", "Автосписание с карты"))
-                    }
-                }
+                        div.ed-form-row {
+                            label.ed-form-label for="billing-past-paid"
+                                  title=(tr(lang, "Past cycles already paid (history record)", "Сколько циклов было оплачено ранее (запись в историю)")) {
+                                (tr(lang, "Past paid", "Оплачено ранее"))
+                            }
+                            input.ed-field id="billing-past-paid" type="number" min="0" max="120" name="initial_payments_count" placeholder="0" {}
+                        }
 
-                div.ed-form-row.ed-form-row--wide {
-                    label.ed-form-label for="billing-url" {
-                        (tr(lang, "Hoster portal URL", "Ссылка на кабинет хостера"))
-                    }
-                    input.ed-field id="billing-url" type="url" name="billing_url" placeholder="https://..."
-                           value=(current.and_then(|b| b.billing_url.as_deref()).unwrap_or("")) {}
-                }
+                        div.ed-form-row {
+                            label.ed-form-check {
+                                @let auto = current.map(|b| b.auto_renew).unwrap_or(false);
+                                input type="checkbox" name="auto_renew" value="1" checked[auto] {}
+                                (tr(lang, "Auto-renewal (card charge)", "Автосписание с карты"))
+                            }
+                        }
 
-                div.ed-form-row.ed-form-row--wide {
-                    label.ed-form-label for="billing-notes" {
-                        (tr(lang, "Notes / contract", "Заметки / договор"))
+                        div.ed-form-row.ed-form-row--wide {
+                            label.ed-form-label for="billing-url" {
+                                (tr(lang, "Hoster portal URL", "Ссылка на кабинет хостера"))
+                            }
+                            input.ed-field id="billing-url" type="url" name="billing_url" placeholder="https://..."
+                                   value=(current.and_then(|b| b.billing_url.as_deref()).unwrap_or("")) {}
+                        }
+
+                        div.ed-form-row.ed-form-row--wide {
+                            label.ed-form-label for="billing-notes" {
+                                (tr(lang, "Notes / contract", "Заметки / договор"))
+                            }
+                            input.ed-field id="billing-notes" type="text" name="notes" placeholder=(tr(lang, "Account, card, contract...", "Аккаунт, карта, заметка..."))
+                                   value=(current.and_then(|b| b.notes.as_deref()).unwrap_or("")) {}
+                        }
                     }
-                    input.ed-field id="billing-notes" type="text" name="notes" placeholder=(tr(lang, "Account, card, contract...", "Аккаунт, карта, заметка..."))
-                           value=(current.and_then(|b| b.notes.as_deref()).unwrap_or("")) {}
+
+                    div.ed-form-actions {
+                        button.ed-btn-primary type="submit" {
+                            (icon("check")) (tr(lang, "Save parameters", "Сохранить"))
+                        }
+                    }
                 }
             }
-
-            div.ed-form-actions {
-                button.ed-btn-primary type="submit" {
-                    (icon("check")) (tr(lang, "Save parameters", "Сохранить"))
-                }
-            }
+        }
+        @if current.is_some() || metered.is_some() {
+            (clear_billing_form(&sid_enc, &return_to, current.is_none(), lang))
         }
     }
 }

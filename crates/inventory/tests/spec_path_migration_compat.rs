@@ -213,6 +213,7 @@ async fn expected_upgraded_contents(legacy_pool: &SqlitePool) -> Vec<(String, Ve
         [
             "p100_tokens",
             "provider_vps_orders",
+            "server_metered_billing",
             "serverscamp_auto_policies",
             "serverscamp_auto_starts",
             "serverscamp_replacements",
