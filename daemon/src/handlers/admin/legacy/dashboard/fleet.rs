@@ -216,6 +216,7 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
     >,
     names: &crate::handlers::admin::helpers::ServerNames,
     topology: &crate::handlers::admin::topology::Topology,
+    auto_replacement_servers: &std::collections::HashSet<vpnctl_core::ServerId>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
@@ -278,6 +279,15 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                 td {
                                     a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&s.id.0))) {
                                         (operator_server_identity(&s.id, names.configured(&s.id), &s.address, &s.hoster, lang))
+                                    }
+                                    @if auto_replacement_servers.contains(&s.id)
+                                        && crate::serverscamp::Provider::from_hoster(&s.hoster).is_some()
+                                    {
+                                        div.ed-role-badges {
+                                            a.ed-role-peer href=(crate::serverscamp::web::path(&s.id)) {
+                                                (tr(lang, "Auto-replacement enabled", "Автопересоздание включено"))
+                                            }
+                                        }
                                     }
                                     (topology.badges(&s.id, names, lang))
                                 }

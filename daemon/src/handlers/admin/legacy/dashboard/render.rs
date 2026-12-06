@@ -189,6 +189,14 @@ async fn dashboard_render(
         crate::handlers::admin::helpers::server_names(&state.inv, &server_list_fleet).await?;
     let topology =
         crate::handlers::admin::topology::Topology::load(&state.inv, &server_list_fleet).await?;
+    let auto_replacement_servers: HashSet<_> = state
+        .inv
+        .serverscamp_auto_policies()
+        .await
+        .map_err(|error| internal_error(error.into()))?
+        .into_iter()
+        .map(|policy| policy.server_id)
+        .collect();
     let mut current_paths = std::collections::HashMap::new();
     let path_now = chrono::Utc::now();
     for server in &server_list_fleet {
@@ -393,7 +401,7 @@ async fn dashboard_render(
         }
 
         (crate::handlers::admin::path_availability::fleet_summary(&server_list_fleet, &current_paths, &names, lang))
-        (dashboard_fleet_table(&server_list_fleet, &latest_health_per_server, &active_conns_now, &nic_day, &kernel_versions, &current_paths, &names, &topology, lang))
+        (dashboard_fleet_table(&server_list_fleet, &latest_health_per_server, &active_conns_now, &nic_day, &kernel_versions, &current_paths, &names, &topology, &auto_replacement_servers, lang))
 
         @if tab == DashboardTab::Overview {
             (dashboard_quality_ranking(&fleet_quality, lang))

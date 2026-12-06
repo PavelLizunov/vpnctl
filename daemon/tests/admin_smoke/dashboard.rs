@@ -653,6 +653,56 @@ async fn dashboard_users_tile_renders_paused_subline_when_nonzero() {
 }
 
 #[tokio::test]
+async fn dashboard_marks_only_enabled_auto_replacements() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 4, 0, &[]).await;
+    for (id, hoster) in [
+        ("s0", "serverscamp"),
+        ("s1", "serverscamp"),
+        ("s2", "clouding"),
+        ("s3", "clouding"),
+    ] {
+        let id = ServerId(id.into());
+        s.inv.set_server_hoster(&id, hoster).await.unwrap();
+        s.inv
+            .set_serverscamp_auto_policy(&id, Some("{}"))
+            .await
+            .unwrap();
+    }
+    s.inv
+        .set_serverscamp_auto_policy(&ServerId("s1".into()), None)
+        .await
+        .unwrap();
+    s.inv
+        .set_server_hoster(&ServerId("s3".into()), "serverspace")
+        .await
+        .unwrap();
+
+    let html = fetch_html_with_cookie(router(s), "/admin/", "vpnctl_lang=ru").await;
+    let fleet = html
+        .split_once(r#"id="fleet-at-a-glance""#)
+        .unwrap()
+        .1
+        .split_once("</table>")
+        .unwrap()
+        .0;
+    for (id, expected) in [("s0", true), ("s1", false), ("s2", true), ("s3", false)] {
+        let row = fleet
+            .split("<tr>")
+            .find(|row| row.contains(&format!(r#"href="/admin/servers/{id}""#)))
+            .unwrap();
+        assert_eq!(
+            row.contains(&format!(
+                r#"href="/admin/servers/{id}/serverscamp-replacement""#
+            )),
+            expected,
+        );
+        assert_eq!(row.contains("Автопересоздание включено"), expected);
+    }
+}
+
+#[tokio::test]
 async fn dashboard_fleet_table_renders_row_per_server() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
