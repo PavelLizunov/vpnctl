@@ -653,13 +653,13 @@ async fn dashboard_users_tile_renders_paused_subline_when_nonzero() {
 }
 
 #[tokio::test]
-async fn dashboard_marks_only_enabled_auto_replacements() {
+async fn dashboard_shows_auto_replacement_state_for_each_server() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     seed(&s.inv, 4, 0, &[]).await;
     for (id, hoster) in [
         ("s0", "serverscamp"),
-        ("s1", "serverscamp"),
+        ("s1", "clouding"),
         ("s2", "clouding"),
         ("s3", "clouding"),
     ] {
@@ -679,26 +679,51 @@ async fn dashboard_marks_only_enabled_auto_replacements() {
         .await
         .unwrap();
 
-    let html = fetch_html_with_cookie(router(s), "/admin/", "vpnctl_lang=ru").await;
-    let fleet = html
-        .split_once(r#"id="fleet-at-a-glance""#)
-        .unwrap()
-        .1
-        .split_once("</table>")
-        .unwrap()
-        .0;
-    for (id, expected) in [("s0", true), ("s1", false), ("s2", true), ("s3", false)] {
-        let row = fleet
-            .split("<tr>")
-            .find(|row| row.contains(&format!(r#"href="/admin/servers/{id}""#)))
-            .unwrap();
-        assert_eq!(
-            row.contains(&format!(
-                r#"href="/admin/servers/{id}/serverscamp-replacement""#
-            )),
-            expected,
-        );
-        assert_eq!(row.contains("Автопересоздание включено"), expected);
+    let app = router(s);
+    for (lang, enabled, off, unavailable) in [
+        (
+            "en",
+            "Auto-replacement enabled",
+            "Auto-replacement off",
+            "Auto-replacement unavailable",
+        ),
+        (
+            "ru",
+            "Автопересоздание включено",
+            "Автопересоздание выключено",
+            "Автопересоздание недоступно",
+        ),
+    ] {
+        let html =
+            fetch_html_with_cookie(app.clone(), "/admin/", &format!("vpnctl_lang={lang}")).await;
+        let fleet = html
+            .split_once(r#"id="fleet-at-a-glance""#)
+            .unwrap()
+            .1
+            .split_once("</table>")
+            .unwrap()
+            .0;
+        for (id, label, has_link) in [
+            ("s0", enabled, true),
+            ("s1", off, true),
+            ("s2", enabled, true),
+            ("s3", unavailable, false),
+        ] {
+            let cell = fleet
+                .split("<tr>")
+                .find(|row| row.contains(&format!(r#"href="/admin/servers/{id}""#)))
+                .unwrap()
+                .split_once("</td>")
+                .unwrap()
+                .0;
+            assert!(cell.contains(label), "{lang}: {id} is missing {label}");
+            assert_eq!(
+                cell.contains(&format!(
+                    r#"href="/admin/servers/{id}/serverscamp-replacement""#
+                )),
+                has_link,
+            );
+        }
     }
 }
 
