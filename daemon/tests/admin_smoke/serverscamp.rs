@@ -71,7 +71,7 @@ async fn serverspace_setup_links_to_parallel_replacement_and_rejects_delete_firs
     let dir = TempDir::new().unwrap();
     let state = state(&dir).await;
     let id = ServerId("vstack-node".into());
-    add_server(&state, &id.0, "203.0.113.23", "Serverspace").await;
+    add_server(&state, &id.0, "93.184.216.35", "Serverspace").await;
     state
         .inv
         .update_trusted_fingerprint(&id, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
@@ -89,7 +89,7 @@ async fn serverspace_setup_links_to_parallel_replacement_and_rejects_delete_firs
     let request = add_same_origin(Request::post(page))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(
-            "action=enable-auto&source=203.0.113.23&delete_first=1",
+            "action=enable-auto&source=93.184.216.35&delete_first=1",
         ))
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
