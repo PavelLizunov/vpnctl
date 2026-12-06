@@ -74,7 +74,6 @@ pub(super) async fn pinned_gateway(state: &AppState, id: &ServerId) -> Result<Se
 fn transport(ip: Ipv4Addr, key: PathBuf, pin: &str) -> SubprocessSshTransport {
     SubprocessSshTransport::new(ip.to_string(), "root", key)
         .trusted_fingerprint(Some(pin.to_owned()))
-        .timeout(SSH_TIMEOUT)
 }
 
 fn jump_route(host: &Server, target_pin: &str) -> Result<PinnedJumpRoute, StepError> {
@@ -198,13 +197,16 @@ impl OrderPlatform for Platform<'_> {
         };
         let pin = find_host_key(ip, gateway.as_ref()).await?;
         let route = gateway.as_ref().map(|g| jump_route(g, &pin)).transpose()?;
-        let ssh = transport(ip, crate::app::deploy_key_path(), &pin).with_jump(route.clone());
+        let ssh = transport(ip, crate::app::deploy_key_path(), &pin)
+            .timeout(SSH_TIMEOUT)
+            .with_jump(route.clone());
         if ssh.exec("true").await.is_err() {
             if gateway.is_some() || approval.provider != ProviderKind::Clouding {
                 return Err(StepError::SshUnavailable);
             }
             let public_key = deploy_public_key()?;
             transport(ip, clouding_bootstrap_path()?, &pin)
+                .timeout(SSH_TIMEOUT)
                 .exec(&authorized_key_push_cmd(&public_key))
                 .await
                 .map_err(|_| StepError::SshUnavailable)?;
