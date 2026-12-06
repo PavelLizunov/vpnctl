@@ -231,7 +231,10 @@ impl Api {
             .timeout(Duration::from_secs(12))
             .default_headers(headers);
         if provider == Provider::Clouding {
-            builder = builder.retry(reqwest::retry::never());
+            // Clouding catalog responses can stall on a reused connection.
+            builder = builder
+                .pool_max_idle_per_host(0)
+                .retry(reqwest::retry::never());
         }
         Ok(Self {
             provider,
