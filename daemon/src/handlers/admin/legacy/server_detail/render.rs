@@ -1222,8 +1222,8 @@ pub(super) async fn server_detail_render(
             }
 
             (server_detail_fingerprint_section(&server, lang))
-            (server_detail_routing_policy_section(&server, server_role, &routing_candidates, routing_error.as_deref(), lang))
-            (server_detail_client_detour_section(&server, client_detour_via.as_ref(), &client_detour_candidates, lang))
+            (server_detail_routing_policy_section(&server, server_role, &routing_candidates, &names, routing_error.as_deref(), lang))
+            (server_detail_client_detour_section(&server, client_detour_via.as_ref(), &client_detour_candidates, &names, lang))
             (server_detail_desktop_subscription_section(&server, desktop_subscription_core.as_deref(), lang))
             (server_detail_display_name_section(&server, display_name.as_deref(), legacy_subscription_label.as_deref(), lang))
             (server_detail_billing_section(&server, server_billing.as_ref(), metered_billing.as_ref(), lang))

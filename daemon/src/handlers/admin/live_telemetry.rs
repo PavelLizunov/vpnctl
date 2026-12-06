@@ -38,7 +38,7 @@ impl NodeTelemetry {
         }
     }
 
-    fn count(&self) -> Option<usize> {
+    pub(super) fn count(&self) -> Option<usize> {
         self.snapshot.as_ref().map(|s| s.snapshot.connections.len())
     }
 

@@ -962,8 +962,18 @@ async fn admin_server_setup_renders_routing_policy_role_and_jump_options() {
         ))
         .await
         .unwrap();
+    let bastion = ServerId("bastion".into());
+    s.inv
+        .set_server_hoster(&bastion, "Example Hosting")
+        .await
+        .unwrap();
+    s.inv
+        .set_server_display_name(&bastion, Some("Relay <&> West"))
+        .await
+        .unwrap();
 
-    let html = fetch_html(router(s), "/admin/servers/edge/setup").await;
+    let app = router(s);
+    let html = fetch_html(app.clone(), "/admin/servers/edge/setup").await;
     assert!(
         html.contains(r#"action="/admin/servers/edge/routing-policy""#),
         "routing-policy form action must render"
@@ -973,7 +983,17 @@ async fn admin_server_setup_renders_routing_policy_role_and_jump_options() {
     assert!(html.contains(r#"value="workload-only""#));
     assert!(html.contains(r#"name="jump_via""#));
     assert!(html.contains(r#"value="" selected"#));
-    assert!(html.contains(r#"value="bastion""#));
+    let jump_options = html
+        .split_once(r#"name="jump_via""#)
+        .unwrap()
+        .1
+        .split_once("</select>")
+        .unwrap()
+        .0;
+    assert!(jump_options.contains(r#"value="bastion">Example Hosting · 10.0.0.2 · Name in panel · Relay &lt;&amp;&gt; West</option>"#));
+    assert!(!jump_options.contains(r#"value="edge""#));
+    let russian = fetch_html_with_cookie(app, "/admin/servers/edge/setup", "vpnctl_lang=ru").await;
+    assert!(russian.contains(r#"for="jump-via">SSH-посредник</label>"#));
 }
 
 #[tokio::test]
@@ -1263,6 +1283,15 @@ async fn admin_server_client_detour_section_renders() {
         .add_server(&client_detour_server("entry"))
         .await
         .unwrap();
+    let entry = ServerId("entry".into());
+    s.inv
+        .set_server_display_name(&entry, Some("Entry North"))
+        .await
+        .unwrap();
+    s.inv
+        .set_client_detour_via_as("test", &ServerId("target".into()), Some(&entry))
+        .await
+        .unwrap();
 
     let html = fetch_html(router(s), "/admin/servers/target/setup").await;
     assert!(
@@ -1273,10 +1302,17 @@ async fn admin_server_client_detour_section_renders() {
         html.contains(r#"name="client_detour_via""#),
         "select name must be client_detour_via"
     );
-    assert!(
-        html.contains(r#"value="entry""#),
-        "entry candidate server must be listed in options"
-    );
+    let options = html
+        .split_once(r#"name="client_detour_via""#)
+        .unwrap()
+        .1
+        .split_once("</select>")
+        .unwrap()
+        .0;
+    assert!(options.contains(
+        r#"value="entry" selected>entry.example.com · Name in panel · Entry North</option>"#
+    ));
+    assert!(!options.contains(r#"value="target""#));
     assert!(
         html.contains("Client entry"),
         "English section copy contract"

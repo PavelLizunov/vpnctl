@@ -16,6 +16,8 @@
   port. The topology links keep naming the same peers.
 - The plain-text traffic selector shows the same context and any active usage
   coefficient. It submits the technical ID and preserves it in period links.
+- Setup uses the same plain-text labels in SSH jump host and client entry
+  options. The forms submit the stable IDs and retain their candidate filters.
 - The existing search continues to match current and preserved names, hoster,
   address and ID. The label resolver and HTML escaping remain shared.
 - Operator-requested renames remain explicit audited configuration changes,

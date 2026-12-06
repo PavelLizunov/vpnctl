@@ -128,6 +128,29 @@ pub(crate) fn operator_server_identity(
     server_identity_markup(id, &effective_name, primary, detail)
 }
 
+pub(crate) fn operator_server_option_label(
+    id: &vpnctl_core::ServerId,
+    name: Option<&str>,
+    address: &str,
+    hoster: &str,
+    lang: crate::i18n::Locale,
+) -> String {
+    let mut label = operator_server_title(address, hoster);
+    let panel_name = operator_panel_name(id, name, address);
+    if label.is_empty() {
+        return panel_name.map_or_else(|| operator_server_reference(id, lang), str::to_owned);
+    }
+    if let Some(name) = panel_name {
+        label.push_str(crate::i18n::tr(
+            lang,
+            " · Name in panel · ",
+            " · Имя в панели · ",
+        ));
+        label.push_str(name);
+    }
+    label
+}
+
 fn server_identity_markup(
     id: &vpnctl_core::ServerId,
     name: &str,

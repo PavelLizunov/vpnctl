@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::handlers::admin::icons::{icon, status};
 use axum::extract::State;
@@ -23,18 +23,18 @@ struct DashboardStats {
     servers: i64,
     users: i64,
     disabled_users: i64,
-    grants: i64,
+    grants_by_server: HashMap<vpnctl_core::ServerId, i64>,
     distinct_protocols: usize,
 }
 
 async fn collect_dashboard_data(
     state: &AppState,
 ) -> anyhow::Result<(DashboardStats, Vec<vpnctl_core::Server>)> {
-    let (servers_count, users_count, disabled_users_count, grants_count, server_list) = tokio::try_join!(
+    let (servers_count, users_count, disabled_users_count, grants_by_server, server_list) = tokio::try_join!(
         state.inv.count_servers(),
         state.inv.count_users(),
         state.inv.count_disabled_users(),
-        state.inv.count_grants(),
+        state.inv.users_count_per_server(),
         state.inv.list_servers(),
     )?;
     let distinct_protocols: HashSet<_> = server_list
@@ -46,7 +46,7 @@ async fn collect_dashboard_data(
             servers: servers_count,
             users: users_count,
             disabled_users: disabled_users_count,
-            grants: grants_count,
+            grants_by_server,
             distinct_protocols: distinct_protocols.len(),
         },
         server_list,
@@ -59,6 +59,7 @@ fn dashboard_summary_bar(
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
+    let grants = stats.grants_by_server.values().sum::<i64>();
     let tip = tr(
         lang,
         "Counts straight from the SQLite inventory backing this daemon (/var/lib/vpnctl/inv.db). Servers, users, grants and the daemon version update on every reload.",
@@ -91,8 +92,8 @@ fn dashboard_summary_bar(
                 }
             }
             span.ed-sumbar__stat {
-                b { (stats.grants) } " "
-                (crate::i18n::noun_for(lang, stats.grants as u64, "grant", "grants", "доступ", "доступа", "доступов"))
+                b { (grants) } " "
+                (crate::i18n::noun_for(lang, grants as u64, "grant", "grants", "доступ", "доступа", "доступов"))
             }
             span.ed-sumbar__stat {
                 b { (stats.distinct_protocols) } " "
@@ -362,6 +363,21 @@ async fn dashboard_render(
     )
     .await
     .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let idle_servers: HashSet<_> = nic_day
+        .nodes
+        .iter()
+        .filter(|(id, usage)| {
+            usage.complete
+                && usage.total_bytes == 0
+                && stats.grants_by_server.get(*id).copied().unwrap_or(0) == 0
+                && active_conns_now
+                    .get(*id)
+                    .and_then(|node| node.count())
+                    .unwrap_or(0)
+                    == 0
+        })
+        .map(|(id, _)| id)
+        .collect();
     let selected_hours = crate::handlers::admin::nic_traffic::hours(window.slug);
     let activity_data = if tab == DashboardTab::Activity {
         let (heavy_users, fleet_uptime) = tokio::join!(heavy_users, fleet_uptime);
@@ -416,10 +432,10 @@ async fn dashboard_render(
         }
 
         (crate::handlers::admin::path_availability::fleet_summary(&server_list_fleet, &current_paths, &names, lang))
-        (dashboard_fleet_table(&server_list_fleet, &latest_health_per_server, &active_conns_now, &nic_day, &kernel_versions, &current_paths, &names, &topology, &auto_replacement_servers, lang))
+        (dashboard_fleet_table(&server_list_fleet, &latest_health_per_server, &active_conns_now, &nic_day, &kernel_versions, &current_paths, &names, &topology, &auto_replacement_servers, &stats.grants_by_server, &idle_servers, lang))
 
         @if let Some((fleet_quality, (recent_alerts, unacked_total))) = overview_data {
-            (dashboard_quality_ranking(&fleet_quality, &names, lang))
+            (dashboard_quality_ranking(&fleet_quality, &names, &stats.grants_by_server, &idle_servers, lang))
             div.ed-dash-cols {
                 (dashboard_abuse_summary(&likely_shared, lang))
                 (dashboard_health_feed(&recent_alerts, unacked_total, lang))

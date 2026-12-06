@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 639 (408 prod / 231 test)
-- **Total Rust LOC:** 263,046 (142,189 prod / 120,857 test)
+- **Total Rust LOC:** 263,235 (142,264 prod / 120,971 test)
 - **Database Migrations:** 86
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 171
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 92,081 (242) | 72,825 (116) | **164,906** |
-| **Total** | | | | **142,189 (408)** | **120,857 (231)** | **263,046** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 92,156 (242) | 72,939 (116) | **165,095** |
+| **Total** | | | | **142,264 (408)** | **120,971 (231)** | **263,235** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -48,13 +48,13 @@
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,614 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
+| `daemon/tests/admin_smoke/dashboard.rs` | 1,556 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 | `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,553 | `daemon` | Prod |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,482 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,478 | `daemon` | Test |
+| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,452 | `daemon` | Test |
 | `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,444 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,416 | `daemon` | Test |
 
 ## Database Migrations (86)
 

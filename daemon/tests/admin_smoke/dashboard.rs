@@ -963,6 +963,84 @@ async fn dashboard_traffic_24h_sums_attributed_and_remainder() {
 }
 
 #[tokio::test]
+async fn dashboard_marks_only_unassigned_servers_with_confirmed_zero_traffic_and_no_flows() {
+    use vpnctld::clash_api::{Connection, ConnectionMeta, Snapshot};
+
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 6, 2, &[(0, 1), (1, 1)]).await;
+    s.inv
+        .set_user_disabled(&UserId("u1".into()), true)
+        .await
+        .unwrap();
+    let pool =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("inv.db").display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE points(minutes_ago) AS (
+             VALUES (1) UNION ALL SELECT minutes_ago + 10 FROM points WHERE minutes_ago < 1431
+         )
+         INSERT INTO node_health (sample_id, ts, server_id, nic_iface, nic_rx_bytes, nic_tx_bytes)
+         SELECT s.id || '-' || p.minutes_ago,
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || p.minutes_ago || ' minutes'),
+                s.id, 'eth0', CASE WHEN s.id = 's2' AND p.minutes_ago = 1 THEN 1000 ELSE 0 END, 0
+         FROM servers s CROSS JOIN points p
+         WHERE s.id <> 's3' AND (s.id <> 's4' OR p.minutes_ago <= 21)
+         ORDER BY s.id, p.minutes_ago DESC",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    s.snapshot_cache.store(
+        ServerId("s5".into()),
+        Snapshot {
+            connections: vec![Connection {
+                id: "live".into(),
+                upload: 0,
+                download: 0,
+                start: chrono::Utc::now().to_rfc3339(),
+                metadata: ConnectionMeta::default(),
+            }],
+            ..Snapshot::default()
+        },
+    );
+    let html = fetch_html(router(s), "/admin/").await;
+    assert_summary_stat(&html, "2", "grants");
+    for panel in ["fleet-at-a-glance", "fleet-quality-ranking"] {
+        let section = html
+            .split_once(&format!(r#"id="{panel}""#))
+            .unwrap()
+            .1
+            .split_once("</section>")
+            .unwrap()
+            .0;
+        for (index, grants) in [0, 2, 0, 0, 0, 0].into_iter().enumerate() {
+            let href = format!(r#"href="/admin/servers/s{index}""#);
+            let row = section
+                .split("<tr")
+                .find(|row| row.contains(&href))
+                .unwrap();
+            assert!(
+                row.contains(&format!(r#"data-server-grant-count="{grants}""#)),
+                "{panel} s{index}"
+            );
+            assert_eq!(
+                row.contains("data-server-idle"),
+                index == 0,
+                "{panel} s{index}"
+            );
+            assert_eq!(
+                row.contains("0 B traffic in 24 h"),
+                index == 0,
+                "{panel} s{index}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn dashboard_overview_surfaces_traffic_history_link() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;

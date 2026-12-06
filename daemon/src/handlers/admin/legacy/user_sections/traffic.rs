@@ -6,8 +6,7 @@ use maud::{Markup, html};
 
 use crate::AppState;
 use crate::handlers::admin::helpers::{
-    display_tz, humanize_bytes, operator_panel_name, operator_server_identity,
-    operator_server_reference, operator_server_title,
+    display_tz, humanize_bytes, operator_server_identity, operator_server_option_label,
 };
 use crate::handlers::admin::legacy::dashboard::sparkline_svg_scaled;
 use crate::handlers::admin::legacy::server_detail::status_tile;
@@ -846,14 +845,7 @@ pub(crate) async fn live_vpn_stats_section(
     for id in option_ids {
         let id = ServerId(id);
         let (name, address, hoster) = server_fields(&id);
-        let mut label = operator_server_title(address, hoster);
-        let panel_name = operator_panel_name(&id, name, address);
-        if label.is_empty() {
-            label = panel_name.map_or_else(|| operator_server_reference(&id, lang), str::to_owned);
-        } else if let Some(name) = panel_name {
-            label.push_str(tr(lang, " · Name in panel · ", " · Имя в панели · "));
-            label.push_str(name);
-        }
+        let mut label = operator_server_option_label(&id, name, address, hoster, lang);
         if let Some(coefficient) = coefficients.get(&id.0)
             && (*coefficient - 1.0).abs() > f64::EPSILON
         {

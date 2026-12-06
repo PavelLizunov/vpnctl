@@ -1,5 +1,6 @@
 use crate::handlers::admin::icons::{icon, status};
 use maud::{Markup, html};
+use std::collections::{HashMap, HashSet};
 
 use super::telemetry::humanize_age;
 use crate::handlers::admin::helpers::{
@@ -198,6 +199,19 @@ pub(in crate::handlers::admin::legacy) fn kernel_floor_rollup(
     }
 }
 
+fn fleet_server_assignment(count: i64, idle: bool, lang: crate::i18n::Locale) -> Markup {
+    use crate::i18n::{noun_for, tr};
+    html! {
+        div.ed-grid__assignment data-server-grant-count=(count) {
+            (tr(lang, "Granted to ", "Выдан ")) b { (count) } " "
+            (noun_for(lang, count as u64, "user", "users", "пользователю", "пользователям", "пользователям"))
+        }
+        @if idle {
+            div.ed-grid__idle-label { (tr(lang, "0 B traffic in 24 h", "0 Б трафика за 24 ч")) }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
     servers: &[vpnctl_core::Server],
@@ -218,6 +232,8 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
     names: &crate::handlers::admin::helpers::ServerNames,
     topology: &crate::handlers::admin::topology::Topology,
     auto_replacement_servers: &std::collections::HashSet<vpnctl_core::ServerId>,
+    grants_by_server: &HashMap<vpnctl_core::ServerId, i64>,
+    idle_servers: &HashSet<&vpnctl_core::ServerId>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
@@ -276,11 +292,13 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                             @let busiest = max_traffic > 0 && traffic == Some(max_traffic);
                             @let disk_pct = health.and_then(pct_disk);
                             @let mem_pct = health.and_then(pct_mem);
-                            tr {
+                            @let idle = idle_servers.contains(&s.id);
+                            tr data-server-idle[idle] {
                                 td {
                                     a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&s.id.0))) {
                                         (operator_server_identity(&s.id, names.configured(&s.id), &s.address, &s.hoster, lang))
                                     }
+                                    (fleet_server_assignment(grants_by_server.get(&s.id).copied().unwrap_or(0), idle, lang))
                                     div.ed-role-badges {
                                         @if crate::serverscamp::Provider::from_hoster(&s.hoster).is_some() {
                                             a.ed-role-peer href=(crate::serverscamp::web::path(&s.id)) {
@@ -460,6 +478,8 @@ pub(in crate::handlers::admin::legacy) fn dashboard_quality_ranking(
         vpnctl_inventory::ServiceQualityScore,
     )],
     names: &ServerNames,
+    grants_by_server: &HashMap<vpnctl_core::ServerId, i64>,
+    idle_servers: &HashSet<&vpnctl_core::ServerId>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
@@ -515,11 +535,13 @@ pub(in crate::handlers::admin::legacy) fn dashboard_quality_ranking(
                     } }
                     tbody {
                         @for (server, q24, q7, source) in rows {
-                            tr data-quality-server=(server.id.0) {
+                            @let idle = idle_servers.contains(&server.id);
+                            tr data-quality-server=(server.id.0) data-server-idle[idle] {
                                 th scope="row" {
                                     a.ed-grid__id translate="no" href=(format!("/admin/servers/{}", path_segment_encode(&server.id.0))) {
                                         (operator_server_identity(&server.id, names.configured(&server.id), &server.address, &server.hoster, lang))
                                     }
+                                    (fleet_server_assignment(grants_by_server.get(&server.id).copied().unwrap_or(0), idle, lang))
                                     div.ed-quality-checked {
                                         @match q24.last_sample_at.or(q7.last_sample_at) {
                                             Some(ts) => {
