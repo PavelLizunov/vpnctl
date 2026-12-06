@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 
 fn camp(balance: f64, hourly: f64, monthly: f64, runway: Option<f64>) -> ServersCampSummary {
