@@ -15,6 +15,7 @@
 - Server bulk grant/revoke actions return an admin result page with success/failure counts and each failed user's reason. Grant results also count existing grants and skipped disabled users. Saved changes remain distinct from successful deployment; the page links back to server access. No-op batches write no mutation audit.
 - Before first successful provisioning service quality is unknown/not measured. Preserve earlier samples but exclude them from provisioned service quality; different target sets must not be silently pooled.
 - Label failed TCP connection percentage with vantage, window, and check time. Ordinary redeploy does not erase incident history or reset real failures.
+- The dashboard ranks servers by the 24-hour service score. It shows the source and time of the latest check, using the 7-day history when the 24-hour window is empty. A common source appears once above the table. The service score is a numeric comparison, while SSH has its own score.
 - Config applied does not imply externally reachable VPN. Reuse existing quality/Protocol Assurance results; missing external evidence is not checked. Never automatically hide subscriptions as a side effect.
 
 ## 3. Verification Checklist

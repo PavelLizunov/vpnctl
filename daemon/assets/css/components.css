@@ -435,6 +435,19 @@
 }
 .ed-grid tr.on-warn > td { background: color-mix(in oklab, var(--warm) 9%, var(--paper)); }
 .ed-grid tr.on-green > td { background: color-mix(in oklab, var(--green) 8%, var(--paper)); }
+#fleet-quality-ranking { margin-top: 28px; }
+.ed-quality-note { margin: 6px 0 12px; color: var(--mute); font-size: 12px; overflow-wrap: anywhere; }
+.ed-grid.ed-quality-grid { display: table; font-variant-numeric: tabular-nums; }
+.ed-quality-grid thead th { font-size: 11px; letter-spacing: normal; text-transform: none; }
+.ed-quality-grid thead small { display: block; font-size: 10px; }
+.ed-quality-grid th[scope="row"] {
+  width: 29%; min-width: 10rem; border-color: var(--paper-3); padding: 7px 10px;
+  background: transparent; font: inherit; letter-spacing: normal; text-transform: none;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.ed-quality-grid tbody :is(th, td) { vertical-align: middle; }
+.ed-quality-grid td.num { white-space: nowrap; }
+.ed-quality-checked { margin-top: 3px; color: var(--mute); font-size: 11px; }
 .ed-inbar {
   display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   padding: 10px 14px; margin: 14px 0; border: 1px solid var(--rule);

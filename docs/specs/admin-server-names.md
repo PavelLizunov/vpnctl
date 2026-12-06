@@ -2,9 +2,10 @@
 
 ## Intent & invariants
 - Identify the rented node by its configured hoster and address in availability,
-  fleet summaries, inventory, server details, search, billing, traffic and
-  server alerts. Show the current panel name as a secondary reference for
-  matching client labels. Compatibility modes may retain an earlier client name.
+  fleet summaries, the server quality ranking, inventory, server details,
+  search, billing, traffic and server alerts. Show the current panel name as a
+  secondary reference for matching client labels. Compatibility modes may keep
+  an earlier client name.
 - Keep stable IDs in URLs, forms and data attributes. Grants, keys, inventory
   IDs, subscription bytes and all monitoring and delivery policies stay intact.
 - User access and delivery pages retain their client-oriented labels and links.

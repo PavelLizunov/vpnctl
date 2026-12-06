@@ -3,8 +3,8 @@ use maud::{Markup, html};
 
 use super::telemetry::humanize_age;
 use crate::handlers::admin::helpers::{
-    fleet_majority_version, humanize_bytes, kernel_observations_of, kernel_versions_inline,
-    operator_server_identity, ordered_kernel_ids, sing_box_version_of,
+    ServerNames, fleet_majority_version, format_msk_iso, humanize_bytes, kernel_observations_of,
+    kernel_versions_inline, operator_server_identity, ordered_kernel_ids, sing_box_version_of,
 };
 use crate::http_util::path_segment_encode;
 
@@ -444,66 +444,106 @@ fn quality_score_color(score: Option<u8>) -> &'static str {
     }
 }
 
+fn quality_source_label(source: &str, lang: crate::i18n::Locale) -> &str {
+    use crate::i18n::tr;
+    match source {
+        "vpnctld control host" => tr(lang, "VPN controller", "Контроллер VPN"),
+        "mixed measurement points" => tr(lang, "Multiple sources", "Несколько источников"),
+        _ => source,
+    }
+}
+
 pub(in crate::handlers::admin::legacy) fn dashboard_quality_ranking(
     quality: &[(
-        vpnctl_core::ServerId,
+        &vpnctl_core::Server,
         vpnctl_inventory::ServiceQualityScore,
         vpnctl_inventory::ServiceQualityScore,
     )],
+    names: &ServerNames,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
     if quality.is_empty() {
         return html! {};
     }
-    let mut rows: Vec<_> = quality.iter().collect();
-    rows.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.0.cmp(&b.0.0)));
+    let mut rows: Vec<_> = quality
+        .iter()
+        .map(|(server, q24, q7)| {
+            let source = q24
+                .vantage
+                .as_deref()
+                .or(q7.vantage.as_deref())
+                .map(str::trim)
+                .filter(|label| !label.is_empty());
+            (server, q24, q7, source)
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| {
+        b.1.score
+            .cmp(&a.1.score)
+            .then_with(|| a.0.id.0.cmp(&b.0.id.0))
+    });
+    let mut sources = rows.iter().filter_map(|row| row.3);
+    let shared_source = sources
+        .next()
+        .filter(|first| sources.all(|source| source == *first));
+    let now = chrono::Utc::now();
     html! {
-        section id="fleet-quality-ranking" style="margin-top:28px;" {
-            div.ed-art-eyebrow { (tr(lang, "Fleet quality ranking · service path", "Рейтинг качества флота · service path")) }
-            p style="font-family:var(--serif);font-style:italic;font-size:12px;color:var(--mute);margin:6px 0 12px;" {
+        section id="fleet-quality-ranking" {
+            h2.ed-art-eyebrow id="fleet-quality-heading" { (tr(lang, "Server quality ranking", "Рейтинг качества серверов")) }
+            p.ed-quality-note {
                 (tr(
                     lang,
-                    "TCP connection attempts from vpnctld after provisioning, for one measured target set. Failures are not packet loss or a VPN handshake test. Service and SSH/control are scored separately; older samples remain historical evidence.",
-                    "TCP-подключения с vpnctld после ввода в работу, для одного набора целей. Неудачные подключения — не потери пакетов и не проверка VPN-handshake. Сервис и SSH/control оцениваются отдельно; старые замеры сохраняются в истории.",
+                    "Scores use TCP connection attempts to the current service ports. The TCP failure rate is the share of unsuccessful attempts. SSH is scored separately.",
+                    "Оценки основаны на TCP-проверках текущих портов сервиса. Отказы показывают долю неудачных TCP-подключений. SSH оценивается отдельно.",
                 ))
+                @if let Some(source) = shared_source {
+                    " " (tr(lang, "Measurement source", "Источник замеров")) " · "
+                    span translate="no" { (quality_source_label(source, lang)) } "."
+                }
             }
-            div.ed-grid-wrap { table.ed-grid style="margin-top: 8px;" {
-                thead { tr {
-                    th.num { "#" }
-                    th { (tr(lang, "server", "сервер")) }
-                    th.num { (tr(lang, "service 24h", "сервис 24ч")) }
-                    th.num { (tr(lang, "service 7d", "сервис 7д")) }
-                    th.num { (tr(lang, "availability", "доступность")) }
-                    th.num { (tr(lang, "TCP connection failures · 24h", "Неудачные TCP-подключения · 24ч")) }
-                    th.num { "p95" }
-                    th.num { (tr(lang, "control 24h", "control 24ч")) }
-                } }
-                tbody {
-                    @for (index, (id, q24, q7)) in rows.iter().enumerate() {
-                        tr data-quality-server=(id.0) {
-                            td.num.ed-grid__mut { (index + 1) }
-                            td {
-                                a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&id.0))) { (id.0) }
-                                div style="font-size:9px;color:var(--mute);" {
-                                    (q24.vantage.as_deref().unwrap_or("unknown")) " · "
-                                    (tr(lang, "checked: ", "проверено: "))
-                                    @match q24.last_sample_at {
-                                        Some(ts) => { time datetime=(ts.to_rfc3339()) { (ts.to_rfc3339()) } }
-                                        None => { (tr(lang, "no measurements", "измерений нет")) }
+            div.ed-grid-wrap role="region" aria-labelledby="fleet-quality-heading" tabindex="0" {
+                table.ed-grid.ed-quality-grid aria-labelledby="fleet-quality-heading" {
+                    thead { tr {
+                        th scope="col" { (tr(lang, "Server", "Сервер")) }
+                        th.num scope="col" aria-sort="descending" { (tr(lang, "Score · 24 h", "Оценка · 24 ч")) }
+                        th.num scope="col" { (tr(lang, "Score · 7 d", "Оценка · 7 д")) }
+                        th.num scope="col" { (tr(lang, "Port availability", "Доступность портов")) " " small { (tr(lang, "24 h", "24 ч")) } }
+                        th.num scope="col" { (tr(lang, "TCP failures", "Отказы TCP")) " " small { (tr(lang, "24 h", "24 ч")) } }
+                        th.num scope="col" { (tr(lang, "Latency p95", "Задержка p95")) " " small { (tr(lang, "24 h", "24 ч")) } }
+                        th.num scope="col" { (tr(lang, "SSH score", "Оценка SSH")) " " small { (tr(lang, "24 h", "24 ч")) } }
+                    } }
+                    tbody {
+                        @for (server, q24, q7, source) in rows {
+                            tr data-quality-server=(server.id.0) {
+                                th scope="row" {
+                                    a.ed-grid__id translate="no" href=(format!("/admin/servers/{}", path_segment_encode(&server.id.0))) {
+                                        (operator_server_identity(&server.id, names.configured(&server.id), &server.address, &server.hoster, lang))
+                                    }
+                                    div.ed-quality-checked {
+                                        @match q24.last_sample_at.or(q7.last_sample_at) {
+                                            Some(ts) => {
+                                                (tr(lang, "Last check ", "Последняя проверка "))
+                                                time datetime=(ts.to_rfc3339()) title=(format_msk_iso(ts)) { (humanize_age(now - ts, lang)) }
+                                                @if shared_source.is_none() && let Some(source) = source {
+                                                    " · " span translate="no" { (quality_source_label(source, lang)) }
+                                                }
+                                            }
+                                            None => { (tr(lang, "No measurements", "Нет замеров")) }
+                                        }
                                     }
                                 }
+                                td.num { strong { (q24.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) } }
+                                td.num { (q7.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) }
+                                td.num { (q24.availability_pct.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))) }
+                                td.num { (q24.packet_loss_pct.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))) }
+                                td.num { (q24.p95_rtt_ms.map_or_else(|| "—".into(), |v| format!("{v} ms"))) }
+                                td.num { (q24.control_score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) }
                             }
-                            td.num style=(format!("color:{};", quality_score_color(q24.score))) { (q24.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) }
-                            td.num style=(format!("color:{};", quality_score_color(q7.score))) { (q7.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) }
-                            td.num { (q24.availability_pct.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))) }
-                            td.num { (q24.packet_loss_pct.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))) }
-                            td.num { (q24.p95_rtt_ms.map_or_else(|| "—".into(), |v| format!("{v} ms"))) }
-                            td.num { (q24.control_score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) }
                         }
                     }
                 }
-            } }
+            }
         }
     }
 }
@@ -526,12 +566,14 @@ pub(in crate::handlers::admin::legacy) fn server_detail_quality_section(
         section id="server-quality" style="margin-top:18px;" {
             div.ed-art-eyebrow { (tr(lang, "Quality · service path", "Качество · service path")) }
             p style="font-family:var(--serif);font-style:italic;font-size:12px;color:var(--mute);margin:4px 0 12px;" {
-                (tr(lang, "Small TCP probes to real declared ingress ports from ", "Небольшие TCP-пробы реальных объявленных ingress-портов из "))
-                span.ed-mono { (q24.vantage.as_deref().unwrap_or("unknown")) }
+                (tr(lang, "TCP checks of the configured service ports", "TCP-проверки настроенных портов сервиса"))
+                @if let Some(source) = q24.vantage.as_deref().map(str::trim).filter(|label| !label.is_empty()) {
+                    " · " span.ed-mono translate="no" { (quality_source_label(source, lang)) }
+                }
                 " · " (history.len()) " " (tr(lang, "samples in 24h", "замеров за 24ч"))
                 " · " (tr(lang, "last checked: ", "последняя проверка: "))
                 @match history.last() {
-                    Some(sample) => { time datetime=(sample.ts.to_rfc3339()) { (sample.ts.to_rfc3339()) } }
+                    Some(sample) => { time datetime=(sample.ts.to_rfc3339()) { (format_msk_iso(sample.ts)) } }
                     None => { (tr(lang, "no measurements", "измерений нет")) }
                 }
             }

@@ -291,7 +291,7 @@ async fn dashboard_render(
                         ),
                     )
                 });
-                (s.id.clone(), q24, q7)
+                (s, q24, q7)
             })
             .collect::<Vec<_>>()
     };
@@ -419,7 +419,7 @@ async fn dashboard_render(
         (dashboard_fleet_table(&server_list_fleet, &latest_health_per_server, &active_conns_now, &nic_day, &kernel_versions, &current_paths, &names, &topology, &auto_replacement_servers, lang))
 
         @if let Some((fleet_quality, (recent_alerts, unacked_total))) = overview_data {
-            (dashboard_quality_ranking(&fleet_quality, lang))
+            (dashboard_quality_ranking(&fleet_quality, &names, lang))
             div.ed-dash-cols {
                 (dashboard_abuse_summary(&likely_shared, lang))
                 (dashboard_health_feed(&recent_alerts, unacked_total, lang))
