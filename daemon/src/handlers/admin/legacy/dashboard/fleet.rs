@@ -280,12 +280,18 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                     a.ed-grid__id href=(format!("/admin/servers/{}", path_segment_encode(&s.id.0))) {
                                         (operator_server_identity(&s.id, names.configured(&s.id), &s.address, &s.hoster, lang))
                                     }
-                                    @if auto_replacement_servers.contains(&s.id)
-                                        && crate::serverscamp::Provider::from_hoster(&s.hoster).is_some()
-                                    {
-                                        div.ed-role-badges {
+                                    div.ed-role-badges {
+                                        @if crate::serverscamp::Provider::from_hoster(&s.hoster).is_some() {
                                             a.ed-role-peer href=(crate::serverscamp::web::path(&s.id)) {
-                                                (tr(lang, "Auto-replacement enabled", "Автопересоздание включено"))
+                                                @if auto_replacement_servers.contains(&s.id) {
+                                                    (tr(lang, "Auto-replacement enabled", "Автопересоздание включено"))
+                                                } @else {
+                                                    (tr(lang, "Auto-replacement off", "Автопересоздание выключено"))
+                                                }
+                                            }
+                                        } @else {
+                                            span.ed-role-peer {
+                                                (tr(lang, "Auto-replacement unavailable", "Автопересоздание недоступно"))
                                             }
                                         }
                                     }

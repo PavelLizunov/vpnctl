@@ -28,9 +28,9 @@ can continue when both the provider and DNS confirm the old endpoint is gone.
 
 - Policy is off until enabled. Disabling stops future starts. The existing
   job page controls an already queued or running job.
-- The dashboard Fleet row shows an auto-replacement link for ServersCamp
-  and Clouding nodes with an enabled policy. The link opens that node's
-  replacement page.
+- The dashboard Fleet row shows whether auto-replacement is enabled, off
+  or unavailable, below the node's name. The enabled and off states link
+  to the ServersCamp or Clouding replacement page.
 - A SQLite transaction ties the still-enabled policy to a single existing
   replacement job, a one-hour interval between automatic starts per node,
   a cap of three automatic starts per node in a rolling 24-hour window, and
@@ -48,7 +48,7 @@ can continue when both the provider and DNS confirm the old endpoint is gone.
 
 ## Verification
 
-- Check the Fleet row with and without an enabled policy.
+- Check enabled, off and unavailable states in the Fleet row.
 - Prove that idle, an unreachable verifier, TCP refusal, recent activity,
   ambiguous identity and a single failed round cannot queue a job.
 - Prove job, alert, cooldown and daily cap commit together and survive restart.
