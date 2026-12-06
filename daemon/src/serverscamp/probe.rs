@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -5,6 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use super::Job;
 
 #[derive(Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -95,16 +98,26 @@ pub(super) fn valid_domain(name: &str) -> bool {
         })
 }
 
+pub(super) fn runner_path(
+    job: Option<&Job>,
+    setting: impl Fn(&str) -> Option<OsString>,
+) -> PathBuf {
+    job.filter(|job| job.manual_clouding())
+        .and_then(|_| setting("VPNCTLD_CLOUDING_REPLACEMENT_HELPER"))
+        .or_else(|| setting("VPNCTLD_SERVERSCAMP_HELPER"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/vpnctl/serverscamp-replacement-probe.py"))
+}
+
 async fn run<T: DeserializeOwned>(
     request: Request<'_>,
     label: &str,
     seconds: u64,
+    job: Option<&Job>,
 ) -> anyhow::Result<T> {
-    let runner = std::env::var_os("VPNCTLD_SERVERSCAMP_HELPER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/opt/vpnctl/serverscamp-replacement-probe.py"));
+    let runner = runner_path(job, |name| std::env::var_os(name));
     let runner = crate::protocol_assurance_poller::trusted_runner(&runner)
-        .map_err(|_| anyhow!("The ServersCamp verifier file must be a trusted executable."))?;
+        .map_err(|_| anyhow!("The replacement verifier file must be a trusted executable."))?;
     let payload = serde_json::to_vec(&request)?;
     ensure!(
         payload.len() <= 64 * 1024,
@@ -126,13 +139,21 @@ async fn run<T: DeserializeOwned>(
     serde_json::from_slice(&response).map_err(|_| anyhow!("{label} returned invalid data."))
 }
 
-async fn acknowledged(request: Request<'_>, label: &str, seconds: u64) -> anyhow::Result<()> {
-    let result: Ack = run(request, label, seconds).await?;
+async fn acknowledged(
+    request: Request<'_>,
+    label: &str,
+    seconds: u64,
+    job: Option<&Job>,
+) -> anyhow::Result<()> {
+    let result: Ack = run(request, label, seconds, job).await?;
     ensure!(result.ok, "{label} did not pass.");
     Ok(())
 }
 
+// The manual Clouding helper uses the bundled preflight contract, including
+// validation and read-back of the original DNS record when a domain is present.
 pub(super) async fn preflight(
+    job: &Job,
     domain: Option<&str>,
     old_ip: Ipv4Addr,
 ) -> anyhow::Result<Option<DnsRecord>> {
@@ -145,6 +166,7 @@ pub(super) async fn preflight(
         Request::Preflight { domain, old_ip },
         "Probe route and DNS preflight",
         35,
+        Some(job),
     )
     .await?;
     ensure!(
@@ -155,6 +177,7 @@ pub(super) async fn preflight(
 }
 
 pub(super) async fn verify(
+    job: &Job,
     ip: Ipv4Addr,
     profiles: &[String],
     published: bool,
@@ -167,6 +190,7 @@ pub(super) async fn verify(
         },
         "VPN handshake and egress verification",
         100,
+        Some(job),
     )
     .await
 }
@@ -184,6 +208,7 @@ pub(super) async fn outage(
         },
         "Client route outage probe",
         30,
+        None,
     )
     .await?;
     ensure!(result.control_ok, "The client route control did not pass.");
@@ -195,6 +220,7 @@ pub(super) async fn stage_certificate(domain: &str) -> anyhow::Result<Certificat
         Request::Certificate { domain },
         "WebSocket DNS-01 certificate staging",
         300,
+        None,
     )
     .await?;
     ensure!(
@@ -221,6 +247,7 @@ pub(super) async fn publish_dns(
         },
         "WebSocket DNS switch and verification",
         240,
+        None,
     )
     .await
 }
@@ -230,7 +257,13 @@ pub(super) async fn dns_address(domain: &str) -> anyhow::Result<Option<Ipv4Addr>
     struct Address {
         ip: Option<Ipv4Addr>,
     }
-    let result: Address = run(Request::DnsAddress { domain }, "WebSocket DNS readback", 25).await?;
+    let result: Address = run(
+        Request::DnsAddress { domain },
+        "WebSocket DNS readback",
+        25,
+        None,
+    )
+    .await?;
     Ok(result.ip)
 }
 
@@ -239,6 +272,7 @@ pub(super) async fn suspend_dns(domain: &str, record: &DnsRecord) -> anyhow::Res
         Request::SuspendDns { domain, record },
         "WebSocket DNS suspension and verification",
         240,
+        None,
     )
     .await
 }
@@ -248,15 +282,22 @@ pub(super) async fn withdraw_candidate_dns(domain: &str, ip: Ipv4Addr) -> anyhow
         Request::WithdrawCandidateDns { domain, ip },
         "Candidate WebSocket DNS withdrawal",
         240,
+        None,
     )
     .await
 }
 
-pub(super) async fn verify_tls(domain: &str, ip: Ipv4Addr, port: u16) -> anyhow::Result<()> {
+pub(super) async fn verify_tls(
+    job: &Job,
+    domain: &str,
+    ip: Ipv4Addr,
+    port: u16,
+) -> anyhow::Result<()> {
     acknowledged(
         Request::Tls { domain, ip, port },
         "Published WebSocket certificate verification",
         150,
+        Some(job),
     )
     .await
 }

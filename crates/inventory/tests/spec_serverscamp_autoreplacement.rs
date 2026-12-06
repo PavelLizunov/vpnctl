@@ -314,6 +314,7 @@ async fn manual_hold_blocks_auto_queue_and_completed_cutover_keeps_its_provider_
         fingerprint: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
         deploy_revision: &revision,
         provider_vps_id: provider,
+        clear_jump_via: false,
     };
     let done = job(&edge, "done", false, false);
     assert!(

@@ -132,3 +132,64 @@ async fn clouding_start_without_a_token_leaves_no_replacement_job() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn clouding_setup_accepts_a_pinned_gateway_for_manual_replacement_only() {
+    assert!(std::env::var_os("VPNCTLD_CLOUDING_TOKEN_FILE").is_none());
+    let dir = TempDir::new().unwrap();
+    let state = state(&dir).await;
+    let edge = ServerId("cloud-node".into());
+    let gateway = ServerId("gateway".into());
+    add_server(&state, &edge.0, "93.184.216.34", "Clouding.io").await;
+    add_server(&state, &gateway.0, "10.0.0.9", "generic").await;
+    for id in [&edge, &gateway] {
+        state
+            .inv
+            .update_trusted_fingerprint(id, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .await
+            .unwrap();
+    }
+    state
+        .inv
+        .set_server_routing_policy_as(
+            "test",
+            &edge,
+            vpnctl_inventory::ServerRole::VpnExit,
+            Some(&gateway),
+        )
+        .await
+        .unwrap();
+    let router = vpnctld::router(state.clone());
+    let setup = fetch_html(router.clone(), "/admin/servers/cloud-node/setup").await;
+    assert!(setup.contains("Replace Clouding VPS"));
+    assert!(setup.contains("Manual replacement uses the SSH gateway"));
+    let page = fetch_html(router.clone(), CLOUDING_REPLACEMENT).await;
+    assert_clouding_credential_required(&page);
+    let request = add_same_origin(Request::post(CLOUDING_REPLACEMENT))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("action=enable-auto&source=93.184.216.34"))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("requires direct SSH access")
+    );
+    assert!(
+        state
+            .inv
+            .serverscamp_auto_policy(&edge)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    state
+        .inv
+        .set_client_detour_via_as("test", &edge, Some(&gateway))
+        .await
+        .unwrap();
+    let page = fetch_html(router, CLOUDING_REPLACEMENT).await;
+    assert!(page.contains("The source must use a direct client route."));
+}

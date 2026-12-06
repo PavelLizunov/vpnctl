@@ -1042,7 +1042,7 @@ fn capture_resource(state: &mut OrderState, resource: ProviderResource) -> Resul
     Ok(())
 }
 
-fn public_ipv4(ip: Ipv4Addr) -> bool {
+pub(crate) fn public_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     !matches!(
         (a, b, c),

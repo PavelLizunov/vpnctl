@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 639 (408 prod / 231 test)
-- **Total Rust LOC:** 262,045 (141,667 prod / 120,378 test)
+- **Total Rust LOC:** 262,672 (141,993 prod / 120,679 test)
 - **Database Migrations:** 86
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 170
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib | 1,455 (13) | 0 (0) | **1,455** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 68 tests | 22,185 (70) | 32,599 (74) | **54,784** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 68 tests | 22,206 (70) | 32,839 (74) | **55,045** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 91,596 (242) | 72,586 (116) | **164,182** |
-| **Total** | | | | **141,667 (408)** | **120,378 (231)** | **262,045** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 91,901 (242) | 72,647 (116) | **164,548** |
+| **Total** | | | | **141,993 (408)** | **120,679 (231)** | **262,672** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -42,9 +42,9 @@
 | `daemon/tests/admin_smoke/servers.rs` | 1,821 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |
+| `daemon/src/serverscamp.rs` | 1,752 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/users.rs` | 1,742 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
-| `daemon/src/serverscamp.rs` | 1,657 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,614 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |

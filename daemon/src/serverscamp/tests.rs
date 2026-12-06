@@ -99,6 +99,7 @@ async fn fixture_provider(visible_after_order: bool) -> (Api, Arc<ServersCampFix
 fn queued_job() -> Job {
     let mut job = Job {
         automatic_route: None,
+        source_jump: None,
         source: Server {
             id: ServerId("fixture-edge".into()),
             address: "192.0.2.10".into(),
@@ -355,6 +356,30 @@ fn clouding_job() -> Job {
     job
 }
 
+#[test]
+fn manual_clouding_route_verifier_override_does_not_affect_shared_checks() {
+    let settings = |name: &str| match name {
+        "VPNCTLD_CLOUDING_REPLACEMENT_HELPER" => Some("/fixture/local-probe".into()),
+        "VPNCTLD_SERVERSCAMP_HELPER" => Some("/fixture/shared-probe".into()),
+        _ => None,
+    };
+    let mut job = clouding_job();
+    let shared = PathBuf::from("/fixture/shared-probe");
+    let manual = PathBuf::from("/fixture/local-probe");
+    assert_eq!(probe::runner_path(Some(&job), settings), manual);
+    job.source.jump_via = Some(ServerId("fixture-gateway".into()));
+    assert_eq!(probe::runner_path(Some(&job), settings), manual);
+    assert_eq!(probe::runner_path(None, settings), shared);
+
+    let shared_only =
+        |name: &str| (name == "VPNCTLD_SERVERSCAMP_HELPER").then(|| shared.as_os_str().to_owned());
+    assert_eq!(probe::runner_path(Some(&job), shared_only), shared);
+    job.source.jump_via = None;
+    job.automatic_route = Some(Ipv4Addr::new(192, 0, 2, 10));
+    assert_eq!(probe::runner_path(Some(&job), settings), shared);
+    assert_eq!(probe::runner_path(Some(&queued_job()), settings), shared);
+}
+
 fn clouding_server(job: &Job, id: &str, ip: &str) -> Value {
     json!({
         "id": id, "name": job.name, "flavor": job.plan, "image": {"id": job.image},
@@ -541,6 +566,55 @@ async fn resume_clouding_removal(
     let row = state.inv.active_serverscamp_job().await.unwrap().unwrap();
     *job = decode(&row).unwrap();
     row
+}
+
+#[tokio::test]
+async fn clouding_gateway_pin_drift_blocks_paid_intent_for_a_confirmed_source() {
+    let dir = tempdir().unwrap();
+    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
+        .await
+        .unwrap();
+    let fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut job = clouding_job();
+    job.source.address = "93.184.216.34".into();
+    job.source.trusted_host_fingerprint = Some(fingerprint.into());
+    let mut gateway = job.source.clone();
+    gateway.id = ServerId("fixture-gateway".into());
+    gateway.address = "10.0.0.9".into();
+    inv.add_server(&gateway).await.unwrap();
+    job.source.jump_via = Some(gateway.id.clone());
+    inv.add_server(&job.source).await.unwrap();
+    job.source_jump = inv.resolve_jump_host(&job.source).await.unwrap();
+    assert!(job.source_confirmed && job.source_jump.is_some());
+    let mut row = ServersCampJob {
+        server_id: job.source.id.clone(),
+        data: serde_json::to_string(&job).unwrap(),
+        active: true,
+        held: false,
+    };
+    assert!(inv.save_serverscamp_job(&row, None).await.unwrap());
+    let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
+    original_source(&state, &job).await.unwrap();
+    state
+        .inv
+        .update_trusted_fingerprint(
+            &gateway.id,
+            "SHA256:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )
+        .await
+        .unwrap();
+    let (api, provider) = clouding_fixture(CloudingFixture::default()).await;
+
+    let error = submit_order(&state, &mut row, &mut job, &api)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "The original SSH gateway changed.");
+    assert!(provider.lock().unwrap().orders.is_empty());
+    let stored = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    assert!(decode(&stored).unwrap().first_request.is_none() && !stored.held);
+    let source = state.inv.get_server(&job.source.id).await.unwrap().unwrap();
+    assert_eq!(source.jump_via, Some(gateway.id));
+    writer.abort();
 }
 
 #[tokio::test]
@@ -1190,6 +1264,6 @@ fn legacy_serverscamp_job_keeps_its_numeric_key_and_retry_state() {
     let job = decode(&row).unwrap();
     assert!(matches!(job.ssh_key, Some(SshKeyId::ServersCamp(42))));
     assert!(job.first_request.is_some() && job.phase == Phase::Create);
-    assert!(job.clouding.is_none() && job.hourly_eur.is_none());
+    assert!(job.clouding.is_none() && job.hourly_eur.is_none() && job.source_jump.is_none());
     assert!(job.retire_retry == RetireRetry::Available);
 }

@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use vpnctl_core::{Server, ServerId, SshTransport};
+use vpnctl_core::{PinnedJumpRoute, Server, ServerId, SshTransport};
 use vpnctl_inventory::{ServersCampCutover, ServersCampJob, SqliteInventory};
 
 use crate::AppState;
@@ -59,6 +59,8 @@ enum RetireRetry {
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
     source: Server,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_jump: Option<PinnedJumpRoute>,
     #[serde(default)]
     automatic_route: Option<Ipv4Addr>,
     credential_id: String,
@@ -114,6 +116,13 @@ struct Job {
     withdraw_candidate_dns_pending: bool,
 }
 
+impl Job {
+    fn manual_clouding(&self) -> bool {
+        self.automatic_route.is_none()
+            && Provider::from_hoster(&self.source.hoster) == Some(Provider::Clouding)
+    }
+}
+
 fn decode(row: &ServersCampJob) -> anyhow::Result<Job> {
     let job: Job = serde_json::from_str(&row.data).context("Replacement record is invalid.")?;
     ensure!(
@@ -137,10 +146,6 @@ fn client(source: &Server) -> anyhow::Result<Api> {
     Api::new(provider, token.trim())
 }
 
-fn supported(server: &Server) -> bool {
-    Provider::from_hoster(&server.hoster).is_some()
-}
-
 fn same_source(current: &Server, original: &Server) -> bool {
     current.id == original.id
         && current.address == original.address
@@ -158,31 +163,94 @@ fn attempt_name(key: &str) -> String {
     )
 }
 
-async fn source_for(state: &AppState, id: &ServerId) -> anyhow::Result<Server> {
+async fn source_for(
+    state: &AppState,
+    id: &ServerId,
+    allow_clouding_jump: bool,
+) -> anyhow::Result<(Server, Option<PinnedJumpRoute>)> {
     let source = state
         .inv
         .get_server(id)
         .await?
         .context("Server not found.")?;
-    ensure!(
-        supported(&source),
-        "This VPS provider does not support managed replacement."
-    );
-    ensure!(
-        source.address.parse::<Ipv4Addr>().is_ok()
-            && source.ssh_user == "root"
-            && source.ssh_port == 22
-            && source.jump_via.is_none(),
-        "Replacement requires a direct IPv4, root and SSH port 22."
-    );
+    let provider = Provider::from_hoster(&source.hoster)
+        .context("This VPS provider does not support managed replacement.")?;
+    let ip = source
+        .address
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|_| source.ssh_user == "root" && source.ssh_port == 22)
+        .context("Replacement requires IPv4, root and SSH port 22.")?;
+    if source.jump_via.is_some() {
+        ensure!(
+            allow_clouding_jump && provider == Provider::Clouding,
+            "This replacement requires direct SSH access."
+        );
+        ensure!(
+            crate::provider_first_vps::order::public_ipv4(ip),
+            "A Clouding source with an SSH gateway requires a public IPv4."
+        );
+    }
     ensure!(
         state.inv.get_server_role(id).await? == vpnctl_inventory::ServerRole::VpnExit,
         "Replacement requires a VPN exit node."
     );
+    ensure!(
+        source.jump_via.is_none() || state.inv.client_detour_via(id).await?.is_none(),
+        "The source must use a direct client route."
+    );
+    let jump = state.inv.resolve_jump_host(&source).await.context(
+        "The original SSH route requires a single inventory gateway with verified host pins.",
+    )?;
+    Ok((source, jump))
+}
+
+async fn original_source(state: &AppState, job: &Job) -> anyhow::Result<Server> {
+    let (source, jump) = source_for(
+        state,
+        &job.source.id,
+        job.automatic_route.is_none() && !job.delete_first,
+    )
+    .await?;
+    ensure!(
+        same_source(&source, &job.source),
+        "The original SSH endpoint changed."
+    );
+    ensure!(jump == job.source_jump, "The original SSH gateway changed.");
     Ok(source)
 }
 
-async fn plan(state: &AppState, source: Server, delete_first: bool) -> anyhow::Result<Job> {
+fn candidate_endpoint(mut server: Server, ip: Ipv4Addr, pin: &str) -> Server {
+    server.address = ip.to_string();
+    server.trusted_host_fingerprint = Some(pin.into());
+    server.jump_via = None;
+    server
+}
+
+async fn active_candidate(
+    state: &AppState,
+    job: &Job,
+    ip: Ipv4Addr,
+    pin: &str,
+) -> anyhow::Result<Server> {
+    let (current, _) = source_for(state, &job.source.id, false).await?;
+    ensure!(
+        same_source(&current, &candidate_endpoint(job.source.clone(), ip, pin)),
+        "The new endpoint is not active in vpnctl."
+    );
+    ensure!(
+        job.source_jump.is_none() || state.inv.client_detour_via(&current.id).await?.is_none(),
+        "The replacement must use a direct client route."
+    );
+    Ok(current)
+}
+
+async fn plan(
+    state: &AppState,
+    source: Server,
+    source_jump: Option<PinnedJumpRoute>,
+    delete_first: bool,
+) -> anyhow::Result<Job> {
     ensure!(
         Provider::from_hoster(&source.hoster) != Some(Provider::Clouding) || !delete_first,
         "Clouding replacement requires a free slot for parallel setup."
@@ -229,6 +297,7 @@ async fn plan(state: &AppState, source: Server, delete_first: bool) -> anyhow::R
     let name = attempt_name(&create_key);
     Ok(Job {
         source,
+        source_jump,
         automatic_route: None,
         credential_id: api.credential_id().into(),
         source_vps: old.id,
@@ -322,23 +391,23 @@ async fn verify_quote(api: &Api, job: &Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn verify_source_key(source: &Server) -> anyhow::Result<()> {
+async fn verify_source_key(source: &Server, jump: Option<PinnedJumpRoute>) -> anyhow::Result<()> {
     let fingerprint = source
         .trusted_host_fingerprint
         .as_deref()
-        .context("The original node needs a verified SSH fingerprint for the first replacement.")?;
+        .context("The original node needs a verified SSH fingerprint.")?;
     crate::ssh_subprocess::SubprocessSshTransport::new(
         &source.address,
         &source.ssh_user,
         crate::app::deploy_key_path(),
     )
+    .port(source.ssh_port)
     .trusted_fingerprint(Some(fingerprint.to_owned()))
+    .with_jump(jump)
     .timeout(Duration::from_secs(20))
     .exec("true")
     .await
-    .map_err(|_| {
-        anyhow!("The first replacement requires deploy-key access to the pinned original VPS.")
-    })?;
+    .map_err(|_| anyhow!("Replacement requires deploy-key access to the pinned original VPS."))?;
     Ok(())
 }
 
@@ -492,6 +561,25 @@ async fn remove_clouding_vps(
                 .is_none(),
             "The candidate IPv4 belongs to a node in the inventory."
         );
+    }
+    if !discard && job.source_jump.is_some() {
+        let ip = job
+            .candidate_ip
+            .context("Replacement IPv4 was not recorded.")?;
+        let pin = job
+            .candidate_pin
+            .as_deref()
+            .context("Replacement pin is missing.")?;
+        let candidate_id = job
+            .candidate_vps
+            .as_deref()
+            .context("Replacement VPS ID was not recorded.")?;
+        let current = active_candidate(state, job, ip, pin).await?;
+        ensure!(
+            check_binding(state, &current, candidate_id).await?,
+            "The replacement binding is missing from vpnctl."
+        );
+        stage::verify_direct_candidate(state, &current, ip, pin).await?;
     }
     request_clouding_delete(state, row, api, job, &id, observing).await
 }
@@ -882,11 +970,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
     check_credential(job, &api)?;
     match job.phase {
         Phase::Preflight => {
-            let source = source_for(state, &row.server_id).await?;
-            ensure!(
-                same_source(&source, &job.source),
-                "The original SSH endpoint changed."
-            );
+            let source = original_source(state, job).await?;
             if !confirm_automatic_start(state, row, job).await? {
                 return Ok(());
             }
@@ -899,8 +983,9 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                     && matches!(old.status.as_str(), "running" | "stopped"),
                 "The original VPS changed. Review the replacement plan."
             );
-            if !check_binding(state, &source, &job.source_vps).await? && !job.source_confirmed {
-                verify_source_key(&source).await?;
+            let bound = check_binding(state, &source, &job.source_vps).await?;
+            if job.source_jump.is_some() || (!bound && !job.source_confirmed) {
+                verify_source_key(&source, job.source_jump.clone()).await?;
                 let old = api.get(&job.source_vps).await?;
                 ensure!(
                     old.as_ref().is_some_and(|vm| source_matches_vps(job, vm)),
@@ -914,7 +999,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 "The source protocol hostname changed."
             );
             let dns_record =
-                probe::preflight(job.ws_domain.as_deref(), source.address.parse()?).await?;
+                probe::preflight(job, job.ws_domain.as_deref(), source.address.parse()?).await?;
             job.suspended_record = dns_record;
             prepare_inventory_recovery(
                 &state.inv,
@@ -963,11 +1048,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 "The original VPS identity was never verified."
             );
             check_binding(state, &job.source, &job.source_vps).await?;
-            let source = source_for(state, &row.server_id).await?;
-            ensure!(
-                same_source(&source, &job.source),
-                "The original SSH endpoint changed."
-            );
+            let source = original_source(state, job).await?;
             ensure!(
                 stage::validate_source(state, &source).await? == job.ws_domain,
                 "The source protocol hostname changed."
@@ -1028,11 +1109,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 job.source_confirmed && !job.source_delete_intent,
                 "Original VPS deletion may already be in progress."
             );
-            let source = source_for(state, &row.server_id).await?;
-            ensure!(
-                same_source(&source, &job.source),
-                "The original SSH endpoint changed."
-            );
+            let source = original_source(state, job).await?;
             check_binding(state, &source, &job.source_vps).await?;
             ensure!(
                 api.get(&job.source_vps).await?.is_some_and(|old| {
@@ -1059,6 +1136,9 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
         Phase::Create => create(state, row, job, &api).await,
         Phase::Wait => wait_for_candidate(state, row, job, &api).await,
         Phase::Stage => {
+            if job.source_jump.is_some() {
+                original_source(state, job).await?;
+            }
             let ip = job
                 .candidate_ip
                 .context("Replacement IPv4 was not recorded.")?;
@@ -1106,11 +1186,11 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 }
                 bail!("The active VPS lost its recorded IPv4 or stopped running.");
             }
-            let current = source_for(state, &row.server_id).await?;
-            ensure!(
-                current.address == ip.to_string(),
-                "The new endpoint is not active in vpnctl."
-            );
+            let pin = job
+                .candidate_pin
+                .as_deref()
+                .context("Replacement pin is missing.")?;
+            let current = active_candidate(state, job, ip, pin).await?;
             ensure!(
                 check_binding(state, &current, id).await?,
                 "The replacement binding is missing from vpnctl."
@@ -1124,10 +1204,6 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                     probe::publish_dns(name, None, ip, job.suspended_record.as_ref()).await?;
                     stage::finalize_websocket(state, job, ip).await?;
                 }
-                let pin = job
-                    .candidate_pin
-                    .as_deref()
-                    .context("Replacement pin is missing.")?;
                 stage::prepare(state, job, ip, pin, true).await?;
                 verify_candidate(&api, job, ip).await?;
                 if let Some(name) = job.ws_domain.as_deref() {
@@ -1182,9 +1258,9 @@ async fn discard_candidate(
         "The original VPS cannot be discarded as a candidate."
     );
     if api.provider == Provider::Clouding {
-        let source = source_for(state, &row.server_id).await?;
+        original_source(state, job).await?;
         ensure!(
-            !row.held && !job.delete_first && same_source(&source, &job.source),
+            !row.held && !job.delete_first,
             "The original endpoint is no longer active in vpnctl."
         );
         if !remove_clouding_vps(state, row, api, job).await? {
@@ -1316,11 +1392,7 @@ async fn create(
         "The provider deploy SSH key was not recorded."
     );
     if recheck_original || clouding {
-        let source = source_for(state, &job.source.id).await?;
-        ensure!(
-            same_source(&source, &job.source),
-            "The original SSH endpoint changed."
-        );
+        let source = original_source(state, job).await?;
         check_binding(state, &source, &job.source_vps).await?;
         ensure!(
             api.get(&job.source_vps)
@@ -1361,6 +1433,11 @@ async fn submit_order(
             job.first_request.is_none(),
             "The Clouding order was already submitted or may be in progress."
         );
+        let source = original_source(state, job).await?;
+        if job.source_jump.is_some() {
+            verify_source_key(&source, job.source_jump.clone()).await?;
+            original_source(state, job).await?;
+        }
         // Clouding has no documented idempotency key. The durable intent is
         // committed once and only the process that commits it sends the POST.
         let mut committed = job.clone();
@@ -1457,6 +1534,10 @@ async fn wait_for_candidate(
             );
             let ip = vm.ipv4.context("The replacement has no IPv4.")?;
             ensure!(
+                job.source_jump.is_none() || crate::provider_first_vps::order::public_ipv4(ip),
+                "The replacement requires a public IPv4 for direct access."
+            );
+            ensure!(
                 ip.to_string() != job.source.address,
                 "The provider assigned the original IPv4."
             );
@@ -1512,11 +1593,7 @@ async fn publish(
         .candidate_pin
         .as_deref()
         .context("Replacement pin is missing.")?;
-    let source = source_for(state, &row.server_id).await?;
-    ensure!(
-        same_source(&source, &job.source),
-        "The original SSH endpoint changed."
-    );
+    let source = original_source(state, job).await?;
     check_binding(state, &job.source, &job.source_vps).await?;
     let revision = state.inv.deploy_input_revision(&job.source.id).await?;
     if job.prepared_revision.as_deref() != Some(stage::digest(&revision).as_str()) {
@@ -1564,6 +1641,19 @@ async fn publish(
             return Err(error);
         }
     }
+    if job.source_jump.is_some() {
+        let verified = async {
+            stage::verify_direct_candidate(state, &source, ip, pin).await?;
+            original_source(state, job).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = verified {
+            restore_dns(job, api, ip).await?;
+            job.phase = Phase::Stage;
+            return Err(error);
+        }
+    }
     let id = job
         .candidate_vps
         .as_deref()
@@ -1588,6 +1678,7 @@ async fn publish(
                 fingerprint: pin,
                 deploy_revision: &revision,
                 provider_vps_id: id,
+                clear_jump_via: job.source_jump.is_some(),
             },
         )
         .await;
@@ -1608,11 +1699,15 @@ async fn publish(
             bail!("Node settings changed before cutover. Resume to stage again.");
         }
         ensure!(
-            endpoint.address == ip.to_string() && persisted.data == update.data,
+            same_source(&endpoint, &candidate_endpoint(job.source.clone(), ip, pin))
+                && persisted.data == update.data,
             "Cutover state is inconsistent. Review the provider and inventory before resuming."
         );
     }
-    crate::ssh_access::start_check(state.inv.clone(), source_for(state, &row.server_id).await?);
+    crate::ssh_access::start_check(
+        state.inv.clone(),
+        active_candidate(state, job, ip, pin).await?,
+    );
     Ok(())
 }
 
