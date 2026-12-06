@@ -35,13 +35,18 @@ pub struct ServersCampCutover<'a> {
     pub fingerprint: &'a str,
     pub deploy_revision: &'a str,
     pub provider_vps_id: &'a str,
+    /// Leave false to preserve the original SSH gateway.
+    pub clear_jump_via: bool,
+}
+
+fn is_clouding(hoster: &str) -> bool {
+    hoster.eq_ignore_ascii_case("clouding") || hoster.eq_ignore_ascii_case("clouding.io")
 }
 
 fn valid_provider_vps_id(hoster: &str, id: &str) -> bool {
     if hoster.eq_ignore_ascii_case("serverscamp") {
         vpnctl_crypto::is_valid_uuid(id)
-    } else if hoster.eq_ignore_ascii_case("clouding") || hoster.eq_ignore_ascii_case("clouding.io")
-    {
+    } else if is_clouding(hoster) {
         valid_clouding_id(id)
     } else {
         false
@@ -183,6 +188,17 @@ impl SqliteInventory {
     ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = if let Some(data) = data {
+            let direct: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM servers WHERE id = ?1 AND jump_via IS NULL)",
+            )
+            .bind(&id.0)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !direct {
+                return Err(SqliteInventoryError::Invalid(
+                    "Automatic replacement requires direct SSH access.".into(),
+                ));
+            }
             sqlx::query(
                 "INSERT INTO serverscamp_auto_policies (server_id, data)
                  VALUES (?1, ?2)
@@ -231,6 +247,7 @@ impl SqliteInventory {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let sql = format!(
             "{AUTO_POLICY_SELECT} WHERE p.server_id = ?3 AND p.data = ?4
+             AND EXISTS (SELECT 1 FROM servers WHERE id = ?3 AND jump_via IS NULL)
              AND NOT EXISTS (SELECT 1 FROM serverscamp_replacements WHERE active = 1)"
         );
         let policy = sqlx::query_as::<_, AutoPolicyRow>(&sql)
@@ -390,6 +407,8 @@ impl SqliteInventory {
             || address == original.address
             || !vpnctl_host_fingerprint::validate_shape(change.fingerprint)
             || !valid_provider_vps_id(&original.hoster, change.provider_vps_id)
+            || (change.clear_jump_via
+                && (!is_clouding(&original.hoster) || original.jump_via.is_none()))
         {
             return Ok(false);
         }
@@ -414,6 +433,7 @@ impl SqliteInventory {
         }
         let changed = sqlx::query(
             "UPDATE servers SET address = ?1, trusted_host_fingerprint = ?2, suppressed_at = NULL,
+                    jump_via = CASE WHEN ?10 THEN NULL ELSE jump_via END,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%S', 'now')
              WHERE id = ?3 AND address = ?4 AND ssh_user = ?5 AND ssh_port = ?6
                AND trusted_host_fingerprint IS ?7 AND hoster = ?8 AND jump_via IS ?9
@@ -432,6 +452,7 @@ impl SqliteInventory {
         .bind(original.trusted_host_fingerprint.as_deref())
         .bind(&original.hoster)
         .bind(original.jump_via.as_ref().map(|id| id.0.as_str()))
+        .bind(change.clear_jump_via)
         .execute(&mut *tx)
         .await?;
         if changed.rows_affected() != 1 {

@@ -1,4 +1,5 @@
-use std::net::Ipv4Addr;
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -11,7 +12,7 @@ use vpnctl_core::{Kernel, Protocol, ProtocolId, RenderCtx, Server, SshTransport,
 use crate::AppState;
 use crate::ssh_subprocess::SubprocessSshTransport;
 
-use super::{Job, Phase, probe};
+use super::{Job, Phase, active_candidate, candidate_endpoint, original_source, probe};
 
 const CERT: &str = "/etc/caddy/vpnctl-replacement/fullchain.pem";
 const KEY: &str = "/etc/caddy/vpnctl-replacement/key.pem";
@@ -198,6 +199,59 @@ fn candidate_transport(ip: Ipv4Addr, pin: &str) -> SubprocessSshTransport {
         .trusted_fingerprint(Some(pin.into()))
 }
 
+pub(super) async fn verify_direct_candidate(
+    state: &AppState,
+    source: &Server,
+    ip: Ipv4Addr,
+    pin: &str,
+) -> anyhow::Result<()> {
+    candidate_transport(ip, pin)
+        .timeout(Duration::from_secs(20))
+        .exec("true")
+        .await
+        .map_err(|_| {
+            anyhow!("The controller could not reach the pinned candidate over direct SSH.")
+        })?;
+    let secrets = state.inv.list_server_secrets(&source.id).await?;
+    // REALITY and XHTTP declare their public service ports. WebSocket declares
+    // the public front port and leaves its loopback backend out.
+    let ports = crate::quality_poller::declared_tcp_ports(&state.registry, source, &secrets);
+    verify_direct_tcp_ports(ip, ports).await
+}
+
+async fn verify_direct_tcp_ports(ip: Ipv4Addr, ports: BTreeSet<u16>) -> anyhow::Result<()> {
+    ensure!(
+        !ports.is_empty(),
+        "No candidate TCP service ports could be verified."
+    );
+    for port in ports {
+        let target = SocketAddrV4::new(ip, port);
+        ensure!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::TcpStream::connect(target)
+            )
+            .await
+            .is_ok_and(|result| result.is_ok()),
+            "The controller could not reach the candidate directly on TCP port {port}."
+        );
+    }
+    Ok(())
+}
+
+async fn staging_source(
+    state: &AppState,
+    job: &Job,
+    ip: Ipv4Addr,
+    pin: &str,
+) -> anyhow::Result<Server> {
+    if job.phase == Phase::Retire {
+        active_candidate(state, job, ip, pin).await
+    } else {
+        original_source(state, job).await
+    }
+}
+
 pub(super) async fn clouding_key() -> anyhow::Result<(PathBuf, String)> {
     let path = std::env::var_os(super::CLOUDING_BOOTSTRAP_KEY)
         .map(PathBuf::from)
@@ -295,29 +349,12 @@ pub(super) async fn prepare(
     stop_interrupted_probe(&ssh, &test_user.uuid).await?;
 
     let revision = state.inv.deploy_input_revision(&job.source.id).await?;
-    let mut server = state
-        .inv
-        .get_server(&job.source.id)
-        .await?
-        .context("The inventory node was removed.")?;
-    let expected_address = if job.phase == Phase::Retire {
-        ip.to_string()
-    } else {
-        job.source.address.clone()
-    };
+    let source = staging_source(state, job, ip, pin).await?;
     ensure!(
-        server.address == expected_address
-            && server.jump_via.is_none()
-            && (job.phase != Phase::Retire
-                || server.trusted_host_fingerprint.as_deref() == Some(pin)),
-        "The original inventory endpoint changed."
-    );
-    ensure!(
-        validate_source(state, &server).await? == job.ws_domain,
+        validate_source(state, &source).await? == job.ws_domain,
         "The WebSocket hostname changed after planning."
     );
-    server.address = ip.to_string();
-    server.trusted_host_fingerprint = Some(pin.into());
+    let server = candidate_endpoint(source, ip, pin);
     let secrets = state.inv.list_server_secrets(&server.id).await?;
     let users = state.inv.users_for_server(&server.id).await?;
     let mut test_users = users.clone();
@@ -427,7 +464,7 @@ pub(super) async fn prepare(
                 .await
                 .map_err(|_| anyhow!("The {} candidate listener did not open.", name.0))?;
         }
-        probe::verify(ip, &profiles, published).await
+        probe::verify(job, ip, &profiles, published).await
     }
     .await;
     let mut cleanup_error = None;
@@ -526,11 +563,8 @@ pub(super) async fn finalize_websocket(
         .candidate_pin
         .as_deref()
         .context("Replacement pin is missing.")?;
-    let server = state
-        .inv
-        .get_server(&job.source.id)
-        .await?
-        .context("The inventory node was removed.")?;
+    let source = staging_source(state, job, ip, pin).await?;
+    let server = candidate_endpoint(source, ip, pin);
     let secrets = state.inv.list_server_secrets(&server.id).await?;
     let users = state.inv.users_for_server(&server.id).await?;
     let ctx = RenderCtx::with_peers(&server, &secrets, &users);
@@ -551,6 +585,7 @@ pub(super) async fn finalize_websocket(
         .await
         .map_err(|_| anyhow!("Could not enable automatic WebSocket certificate renewal."))?;
     if let Err(error) = probe::verify_tls(
+        job,
         host,
         ip,
         ws.effective_listen_ports(&secrets)
@@ -615,6 +650,38 @@ mod tests {
         async fn read_file(&self, _: &str) -> vpnctl_core::Result<Vec<u8>> {
             Ok(b"{}".to_vec())
         }
+    }
+
+    #[tokio::test]
+    async fn direct_verification_requires_every_declared_tcp_port() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let error = verify_direct_tcp_ports(ip, BTreeSet::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "No candidate TCP service ports could be verified."
+        );
+
+        let listening = tokio::net::TcpListener::bind(SocketAddrV4::new(ip, 0))
+            .await
+            .unwrap();
+        let blocked = tokio::net::TcpSocket::new_v4().unwrap();
+        blocked.bind(SocketAddrV4::new(ip, 0).into()).unwrap();
+        let open_port = listening.local_addr().unwrap().port();
+        let blocked_port = blocked.local_addr().unwrap().port();
+
+        verify_direct_tcp_ports(ip, BTreeSet::from([open_port]))
+            .await
+            .unwrap();
+        let error = verify_direct_tcp_ports(ip, BTreeSet::from([open_port, blocked_port]))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("TCP port {blocked_port}"))
+        );
     }
 
     #[tokio::test]

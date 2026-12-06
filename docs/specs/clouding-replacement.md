@@ -5,9 +5,10 @@
 Replace the VPS behind an existing direct VPN exit while preserving its vpnctl
 server ID, grants, protocol keys, tuning and subscription tokens. Clouding uses
 parallel replacement. The old VPS stays published until the candidate passes
-SSH pinning, each configured protocol and any DNS/TLS cutover checks. A quota
-or price change stops ordering. The existing ServersCamp modes retain their
-contracts.
+SSH pinning, each configured protocol and any DNS/TLS cutover checks. A manual
+replacement can move management from one pinned SSH gateway to direct SSH.
+Automatic replacement requires direct SSH to the source. A quota or price
+change stops ordering. The existing ServersCamp modes retain their contracts.
 
 ## Interface and data contract
 
@@ -16,6 +17,23 @@ contracts.
   provider VPS ID, flavor, image, disk, public firewall policy and hourly
   price. The existing outage monitor, Telegram queue, cooldown and daily cap
   apply. VPS names use the existing unique name containing `mini`.
+- A source using an SSH gateway must be a VPN exit with a public IPv4, root
+  SSH on port 22 and a direct client route. The quote records the inventory
+  gateway and both host pins. The controller verifies deploy-key access along
+  this route before recording the paid order intent, including for an already
+  bound VPS. A change to the approved source or gateway stops progress.
+- Candidate SSH always connects directly. For a source with a gateway, cutover
+  also requires the controller to reach the pinned candidate by deploy key and
+  connect directly to every declared effective TCP port. REALITY and XHTTP
+  declare their public service ports, and WebSocket declares its public front
+  port. An empty port set fails verification. The real VPN route probe still
+  applies. A failed cutover check keeps the original endpoint and allows the
+  operator to resume or discard the candidate. Successful cutover clears the
+  original node's gateway in the same inventory transaction that switches the
+  endpoint and provider binding. Recheck direct SSH, TCP and client routing
+  before every retirement DELETE, including an authorized retry. A failed
+  retirement check can be resumed in Admin. Provider read-back can continue
+  without a new SSH or TCP check.
 - In `/etc/vpnctl/vpnctld.env`, set `VPNCTLD_CLOUDING_TOKEN_FILE` to the API
   token file and `VPNCTLD_CLOUDING_BOOTSTRAP_KEY` to a dedicated RSA private
   key that vpnctld can use without a passphrase. Suggested paths are
@@ -27,8 +45,17 @@ contracts.
   credential files are recovered from the [daily encrypted bundle](backup-restore.md#daily-encrypted-disaster-recovery-bundles).
 - Clouding uses the existing replacement probe (`VPNCTLD_SERVERSCAMP_HELPER`
   and `VPNCTLD_SERVERSCAMP_PROBE_CONFIG`) and verified inventory snapshot
-  (`VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR` when configured). See the
-  [shared probe and snapshot setup](serverscamp-replacement.md).
+  (`VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR` when configured). Optionally set
+  `VPNCTLD_CLOUDING_REPLACEMENT_HELPER` to an absolute path to a trusted
+  executable for manual Clouding route preflight, VPN probes and WebSocket TLS
+  checks. It uses the bundled helper's request protocol and probe config.
+  When preflight receives a WebSocket hostname, it must also confirm the
+  hostname has a single DNS-only A record pointing to the original IPv4, has
+  no AAAA or CNAME records, and return the original A record for cutover.
+  When the override is unset, those checks use the shared helper. DNS changes
+  and read-back, certificate staging, automatic outage checks and ServersCamp
+  always use the shared helper. See the [shared probe and snapshot
+  setup](serverscamp-replacement.md).
 - Clouding creates a server asynchronously. Commit the order intent before
   the single POST. Reconcile by the unique attempt name and matching flavor,
   image and disk, or by the exact server ID in the response. The API does not
@@ -49,7 +76,10 @@ contracts.
   restart without duplicate POST, quote drift and candidate identity mismatch.
 - Confirm stale requests or wrong provider credentials cannot mutate either
   provider. Run the existing ServersCamp replacement and inventory suites.
+- Exercise gateway and pin drift, automatic start and enable rejection, direct
+  SSH or service-port failure, and atomic clearing of the gateway on cutover.
 - Verify Admin and controller probe access with installed artifacts before
-  enabling a live automatic policy.
+  enabling a live automatic policy. Check manual Clouding helper selection and
+  shared fallback without changing the automatic outage verifier.
 - Verify the installed daily backup script includes both Clouding credentials
   at their configured paths and that a restore preserves both files.

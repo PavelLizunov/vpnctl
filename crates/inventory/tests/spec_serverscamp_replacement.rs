@@ -1,10 +1,13 @@
 #![allow(clippy::unwrap_used)]
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use tempfile::TempDir;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
-use vpnctl_inventory::{ServersCampCutover, ServersCampJob, SqliteInventory};
+use vpnctl_inventory::{
+    MeteredBillingCadence, ServerMeteredBillingInput, ServerRole, ServersCampCutover,
+    ServersCampJob, SqliteInventory,
+};
 
 const CANDIDATE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 23);
 const OLD_PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -72,6 +75,7 @@ fn endpoint<'a>(original: &'a Server, revision: &'a str) -> ServersCampCutover<'
         fingerprint: NEW_PIN,
         deploy_revision: revision,
         provider_vps_id: SERVERSCAMP_VPS_ID,
+        clear_jump_via: false,
     }
 }
 
@@ -124,6 +128,17 @@ async fn assert_identity(inv: &SqliteInventory, user: &User, server: &Server) {
         inv.get_user(&user.id).await.unwrap().unwrap().sub_token,
         user.sub_token
     );
+}
+
+async fn route_through_jump(inv: &SqliteInventory, target: &Server, jump: &Server) -> Server {
+    inv.add_server(jump).await.unwrap();
+    inv.set_server_routing_policy_as("admin", &target.id, ServerRole::VpnExit, Some(&jump.id))
+        .await
+        .unwrap();
+    let saved = inv.get_server(&target.id).await.unwrap().unwrap();
+    assert_eq!(saved.jump_via.as_ref(), Some(&jump.id));
+    assert!(inv.resolve_jump_host(&saved).await.unwrap().is_some());
+    saved
 }
 
 #[tokio::test]
@@ -267,6 +282,230 @@ async fn cutover_binds_opaque_ids_for_both_clouding_hoster_names() {
                 .as_deref(),
             Some(CLOUDING_VPS_ID)
         );
+    }
+}
+
+#[tokio::test]
+async fn clouding_jump_cutover_keeps_identity_and_billing_on_the_direct_candidate() {
+    for hoster in ["ClOuDiNg", "Clouding.IO"] {
+        let (_dir, inv, original, user) = fixture(hoster).await;
+        let original = route_through_jump(&inv, &original, &server("jump", "192.0.2.11")).await;
+        let protocol = &original.enabled_protocols[0];
+        inv.set_server_protocol_hidden(&original.id, protocol, true)
+            .await
+            .unwrap();
+        let metered = inv
+            .set_server_metered_billing(
+                &original.id,
+                &ServerMeteredBillingInput {
+                    currency: "EUR".into(),
+                    monthly_estimate_micros: 8_123_457,
+                    hourly_rate_micros: Some(11_200),
+                    cadence: MeteredBillingCadence::Hourly,
+                },
+            )
+            .await
+            .unwrap();
+        let held = job(&original, "held", true, true);
+        assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+        let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+        let done = job(&original, "done", false, false);
+        let cutover = ServersCampCutover {
+            provider_vps_id: CLOUDING_VPS_ID,
+            clear_jump_via: true,
+            ..endpoint(&original, &revision)
+        };
+
+        assert!(
+            inv.commit_serverscamp_cutover(&done, &held.data, cutover)
+                .await
+                .unwrap(),
+            "jump cutover failed for {hoster}"
+        );
+
+        let updated = inv.get_server(&original.id).await.unwrap().unwrap();
+        assert_eq!(updated.id, original.id);
+        assert_eq!(updated.address, CANDIDATE.to_string());
+        assert_eq!(updated.trusted_host_fingerprint.as_deref(), Some(NEW_PIN));
+        assert_eq!(updated.jump_via, None);
+        assert_eq!(updated.hoster, original.hoster);
+        assert_eq!(updated.kernels, original.kernels);
+        assert_eq!(updated.enabled_protocols, original.enabled_protocols);
+        assert_eq!(
+            inv.get_server_role(&original.id).await.unwrap(),
+            ServerRole::VpnExit
+        );
+        assert_eq!(
+            inv.resolved_ips_for_server(&original.id).await.unwrap(),
+            vec![IpAddr::V4(CANDIDATE)]
+        );
+        assert!(
+            inv.is_server_protocol_hidden(&original.id, protocol)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            inv.get_server_metered_billing(&original.id).await.unwrap(),
+            Some(metered)
+        );
+        assert_eq!(
+            inv.serverscamp_provider_vps_id(&original.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(CLOUDING_VPS_ID)
+        );
+        assert_job(inv.serverscamp_job(&original.id).await.unwrap(), &done);
+        assert!(inv.active_serverscamp_job().await.unwrap().is_none());
+        assert_identity(&inv, &user, &original).await;
+    }
+}
+
+#[tokio::test]
+async fn cutover_requires_explicit_intent_and_an_eligible_route_to_clear_the_jump() {
+    for (hoster, provider_vps_id, has_jump, clear_jump_via, applies) in [
+        ("Clouding", CLOUDING_VPS_ID, true, false, true),
+        ("Clouding.io", CLOUDING_VPS_ID, false, true, false),
+        ("ServersCamp", SERVERSCAMP_VPS_ID, true, true, false),
+    ] {
+        let (_dir, inv, original, _) = fixture(hoster).await;
+        let original = if has_jump {
+            route_through_jump(&inv, &original, &server("jump", "192.0.2.11")).await
+        } else {
+            original
+        };
+        let held = job(&original, "held", true, true);
+        assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+        let done = job(&original, "done", false, false);
+        let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+        let audit_count = inv.recent_audit(100).await.unwrap().len();
+        let cutover = ServersCampCutover {
+            provider_vps_id,
+            clear_jump_via,
+            ..endpoint(&original, &revision)
+        };
+
+        assert_eq!(
+            inv.commit_serverscamp_cutover(&done, &held.data, cutover)
+                .await
+                .unwrap(),
+            applies,
+            "{hoster}, has_jump={has_jump}, clear_jump_via={clear_jump_via}"
+        );
+
+        let saved = inv.get_server(&original.id).await.unwrap().unwrap();
+        assert_eq!(saved.jump_via, original.jump_via);
+        let binding = inv.serverscamp_provider_vps_id(&original.id).await.unwrap();
+        let saved_job = inv.serverscamp_job(&original.id).await.unwrap();
+        if applies {
+            assert_eq!(saved.address, CANDIDATE.to_string());
+            assert_eq!(saved.trusted_host_fingerprint.as_deref(), Some(NEW_PIN));
+            assert_eq!(binding.as_deref(), Some(provider_vps_id));
+            assert_job(saved_job, &done);
+        } else {
+            assert_eq!(saved.address, original.address);
+            assert_eq!(
+                saved.trusted_host_fingerprint,
+                original.trusted_host_fingerprint
+            );
+            assert_eq!(binding, None);
+            assert_job(saved_job, &held);
+            assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit_count);
+        }
+    }
+}
+
+#[tokio::test]
+async fn clouding_jump_cutover_rejects_stale_inputs_without_side_effects() {
+    let (_dir, inv, original, user) = fixture("Clouding.io").await;
+    let held = job(&original, "held", true, true);
+    assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+    let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+    let done = job(&original, "done", false, false);
+    let bound_ip = Ipv4Addr::new(192, 0, 2, 20);
+    let prior_cutover = ServersCampCutover {
+        candidate_ipv4: bound_ip,
+        provider_vps_id: CLOUDING_VPS_ID,
+        ..endpoint(&original, &revision)
+    };
+    assert!(
+        inv.commit_serverscamp_cutover(&done, &held.data, prior_cutover)
+            .await
+            .unwrap()
+    );
+
+    let direct = inv.get_server(&original.id).await.unwrap().unwrap();
+    let previous = route_through_jump(&inv, &direct, &server("jump", "192.0.2.11")).await;
+    assert!(
+        inv.save_serverscamp_job(&held, Some(&done.data))
+            .await
+            .unwrap()
+    );
+    let current = route_through_jump(&inv, &previous, &server("new-jump", "192.0.2.12")).await;
+    let stale_revision = inv.deploy_input_revision(&original.id).await.unwrap();
+    inv.set_grant_client_uuid(
+        &user.id,
+        &original.id,
+        "22345678-1234-4234-8234-123456789abc",
+    )
+    .await
+    .unwrap();
+    let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+    assert_ne!(revision, stale_revision);
+
+    inv.upsert_dns_ptr(&current.address, Some("edge.example"))
+        .await
+        .unwrap();
+    let dns_ips = [current.address.clone(), CANDIDATE.to_string()];
+    let dns = inv.lookup_dns_ptr_bulk(&dns_ips).await.unwrap();
+    let audit_count = inv.recent_audit(100).await.unwrap().len();
+    let stale_address = Server {
+        address: "192.0.2.19".into(),
+        ..current.clone()
+    };
+    let stale_pin = Server {
+        trusted_host_fingerprint: Some("SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA".into()),
+        ..current.clone()
+    };
+    for (cause, snapshot, deploy_revision, prior) in [
+        ("changed jump", &previous, &revision, &held.data),
+        ("missing jump in snapshot", &direct, &revision, &held.data),
+        ("stale revision", &current, &stale_revision, &held.data),
+        ("stale address", &stale_address, &revision, &held.data),
+        ("stale pin", &stale_pin, &revision, &held.data),
+        ("stale job", &current, &revision, &done.data),
+    ] {
+        let cutover = ServersCampCutover {
+            fingerprint: OLD_PIN,
+            provider_vps_id: "srv_Clouding-43",
+            clear_jump_via: true,
+            ..endpoint(snapshot, deploy_revision)
+        };
+        let result = inv.commit_serverscamp_cutover(&done, prior, cutover).await;
+        assert!(!matches!(result, Ok(true)), "cutover accepted {cause}");
+
+        let saved = inv.get_server(&original.id).await.unwrap().unwrap();
+        assert_eq!(saved.jump_via, current.jump_via);
+        assert_eq!(saved.address, current.address);
+        assert_eq!(
+            saved.trusted_host_fingerprint,
+            current.trusted_host_fingerprint
+        );
+        assert_eq!(
+            inv.resolved_ips_for_server(&original.id).await.unwrap(),
+            vec![IpAddr::V4(bound_ip)]
+        );
+        assert_eq!(inv.lookup_dns_ptr_bulk(&dns_ips).await.unwrap(), dns);
+        assert_eq!(
+            inv.serverscamp_provider_vps_id(&original.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(CLOUDING_VPS_ID)
+        );
+        assert_job(inv.serverscamp_job(&original.id).await.unwrap(), &held);
+        assert_job(inv.active_serverscamp_job().await.unwrap(), &held);
+        assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit_count);
     }
 }
 

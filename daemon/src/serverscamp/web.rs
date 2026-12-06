@@ -57,6 +57,10 @@ fn plan_fingerprint(secret: &str, job: &Job) -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("Could not sign the replacement plan."))?;
     mac.update(b"vpnctl:replacement-approval:v1\0");
     mac.update(&quote);
+    if let Some(jump) = &job.source_jump {
+        mac.update(b"\0vpnctl:replacement-approval:source-jump:v1\0");
+        mac.update(&serde_json::to_vec(jump)?);
+    }
     Ok(format!("{:x}", mac.finalize().into_bytes()))
 }
 
@@ -363,10 +367,10 @@ pub(crate) async fn view(
             None,
         )
     } else {
-        match source_for(&state, &id).await {
-            Ok(source) => {
+        match source_for(&state, &id, true).await {
+            Ok((source, jump)) => {
                 let provider = Provider::from_hoster(&source.hoster);
-                let quoted = plan(&state, source, false).await.and_then(|job| {
+                let quoted = plan(&state, source, jump, false).await.and_then(|job| {
                     let fingerprint = plan_fingerprint(&state.admin_session_secret, &job)?;
                     Ok((job, fingerprint))
                 });
@@ -443,7 +447,12 @@ pub(crate) async fn view(
                 button.ed-abtn.ed-abtn--primary type="submit" name="action" value="start" {
                     (tr(lang, "Start replacement", "Начать замену"))
                 }
-                @if !automatic_enabled {
+                @if quote.source_jump.is_some() {
+                    p.ed-form-hint {
+                        (tr(lang, "Automatic starts require direct SSH access to the original VPS.",
+                            "Для автозапуска нужен прямой доступ по SSH к исходному VPS."))
+                    }
+                } @else if !automatic_enabled {
                     p.ed-form-hint {
                         @if provider == Some(Provider::Clouding) {
                             (tr(lang, "Approve future paid orders at the quoted hourly rate when repeated SSH and VPN timeouts confirm an outage and a slot is available.",
@@ -495,8 +504,8 @@ pub(crate) async fn submit(
     };
     match action.as_deref() {
         Some(action @ ("start" | "enable-auto")) => {
-            let source = match source_for(&state, &id).await {
-                Ok(server) => server,
+            let (source, jump) = match source_for(&state, &id, action == "start").await {
+                Ok(endpoint) => endpoint,
                 Err(error) => return bad_request(&error.to_string()),
             };
             let delete_first = form_field(&body, "delete_first");
@@ -514,7 +523,7 @@ pub(crate) async fn submit(
                 return bad_request("The source IPv4 changed. Open a new replacement plan.");
             }
             let delete_first = delete_first.as_deref() == Some("1");
-            let job = match plan(&state, source, delete_first).await {
+            let job = match plan(&state, source, jump, delete_first).await {
                 Ok(job) => job,
                 Err(error) => return bad_request(&error.to_string()),
             };
@@ -784,6 +793,11 @@ mod tests {
             job.phase = phase;
             assert!(!can_discard(&job, &row));
         }
+        job.phase = Phase::Retire;
+        let html = status(&job, &row, Locale::En).into_string();
+        assert!(html.contains("fixture failure"));
+        assert!(html.contains("name=\"action\" value=\"resume\""));
+
         job.phase = Phase::Stage;
         for (locale, label) in [
             (Locale::En, "Delete the new VPS and cancel replacement"),

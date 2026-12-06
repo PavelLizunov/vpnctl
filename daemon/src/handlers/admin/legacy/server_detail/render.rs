@@ -1157,6 +1157,12 @@ pub(super) async fn server_detail_render(
                 a.ed-abtn.ed-abtn--secondary href=(crate::serverscamp::web::path(&server.id)) {
                     (crate::serverscamp::web::title(lang, Some(provider)))
                 }
+                @if provider == crate::serverscamp::Provider::Clouding && server.jump_via.is_some() {
+                    p.ed-form-hint {
+                        (crate::i18n::tr(lang, "Manual replacement uses the SSH gateway for the original VPS. The replacement must pass direct checks from vpnctld before the gateway is removed from the node's settings.",
+                            "При ручной замене исходный VPS проверяется через SSH-шлюз. Шлюз будет убран из настроек узла после проверки прямого доступа к новому VPS из vpnctld."))
+                    }
+                }
             }
 
             div.ed-rule {}

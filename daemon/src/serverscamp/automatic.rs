@@ -15,7 +15,8 @@ use crate::wizard_bootstrap::DeployGuard;
 
 use super::{CloudingProfile, Provider};
 use super::{
-    Job, client, plan, probe, same_source, source_for, source_matches_vps, verify_source_key,
+    Job, client, original_source, plan, probe, same_source, source_for, source_matches_vps,
+    verify_source_key,
 };
 
 const INTERVAL: Duration = Duration::from_secs(120);
@@ -70,7 +71,12 @@ impl Evidence {
 }
 
 pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
-    verify_source_key(&job.source).await?;
+    let (source, _) = source_for(state, &job.source.id, false).await?;
+    ensure!(
+        same_source(&source, &job.source),
+        "The original SSH endpoint changed."
+    );
+    verify_source_key(&source, None).await?;
     let api = client(&job.source)?;
     super::check_credential(job, &api)?;
     ensure!(
@@ -121,7 +127,8 @@ async fn traffic(state: &AppState, id: &ServerId) -> anyhow::Result<Option<bool>
 
 pub(super) async fn require_outage(state: &AppState, job: &Job) -> anyhow::Result<()> {
     if let Some(approved_route) = job.automatic_route {
-        let route = observe_route(state, &job.source).await?;
+        let source = original_source(state, job).await?;
+        let route = observe_route(state, &source).await?;
         ensure!(
             route.route_ipv4 == approved_route
                 && route.all_timed_out
@@ -196,7 +203,7 @@ async fn consider(
 ) -> anyhow::Result<()> {
     let policy: Policy =
         serde_json::from_str(&row.data).context("Invalid automatic replacement policy.")?;
-    let source = source_for(state, &row.server_id).await?;
+    let (source, _) = source_for(state, &row.server_id, false).await?;
     let provider =
         Provider::from_hoster(&source.hoster).context("The VPS provider is unsupported.")?;
     ensure!(
@@ -251,7 +258,7 @@ async fn consider(
     let Some(_guard) = DeployGuard::try_acquire(&source.id.0) else {
         return Ok(());
     };
-    let mut job = plan(state, source, policy.delete_first).await?;
+    let mut job = plan(state, source, None, policy.delete_first).await?;
     ensure!(
         bound.as_deref().unwrap_or(&policy.initial_vps) == job.source_vps
             && policy.plan == job.plan
@@ -273,6 +280,7 @@ async fn consider(
     );
     job.source_confirmed = true;
     job.automatic_route = Some(policy.route_ipv4);
+    original_source(state, &job).await?;
     let traffic_label = match observed_traffic {
         Some(false) => "zero",
         None => "missing",
