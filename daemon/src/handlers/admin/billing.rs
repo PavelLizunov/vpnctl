@@ -846,7 +846,7 @@ pub(crate) async fn servers_billing(
                                             label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Due date", "Дата оплаты"))
                                             }
-                                            input type="date" name="due_date" required
+                                            input type="date" name="due_date" required aria-label=(crate::i18n::tr(lang, "Due date", "Дата оплаты"))
                                                    value=(b_opt.map(|b| b.due_date.as_str()).unwrap_or(""))
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
                                         }
@@ -855,7 +855,7 @@ pub(crate) async fn servers_billing(
                                             label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Billing cycle", "Период"))
                                             }
-                                            select name="billing_cycle" style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {
+                                            select name="billing_cycle" aria-label=(crate::i18n::tr(lang, "Billing cycle", "Период")) style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {
                                                 @let cur_cycle = b_opt.map(|b| b.billing_cycle).unwrap_or(BillingCycle::Monthly);
                                                 option value="monthly" selected[cur_cycle == BillingCycle::Monthly] { (crate::i18n::tr(lang, "Monthly", "1 месяц")) }
                                                 option value="quarterly" selected[cur_cycle == BillingCycle::Quarterly] { (crate::i18n::tr(lang, "Quarterly (3 mo)", "3 месяца")) }
@@ -877,7 +877,7 @@ pub(crate) async fn servers_billing(
                                             label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Currency", "Валюта"))
                                             }
-                                            input list="currency_list" name="currency" maxlength="8"
+                                            input list="currency_list" name="currency" maxlength="8" aria-label=(crate::i18n::tr(lang, "Currency", "Валюта"))
                                                    value=(b_opt.map(|b| b.currency.as_str()).unwrap_or("EUR"))
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-transform: uppercase; text-align: center;" {}
                                         }
