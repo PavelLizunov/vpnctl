@@ -464,7 +464,7 @@ async fn create_task_state_gates_unlisted_evidence_and_retains_ids() {
             Step::get(
                 "/api/v1/tasks/task-1",
                 json!({"task":{
-                    "id":"task-1","type":"CreateServer","is_completed":state,
+                    "id":"task-1","type":"ServerCreate","is_completed":state,
                     "resources":[{"type":"Server","id":"server-1"}]
                 }})
                 .to_string(),

@@ -219,7 +219,7 @@ impl OrderProvider for Api {
                 )?
             {
                 if task.id != *action
-                    || task.kind != "CreateServer"
+                    || !matches!(task.kind.as_str(), "ServerCreate" | "CreateServer")
                     || task
                         .location_id
                         .as_ref()
