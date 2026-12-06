@@ -424,6 +424,7 @@ pub(crate) async fn index(
     };
     page(&state, &headers, StatusCode::OK, html! {
         h1.ed-art-h1 { (tr(lang, "Order a VPS", "Заказать VPS")) }
+        p.ed-art-deck { (tr(lang, "Ordering starts after you approve the quote.", "Заказ отправится после подтверждения цены.")) }
         @match orders {
             Ok(orders) => { (active_jobs(&orders, lang)) }
             Err(_) => { (alert(tr(lang, "Could not load active VPS orders. Refresh to try again.", "Не удалось загрузить активные заказы VPS. Обновите страницу."))) }
