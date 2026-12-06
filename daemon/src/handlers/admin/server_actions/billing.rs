@@ -1,7 +1,9 @@
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use vpnctl_core::ServerId;
-use vpnctl_inventory::{BillingCycle, ServerBillingInput};
+use vpnctl_inventory::{
+    BillingCycle, ServerBillingInput, ServerMeteredBillingInput, SqliteInventoryError,
+};
 
 use super::super::helpers::{bad_request, internal_error, not_found};
 use crate::AppState;
@@ -18,6 +20,32 @@ pub(crate) async fn server_set_billing(
         Ok(Some(_)) => {}
         Ok(None) => return not_found(&format!("no such server '{server_id}'")),
         Err(e) => return internal_error(anyhow::Error::new(e)),
+    }
+
+    let return_to = safe_return_to(form_field(&body, "return_to"));
+    match form_field(&body, "billing_mode").as_deref() {
+        Some(mode @ ("clear-calendar" | "clear-metered")) => {
+            if let Err(e) = state
+                .inv
+                .clear_server_billing(&sid, mode == "clear-metered")
+                .await
+            {
+                return save_billing_error(e);
+            }
+            return Redirect::to(&return_to).into_response();
+        }
+        Some("metered") => {
+            let input = match parse_metered_billing(&body) {
+                Ok(input) => input,
+                Err(message) => return bad_request(message),
+            };
+            if let Err(e) = state.inv.set_server_metered_billing(&sid, &input).await {
+                return save_billing_error(e);
+            }
+            return Redirect::to(&return_to).into_response();
+        }
+        Some("calendar") | None => {}
+        Some(_) => return bad_request("invalid billing mode"),
     }
 
     let Some(due_date) = form_field(&body, "due_date") else {
@@ -81,11 +109,69 @@ pub(crate) async fn server_set_billing(
     };
 
     if let Err(e) = state.inv.set_server_billing(&sid, &input).await {
-        return internal_error(anyhow::Error::new(e));
+        return save_billing_error(e);
     }
 
-    let return_to = safe_return_to(form_field(&body, "return_to"));
     Redirect::to(&return_to).into_response()
+}
+
+fn save_billing_error(error: SqliteInventoryError) -> Response {
+    match error {
+        SqliteInventoryError::Invalid(message) => bad_request(&message),
+        error => internal_error(anyhow::Error::new(error)),
+    }
+}
+
+fn parse_metered_billing(body: &str) -> Result<ServerMeteredBillingInput, &'static str> {
+    let cadence = form_field(body, "cadence")
+        .and_then(|value| value.parse().ok())
+        .ok_or("billing cadence must be hourly or ten-minutes")?;
+    let currency = form_field(body, "currency")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    let monthly_estimate_micros = form_field(body, "monthly_estimate")
+        .and_then(|value| parse_amount_to_micros(&value))
+        .ok_or("monthly estimate must be a positive decimal with up to six places")?;
+    let hourly_rate_micros = form_field(body, "hourly_rate")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            parse_amount_to_micros(&value)
+                .ok_or("hourly rate must be a positive decimal with up to six places")
+        })
+        .transpose()?;
+    Ok(ServerMeteredBillingInput {
+        currency,
+        monthly_estimate_micros,
+        hourly_rate_micros,
+        cadence,
+    })
+}
+
+fn parse_amount_to_micros(value: &str) -> Option<i64> {
+    let amount = value.trim();
+    let (whole, fraction) = amount.split_once(['.', ',']).unwrap_or((amount, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || fraction.len() > 6
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let units: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let micros = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i64>().ok()? * 10_i64.pow(6 - fraction.len() as u32)
+    };
+    let result = units.checked_mul(1_000_000)?.checked_add(micros)?;
+    (result > 0).then_some(result)
 }
 
 pub(crate) async fn server_advance_billing(
@@ -226,6 +312,29 @@ fn parse_amount_to_cents(s: &str) -> std::result::Result<i64, String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metered_amount_parser_preserves_millionths_and_rejects_overflow() {
+        assert_eq!(parse_amount_to_micros("12,345678"), Some(12_345_678));
+        assert_eq!(parse_amount_to_micros(".000001"), Some(1));
+        assert_eq!(parse_amount_to_micros("15"), Some(15_000_000));
+        assert_eq!(
+            parse_amount_to_micros("9223372036854.775807"),
+            Some(i64::MAX)
+        );
+        for invalid in [
+            "",
+            ".",
+            "0",
+            "-1",
+            "1e3",
+            "1,2.3",
+            "1.2345678",
+            "9223372036854.775808",
+        ] {
+            assert_eq!(parse_amount_to_micros(invalid), None);
+        }
+    }
 
     #[test]
     fn safe_return_to_validation() {

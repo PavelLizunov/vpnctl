@@ -13,7 +13,10 @@ use crate::http_util::path_segment_encode;
 use crate::i18n::Locale;
 use vpnctl_inventory::{BillingCycle, ServerBillingItem};
 
+mod metered;
 mod provider_balances;
+
+pub(crate) use metered::{metered_billing_editor, metered_billing_terms};
 
 pub(crate) async fn servers_billing(
     headers: HeaderMap,
@@ -90,15 +93,24 @@ pub(crate) async fn servers_billing(
 
         let mut conv_monthly = None;
 
-        if let Some(ref b) = item.billing {
+        let monthly_cost = if let Some(billing) = &item.billing {
+            Some((
+                vpnctl_inventory::monthly_equivalent(billing.amount_cents, billing.billing_cycle),
+                &billing.currency,
+            ))
+        } else {
+            item.metered_billing
+                .as_ref()
+                .map(|billing| (billing.monthly_estimate_cents(), &billing.currency))
+        };
+        if let Some((monthly_cents, currency)) = monthly_cost {
             configured_count += 1;
-            let monthly_cents =
-                vpnctl_inventory::monthly_equivalent(b.amount_cents, b.billing_cycle);
-            *monthly_totals_raw.entry(b.currency.clone()).or_default() += monthly_cents;
+            let total = monthly_totals_raw.entry(currency.clone()).or_default();
+            *total = total.saturating_add(monthly_cents);
 
             if let Some(conv) = state
                 .inv
-                .convert_amount(monthly_cents, &b.currency, display_cur)
+                .convert_amount(monthly_cents, currency, display_cur)
                 .await
                 .map_err(|e| internal_error(anyhow::Error::new(e)))?
             {
@@ -106,9 +118,11 @@ pub(crate) async fn servers_billing(
                     fleet_monthly_converted_minor.saturating_add(conv.amount_minor);
                 conv_monthly = Some(conv.amount_minor);
             } else {
-                missing_rate_currencies.insert(b.currency.clone());
+                missing_rate_currencies.insert(currency.clone());
             }
+        }
 
+        if let Some(b) = &item.billing {
             if let Ok(due) = vpnctl_inventory::validate_due_date(&b.due_date) {
                 let days = (due - today).num_days();
                 if days < 0 {
@@ -202,8 +216,8 @@ pub(crate) async fn servers_billing(
             }
             span.ed-tip title=(crate::i18n::tr(
                 lang,
-                "Due dates, recurring cycles, pricing and multi-currency exchange rates across all leased servers.",
-                "Сроки следующей оплаты, периоды продления, стоимость и мультивалютный пересчёт по всем арендованным серверам.",
+                "Payment schedules, metered rental estimates, and currency conversion across all leased servers.",
+                "График платежей, оценка расходов на оплату по потреблению и пересчёт валют по всем арендованным серверам.",
             )) { (icon("info")) }
         }
 
@@ -483,7 +497,7 @@ pub(crate) async fn servers_billing(
                         }
                         None => {
                             span style="color: var(--mute); font-style: italic; font-weight: 400;" {
-                                (crate::i18n::tr(lang, "No dates configured", "Сроки не настроены"))
+                                (crate::i18n::tr(lang, "No scheduled payments", "Нет запланированных платежей"))
                             }
                         }
                     }
@@ -558,7 +572,7 @@ pub(crate) async fn servers_billing(
                     @if total_payments_count > 0 {
                         (total_payments_count) " " (crate::i18n::tr(lang, "recorded payments", "зафиксированных платежей"))
                     } @else {
-                        (crate::i18n::tr(lang, "via +1 cycle or edit form", "через +1 цикл или форму"))
+                        (crate::i18n::tr(lang, "No recorded payments", "Нет зафиксированных платежей"))
                     }
                     @if !incomplete_spend_servers.is_empty() {
                         " · " span style="color: var(--warm);" {
@@ -624,8 +638,8 @@ pub(crate) async fn servers_billing(
                                     (billing_server_identity(item, lang))
                                 }
                             }
-                            @match item.billing {
-                                Some(ref b) => {
+                            @match (item.billing.as_ref(), item.metered_billing.as_ref()) {
+                                (Some(b), _) => {
                                     @let due_res = vpnctl_inventory::validate_due_date(&b.due_date);
                                     td.ed-grid__sm {
                                         @match due_res {
@@ -644,31 +658,52 @@ pub(crate) async fn servers_billing(
                                         " / "
                                         (cycle_label(b.billing_cycle, lang))
                                     }
-                                    td.ed-grid__sm {
-                                        @match comp.converted_monthly {
-                                            Some(conv_m) => {
-                                                b { (format_amount(conv_m, display_cur)) }
-                                                " " (crate::i18n::tr(lang, "/mo", "/мес"))
-                                            }
-                                            None => { span.ed-grid__mut { "—" } }
+                                }
+                                (None, Some(b)) => {
+                                    td.ed-grid__mut { "—" }
+                                    td.ed-grid__mut { "—" }
+                                    td.ed-grid__sm { (metered_billing_terms(b, lang)) }
+                                }
+                                (None, None) => {
+                                    td.ed-grid__mut { "—" }
+                                    td.ed-grid__mut { (crate::i18n::tr(lang, "unconfigured", "не настроено")) }
+                                    td.ed-grid__mut { "—" }
+                                }
+                            }
+                            @if item.billing.is_some() || item.metered_billing.is_some() {
+                                td.ed-grid__sm {
+                                    @match comp.converted_monthly {
+                                        Some(conv_m) => {
+                                            b { (format_amount(conv_m, display_cur)) }
+                                            " " (crate::i18n::tr(lang, "/mo", "/мес"))
+                                        }
+                                        None => { span.ed-grid__mut { "—" } }
+                                    }
+                                }
+                                td.ed-grid__sm {
+                                    @if comp.total_spend > 0 {
+                                        b { (format_amount(comp.total_spend, display_cur)) }
+                                        " "
+                                        span.ed-grid__mut.ed-grid__sm {
+                                            "(" (comp.payment_count) ")"
+                                        }
+                                    } @else if item.metered_billing.is_some() && comp.payment_count == 0 {
+                                        span.ed-grid__mut { "—" }
+                                    } @else {
+                                        span.ed-grid__mut { "0 " (currency_symbol(display_cur)) }
+                                    }
+                                    @if !comp.spend_complete {
+                                        " · " span style="color: var(--warm);" {
+                                            (crate::i18n::tr(lang, "Incomplete", "Неполный итог"))
                                         }
                                     }
-                                    td.ed-grid__sm {
-                                        @if comp.total_spend > 0 {
-                                            b { (format_amount(comp.total_spend, display_cur)) }
-                                            " "
-                                            span.ed-grid__mut.ed-grid__sm {
-                                                "(" (comp.payment_count) ")"
-                                            }
-                                        } @else {
-                                            span.ed-grid__mut { "0 " (currency_symbol(display_cur)) }
-                                        }
-                                        @if !comp.spend_complete {
-                                            " · " span style="color: var(--warm);" {
-                                                (crate::i18n::tr(lang, "Incomplete", "Неполный итог"))
-                                            }
-                                        }
-                                    }
+                                }
+                            } @else {
+                                td.ed-grid__mut { "—" }
+                                td.ed-grid__mut { "—" }
+                            }
+                            @match (item.billing.as_ref(), item.metered_billing.as_ref()) {
+                                (Some(b), _) => {
                                     td.ed-grid__sm {
                                         @if b.auto_renew {
                                             span style="color: var(--green);" {
@@ -705,12 +740,18 @@ pub(crate) async fn servers_billing(
                                         }
                                     }
                                 }
-                                None => {
-                                    td.ed-grid__mut { "—" }
-                                    td.ed-grid__mut { (crate::i18n::tr(lang, "unconfigured", "не настроено")) }
+                                (None, Some(_)) => {
                                     td.ed-grid__mut { "—" }
                                     td.ed-grid__mut { "—" }
                                     td.ed-grid__mut { "—" }
+                                    td style="text-align: right;" {
+                                        a.ed-abtn.ed-abtn--secondary.ed-abtn--sm
+                                            href=(format!("/admin/servers/{sid_enc}/setup#rental-billing")) {
+                                            (crate::i18n::tr(lang, "Edit billing", "Изменить условия"))
+                                        }
+                                    }
+                                }
+                                (None, None) => {
                                     td.ed-grid__mut { "—" }
                                     td.ed-grid__mut { "—" }
                                     td.ed-grid__mut { "—" }
@@ -733,8 +774,8 @@ pub(crate) async fn servers_billing(
             p style="font-family: var(--serif); font-size: 13px; color: var(--mute); margin: 6px 0 16px;" {
                 (crate::i18n::tr(
                     lang,
-                    "Select a server to set or update its payment due date, cost, provider billing link, and renewal terms.",
-                    "Выбери сервер, чтобы указать или обновить дату следующей оплаты, стоимость, ссылку на биллинг хостера и параметры продления.",
+                    "Select a server to edit its rental terms or set up billing.",
+                    "Выберите сервер, чтобы настроить оплату или изменить условия аренды.",
                 ))
             }
 
@@ -775,6 +816,10 @@ pub(crate) async fn servers_billing(
                                     (crate::i18n::tr(lang, "Incomplete Total Spend", "Неполный итог выплат"))
                                 }
                             }
+                        } @else if item.metered_billing.is_some() {
+                            span style="color: var(--green); font-weight: 400;" {
+                                (crate::i18n::tr(lang, "Metered billing", "Оплата по потреблению"))
+                            }
                         } @else {
                             span style="color: var(--warm); font-weight: 400;" {
                                 (crate::i18n::tr(lang, "Not configured — click to add", "Не настроено — кликни для ввода"))
@@ -782,95 +827,110 @@ pub(crate) async fn servers_billing(
                         }
                     }
 
-                    form method="post" action=(format!("/admin/servers/{sid_enc}/billing"))
-                         style="margin: 14px 0 4px; max-width: 1080px; display: flex; flex-direction: column; gap: 12px; font-family: var(--mono); font-size: 11px;" {
-                        input type="hidden" name="return_to" value="/admin/servers/billing" {}
+                    @if let Some(metered) = &item.metered_billing {
+                        p.ed-form-hint { (metered_billing_terms(metered, lang)) }
+                    }
+                    @if b_opt.is_none() {
+                        (metered_billing_editor(&sid_enc, "/admin/servers/billing", item.metered_billing.as_ref(), lang))
+                    }
+                    @if item.metered_billing.is_none() {
+                        details open[b_opt.is_some()] {
+                            summary { (crate::i18n::tr(lang, "Fixed-term billing", "Оплата за период")) }
+                                form method="post" action=(format!("/admin/servers/{sid_enc}/billing"))
+                                     style="margin: 14px 0 4px; max-width: 1080px; display: flex; flex-direction: column; gap: 12px; font-family: var(--mono); font-size: 11px;" {
+                                    input type="hidden" name="return_to" value="/admin/servers/billing" {}
+                                    input type="hidden" name="billing_mode" value="calendar" {}
 
-                        div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;" {
-                            div style="flex: 0 0 140px;" {
-                                label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
-                                    (crate::i18n::tr(lang, "Due date", "Дата оплаты"))
-                                }
-                                input type="date" name="due_date" required
-                                       value=(b_opt.map(|b| b.due_date.as_str()).unwrap_or(""))
-                                       style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
-                            }
+                                    div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;" {
+                                        div style="flex: 0 0 140px;" {
+                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                                (crate::i18n::tr(lang, "Due date", "Дата оплаты"))
+                                            }
+                                            input type="date" name="due_date" required
+                                                   value=(b_opt.map(|b| b.due_date.as_str()).unwrap_or(""))
+                                                   style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
+                                        }
 
-                            div style="flex: 0 0 130px;" {
-                                label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
-                                    (crate::i18n::tr(lang, "Billing cycle", "Период"))
-                                }
-                                select name="billing_cycle" style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {
-                                    @let cur_cycle = b_opt.map(|b| b.billing_cycle).unwrap_or(BillingCycle::Monthly);
-                                    option value="monthly" selected[cur_cycle == BillingCycle::Monthly] { (crate::i18n::tr(lang, "Monthly", "1 месяц")) }
-                                    option value="quarterly" selected[cur_cycle == BillingCycle::Quarterly] { (crate::i18n::tr(lang, "Quarterly (3 mo)", "3 месяца")) }
-                                    option value="semi-annual" selected[cur_cycle == BillingCycle::SemiAnnual] { (crate::i18n::tr(lang, "Semi-annual (6 mo)", "6 месяцев")) }
-                                    option value="annual" selected[cur_cycle == BillingCycle::Annual] { (crate::i18n::tr(lang, "Annual (12 mo)", "1 год")) }
-                                }
-                            }
+                                        div style="flex: 0 0 130px;" {
+                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                                (crate::i18n::tr(lang, "Billing cycle", "Период"))
+                                            }
+                                            select name="billing_cycle" style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {
+                                                @let cur_cycle = b_opt.map(|b| b.billing_cycle).unwrap_or(BillingCycle::Monthly);
+                                                option value="monthly" selected[cur_cycle == BillingCycle::Monthly] { (crate::i18n::tr(lang, "Monthly", "1 месяц")) }
+                                                option value="quarterly" selected[cur_cycle == BillingCycle::Quarterly] { (crate::i18n::tr(lang, "Quarterly (3 mo)", "3 месяца")) }
+                                                option value="semi-annual" selected[cur_cycle == BillingCycle::SemiAnnual] { (crate::i18n::tr(lang, "Semi-annual (6 mo)", "6 месяцев")) }
+                                                option value="annual" selected[cur_cycle == BillingCycle::Annual] { (crate::i18n::tr(lang, "Annual (12 mo)", "1 год")) }
+                                            }
+                                        }
 
-                            div style="flex: 0 0 95px;" {
-                                label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
-                                    (crate::i18n::tr(lang, "Amount", "Стоимость"))
-                                }
-                                input type="text" name="amount" placeholder="0.00"
-                                       value=(b_opt.map(|b| format!("{:.2}", b.amount_cents as f64 / 100.0)).unwrap_or_default())
-                                       style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-align: right;" {}
-                            }
+                                        div style="flex: 0 0 95px;" {
+                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                                (crate::i18n::tr(lang, "Amount", "Стоимость"))
+                                            }
+                                            input type="text" name="amount" placeholder="0.00"
+                                                   value=(b_opt.map(|b| format!("{:.2}", b.amount_cents as f64 / 100.0)).unwrap_or_default())
+                                                   style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-align: right;" {}
+                                        }
 
-                            div style="flex: 0 0 80px;" {
-                                label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
-                                    (crate::i18n::tr(lang, "Currency", "Валюта"))
-                                }
-                                input list="currency_list" name="currency" maxlength="8"
-                                       value=(b_opt.map(|b| b.currency.as_str()).unwrap_or("EUR"))
-                                       style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-transform: uppercase; text-align: center;" {}
-                            }
+                                        div style="flex: 0 0 80px;" {
+                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                                (crate::i18n::tr(lang, "Currency", "Валюта"))
+                                            }
+                                            input list="currency_list" name="currency" maxlength="8"
+                                                   value=(b_opt.map(|b| b.currency.as_str()).unwrap_or("EUR"))
+                                                   style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-transform: uppercase; text-align: center;" {}
+                                        }
 
-                            div style="flex: 0 0 110px;" {
-                                label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;"
-                                      title=(crate::i18n::tr(lang, "Past cycles already paid (history record)", "Сколько циклов было оплачено ранее (запись в историю)")) {
-                                    (crate::i18n::tr(lang, "Past paid", "Оплачено ранее"))
-                                }
-                                input type="number" min="0" max="120" name="initial_payments_count" placeholder="0"
-                                       style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-align: right;" {}
-                            }
+                                        div style="flex: 0 0 110px;" {
+                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;"
+                                                  title=(crate::i18n::tr(lang, "Past cycles already paid (history record)", "Сколько циклов было оплачено ранее (запись в историю)")) {
+                                                (crate::i18n::tr(lang, "Past paid", "Оплачено ранее"))
+                                            }
+                                            input type="number" min="0" max="120" name="initial_payments_count" placeholder="0"
+                                                   style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-align: right;" {}
+                                        }
 
-                            div style="margin-left: auto; padding-bottom: 6px;" {
-                                label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--ink); font-size: 11px;" {
-                                    @let auto = b_opt.map(|b| b.auto_renew).unwrap_or(false);
-                                    input type="checkbox" name="auto_renew" value="1" checked[auto] {}
-                                    (crate::i18n::tr(lang, "Auto-renewal (card charge)", "Автосписание с карты"))
+                                        div style="margin-left: auto; padding-bottom: 6px;" {
+                                            label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--ink); font-size: 11px;" {
+                                                @let auto = b_opt.map(|b| b.auto_renew).unwrap_or(false);
+                                                input type="checkbox" name="auto_renew" value="1" checked[auto] {}
+                                                (crate::i18n::tr(lang, "Auto-renewal (card charge)", "Автосписание с карты"))
+                                            }
+                                        }
+                                    }
+
+                                    div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;" {
+                                        div style="flex: 1.2 1 240px;" {
+                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                                (crate::i18n::tr(lang, "Hoster portal URL", "Ссылка на кабинет хостера"))
+                                            }
+                                            input type="url" name="billing_url" placeholder="https://..."
+                                                   value=(b_opt.and_then(|b| b.billing_url.as_deref()).unwrap_or(""))
+                                                   style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
+                                        }
+
+                                        div style="flex: 1 1 200px;" {
+                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                                (crate::i18n::tr(lang, "Notes / contract", "Заметки / договор"))
+                                            }
+                                            input type="text" name="notes" placeholder=(crate::i18n::tr(lang, "Account, card, contract...", "Аккаунт, карта, заметка..."))
+                                                   value=(b_opt.and_then(|b| b.notes.as_deref()).unwrap_or(""))
+                                                   style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
+                                        }
+
+                                        div style="flex: 0 0 auto;" {
+                                            button type="submit" class="ed-abtn ed-abtn--primary"
+                                                   style="height: 32px; padding: 0 16px; display: inline-flex; align-items: center; gap: 6px; box-sizing: border-box;" {
+                                                (icon("check")) " " (crate::i18n::tr(lang, "Save parameters", "Сохранить"))
+                                            }
+                                        }
+                                    }
                                 }
-                            }
                         }
-
-                        div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;" {
-                            div style="flex: 1.2 1 240px;" {
-                                label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
-                                    (crate::i18n::tr(lang, "Hoster portal URL", "Ссылка на кабинет хостера"))
-                                }
-                                input type="url" name="billing_url" placeholder="https://..."
-                                       value=(b_opt.and_then(|b| b.billing_url.as_deref()).unwrap_or(""))
-                                       style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
-                            }
-
-                            div style="flex: 1 1 200px;" {
-                                label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
-                                    (crate::i18n::tr(lang, "Notes / contract", "Заметки / договор"))
-                                }
-                                input type="text" name="notes" placeholder=(crate::i18n::tr(lang, "Account, card, contract...", "Аккаунт, карта, заметка..."))
-                                       value=(b_opt.and_then(|b| b.notes.as_deref()).unwrap_or(""))
-                                       style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
-                            }
-
-                            div style="flex: 0 0 auto;" {
-                                button type="submit" class="ed-abtn ed-abtn--primary"
-                                       style="height: 32px; padding: 0 16px; display: inline-flex; align-items: center; gap: 6px; box-sizing: border-box;" {
-                                    (icon("check")) " " (crate::i18n::tr(lang, "Save parameters", "Сохранить"))
-                                }
-                            }
-                        }
+                    }
+                    @if b_opt.is_some() || item.metered_billing.is_some() {
+                        (clear_billing_form(&sid_enc, "/admin/servers/billing", b_opt.is_none(), lang))
                     }
                 }
             }
@@ -878,6 +938,28 @@ pub(crate) async fn servers_billing(
     };
 
     Ok(render_page(&state, "servers", &theme, &accent, lang, body).await)
+}
+
+pub(crate) fn clear_billing_form(
+    sid_enc: &str,
+    return_to: &str,
+    expected_metered: bool,
+    lang: Locale,
+) -> Markup {
+    let mode = if expected_metered {
+        "clear-metered"
+    } else {
+        "clear-calendar"
+    };
+    html! {
+        form.ed-form-actions method="post" action=(format!("/admin/servers/{sid_enc}/billing")) {
+            input type="hidden" name="return_to" value=(return_to);
+            input type="hidden" name="billing_mode" value=(mode);
+            button.ed-abtn.ed-abtn--danger.ed-abtn--sm type="submit" {
+                (crate::i18n::tr(lang, "Clear billing configuration", "Сбросить настройки оплаты"))
+            }
+        }
+    }
 }
 
 fn billing_server_identity(item: &ServerBillingItem, lang: Locale) -> Markup {

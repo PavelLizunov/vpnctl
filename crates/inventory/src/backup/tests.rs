@@ -191,6 +191,15 @@ async fn restore_preserves_destination_owner_group_and_mode() {
     assert_eq!(after.mode() & 0o7777, before.mode() & 0o7777);
     let restored = SqliteInventory::open(&target).await.unwrap();
     assert_eq!(restored.list_servers().await.unwrap().len(), 1);
+    let billing = restored
+        .get_server_metered_billing(&vpnctl_core::ServerId("de".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(billing.monthly_estimate_micros, 7_123_456);
+    assert_eq!(billing.hourly_rate_micros, None);
+    assert_eq!(billing.cadence, crate::MeteredBillingCadence::TenMinutes);
+    assert_eq!(billing.currency, "EUR");
     restored.close().await;
 }
 
@@ -262,6 +271,17 @@ async fn populated_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
         jump_via: None,
         usage_coefficient: 1.0,
     })
+    .await
+    .unwrap();
+    inv.set_server_metered_billing(
+        &ServerId("de".into()),
+        &crate::ServerMeteredBillingInput {
+            currency: "EUR".into(),
+            monthly_estimate_micros: 7_123_456,
+            hourly_rate_micros: None,
+            cadence: crate::MeteredBillingCadence::TenMinutes,
+        },
+    )
     .await
     .unwrap();
     inv.grant(&UserId("alice".into()), &ServerId("de".into()))

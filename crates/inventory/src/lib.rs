@@ -44,8 +44,9 @@ pub use quality::{QUALITY_MIN_SAMPLES, ServiceQualitySample, ServiceQualityScore
 pub use sqlite::{
     AccessBucket, AdminAlert, AuditEntry, Ban, BillingCycle, BoostySettings, ConversionResult,
     CurrencyRate, CurrencySettings, CurrencySettingsInput, FleetBillingSummary, HeavyUser,
-    NodeHealthRow, NodeNicDelta, NodeNicUsage, P100_TOKEN_PREFIX, ProxyMaskedStats, ServerBilling,
-    ServerBillingInput, ServerBillingItem, ServerBillingSummaryItem, ServerLiveActivity,
+    MeteredBillingCadence, NodeHealthRow, NodeNicDelta, NodeNicUsage, P100_TOKEN_PREFIX,
+    ProxyMaskedStats, ServerBilling, ServerBillingInput, ServerBillingItem,
+    ServerBillingSummaryItem, ServerLiveActivity, ServerMeteredBilling, ServerMeteredBillingInput,
     ServerPayment, ServerPaymentInput, ServerRole, ServerTrafficLimit, SharingSignals,
     SqliteInventory, SqliteInventoryError, SubAccessAggregates, SubAccessEntry,
     SubAccessEntryInput, SubDeviceFp, SubOriginAsn, SubOriginCountry, SubOriginIp,
