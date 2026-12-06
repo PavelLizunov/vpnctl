@@ -510,8 +510,26 @@ impl SqliteInventory {
         server_id: &ServerId,
         window_hours: u32,
     ) -> Result<Vec<crate::quality::ServiceQualitySample>> {
-        let rows = sqlx::query(
-            "SELECT * FROM server_quality_samples
+        // Keep the window and epoch filtering in SQLite and transfer the ordered
+        // samples together. A fleet ranking reads tens of thousands of samples.
+        let samples: String = sqlx::query_scalar(
+            "SELECT json_group_array(json_object(
+                 'ts', ts,
+                 'server_id', server_id,
+                 'vantage', vantage,
+                 'target_count', target_count,
+                 'available_targets', available_targets,
+                 'attempts', attempts,
+                 'successes', successes,
+                 'tcp_rtt_ms', json(tcp_rtt_ms_json),
+                 'control_attempts', control_attempts,
+                 'control_successes', control_successes,
+                 'control_rtt_ms', json(control_rtt_ms_json),
+                 'icmp_attempts', icmp_attempts,
+                 'icmp_successes', icmp_successes,
+                 'icmp_rtt_ms', json(icmp_rtt_ms_json)
+             ) ORDER BY ts ASC, id ASC)
+             FROM server_quality_samples
              WHERE server_id = ?1
                AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
                AND measurement_epoch = (
@@ -520,16 +538,13 @@ impl SqliteInventory {
                    ORDER BY id DESC LIMIT 1)
                AND EXISTS(SELECT 1 FROM audit_log
                           WHERE target = ?1 AND action = 'server.deploy'
-                            AND id > (SELECT quality_deploy_audit_floor FROM servers WHERE id = ?1))
-             ORDER BY ts ASC, id ASC",
+                            AND id > (SELECT quality_deploy_audit_floor FROM servers WHERE id = ?1))",
         )
         .bind(&server_id.0)
         .bind(format!("-{window_hours} hours"))
-        .fetch_all(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        rows.into_iter()
-            .map(row_to_service_quality_sample)
-            .collect()
+        Ok(serde_json::from_str(&samples)?)
     }
 
     pub async fn provisioned_service_quality_for_server(

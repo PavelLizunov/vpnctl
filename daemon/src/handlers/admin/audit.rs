@@ -186,6 +186,9 @@ pub(crate) async fn audit(
             }
         }
         form.ed-form-inline.ed-form-inline--boxed method="get" action="/admin/audit" {
+            @if !hiding {
+                input type="hidden" name="hide" value="none";
+            }
             label.ed-form-label for="audit-actor" { (crate::i18n::tr(lang, "actor", "автор")) }
             select.ed-field #audit-actor name="actor"
                    title=(crate::i18n::tr(

@@ -14,7 +14,8 @@
 - On dashboard routes, Overview reads quality and alerts, Activity reads uptime
   and selected-window traffic, and Sharing reads account-sharing signals.
   Overview also includes the existing sharing summary. The fleet table always
-  uses the 24-hour traffic window.
+  uses the 24-hour traffic window. The quality reader returns the ordered
+  samples for the active measurement epoch in one SQLite result per window.
 - On server detail routes, full traffic history is read for Activity and
   resource and quality history for Status. Setup continues to report the
   latest available service observation. Missing observations are shown as unknown.

@@ -534,6 +534,7 @@
 .ed-status-tile__k { font-family: var(--mono); font-size: 9px; color: var(--mute); letter-spacing: 0.1em; text-transform: uppercase; white-space: nowrap; }
 .ed-status-tile__v { margin-top: 2px; font-family: var(--serif); font-size: 18px; line-height: 1.1; }
 .ed-status-tile.warn { background: color-mix(in oklab, var(--warm) 15%, var(--paper)); }
+.ed-status-tile.warn .ed-status-tile__k { color: var(--ink); }
 .ed-status-tile.warn .ed-status-tile__v { color: var(--warm) !important; font-weight: 700; }
 .ed-detail-grid { display: grid; grid-template-columns: minmax(260px, 300px) minmax(0, 1fr); gap: 24px; align-items: start; }
 .ed-user-overview { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 28px; align-items: start; }

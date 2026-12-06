@@ -72,7 +72,8 @@ pub(in crate::handlers::admin::legacy) fn server_detail_kernel_inventory_section
                     " · " (tr(lang, "measured ", "измерено ")) (humanize_age(age, lang))
                 }
             }
-            table style="width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11px;" {
+            table tabindex="0" aria-label=(tr(lang, "Kernel versions", "Версии ядер"))
+                  style="width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11px;" {
                 thead { tr style="border-bottom: 1px solid var(--ink);" {
                     th style="text-align:left;padding:5px 8px;" { (tr(lang, "declared kernel", "объявленное ядро")) }
                     th style="text-align:left;padding:5px 8px;" { (tr(lang, "installed", "установлено")) }

@@ -370,10 +370,10 @@ pub(crate) async fn server_delete_confirm(
         form method="post"
              action=(format!("/admin/servers/{}/delete", path_segment_encode(&server_id_str)))
              style="display: flex; gap: 10px; align-items: baseline; padding: 14px 16px; border: 1px solid var(--rule); margin: 16px 0;" {
-            label style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase;" {
+            label for="delete-server-confirm" style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase;" {
                 (tr(lang, "confirm id", "подтверди ID"))
             }
-            input type="text" name="confirm" required="required"
+            input id="delete-server-confirm" type="text" name="confirm" required="required"
                   autocomplete="off"
                   style="flex: 1; max-width: 280px; padding: 4px 8px; border: 1px solid var(--rule-s); background: var(--paper); font-family: var(--mono); font-size: 12px; color: var(--ink);";
             button type="submit"

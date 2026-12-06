@@ -548,13 +548,13 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                         ))
                         span.ed-mono { "~/.ssh/authorized_keys" }
                         (crate::i18n::tr(lang, ". The pubkey lives in the ", " этого сервера. Pubkey лежит в секции "))
-                        a href="#deploy-ssh-key" style="color: var(--ink);" {
+                        a href="/admin/settings/system#deploy-ssh-key" style="color: var(--ink);" {
                             b { (crate::i18n::tr(lang, "Deploy SSH key", "Deploy SSH-ключ")) }
                         }
                         (crate::i18n::tr(
                             lang,
-                            " section below — copy it once, then ",
-                            " ниже — скопируй один раз, затем ",
+                            " section under System. Copy it once, then ",
+                            " на вкладке «Система». Скопируй один раз, затем ",
                         ))
                         em { (crate::i18n::tr(lang, "send test message", "отправить тестовое сообщение")) }
                         (crate::i18n::tr(lang, " confirms the path works.", " подтвердит что путь работает."))
