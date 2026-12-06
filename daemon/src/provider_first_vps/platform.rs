@@ -295,7 +295,7 @@ impl OrderPlatform for Platform<'_> {
         let events = run_pinned_redeploy(
             server,
             state.inv.clone(),
-            state.registry.clone(),
+            Arc::clone(&state.registry),
             path,
             Arc::new(transport),
         );
