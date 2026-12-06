@@ -59,7 +59,7 @@ pub use sqlite::{
     validate_due_date,
 };
 
-pub use sqlite::{ServersCampAutoPolicy, ServersCampCutover, ServersCampJob};
+pub use sqlite::{ProviderVpsOrder, ServersCampAutoPolicy, ServersCampCutover, ServersCampJob};
 
 pub use sqlite::{
     CORP_MAX_REVISION, CorpCompany, CorpCompanySession, CorpCredentials, CorpInventory,

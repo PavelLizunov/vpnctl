@@ -1,4 +1,4 @@
-mod api;
+pub(crate) mod api;
 mod automatic;
 mod probe;
 mod stage;

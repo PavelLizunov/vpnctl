@@ -2,6 +2,13 @@
 
 Deferred work items with enough context to pick up cold. Newest first.
 
+## Link an existing provider VPS in Admin
+
+Add **Link existing VPS** to verify the provider resource and exact address
+and attach its provider identity and observed settings to the existing
+inventory row. Use provider read-back and any recorded order. Create no VPS
+and preserve access, subscriptions and SSH routing.
+
 ## Editable Corp telephony
 
 P2 runtime limitation confirmed before portal guard: Corp currently forces

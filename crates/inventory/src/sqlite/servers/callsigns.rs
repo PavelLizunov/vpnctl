@@ -160,7 +160,7 @@ impl ServerCallsignClaim {
             ));
         }
         self.inventory
-            .insert_server(server, Some(actor), values, Some(self.name))
+            .insert_server(server, Some(actor), values, Some(self.name), false)
             .await
     }
 }

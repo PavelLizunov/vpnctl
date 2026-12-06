@@ -238,6 +238,7 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
     };
     drop(crate::corp_egress::spawn_refresh(state.clone()));
     crate::serverscamp::spawn(state.clone());
+    crate::provider_first_vps::spawn(state.clone());
     Ok((router(state), writer_handle))
 }
 

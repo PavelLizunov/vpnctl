@@ -19,6 +19,8 @@ mod icon_fixtures;
 mod monitoring;
 #[path = "admin_smoke/private_checks.rs"]
 mod private_checks;
+#[path = "admin_smoke/provider_first_vps.rs"]
+mod provider_first_vps;
 #[path = "admin_smoke/provisioning_delivery.rs"]
 mod provisioning_delivery;
 #[path = "admin_smoke/readiness_quality_spec.rs"]

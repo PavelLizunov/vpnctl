@@ -29,18 +29,70 @@ pub fn run_redeploy(
     run_redeploy_with_transport(server, inv, registry, deploy_key_path, None)
 }
 
-pub(super) fn run_redeploy_with_transport(
+pub(crate) fn run_redeploy_with_transport(
     server: Server,
     inv: SqliteInventory,
     registry: Arc<Registry>,
     deploy_key_path: PathBuf,
     transport: Option<Arc<dyn SshTransport>>,
 ) -> impl Stream<Item = BootstrapEvent> + Send + 'static {
+    start_redeploy(server, inv, registry, deploy_key_path, transport, false)
+}
+
+pub(crate) const PINNED_DEPLOY_CONFLICT: &str = "inventory-configuration-conflict";
+pub(crate) const PINNED_DEPLOY_STORAGE: &str = "inventory-registration-failed";
+
+pub(crate) fn same_server_configuration(server: &Server, expected: &Server) -> bool {
+    server.id == expected.id
+        && server.address == expected.address
+        && server.hoster == expected.hoster
+        && server.ssh_port == expected.ssh_port
+        && server.ssh_user == expected.ssh_user
+        && server.jump_via == expected.jump_via
+        && server.trusted_host_fingerprint == expected.trusted_host_fingerprint
+        && server.kernels == expected.kernels
+        && server.enabled_protocols == expected.enabled_protocols
+}
+
+pub(crate) fn run_pinned_redeploy(
+    server: Server,
+    inv: SqliteInventory,
+    registry: Arc<Registry>,
+    deploy_key_path: PathBuf,
+    transport: Arc<dyn SshTransport>,
+) -> impl Stream<Item = BootstrapEvent> + Send + 'static {
+    start_redeploy(
+        server,
+        inv,
+        registry,
+        deploy_key_path,
+        Some(transport),
+        true,
+    )
+}
+
+fn start_redeploy(
+    server: Server,
+    inv: SqliteInventory,
+    registry: Arc<Registry>,
+    deploy_key_path: PathBuf,
+    transport: Option<Arc<dyn SshTransport>>,
+    pinned: bool,
+) -> impl Stream<Item = BootstrapEvent> + Send + 'static {
     let (tx, rx) = mpsc::channel::<BootstrapEvent>(64);
     match DeployGuard::try_acquire(&server.id.0) {
         Some(guard) => {
             tokio::spawn(async move {
-                redeploy_pipeline(server, inv, registry, deploy_key_path, tx, transport).await;
+                redeploy_pipeline(
+                    server,
+                    inv,
+                    registry,
+                    deploy_key_path,
+                    tx,
+                    transport,
+                    pinned,
+                )
+                .await;
                 drop(guard);
             });
         }
@@ -112,7 +164,7 @@ pub(super) fn run_redeploy_after_wait(
             }
             tokio::time::sleep(DEPLOY_SLOT_POLL).await;
         };
-        redeploy_pipeline(server, inv, registry, deploy_key_path, tx, None).await;
+        redeploy_pipeline(server, inv, registry, deploy_key_path, tx, None, false).await;
         drop(guard);
     });
     ReceiverStream::new(rx)
@@ -269,6 +321,7 @@ async fn redeploy_pipeline(
     deploy_key_path: PathBuf,
     tx: mpsc::Sender<BootstrapEvent>,
     transport: Option<Arc<dyn SshTransport>>,
+    pinned: bool,
 ) {
     let mut activity = DeployActivityHandle::start(&inv, &server.id.0);
     macro_rules! send_step {
@@ -297,11 +350,25 @@ async fn redeploy_pipeline(
         }};
     }
 
-    let server = match inv.get_server(&server.id).await {
-        Ok(Some(server)) => server,
-        Ok(None) => fail!(@report "deploy", "server was removed before deploy".to_string()),
-        Err(e) => fail!("deploy", "cannot refresh server before bootstrap: {e}"),
+    let conflict_phase = if pinned {
+        PINNED_DEPLOY_CONFLICT
+    } else {
+        "deploy"
     };
+    let storage_phase = if pinned {
+        PINNED_DEPLOY_STORAGE
+    } else {
+        "deploy"
+    };
+    let current_server = match inv.get_server(&server.id).await {
+        Ok(Some(server)) => server,
+        Ok(None) => fail!(@report conflict_phase, "server was removed before deploy".to_string()),
+        Err(e) => fail!(storage_phase, "cannot refresh server before bootstrap: {e}"),
+    };
+    if pinned && !same_server_configuration(&current_server, &server) {
+        fail!(PINNED_DEPLOY_CONFLICT, "inventory changed before deploy");
+    }
+    let server = current_server;
     let redirect = format!("/admin/servers/{}", path_segment_encode(&server.id.0));
     let mut ssh_errors: Vec<String> = Vec::new();
     let mut ssh_kernels_pushed: Vec<String> = Vec::new();
@@ -340,9 +407,15 @@ async fn redeploy_pipeline(
     };
     let current_server = match inv.get_server(&server.id).await {
         Ok(Some(server)) => server,
-        Ok(None) => fail!(@report "deploy", "server was removed before deploy".to_string()),
-        Err(e) => fail!("deploy", "cannot refresh server before deploy: {e}"),
+        Ok(None) => fail!(@report conflict_phase, "server was removed before deploy".to_string()),
+        Err(e) => fail!(storage_phase, "cannot refresh server before deploy: {e}"),
     };
+    if pinned && !same_server_configuration(&current_server, &server) {
+        fail!(
+            PINNED_DEPLOY_CONFLICT,
+            "inventory changed while preparing deploy"
+        );
+    }
     if current_server.enabled_protocols != server.enabled_protocols
         || current_server.kernels != server.kernels
     {
@@ -396,9 +469,13 @@ async fn redeploy_pipeline(
         fail!(@report "deploy", format!("deploy skipped — {reason}."));
     }
 
-    let jump = match inv.resolve_jump_host(&server).await {
-        Ok(j) => j,
-        Err(e) => fail!("deploy", "jump host resolution failed: {e}"),
+    let jump = if pinned {
+        None // The supplied transport already has the verified route.
+    } else {
+        match inv.resolve_jump_host(&server).await {
+            Ok(j) => j,
+            Err(e) => fail!("deploy", "jump host resolution failed: {e}"),
+        }
     };
 
     let ssh = SubprocessSshTransport::new(

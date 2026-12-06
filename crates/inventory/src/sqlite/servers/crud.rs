@@ -6,7 +6,7 @@ use vpnctl_core::{KernelId, ProtocolId, Server, ServerId};
 impl SqliteInventory {
     /// Low-level insertion for imports and existing inventory fixtures.
     pub async fn add_server(&self, s: &Server) -> Result<()> {
-        self.insert_server(s, None, &[], None).await
+        self.insert_server(s, None, &[], None, false).await
     }
 
     /// Register a node once, checking its canonical address and auditing atomically.
@@ -21,7 +21,18 @@ impl SqliteInventory {
         actor: &str,
         values: &[(&str, &str)],
     ) -> Result<()> {
-        self.insert_server(s, Some(actor), values, None).await
+        self.insert_server(s, Some(actor), values, None, false)
+            .await
+    }
+
+    /// Register a server with its initial protocols hidden from client delivery.
+    pub async fn register_unlisted_server_with_secrets(
+        &self,
+        s: &Server,
+        actor: &str,
+        values: &[(&str, &str)],
+    ) -> Result<()> {
+        self.insert_server(s, Some(actor), values, None, true).await
     }
 
     pub async fn register_server_with_identity(
@@ -43,6 +54,7 @@ impl SqliteInventory {
         registration_actor: Option<&str>,
         values: &[(&str, &str)],
         callsign: Option<&str>,
+        protocols_hidden: bool,
     ) -> Result<()> {
         let literal_ip = s.address.parse::<std::net::IpAddr>().ok();
         let addresses = if callsign.is_some() && literal_ip.is_none() {
@@ -112,11 +124,14 @@ impl SqliteInventory {
         }
 
         for proto in &s.enabled_protocols {
-            sqlx::query("INSERT INTO server_protocols (server_id, protocol_id) VALUES (?1, ?2)")
-                .bind(&s.id.0)
-                .bind(&proto.0)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO server_protocols (server_id, protocol_id, hidden) VALUES (?1, ?2, ?3)",
+            )
+            .bind(&s.id.0)
+            .bind(&proto.0)
+            .bind(protocols_hidden)
+            .execute(&mut *tx)
+            .await?;
         }
 
         for ip in addresses {

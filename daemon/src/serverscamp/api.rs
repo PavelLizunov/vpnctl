@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-mod clouding;
+pub(crate) mod clouding;
 pub(super) use clouding::Profile as CloudingProfile;
 
 const BASE: &str = "https://platform.serverscamp.com/api/v1";
