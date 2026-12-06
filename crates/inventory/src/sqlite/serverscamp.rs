@@ -2,7 +2,7 @@ use std::{fmt, net::Ipv4Addr};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::{Sqlite, Transaction};
-use vpnctl_core::{Server, ServerId, valid_clouding_id};
+use vpnctl_core::{Server, ServerId, valid_clouding_id, valid_serverspace_id};
 
 use super::servers::DEPLOY_INPUT_REVISION_SQL;
 use super::{Result, SqliteInventory, SqliteInventoryError};
@@ -43,11 +43,17 @@ fn is_clouding(hoster: &str) -> bool {
     hoster.eq_ignore_ascii_case("clouding") || hoster.eq_ignore_ascii_case("clouding.io")
 }
 
+fn is_serverspace(hoster: &str) -> bool {
+    hoster.eq_ignore_ascii_case("serverspace") || hoster.eq_ignore_ascii_case("serverspace.io")
+}
+
 fn valid_provider_vps_id(hoster: &str, id: &str) -> bool {
     if hoster.eq_ignore_ascii_case("serverscamp") {
         vpnctl_crypto::is_valid_uuid(id)
     } else if is_clouding(hoster) {
         valid_clouding_id(id)
+    } else if is_serverspace(hoster) {
+        valid_serverspace_id(id)
     } else {
         false
     }
@@ -407,6 +413,7 @@ impl SqliteInventory {
             || address == original.address
             || !vpnctl_host_fingerprint::validate_shape(change.fingerprint)
             || !valid_provider_vps_id(&original.hoster, change.provider_vps_id)
+            || (is_serverspace(&original.hoster) && original.jump_via.is_some())
             || (change.clear_jump_via
                 && (!is_clouding(&original.hoster) || original.jump_via.is_none()))
         {
