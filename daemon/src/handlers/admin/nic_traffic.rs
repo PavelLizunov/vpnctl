@@ -11,7 +11,6 @@ use crate::{
     i18n::{Locale, tr},
 };
 
-#[derive(Clone)]
 pub(crate) struct NicWindow {
     start: i64,
     pub now: i64,

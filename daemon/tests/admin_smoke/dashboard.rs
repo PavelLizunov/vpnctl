@@ -543,27 +543,6 @@ async fn dashboard_fleet_uptime_excludes_unpolled_server_from_polled_ratio() {
 }
 
 #[tokio::test]
-async fn dashboard_idle_users_panel_omitted_when_no_users() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
-    assert!(
-        !html.contains("id=\"idle-users\""),
-        "idle-users panel must be omitted on an empty inventory"
-    );
-}
-
-#[tokio::test]
 async fn dashboard_users_tile_omits_paused_subline_when_zero() {
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);

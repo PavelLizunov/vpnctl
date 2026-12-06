@@ -10,6 +10,44 @@ use vpnctld::router;
 use crate::common::*;
 
 #[tokio::test]
+async fn server_setup_distinguishes_inactive_services_and_missing_observations() {
+    let dir = TempDir::new().unwrap();
+    let state = state(&dir).await;
+    seed(&state.inv, 1, 0, &[]).await;
+    state
+        .inv
+        .record_node_health(
+            &ServerId("s0".into()),
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let html = fetch_html(router(state), "/admin/servers/s0/setup").await;
+    for (label, expected) in [
+        ("sing-box service active", "Inactive"),
+        ("fail2ban active", "No observation"),
+        ("sing-box.log under the 500 MiB alert", "No observation"),
+    ] {
+        let row = html.split("<tr>").find(|row| row.contains(label)).unwrap();
+        assert!(row.split("</tr>").next().unwrap().contains(expected));
+    }
+}
+
+#[tokio::test]
 async fn operator_can_edit_provider_without_changing_the_subscription_label() {
     let dir = TempDir::new().unwrap();
     let state = state(&dir).await;

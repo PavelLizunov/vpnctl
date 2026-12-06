@@ -292,20 +292,21 @@ impl SqliteInventory {
         window_hours: u32,
     ) -> Result<UptimeStat> {
         let row = sqlx::query(
-            "WITH samples AS (
-                SELECT sample_seq, ts, sing_box_active FROM node_health
+            "WITH counts AS (
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN sing_box_active = 1 THEN 1 ELSE 0 END) AS up_count,
+                       SUM(CASE WHEN sing_box_active = 0 THEN 1 ELSE 0 END) AS down_count,
+                       SUM(CASE WHEN sing_box_active IS NULL THEN 1 ELSE 0 END) AS unknown_count,
+                       MAX(CASE WHEN sing_box_active = 0 THEN sample_seq END) AS last_outage_seq,
+                       MAX(sample_seq) AS last_probe_seq
+                FROM node_health
                 WHERE server_id = ?1
                   AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
              )
-             SELECT
-                COUNT(*) AS total,
-                SUM(CASE WHEN sing_box_active = 1 THEN 1 ELSE 0 END) AS up_count,
-                SUM(CASE WHEN sing_box_active = 0 THEN 1 ELSE 0 END) AS down_count,
-                SUM(CASE WHEN sing_box_active IS NULL THEN 1 ELSE 0 END) AS unknown_count,
-                (SELECT ts FROM samples WHERE sing_box_active = 0
-                 ORDER BY sample_seq DESC LIMIT 1) AS last_outage,
-                (SELECT ts FROM samples ORDER BY sample_seq DESC LIMIT 1) AS last_probe
-             FROM samples",
+             SELECT total, up_count, down_count, unknown_count,
+                    (SELECT ts FROM node_health WHERE sample_seq = last_outage_seq) AS last_outage,
+                    (SELECT ts FROM node_health WHERE sample_seq = last_probe_seq) AS last_probe
+             FROM counts",
         )
         .bind(&server_id.0)
         .bind(format!("-{window_hours} hours"))

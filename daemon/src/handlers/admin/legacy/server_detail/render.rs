@@ -77,14 +77,18 @@ pub(super) async fn server_detail_render(
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let user_count = users.len();
-    let all_users = state
-        .inv
-        .list_users()
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let drift_requested = tab == ServerTab::Protocols && query.drift_live();
+    let all_users = if matches!(tab, ServerTab::Grants | ServerTab::Activity) || drift_requested {
+        state
+            .inv
+            .list_users()
+            .await
+            .map_err(|e| internal_error(e.into()))?
+    } else {
+        Vec::new()
+    };
     let granted_user_ids: HashSet<vpnctl_core::UserId> =
         users.iter().map(|u| u.id.clone()).collect();
-    let known_user_ids: HashSet<&str> = all_users.iter().map(|user| user.id.0.as_str()).collect();
 
     let latest = state
         .inv
@@ -158,30 +162,73 @@ pub(super) async fn server_detail_render(
             Default::default()
         };
 
-    let uptime_24h = state.inv.uptime_for_server(&sid, 24).await.ok();
-    let uptime_7d = state.inv.uptime_for_server(&sid, 24 * 7).await.ok();
-    let uptime_30d = state.inv.uptime_for_server(&sid, 24 * 30).await.ok();
-    let quality_24h = state
-        .inv
-        .provisioned_service_quality_for_server(&sid, 24, vpnctl_inventory::QUALITY_MIN_SAMPLES)
-        .await
-        .ok();
-    let quality_7d = state
-        .inv
-        .provisioned_service_quality_for_server(&sid, 24 * 7, vpnctl_inventory::QUALITY_MIN_SAMPLES)
-        .await
-        .ok();
-    let quality_history = state
-        .inv
-        .provisioned_service_quality_samples_for_server(&sid, 24)
-        .await
-        .unwrap_or_default();
     let path_now = chrono::Utc::now();
-    let tcp_path = state
-        .inv
-        .current_service_path(&sid, path_now, crate::quality_poller::path_max_age_secs())
-        .await;
-    let path_incidents = state.inv.service_path_incidents(&sid, 20).await;
+    let (
+        uptime_24h,
+        uptime_7d,
+        uptime_30d,
+        quality_24h,
+        quality_7d,
+        quality_history,
+        tcp_path,
+        path_incidents,
+        trend_rows,
+    ) = if tab == ServerTab::Status {
+        let uptime_24h = state.inv.uptime_for_server(&sid, 24).await.ok();
+        let uptime_7d = state.inv.uptime_for_server(&sid, 24 * 7).await.ok();
+        let uptime_30d = state.inv.uptime_for_server(&sid, 24 * 30).await.ok();
+        let quality_24h = state
+            .inv
+            .provisioned_service_quality_for_server(&sid, 24, vpnctl_inventory::QUALITY_MIN_SAMPLES)
+            .await
+            .ok();
+        let quality_7d = state
+            .inv
+            .provisioned_service_quality_for_server(
+                &sid,
+                24 * 7,
+                vpnctl_inventory::QUALITY_MIN_SAMPLES,
+            )
+            .await
+            .ok();
+        let quality_history = state
+            .inv
+            .provisioned_service_quality_samples_for_server(&sid, 24)
+            .await
+            .unwrap_or_default();
+        let tcp_path = state
+            .inv
+            .current_service_path(&sid, path_now, crate::quality_poller::path_max_age_secs())
+            .await;
+        let path_incidents = state.inv.service_path_incidents(&sid, 20).await.ok();
+        let trend_rows = state
+            .inv
+            .recent_node_health_for_server(&sid, 24)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    target = "vpnctld::admin",
+                    server = %sid,
+                    error = %e,
+                    "recent_node_health_for_server (24h sparkline) failed"
+                );
+                Vec::new()
+            });
+
+        (
+            uptime_24h,
+            uptime_7d,
+            uptime_30d,
+            quality_24h,
+            quality_7d,
+            quality_history,
+            tcp_path.ok().flatten(),
+            path_incidents,
+            trend_rows,
+        )
+    } else {
+        Default::default()
+    };
     let assurance_rows = state
         .inv
         .latest_protocol_assurance_for_server(&sid)
@@ -190,127 +237,13 @@ pub(super) async fn server_detail_render(
     let path_current = crate::handlers::admin::path_availability::with_observations(
         &server,
         &state.registry,
-        tcp_path.ok().flatten(),
+        tcp_path,
         &assurance_rows,
         path_now,
     );
     let dnstt_check_server = (state.dnstt_check_runner.is_some()
         && server.enabled_protocols.iter().any(|id| id.0 == "dnstt"))
     .then_some(&sid);
-
-    let trend_rows = state
-        .inv
-        .recent_node_health_for_server(&sid, 24)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                target = "vpnctld::admin",
-                server = %sid,
-                error = %e,
-                "recent_node_health_for_server (24h sparkline) failed"
-            );
-            Vec::new()
-        });
-
-    let live_activity = state
-        .inv
-        .server_live_activity(&sid, 24, crate::clash_poller::poll_interval_secs().saturating_mul(2))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "server_live_activity failed");
-            vpnctl_inventory::ServerLiveActivity::default()
-        });
-
-    let traffic_month = crate::server_traffic::ServerTraffic::load(
-        &state.inv,
-        &sid,
-        chrono::Utc::now().timestamp(),
-    )
-    .await
-    .map_err(|e| internal_error(anyhow::Error::new(e)))?;
-    let now = chrono::Utc::now().timestamp();
-    let nic_day = state
-        .inv
-        .node_nic_usage(
-            &sid,
-            now - 86_400,
-            now,
-            crate::server_traffic::max_gap_seconds(),
-        )
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
-
-    let traffic = state
-        .inv
-        .server_traffic_breakdown(&sid, 24)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "server_traffic_breakdown failed");
-            vpnctl_inventory::TrafficBreakdown {
-                nic_total_bytes: 0,
-                nic_rx_bytes: 0,
-                nic_tx_bytes: 0,
-                attributed_bytes: 0,
-                gap_bytes: 0,
-                nic_samples: 0,
-                nic_iface: None,
-            }
-        });
-
-    // Keep the legacy attribution reader's contract, but display NIC/GAP from
-    // the same validated window used by the daily and monthly activity cards.
-    let traffic = vpnctl_inventory::TrafficBreakdown {
-        nic_total_bytes: nic_day.as_ref().map_or(0, |u| u.total_bytes),
-        nic_rx_bytes: nic_day.as_ref().map_or(0, |u| u.rx_bytes),
-        nic_tx_bytes: nic_day.as_ref().map_or(0, |u| u.tx_bytes),
-        attributed_bytes: traffic.attributed_bytes,
-        gap_bytes: nic_day.as_ref().map_or(0, |u| {
-            u.total_bytes.saturating_sub(traffic.attributed_bytes)
-        }),
-        nic_samples: nic_day.as_ref().map_or(0, |u| u.samples),
-        nic_iface: traffic.nic_iface,
-    };
-
-    let last_server_snap = &telemetry.snapshot;
-    let dns_ptr_map = if let Some(s) = last_server_snap.as_ref() {
-        let mut dst_ips: HashSet<String> = HashSet::new();
-        for c in &s.snapshot.connections {
-            if c.metadata.host.is_empty() && !c.metadata.destination_ip.is_empty() {
-                dst_ips.insert(c.metadata.destination_ip.clone());
-            }
-        }
-        let ips_vec: Vec<String> = dst_ips.into_iter().collect();
-        state
-            .inv
-            .lookup_dns_ptr_bulk(&ips_vec)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "lookup_dns_ptr_bulk failed");
-                HashMap::new()
-            })
-    } else {
-        HashMap::new()
-    };
-
-    let source_user_map = if let Some(s) = last_server_snap.as_ref() {
-        let mut ips: HashSet<String> = HashSet::new();
-        for c in &s.snapshot.connections {
-            if !c.metadata.source_ip.is_empty() {
-                ips.insert(c.metadata.source_ip.clone());
-            }
-        }
-        let ips_vec: Vec<String> = ips.into_iter().collect();
-        state
-            .inv
-            .users_for_source_ips(&ips_vec, 7)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "users_for_source_ips failed");
-                HashMap::new()
-            })
-    } else {
-        HashMap::new()
-    };
 
     let server_secrets = state
         .inv
@@ -343,11 +276,15 @@ pub(super) async fn server_detail_render(
         (None, None)
     };
 
-    let hidden_map = state
-        .inv
-        .list_server_protocols_with_hidden(&sid)
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let hidden_map = if tab == ServerTab::Protocols {
+        state
+            .inv
+            .list_server_protocols_with_hidden(&sid)
+            .await
+            .map_err(|e| internal_error(anyhow::Error::new(e)))?
+    } else {
+        Default::default()
+    };
 
     let routing_error = state
         .inv
@@ -366,23 +303,35 @@ pub(super) async fn server_detail_render(
         crate::handlers::admin::helpers::server_names(&state.inv, &routing_candidates).await?;
     let topology =
         crate::handlers::admin::topology::Topology::load(&state.inv, &routing_candidates).await?;
-    let client_detour_candidates = state
-        .inv
-        .list_fleet_servers()
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let client_detour_candidates = if tab == ServerTab::Setup {
+        state
+            .inv
+            .list_fleet_servers()
+            .await
+            .map_err(|e| internal_error(anyhow::Error::new(e)))?
+    } else {
+        Vec::new()
+    };
 
-    let client_detour_via = state
-        .inv
-        .client_detour_via(&sid)
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let client_detour_via = if tab == ServerTab::Setup {
+        state
+            .inv
+            .client_detour_via(&sid)
+            .await
+            .map_err(|e| internal_error(anyhow::Error::new(e)))?
+    } else {
+        None
+    };
 
-    let reserved_ports = state
-        .inv
-        .get_reserved_ports(&sid)
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let reserved_ports = if tab == ServerTab::Protocols {
+        state
+            .inv
+            .get_reserved_ports(&sid)
+            .await
+            .map_err(|e| internal_error(anyhow::Error::new(e)))?
+    } else {
+        Default::default()
+    };
 
     let display_name = state
         .inv
@@ -409,11 +358,15 @@ pub(super) async fn server_detail_render(
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
 
-    let udp_pair_enabled = state
-        .inv
-        .is_server_udp_pair_enabled(&sid)
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    let udp_pair_enabled = if tab == ServerTab::Protocols {
+        state
+            .inv
+            .is_server_udp_pair_enabled(&sid)
+            .await
+            .map_err(|e| internal_error(anyhow::Error::new(e)))?
+    } else {
+        false
+    };
 
     let (server_billing, metered_billing) = if tab == ServerTab::Setup {
         tokio::try_join!(
@@ -425,46 +378,21 @@ pub(super) async fn server_detail_render(
         (None, None)
     };
 
-    let traffic_window = pick_vpn_sparkline_window(query.vpn_window.as_deref());
-    let top_users_hours = match traffic_window.slug {
-        "7d" => 24 * 7,
-        "30d" => 24 * 30,
-        "all" => u32::MAX,
-        _ => 24,
-    };
-    let top_users = state
-        .inv
-        .top_users_by_traffic_for_server(&sid, top_users_hours, 10)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "top_users_by_traffic_for_server failed");
-            Vec::new()
-        });
-
-    let traffic_chart = crate::handlers::admin::nic_traffic::NicWindow::load(
-        &state.inv,
-        std::slice::from_ref(&server),
-        now,
-        crate::handlers::admin::nic_traffic::hours(traffic_window.slug),
-    )
-    .await
-    .map_err(|e| internal_error(anyhow::Error::new(e)))?;
-
-    let server_audit = state
-        .inv
-        .audit_for_server(&sid.0, 20)
-        .await
-        .unwrap_or_else(|e| {
+    let server_audit = if matches!(tab, ServerTab::Activity | ServerTab::Setup) {
+        state.inv.audit_for_server(&sid.0, 20).await.unwrap_or_else(|e| {
             tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "audit_for_server failed");
             Vec::new()
-        });
+        })
+    } else {
+        Vec::new()
+    };
 
     let server_kernel_versions: Vec<(vpnctl_core::ServerId, Option<String>)> = vec![(
         sid.clone(),
         latest.as_ref().and_then(|h| h.kernel_versions_json.clone()),
     )];
 
-    let drift_live: Option<DriftLiveResult> = if tab == ServerTab::Protocols && query.drift_live() {
+    let drift_live: Option<DriftLiveResult> = if drift_requested {
         match state.inv.resolve_jump_host(&server).await {
             Ok(jump) => Some(load_drift_live(&server, &users, &all_users, jump).await),
             Err(error) => {
@@ -505,6 +433,165 @@ pub(super) async fn server_detail_render(
         .filter(|(proto, port)| !(proto == "tcp" && *port == ssh_port))
         .cloned()
         .collect();
+
+    let activity = if tab == ServerTab::Activity {
+        let live_activity = state
+            .inv
+            .server_live_activity(&sid, 24, crate::clash_poller::poll_interval_secs().saturating_mul(2))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "server_live_activity failed");
+                vpnctl_inventory::ServerLiveActivity::default()
+            });
+
+        let traffic_month = crate::server_traffic::ServerTraffic::load(
+            &state.inv,
+            &sid,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+        let now = chrono::Utc::now().timestamp();
+        let daily_traffic = crate::handlers::admin::nic_traffic::NicWindow::load(
+            &state.inv,
+            std::slice::from_ref(&server),
+            now,
+            24,
+        )
+        .await
+        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+        let nic_day = daily_traffic.nodes.get(&sid);
+
+        let traffic = state
+            .inv
+            .server_traffic_breakdown(&sid, 24)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "server_traffic_breakdown failed");
+                vpnctl_inventory::TrafficBreakdown {
+                    nic_total_bytes: 0,
+                    nic_rx_bytes: 0,
+                    nic_tx_bytes: 0,
+                    attributed_bytes: 0,
+                    gap_bytes: 0,
+                    nic_samples: 0,
+                    nic_iface: None,
+                }
+            });
+
+        // Keep the legacy attribution reader's contract, but display NIC/GAP from
+        // the same validated window used by the daily and monthly activity cards.
+        let traffic = vpnctl_inventory::TrafficBreakdown {
+            nic_total_bytes: nic_day.map_or(0, |u| u.total_bytes),
+            nic_rx_bytes: nic_day.map_or(0, |u| u.rx_bytes),
+            nic_tx_bytes: nic_day.map_or(0, |u| u.tx_bytes),
+            attributed_bytes: traffic.attributed_bytes,
+            gap_bytes: nic_day.map_or(0, |u| {
+                u.total_bytes.saturating_sub(traffic.attributed_bytes)
+            }),
+            nic_samples: nic_day.map_or(0, |u| u.samples),
+            nic_iface: traffic.nic_iface,
+        };
+
+        let last_server_snap = &telemetry.snapshot;
+        let dns_ptr_map = if let Some(s) = last_server_snap.as_ref() {
+            let mut dst_ips: HashSet<String> = HashSet::new();
+            for c in &s.snapshot.connections {
+                if c.metadata.host.is_empty() && !c.metadata.destination_ip.is_empty() {
+                    dst_ips.insert(c.metadata.destination_ip.clone());
+                }
+            }
+            let ips_vec: Vec<String> = dst_ips.into_iter().collect();
+            state
+                .inv
+                .lookup_dns_ptr_bulk(&ips_vec)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "lookup_dns_ptr_bulk failed");
+                    HashMap::new()
+                })
+        } else {
+            HashMap::new()
+        };
+
+        let source_user_map = if let Some(s) = last_server_snap.as_ref() {
+            let mut ips: HashSet<String> = HashSet::new();
+            for c in &s.snapshot.connections {
+                if !c.metadata.source_ip.is_empty() {
+                    ips.insert(c.metadata.source_ip.clone());
+                }
+            }
+            let ips_vec: Vec<String> = ips.into_iter().collect();
+            state
+                .inv
+                .users_for_source_ips(&ips_vec, 7)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "users_for_source_ips failed");
+                    HashMap::new()
+                })
+        } else {
+            HashMap::new()
+        };
+
+        let traffic_window = pick_vpn_sparkline_window(query.vpn_window.as_deref());
+        let top_users_hours = match traffic_window.slug {
+            "7d" => 24 * 7,
+            "30d" => 24 * 30,
+            "all" => u32::MAX,
+            _ => 24,
+        };
+        let top_users = state
+            .inv
+            .top_users_by_traffic_for_server(&sid, top_users_hours, 10)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(target = "vpnctld::admin", server = %sid, error = %e, "top_users_by_traffic_for_server failed");
+                Vec::new()
+            });
+
+        let selected_hours = crate::handlers::admin::nic_traffic::hours(traffic_window.slug);
+        let traffic_chart = if selected_hours == 24 {
+            None
+        } else {
+            Some(
+                crate::handlers::admin::nic_traffic::NicWindow::load(
+                    &state.inv,
+                    std::slice::from_ref(&server),
+                    now,
+                    selected_hours,
+                )
+                .await
+                .map_err(|e| internal_error(anyhow::Error::new(e)))?,
+            )
+        };
+
+        let known_user_ids: HashSet<&str> =
+            all_users.iter().map(|user| user.id.0.as_str()).collect();
+        html! {
+            @if let Some(last_deploy) = server_audit.iter().find(|e| e.action == "server.deploy") {
+                div style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin: 0 0 10px;" {
+                    (crate::i18n::tr(lang, "last deploy ", "последний деплой "))
+                    b { (format_msk_iso(last_deploy.ts)) }
+                    " · " (crate::i18n::tr(lang, "by ", "запустил ")) (last_deploy.actor)
+                    " · "
+                    a href=(format!("/admin/audit?target={}", path_segment_encode(&sid.0))) style="color: var(--acc);" {
+                        (icon("history")) (crate::i18n::tr(lang, "audit with this filter", "аудит с этим фильтром"))
+                    }
+                }
+            }
+            (server_detail_audit_section(&server_audit, lang))
+            (server_detail_live_activity_section(&live_activity, &telemetry, nic_day, lang))
+            (server_detail_gap_section(&traffic, lang))
+            (crate::handlers::admin::traffic::server_section(&sid, &traffic_month, lang))
+            (server_detail_live_connections_section(&telemetry, &known_user_ids, &source_user_map, &dns_ptr_map, lang))
+            (server_detail_traffic_section(traffic_chart.as_ref().unwrap_or(&daily_traffic), traffic_window, &server.id, &telemetry, lang))
+            (server_detail_top_users_section(&top_users, traffic_window, &server.id, lang))
+            (server_detail_network_split_section(last_server_snap.as_deref(), lang))
+        }
+    } else {
+        html! {}
+    };
 
     let body = html! {
         nav.ed-crumb {
@@ -660,7 +747,7 @@ pub(super) async fn server_detail_render(
 
         @if tab == ServerTab::Status {
             (crate::handlers::admin::ssh_access::detail_section(&server, ssh_access.as_ref(), ssh_checking, lang))
-            (crate::handlers::admin::path_availability::detail_section(Some(&path_current), path_incidents.as_deref().ok(), !assurance_rows.is_empty(), dnstt_check_server, lang))
+            (crate::handlers::admin::path_availability::detail_section(Some(&path_current), path_incidents.as_deref(), !assurance_rows.is_empty(), dnstt_check_server, lang))
             div.ed-detail-grid {
                 div {
                     (server_detail_uptime_section(
@@ -699,27 +786,7 @@ pub(super) async fn server_detail_render(
             (server_detail_assurance_section(&assurance_rows, lang))
         }
 
-        @if tab == ServerTab::Activity {
-            @if let Some(last_deploy) = server_audit.iter().find(|e| e.action == "server.deploy") {
-                div style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin: 0 0 10px;" {
-                    (crate::i18n::tr(lang, "last deploy ", "последний деплой "))
-                    b { (format_msk_iso(last_deploy.ts)) }
-                    " · " (crate::i18n::tr(lang, "by ", "запустил ")) (last_deploy.actor)
-                    " · "
-                    a href="/admin/audit" style="color: var(--acc);" {
-                        (icon("history")) (crate::i18n::tr(lang, "audit with this filter", "аудит с этим фильтром"))
-                    }
-                }
-            }
-            (server_detail_audit_section(&server_audit, lang))
-            (server_detail_live_activity_section(&live_activity, &telemetry, nic_day.as_ref(), lang))
-            (server_detail_gap_section(&traffic, lang))
-            (crate::handlers::admin::traffic::server_section(&sid, &traffic_month, lang))
-            (server_detail_live_connections_section(&telemetry, &known_user_ids, &source_user_map, &dns_ptr_map, lang))
-            (server_detail_traffic_section(&traffic_chart, traffic_window, &server.id, &telemetry, lang))
-            (server_detail_top_users_section(&top_users, traffic_window, &server.id, lang))
-            (server_detail_network_split_section(last_server_snap.as_deref(), lang))
-        }
+        (activity)
 
         @if tab == ServerTab::Protocols {
             (server_detail_protocols_section(&server, &state.registry, &hidden_map, lang))
@@ -954,7 +1021,7 @@ pub(super) async fn server_detail_render(
                 });
                 v
             };
-            table.ed-grid style="margin-top: 4px;" {
+            table.ed-grid tabindex="0" aria-label=(crate::i18n::tr(lang, "Granted users", "Пользователи с доступом")) style="margin-top: 4px;" {
                 thead {
                     tr {
                         th style="width: 34px;" { "№" }
@@ -1061,6 +1128,12 @@ pub(super) async fn server_detail_render(
                 if b { html! { span style="color: var(--green);" { (status("check", lang, "Verified", "Проверено")) } } }
                 else { html! { span style="color: var(--warm);" { (status("triangle-alert", lang, "Not verified", "Не проверено")) } } }
             };
+            @let observation_icon = |value: Option<bool>| -> Markup {
+                value.map_or_else(
+                    || status("circle-dashed", lang, "No observation", "Нет замера"),
+                    ok,
+                )
+            };
             @let kernels_reported = latest.as_ref()
                 .and_then(|h| h.kernel_versions_json.as_deref())
                 .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
@@ -1092,14 +1165,18 @@ pub(super) async fn server_detail_render(
                         }
                     }
                     tr {
-                        td { (ok(latest.as_ref().and_then(|h| h.sing_box_active) == Some(true))) }
+                        td { (observation_icon(latest.as_ref().and_then(|h| h.sing_box_active))) }
                         td { b { "sing-box " (crate::i18n::tr(lang, "service active", "сервис активен")) } }
-                        td.num.ed-grid__mut.ed-grid__sm { "service active" }
+                        td.num.ed-grid__mut.ed-grid__sm {
+                            (service_probe_label(latest.as_ref().and_then(|h| h.sing_box_active), lang))
+                        }
                     }
                     tr {
-                        td { (ok(latest.as_ref().and_then(|h| h.fail2ban_active) == Some(true))) }
+                        td { (observation_icon(latest.as_ref().and_then(|h| h.fail2ban_active))) }
                         td { b { "fail2ban " (crate::i18n::tr(lang, "active · sshd jail", "активен · sshd jail")) } }
-                        td.num.ed-grid__mut.ed-grid__sm { "service active" }
+                        td.num.ed-grid__mut.ed-grid__sm {
+                            (service_probe_label(latest.as_ref().and_then(|h| h.fail2ban_active), lang))
+                        }
                     }
                     tr {
                         td { (ok(server.trusted_host_fingerprint.is_some())) }
@@ -1122,13 +1199,14 @@ pub(super) async fn server_detail_render(
                         td.ed-grid__mut.ed-grid__sm { (source_status(telemetry.stats, lang)) }
                     }
                     tr {
-                        @let log_ok = latest.as_ref().and_then(|h| h.sing_box_log_bytes).is_none_or(|b| b <= 500 * 1024 * 1024);
-                        td { (ok(log_ok)) }
+                        @let log_bytes = latest.as_ref().and_then(|h| h.sing_box_log_bytes);
+                        @let log_ok = log_bytes.map(|b| b <= 500 * 1024 * 1024);
+                        td { (observation_icon(log_ok)) }
                         td { b { "sing-box.log " (crate::i18n::tr(lang, "under the 500 MiB alert", "меньше алертных 500 MiB")) } }
                         td.num.ed-grid__mut.ed-grid__sm {
-                            @match latest.as_ref().and_then(|h| h.sing_box_log_bytes) {
-                                Some(b) => { (humanize_bytes(b)) @if !log_ok { " — " (crate::i18n::tr(lang, "check logrotate on the node", "проверь logrotate на ноде")) } },
-                                None => "—",
+                            @match log_bytes {
+                                Some(b) => { (humanize_bytes(b)) @if log_ok == Some(false) { " — " (crate::i18n::tr(lang, "above the alert threshold", "выше порога оповещения")) } },
+                                None => (service_probe_label(None, lang)),
                             }
                         }
                     }
@@ -1180,4 +1258,13 @@ pub(super) async fn server_detail_render(
         }
     };
     Ok(render_page(&state, "servers", &theme, &accent, lang, body).await)
+}
+
+fn service_probe_label(active: Option<bool>, lang: crate::i18n::Locale) -> &'static str {
+    use crate::i18n::tr;
+    match active {
+        Some(true) => tr(lang, "Active", "Активен"),
+        Some(false) => tr(lang, "Inactive", "Неактивен"),
+        None => tr(lang, "No observation", "Нет замера"),
+    }
 }

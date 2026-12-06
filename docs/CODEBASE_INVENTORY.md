@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 639 (408 prod / 231 test)
-- **Total Rust LOC:** 262,771 (142,017 prod / 120,754 test)
+- **Total Rust LOC:** 262,899 (142,124 prod / 120,775 test)
 - **Database Migrations:** 86
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 170
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib | 1,455 (13) | 0 (0) | **1,455** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 68 tests | 22,206 (70) | 32,839 (74) | **55,045** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 68 tests | 22,207 (70) | 32,839 (74) | **55,046** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 91,925 (242) | 72,722 (116) | **164,647** |
-| **Total** | | | | **142,017 (408)** | **120,754 (231)** | **262,771** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 92,031 (242) | 72,743 (116) | **164,774** |
+| **Total** | | | | **142,124 (408)** | **120,775 (231)** | **262,899** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -53,8 +53,8 @@
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,482 | `daemon` | Prod |
 | `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,444 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,442 | `daemon` | Test |
-| `daemon/tests/spec_corp_policy_eligibility.rs` | 1,404 | `daemon` | Test |
+| `daemon/tests/admin_smoke/dashboard.rs` | 1,421 | `daemon` | Test |
+| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,416 | `daemon` | Test |
 
 ## Database Migrations (86)
 

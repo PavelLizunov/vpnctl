@@ -7,8 +7,8 @@
   --paper-tint: var(--paper-2);
   --ink:     oklch(0.20 0.020 80);
   --soft:    oklch(0.42 0.018 80);
-  --mute:    oklch(0.58 0.014 80);
-  --dim:     oklch(0.72 0.010 80);
+  --mute:    oklch(0.49 0.014 80);
+  --dim:     oklch(0.51 0.010 80);
   --rule:    oklch(0.82 0.014 80);
   --rule-s:  oklch(0.62 0.018 80);
 
@@ -16,7 +16,7 @@
   --acc-soft:oklch(0.62 0.10 235);
   --acc-bg:  oklch(0.92 0.03 235);
 
-  --warm:    oklch(0.55 0.14 50);
+  --warm:    oklch(0.48 0.14 50);
   --green:   oklch(0.46 0.12 155);
   --red:     oklch(0.50 0.18 25);
 
@@ -31,8 +31,8 @@
   --paper-3: oklch(0.905 0.006 250);
   --ink:     oklch(0.15 0.010 250);
   --soft:    oklch(0.36 0.010 250);
-  --mute:    oklch(0.54 0.008 250);
-  --dim:     oklch(0.70 0.006 250);
+  --mute:    oklch(0.47 0.008 250);
+  --dim:     oklch(0.49 0.006 250);
   --rule:    oklch(0.78 0.008 250);
   --rule-s:  oklch(0.58 0.010 250);
   --acc-bg:  oklch(0.92 0.025 235);
@@ -44,24 +44,28 @@
   --paper-3: oklch(0.892 0.038 65);
   --ink:     oklch(0.24 0.030 50);
   --soft:    oklch(0.44 0.030 60);
-  --mute:    oklch(0.60 0.024 65);
-  --dim:     oklch(0.74 0.020 70);
+  --mute:    oklch(0.46 0.024 65);
+  --dim:     oklch(0.48 0.020 70);
   --rule:    oklch(0.80 0.028 65);
   --rule-s:  oklch(0.62 0.030 60);
   --acc-bg:  oklch(0.92 0.035 50);
 }
 
 .ed-ink {
+  color-scheme: dark;
   --paper:   oklch(0.165 0.015 60);
   --paper-2: oklch(0.205 0.018 60);
   --paper-3: oklch(0.245 0.020 60);
   --ink:     oklch(0.945 0.018 80);
   --soft:    oklch(0.78 0.015 80);
-  --mute:    oklch(0.60 0.012 80);
-  --dim:     oklch(0.46 0.010 80);
+  --mute:    oklch(0.68 0.012 80);
+  --dim:     oklch(0.64 0.010 80);
   --rule:    oklch(0.32 0.014 60);
   --rule-s:  oklch(0.48 0.014 60);
   --acc-bg:  oklch(0.28 0.06 235);
+  --warm:    oklch(0.75 0.13 56);
+  --green:   oklch(0.70 0.12 155);
+  --red:     oklch(0.73 0.15 25);
 }
 
 .ed-acc-rust   { --acc: oklch(0.50 0.14 40);  --acc-soft: oklch(0.66 0.13 40);  --acc-bg: oklch(0.94 0.04 40); }

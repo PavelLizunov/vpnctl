@@ -193,8 +193,11 @@ pub(crate) fn shell(
             }
             body {
                 div class=(cls) {
+                    a.ed-skip href="#admin-main" {
+                        (crate::i18n::tr(lang, "Skip to main content", "К основному содержимому"))
+                    }
                     (topbar(active_nav, lang, alerts_unacked))
-                    main.ed-main {
+                    main.ed-main id="admin-main" tabindex="-1" {
                         (body)
                     }
                     (foot(lang))

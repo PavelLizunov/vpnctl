@@ -227,10 +227,10 @@ pub(crate) async fn servers_billing(
             form method="post" action="/admin/servers/billing/settings" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0;" {
                 input type="hidden" name="return_to" value="/admin/servers/billing" {}
 
-                span style="color: var(--mute); text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;" {
+                label for="billing-display-currency" style="color: var(--mute); text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;" {
                     (crate::i18n::tr(lang, "Display currency:", "Валюта сводки:"))
                 }
-                select name="display_currency" style="padding: 3px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 11px;" {
+                select id="billing-display-currency" name="display_currency" style="padding: 3px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 11px;" {
                     @for code in ["RUB", "EUR", "USD", "CHF", "SEK", "GBP", "TRY", "KGS", "KZT"] {
                         option value=(code) selected[code == display_cur] {
                             (code) " (" (currency_symbol(code)) ")"
@@ -240,10 +240,10 @@ pub(crate) async fn servers_billing(
 
                 span style="color: var(--mute);" { "·" }
 
-                span style="color: var(--mute); text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;" {
+                label for="billing-fee-coefficient" style="color: var(--mute); text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;" {
                     (crate::i18n::tr(lang, "Fee coefficient:", "Коэффициент наценки:"))
                 }
-                input type="number" step="0.01" min="1.00" max="2.00" name="markup_coeff" value=(format!("{:.2}", markup_coeff_f64))
+                input id="billing-fee-coefficient" type="number" step="0.01" min="1.00" max="2.00" name="markup_coeff" value=(format!("{:.2}", markup_coeff_f64))
                        style="width: 58px; padding: 3px 6px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 11px; text-align: right;" {}
 
                 @if markup_bps > 10000 {

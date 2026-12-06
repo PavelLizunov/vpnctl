@@ -27,7 +27,9 @@ struct DashboardStats {
     distinct_protocols: usize,
 }
 
-async fn collect_dashboard_data(state: &AppState) -> anyhow::Result<DashboardStats> {
+async fn collect_dashboard_data(
+    state: &AppState,
+) -> anyhow::Result<(DashboardStats, Vec<vpnctl_core::Server>)> {
     let (servers_count, users_count, disabled_users_count, grants_count, server_list) = tokio::try_join!(
         state.inv.count_servers(),
         state.inv.count_users(),
@@ -39,13 +41,16 @@ async fn collect_dashboard_data(state: &AppState) -> anyhow::Result<DashboardSta
         .iter()
         .flat_map(|s| s.enabled_protocols.iter().map(|p| p.0.as_str()))
         .collect();
-    Ok(DashboardStats {
-        servers: servers_count,
-        users: users_count,
-        disabled_users: disabled_users_count,
-        grants: grants_count,
-        distinct_protocols: distinct_protocols.len(),
-    })
+    Ok((
+        DashboardStats {
+            servers: servers_count,
+            users: users_count,
+            disabled_users: disabled_users_count,
+            grants: grants_count,
+            distinct_protocols: distinct_protocols.len(),
+        },
+        server_list,
+    ))
 }
 
 fn dashboard_summary_bar(
@@ -165,26 +170,23 @@ async fn dashboard_render(
     } else {
         window.cells * window.bucket_hours
     };
-    let stats = collect_dashboard_data(&state)
+    let (stats, server_list_fleet) = collect_dashboard_data(&state)
         .await
         .map_err(internal_error)?;
 
     // The ranking uses the same rolling hours and raw-plus-daily merge as the
     // linked user Traffic tab. Daily rows contribute only the remainder a
     // partially retained raw day does not cover.
-    let heavy_users = state
+    let heavy_users = async {
+        state
         .inv
         .top_users_by_traffic(since_hours, 5)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(target = "vpnctld::admin", error = %e, "top users traffic query failed");
             Vec::new()
-        });
-
-    let server_list_fleet = state.inv.list_servers().await.unwrap_or_else(|e| {
-        tracing::warn!(target = "vpnctld::admin", error = %e, "list_servers (fleet) failed");
-        Vec::new()
-    });
+        })
+    };
     let names =
         crate::handlers::admin::helpers::server_names(&state.inv, &server_list_fleet).await?;
     let topology =
@@ -204,10 +206,7 @@ async fn dashboard_render(
         current_paths.insert(server.id.clone(), path);
     }
 
-    let fleet_uptime: Vec<(
-        vpnctl_core::ServerId,
-        [Option<vpnctl_inventory::UptimeStat>; 3],
-    )> = {
+    let fleet_uptime = async {
         let mut set = tokio::task::JoinSet::new();
         for s in &server_list_fleet {
             let inv = state.inv.clone();
@@ -235,14 +234,10 @@ async fn dashboard_render(
                     results.remove(&s.id).unwrap_or([None, None, None]),
                 )
             })
-            .collect()
+            .collect::<Vec<_>>()
     };
 
-    let fleet_quality: Vec<(
-        vpnctl_core::ServerId,
-        vpnctl_inventory::ServiceQualityScore,
-        vpnctl_inventory::ServiceQualityScore,
-    )> = {
+    let fleet_quality = async {
         let mut set = tokio::task::JoinSet::new();
         for s in &server_list_fleet {
             let inv = state.inv.clone();
@@ -298,7 +293,7 @@ async fn dashboard_render(
                 });
                 (s.id.clone(), q24, q7)
             })
-            .collect()
+            .collect::<Vec<_>>()
     };
 
     let kernel_versions = state.inv.kernel_versions_fleet().await.unwrap_or_else(|e| {
@@ -345,16 +340,18 @@ async fn dashboard_render(
             )
         })
         .collect();
-    let recent_alerts = state.inv.recent_alerts(5, false).await.unwrap_or_else(|e| {
-        tracing::warn!(target = "vpnctld::admin", error = %e, "recent_alerts failed");
-        Vec::new()
-    });
-    let unacked_total = state.inv.unacked_alert_count().await.unwrap_or_else(|e| {
-        tracing::warn!(target = "vpnctld::admin", error = %e, "unacked_alert_count failed");
-        recent_alerts.len() as u64
-    });
+    let overview_alerts = async {
+        let recent_alerts = state.inv.recent_alerts(5, false).await.unwrap_or_else(|e| {
+            tracing::warn!(target = "vpnctld::admin", error = %e, "recent_alerts failed");
+            Vec::new()
+        });
+        let unacked_total = state.inv.unacked_alert_count().await.unwrap_or_else(|e| {
+            tracing::warn!(target = "vpnctld::admin", error = %e, "unacked_alert_count failed");
+            recent_alerts.len() as u64
+        });
 
-    let likely_shared = load_likely_shared(&state.inv).await;
+        (recent_alerts, unacked_total)
+    };
 
     let traffic_now = chrono::Utc::now().timestamp();
     let nic_day = crate::handlers::admin::nic_traffic::NicWindow::load(
@@ -366,17 +363,35 @@ async fn dashboard_render(
     .await
     .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let selected_hours = crate::handlers::admin::nic_traffic::hours(window.slug);
-    let nic_selected = if selected_hours == 24 {
-        nic_day.clone()
+    let activity_data = if tab == DashboardTab::Activity {
+        let (heavy_users, fleet_uptime) = tokio::join!(heavy_users, fleet_uptime);
+        let nic_selected = if selected_hours == 24 {
+            None
+        } else {
+            Some(
+                crate::handlers::admin::nic_traffic::NicWindow::load(
+                    &state.inv,
+                    &server_list_fleet,
+                    traffic_now,
+                    selected_hours,
+                )
+                .await
+                .map_err(|e| internal_error(anyhow::Error::new(e)))?,
+            )
+        };
+        Some((heavy_users, fleet_uptime, nic_selected))
     } else {
-        crate::handlers::admin::nic_traffic::NicWindow::load(
-            &state.inv,
-            &server_list_fleet,
-            traffic_now,
-            selected_hours,
-        )
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?
+        None
+    };
+    let overview_data = if tab == DashboardTab::Overview {
+        Some(tokio::join!(fleet_quality, overview_alerts))
+    } else {
+        None
+    };
+    let likely_shared = if tab != DashboardTab::Activity {
+        load_likely_shared(&state.inv).await
+    } else {
+        Vec::new()
     };
 
     let flows = crate::handlers::admin::live_telemetry::flow_total(active_conns_now.values(), lang);
@@ -395,15 +410,15 @@ async fn dashboard_render(
             lang,
         ))
 
-        @if tab == DashboardTab::Activity {
+        @if let Some((heavy_users, _, _)) = &activity_data {
             (window_picker_section("/admin/activity", window.slug, lang))
-            (dashboard_heavy_users(&heavy_users, window, lang))
+            (dashboard_heavy_users(heavy_users, window, lang))
         }
 
         (crate::handlers::admin::path_availability::fleet_summary(&server_list_fleet, &current_paths, &names, lang))
         (dashboard_fleet_table(&server_list_fleet, &latest_health_per_server, &active_conns_now, &nic_day, &kernel_versions, &current_paths, &names, &topology, &auto_replacement_servers, lang))
 
-        @if tab == DashboardTab::Overview {
+        @if let Some((fleet_quality, (recent_alerts, unacked_total))) = overview_data {
             (dashboard_quality_ranking(&fleet_quality, lang))
             div.ed-dash-cols {
                 (dashboard_abuse_summary(&likely_shared, lang))
@@ -422,10 +437,10 @@ async fn dashboard_render(
             }
         }
 
-        @if tab == DashboardTab::Activity {
-            (dashboard_fleet_uptime(&fleet_uptime, lang))
+        @if let Some((_, fleet_uptime, nic_selected)) = &activity_data {
+            (dashboard_fleet_uptime(fleet_uptime, lang))
             div id="vpn-traffic" style="margin-top:24px;" {
-                (crate::handlers::admin::nic_traffic::panel(&nic_selected, &active_conns_now, lang))
+                (crate::handlers::admin::nic_traffic::panel(nic_selected.as_ref().unwrap_or(&nic_day), &active_conns_now, lang))
             }
             (kernel_floor_rollup(&kernel_versions, lang))
         }
