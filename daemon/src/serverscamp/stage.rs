@@ -1,18 +1,25 @@
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, ensure};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use vpnctl_core::{Kernel, Protocol, ProtocolId, RenderCtx, Server, SshTransport, User, UserId};
+use vpnctl_core::{
+    Kernel, PinnedJumpRoute, Protocol, ProtocolId, RenderCtx, Server, ServerId, SshTransport, User,
+    UserId,
+};
 
 use crate::AppState;
 use crate::ssh_subprocess::SubprocessSshTransport;
 
-use super::{Job, Phase, active_candidate, candidate_endpoint, original_source, probe};
+use super::{
+    Job, Phase, active_candidate, candidate_endpoint, check_source_key, original_source, probe,
+    replacement_jump_route,
+};
 
 const CERT: &str = "/etc/caddy/vpnctl-replacement/fullchain.pem";
 const KEY: &str = "/etc/caddy/vpnctl-replacement/key.pem";
@@ -48,9 +55,8 @@ pub(super) async fn validate_source(
     );
     for server in state.inv.list_servers().await? {
         ensure!(
-            server.jump_via.as_ref() != Some(&source.id)
-                && state.inv.client_detour_via(&server.id).await?.as_ref() != Some(&source.id),
-            "Another node depends on this VPS as an entry or SSH jump."
+            state.inv.client_detour_via(&server.id).await?.as_ref() != Some(&source.id),
+            "Another node depends on this VPS as a VPN entry."
         );
     }
     ensure!(
@@ -217,6 +223,141 @@ pub(super) async fn verify_direct_candidate(
     // the public front port and leaves its loopback backend out.
     let ports = crate::quality_poller::declared_tcp_ports(&state.registry, source, &secrets);
     verify_direct_tcp_ports(ip, ports).await
+}
+
+fn forwarding_route(gateway: &Server, target: &Server) -> Option<PinnedJumpRoute> {
+    let host = target.address.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback() || ip.to_canonical().is_unspecified())
+    {
+        return None;
+    }
+    replacement_jump_route(target, gateway)
+        .filter(|route| route.target_fingerprint != route.jump_fingerprint)
+}
+
+async fn authenticates_through(gateway: &Server, target: &Server) -> bool {
+    let Some(route) = forwarding_route(gateway, target) else {
+        return false;
+    };
+    check_source_key(target, Some(route)).await.is_ok()
+}
+
+#[derive(Deserialize)]
+struct GatewayDeployInputs {
+    ssh_dependents: Vec<SshDependent>,
+}
+
+#[derive(Deserialize)]
+struct SshDependent {
+    id: ServerId,
+    address: String,
+    ssh_port: u16,
+    ssh_user: String,
+    trusted_host_fingerprint: Option<String>,
+}
+
+fn ssh_dependent_targets(source: &Server, revision: &str) -> anyhow::Result<Vec<Server>> {
+    let GatewayDeployInputs { ssh_dependents } =
+        serde_json::from_str(revision).context("The gateway deployment inputs are invalid.")?;
+    Ok(ssh_dependents
+        .into_iter()
+        .map(|dependent| Server {
+            id: dependent.id,
+            address: dependent.address,
+            ssh_port: dependent.ssh_port,
+            ssh_user: dependent.ssh_user,
+            trusted_host_fingerprint: dependent.trusted_host_fingerprint,
+            ..source.clone()
+        })
+        .collect())
+}
+
+async fn gateway_reaches(gateway: &Server, target: &Server) -> bool {
+    let Some(route) = replacement_jump_route(target, gateway) else {
+        return false;
+    };
+    check_source_key(target, Some(route)).await.is_ok()
+}
+
+pub(super) async fn reachable_gateway_dependents(
+    state: &AppState,
+    source: &Server,
+    revision: &str,
+) -> anyhow::Result<Vec<ServerId>> {
+    let mut required = Vec::new();
+    for dependent in ssh_dependent_targets(source, revision)? {
+        let access = state
+            .inv
+            .ssh_access_for_server(
+                &dependent.id,
+                chrono::Utc::now(),
+                crate::ssh_access::max_age_secs(),
+            )
+            .await?;
+        if access
+            .jump
+            .is_some_and(|check| check.state == vpnctl_inventory::SshAccessState::Available)
+            || gateway_reaches(source, &dependent).await
+        {
+            required.push(dependent.id);
+        }
+    }
+    Ok(required)
+}
+
+pub(super) async fn verify_gateway_candidate(
+    state: &AppState,
+    job: &Job,
+    source: &Server,
+    ip: Ipv4Addr,
+    pin: &str,
+    revision: &str,
+) -> anyhow::Result<bool> {
+    // Probe the same dependent inputs the cutover transaction will compare.
+    let dependents = ssh_dependent_targets(source, revision)?;
+    if dependents.is_empty() {
+        return Ok(false);
+    }
+
+    let gateway = candidate_endpoint(source.clone(), ip, pin);
+    let mut verified = false;
+    for target in dependents {
+        if gateway_reaches(&gateway, &target).await {
+            verified |= forwarding_route(&gateway, &target).is_some();
+            continue;
+        }
+        ensure!(
+            !job.required_gateway_dependents.contains(&target.id)
+                && check_source_key(&target, None).await.is_err()
+                && !gateway_reaches(source, &target).await,
+            "The candidate cannot forward SSH to a reachable dependent node."
+        );
+    }
+    if !verified {
+        // The dependent nodes can also be down. Demonstrate off-host forwarding
+        // to another pinned node before publishing this candidate as a gateway.
+        for target in state
+            .inv
+            .list_servers()
+            .await?
+            .iter()
+            .filter(|target| target.jump_via.is_none() && target.id != source.id)
+        {
+            if authenticates_through(&gateway, target).await {
+                verified = true;
+                break;
+            }
+        }
+    }
+    ensure!(
+        verified,
+        "The candidate could not forward SSH to any other pinned node."
+    );
+    Ok(true)
 }
 
 async fn verify_direct_tcp_ports(ip: Ipv4Addr, ports: BTreeSet<u16>) -> anyhow::Result<()> {
@@ -624,6 +765,27 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn gateway_forwarding_proof_requires_an_off_host_ssh_target() {
+        let mut gateway = super::super::tests::queued_job().source;
+        gateway.trusted_host_fingerprint =
+            Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+        let mut target = gateway.clone();
+        target.id.0 = "dependent".into();
+        target.trusted_host_fingerprint =
+            Some("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA".into());
+
+        for addr in ["127.0.0.1", "::1", "localhost.", "192.0.2.10"] {
+            target.address = addr.into();
+            assert!(forwarding_route(&gateway, &target).is_none());
+        }
+
+        target.address = "192.0.2.11".into();
+        let route = forwarding_route(&gateway, &target).unwrap();
+        assert_eq!(route.host, gateway.address);
+        assert_ne!(route.target_fingerprint, route.jump_fingerprint);
+    }
 
     #[derive(Debug, Default)]
     struct InterruptedTransport(std::sync::Mutex<Vec<String>>);
