@@ -137,9 +137,10 @@ For WebSocket, configure the managed, DNS-only Cloudflare A record and
 lego v4 for DNS-01 ACME. Staging verifies the existing hostname against the new
 IPv4 before publishing that address. After DNS cutover, the probe checks
 traffic using the public hostname and Caddy's automatic certificate
-configuration before the old VPS is retired. The action supports direct root/22
-nodes with REALITY, XHTTP and WebSocket. Reject unsupported routes, protocols
-and unsupported XHTTP/WS per-user exceptions during preflight.
+configuration before the old VPS is retired. The action supports root/22 nodes
+with REALITY, XHTTP and WebSocket. The source can use a pinned SSH gateway.
+The candidate requires direct SSH. Reject unsupported client routes, protocols
+and XHTTP/WS per-user exceptions during preflight.
 
 - The 2026-12-04 production run verified the one-slot quota failure, deletion,
   new IPv4, deploy-key login, migration of the original grant scope, the REALITY
