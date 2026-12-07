@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atomically install one engine-native assurance template from stdin."""
+"""Atomically install one assurance template from stdin."""
 
 import hashlib
 import json
@@ -34,7 +34,10 @@ def main():
         die("invalid JSON")
     if not isinstance(wrapper, dict):
         die("invalid template contract")
-    if wrapper.get("engine") not in ("sing-box", "xray") or not isinstance(wrapper.get("config"), dict):
+    engine = wrapper.get("engine")
+    if engine not in ("sing-box", "xray", "client-route") or not isinstance(wrapper.get("config"), dict):
+        die("invalid template contract")
+    if engine == "client-route" and protocol != "vless+reality":
         die("invalid template contract")
     owner = os.environ.get("VPNCTL_ASSURANCE_USER", "user")
     try:
