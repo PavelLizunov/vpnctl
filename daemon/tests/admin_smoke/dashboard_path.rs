@@ -78,7 +78,15 @@ async fn current_availability_precedes_fleet_and_links_problems_in_priority_orde
         ] {
             assert_count(panel, status, count);
         }
-        for pair in [0, 1, 2, 4, 5].windows(2) {
+        for id in 0..6 {
+            assert_eq!(
+                panel
+                    .matches(&format!("data-path-server=\"s{id}\""))
+                    .count(),
+                1
+            );
+        }
+        for pair in [0, 1, 2, 4, 5, 3].windows(2) {
             assert!(
                 panel
                     .find(&format!("data-path-server=\"s{}\"", pair[0]))
@@ -88,14 +96,17 @@ async fn current_availability_precedes_fleet_and_links_problems_in_priority_orde
                         .unwrap()
             );
         }
-        assert!(!panel.contains("data-path-server=\"s3\""));
+        assert!(panel.contains("/admin/servers/s3/status#current-path-availability"));
+        assert!(panel.contains(">6 total</span>"));
         assert!(panel.contains("/admin/servers/s0/status#current-path-availability"));
         assert!(panel.contains("/admin/servers/s1/status#current-path-availability"));
         assert!(panel.contains("Same Hosting · 10.0.0.0"));
         assert!(panel.contains("Same Hosting · 10.0.0.1"));
-        assert!(panel.contains("Name in panel · West &amp; relay"));
+        assert!(panel.contains("<small>West &amp; relay</small>"));
         assert!(!panel.contains("ID: s0"));
         assert!(panel.contains("fixture &lt;network&gt;") && !panel.contains("fixture <network>"));
+        assert!(panel.contains(r#"<details class="ed-availability__transports"><summary>"#));
+        assert!(panel.contains(r#"<dl class="ed-availability__checks"><dt>TCP</dt>"#));
         assert!(panel.contains("TCP results show port reachability"));
         assert!(panel.contains("UDP results come from external VPN client tests"));
         assert!(panel.contains("Counts are per transport"));
@@ -157,6 +168,7 @@ async fn main_dashboard_empty_state_and_russian_scope_are_pinned() {
     let html = fetch_html_with_cookie(router(s), "/admin/", "vpnctl_lang=ru").await;
     let panel = summary(&html);
     assert!(panel.contains("Доступность сейчас"));
+    assert!(panel.contains("<summary>Как проверяем доступность</summary>"));
     assert!(panel.contains("Два неудачных раунда подтверждают отказ"));
     assert!(panel.contains("Для UDP показаны результаты внешних проверок VPN"));
     assert!(panel.contains("Счётчики ведутся отдельно по каждому транспорту"));
@@ -181,4 +193,29 @@ async fn dashboard_rendering_does_not_change_detector_or_audit_history() {
     }
     let after: String = sqlx::query_scalar("SELECT json_array((SELECT state_json FROM service_path_states), (SELECT incident_json FROM service_path_incidents), (SELECT COUNT(*) FROM audit_log), (SELECT COUNT(*) FROM admin_alerts))").fetch_one(&pool).await.unwrap();
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn dashboard_availability_includes_workload_only_servers() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 0, &[]).await;
+    let workload = ServerId("s1".into());
+    s.inv
+        .set_server_routing_policy_as(
+            "test",
+            &workload,
+            vpnctl_inventory::ServerRole::WorkloadOnly,
+            None,
+        )
+        .await
+        .unwrap();
+    rounds(&s.inv, "s0", &[(30, 3)]).await;
+
+    let html = fetch_html(router(s), "/admin/overview").await;
+    let panel = summary(&html);
+    assert_eq!(panel.matches("data-path-server=\"s1\"").count(), 1);
+    assert!(panel.contains("/admin/servers/s1/status#current-path-availability"));
+    assert_count(panel, "unknown", 1);
+    assert_count(panel, "available", 1);
 }
