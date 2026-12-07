@@ -318,7 +318,7 @@ pub(crate) async fn user_delete_confirm(
                 " Удаляет пользователя, все ключи, все гранты — и ставит деплой на каждый выданный сервер, чтобы конфиги нод забыли записи.",
             ))
         }
-        div style="display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; align-items: start;" {
+        div.ed-detail-grid {
             div {
                 div.ed-art-eyebrow { (tr(lang, "What gets destroyed", "Что будет уничтожено")) }
                 table.ed-feed style="margin-top: 8px;" {
@@ -374,7 +374,7 @@ pub(crate) async fn user_delete_confirm(
                 }
             }
             div {
-                div.ed-art-eyebrow {
+                label.ed-art-eyebrow for="delete-user-confirm" style="display: block;" {
                     (tr(lang, "Type the id to confirm", "Введи id для подтверждения")) " "
                     span.ed-tip title=(tr(
                         lang,
@@ -384,11 +384,11 @@ pub(crate) async fn user_delete_confirm(
                 }
                 form method="post"
                      action=(format!("/admin/users/{uid_enc}/delete")) {
-                    input type="text" name="confirm" required="required"
+                    input id="delete-user-confirm" type="text" name="confirm" required="required"
                           autocomplete="off"
                           placeholder=(user_id_str)
                           style="width: 100%; box-sizing: border-box; padding: 8px 12px; border: 1px solid var(--rule-s); background: var(--paper); font-family: var(--mono); font-size: 13px; color: var(--ink); margin: 8px 0 10px;";
-                    div style="display: flex; gap: 8px;" {
+                    div style="display: flex; flex-wrap: wrap; gap: 8px;" {
                         a href=(format!("/admin/users/{uid_enc}"))
                           class="ed-abtn ed-abtn--secondary" style="flex: 1; text-align: center;" {
                             (icon("x")) (tr(lang, "cancel — keep the user", "отмена — оставить"))

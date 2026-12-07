@@ -621,13 +621,14 @@ pub(crate) async fn boosty_page(
             }
         }
 
-        div id="bookmarklet-help-modal" style="display: none; position: fixed; inset: 0; z-index: 10000; background: rgba(0,0,0,0.65); backdrop-filter: blur(2px); align-items: center; justify-content: center; padding: 16px;" {
-            div style="background: var(--paper); border: 1px solid var(--rule); border-radius: 8px; max-width: 520px; width: 100%; padding: 22px 24px; box-shadow: 0 20px 40px rgba(0,0,0,0.3); font-family: var(--serif); line-height: 1.5; color: var(--ink);" {
+        dialog.ed-boosty-help id="bookmarklet-help-modal" aria-labelledby="bookmarklet-help-title" {
+            form method="dialog" {
                 div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;" {
-                    h3 style="margin: 0; font-size: 16px; font-family: var(--mono); font-weight: 600; color: var(--ink);" {
+                    h2 id="bookmarklet-help-title" style="margin: 0; font-size: 16px; font-family: var(--mono); font-weight: 600; color: var(--ink);" {
                         (tr(lang, "💡 1-Click Connect instructions", "💡 Как запустить быстрое подключение"))
                     }
-                    button type="button" data-modal-close="bookmarklet-help-modal" style="border: none; background: none; cursor: pointer; font-size: 18px; color: var(--mute); padding: 0 4px;" { "✕" }
+                    button type="submit" aria-label=(tr(lang, "Close instructions", "Закрыть инструкцию"))
+                           style="border: none; background: none; cursor: pointer; font-size: 18px; color: var(--mute); padding: 0 4px;" { (icon("x")) }
                 }
                 p style="font-size: 13px; margin: 0 0 12px;" {
                     (tr(
@@ -660,7 +661,7 @@ pub(crate) async fn boosty_page(
                     }
                 }
                 div style="display: flex; justify-content: flex-end; gap: 10px;" {
-                    button type="button" class="ed-abtn ed-abtn--primary" data-modal-close="bookmarklet-help-modal" {
+                    button type="submit" class="ed-abtn ed-abtn--primary" {
                         (tr(lang, "Got it", "Понятно"))
                     }
                 }

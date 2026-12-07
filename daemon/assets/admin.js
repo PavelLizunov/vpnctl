@@ -785,10 +785,14 @@
         if (summary) status.textContent = summary.textContent.trim();
       } catch (_) {
         if (request !== pending) return;
-        server.value = applied.searchParams.get("server") || "";
-        sort.value = applied.searchParams.get("sort") || "id";
         status.classList.remove("ed-sr-only");
         status.textContent = status.getAttribute("data-users-error");
+        if (!push && url.href !== applied.href) {
+          window.location.reload();
+          return;
+        }
+        server.value = applied.searchParams.get("server") || "";
+        sort.value = applied.searchParams.get("sort") || "id";
       } finally {
         if (request === pending) {
           results.removeAttribute("aria-busy");
@@ -826,7 +830,7 @@
     document.addEventListener("submit", function (e) {
       if (e.defaultPrevented) return;
       var form = e.target;
-      if (!form || form.tagName !== "FORM") return;
+      if (!form || form.tagName !== "FORM" || form.method === "dialog") return;
       if (form.hasAttribute("data-submitting")) {
         e.preventDefault();
         return;
@@ -835,6 +839,7 @@
       var btn = e.submitter || form.querySelector("button[type='submit'], button:not([type])");
       if (btn) {
         btn.classList.add("is-loading");
+        btn.setAttribute("data-submit-feedback", "");
       }
     });
 
@@ -843,10 +848,10 @@
       for (var i = 0; i < forms.length; i++) {
         forms[i].removeAttribute("data-submitting");
       }
-      var btns = document.querySelectorAll(".is-loading");
-      for (var j = 0; j < btns.length; j++) {
-        btns[j].classList.remove("is-loading");
-      }
+      document.querySelectorAll("[data-submit-feedback]").forEach(function (button) {
+        button.classList.remove("is-loading");
+        button.removeAttribute("data-submit-feedback");
+      });
     });
   }
 
@@ -868,24 +873,9 @@
     if (bmlLink && modal) {
       bmlLink.addEventListener("click", function (e) {
         e.preventDefault();
-        modal.style.display = "flex";
+        modal.showModal();
       });
     }
-
-    var closeButtons = document.querySelectorAll("[data-modal-close]");
-    for (var i = 0; i < closeButtons.length; i++) {
-      closeButtons[i].addEventListener("click", function () {
-        var mId = this.getAttribute("data-modal-close");
-        var m = document.getElementById(mId);
-        if (m) m.style.display = "none";
-      });
-    }
-
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && modal && modal.style.display === "flex") {
-        modal.style.display = "none";
-      }
-    });
 
     var copyBtn = document.querySelector("[data-copy-bookmarklet]");
     if (copyBtn) {

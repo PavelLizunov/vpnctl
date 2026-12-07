@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::handlers::admin::icons::icon;
 use maud::{Markup, html};
 
-use crate::handlers::admin::helpers::kernel_priority;
+use crate::handlers::admin::helpers::{ServerNames, kernel_priority, operator_server_option_label};
 use crate::http_util::path_segment_encode;
 
 pub(super) fn server_detail_desktop_subscription_section(
@@ -268,45 +268,70 @@ pub(super) fn server_detail_push_deploy_key_section(
     }
 }
 
+fn routing_server_options<'a>(
+    candidates: &'a [vpnctl_core::Server],
+    current: &vpnctl_core::ServerId,
+    names: &ServerNames,
+    lang: crate::i18n::Locale,
+) -> Vec<(&'a vpnctl_core::ServerId, String)> {
+    let mut options: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| candidate.id != *current)
+        .map(|candidate| {
+            let id = &candidate.id;
+            let label = operator_server_option_label(
+                id,
+                names.configured(id),
+                &candidate.address,
+                &candidate.hoster,
+                lang,
+            );
+            (id, label)
+        })
+        .collect();
+    options.sort_unstable_by(|(a_id, a), (b_id, b)| a.cmp(b).then_with(|| a_id.0.cmp(&b_id.0)));
+    options
+}
+
 pub(super) fn server_detail_routing_policy_section(
     server: &vpnctl_core::Server,
     role: vpnctl_inventory::ServerRole,
     candidates: &[vpnctl_core::Server],
+    names: &ServerNames,
     routing_error: Option<&str>,
     lang: crate::i18n::Locale,
 ) -> maud::Markup {
-    let sid = crate::http_util::path_segment_encode(&server.id.0);
+    use crate::i18n::tr;
+    let sid = path_segment_encode(&server.id.0);
     maud::html! {
         section id="routing-policy" class="ed-card" style="margin: 16px 0;" {
-            h3 { (crate::i18n::tr(lang, "Routing policy", "Политика маршрутизации")) }
+            h3 { (tr(lang, "Server role and SSH route", "Роль сервера и маршрут SSH")) }
             p class="ed-muted" {
-                (crate::i18n::tr(
+                (tr(
                     lang,
-                    "Workload-only servers cannot receive user grants or enter subscriptions/fleet actions. A jump host is used only for explicit management.",
-                    "Workload-only серверы не получают пользовательские grants и не входят в подписки/fleet actions. Jump host используется только для явного управления.",
+                    "The infrastructure-only role excludes this server from user grants, subscriptions and bulk VPN operations. The controller uses the SSH jump host for management operations.",
+                    "Роль «Только инфраструктура» исключает сервер из выдачи доступов, подписок и массовых операций с VPN. Контроллер использует SSH-посредник для управления сервером.",
                 ))
             }
             @if let Some(error) = routing_error {
-                div class="ed-alert ed-alert--warn" { "management route invalid: " (error) }
+                div class="ed-alert ed-alert--warn" { (tr(lang, "Invalid SSH route", "Некорректный маршрут SSH")) " · " (error) }
             }
             form.ed-form method="post" action=(format!("/admin/servers/{sid}/routing-policy")) {
                 div.ed-form-row.ed-form-row--inline {
-                    label.ed-form-label for="server-role" { "role" }
+                    label.ed-form-label for="server-role" { (tr(lang, "Role", "Роль")) }
                     select.ed-field id="server-role" name="role" {
-                        option value="vpn-exit" selected[role == vpnctl_inventory::ServerRole::VpnExit] { "vpn-exit" }
-                        option value="workload-only" selected[role == vpnctl_inventory::ServerRole::WorkloadOnly] { "workload-only" }
+                        option value="vpn-exit" selected[role == vpnctl_inventory::ServerRole::VpnExit] { (tr(lang, "VPN exit", "Выходной VPN-сервер")) }
+                        option value="workload-only" selected[role == vpnctl_inventory::ServerRole::WorkloadOnly] { (tr(lang, "Infrastructure only", "Только инфраструктура")) }
                     }
-                    label.ed-form-label for="jump-via" { "jump_via" }
+                    label.ed-form-label for="jump-via" { (tr(lang, "SSH jump host", "SSH-посредник")) }
                     select.ed-field id="jump-via" name="jump_via" {
-                        option value="" selected[server.jump_via.is_none()] { "direct" }
-                        @for candidate in candidates {
-                            @if candidate.id != server.id {
-                                option value=(candidate.id.0) selected[server.jump_via.as_ref() == Some(&candidate.id)] { (candidate.id.0) }
-                            }
+                        option value="" selected[server.jump_via.is_none()] { (tr(lang, "Connect directly", "Напрямую")) }
+                        @for (id, label) in routing_server_options(candidates, &server.id, names, lang) {
+                            option value=(id.0) selected[server.jump_via.as_ref() == Some(id)] { (label) }
                         }
                     }
                     button.ed-btn-primary type="submit" {
-                        (icon("save")) (crate::i18n::tr(lang, "save routing policy", "сохранить политику"))
+                        (icon("save")) (tr(lang, "Save role and SSH route", "Сохранить роль и маршрут SSH"))
                     }
                 }
             }
@@ -318,6 +343,7 @@ pub(super) fn server_detail_client_detour_section(
     server: &vpnctl_core::Server,
     current_detour: Option<&vpnctl_core::ServerId>,
     candidates: &[vpnctl_core::Server],
+    names: &ServerNames,
     lang: crate::i18n::Locale,
 ) -> maud::Markup {
     use crate::i18n::tr;
@@ -328,8 +354,8 @@ pub(super) fn server_detail_client_detour_section(
             p class="ed-muted" {
                 (tr(
                     lang,
-                    "Routes client outbound traffic through an entry server before reaching this target exit (2-hop VPN chain).",
-                    "Маршрутизирует клиентский трафик через входной сервер перед этим целевым выходом (2-hop VPN цепочка).",
+                    "Clients connect to the entry server first, then reach the internet through this server.",
+                    "Клиенты подключаются к входному серверу, а в интернет выходят через текущий сервер.",
                 ))
             }
             form.ed-form method="post" action=(format!("/admin/servers/{sid_enc}/client-detour")) {
@@ -339,14 +365,10 @@ pub(super) fn server_detail_client_detour_section(
                     }
                     select.ed-field id="client-detour-via" name="client_detour_via" {
                         option value="" selected[current_detour.is_none()] {
-                            (tr(lang, "direct (none)", "прямой (нет)"))
+                            (tr(lang, "Direct to this server", "Напрямую к этому серверу"))
                         }
-                        @for candidate in candidates {
-                            @if candidate.id != server.id {
-                                option value=(candidate.id.0) selected[current_detour == Some(&candidate.id)] {
-                                    (candidate.id.0)
-                                }
-                            }
+                        @for (id, label) in routing_server_options(candidates, &server.id, names, lang) {
+                            option value=(id.0) selected[current_detour == Some(id)] { (label) }
                         }
                     }
                     button.ed-btn-primary type="submit" {

@@ -6,9 +6,9 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 642 (410 prod / 232 test)
-- **Total Rust LOC:** 264,788 (143,576 prod / 121,212 test)
+- **Total Rust LOC:** 265,252 (143,823 prod / 121,429 test)
 - **Database Migrations:** 86
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 170
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 171
 
 ## Workspace Crates & Targets
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 68 tests | 22,213 (70) | 32,934 (74) | **55,147** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 68 tests | 22,229 (70) | 32,934 (74) | **55,163** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 93,468 (244) | 73,057 (116) | **166,525** |
-| **Total** | | | | **143,576 (410)** | **121,212 (232)** | **264,788** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 93,699 (244) | 73,274 (116) | **166,973** |
+| **Total** | | | | **143,823 (410)** | **121,429 (232)** | **265,252** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -48,13 +48,13 @@
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,614 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
+| `daemon/tests/admin_smoke/dashboard.rs` | 1,556 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 | `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,553 | `daemon` | Prod |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,482 | `daemon` | Prod |
+| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,452 | `daemon` | Test |
 | `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,444 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,442 | `daemon` | Test |
-| `daemon/tests/spec_corp_policy_eligibility.rs` | 1,404 | `daemon` | Test |
 
 ## Database Migrations (86)
 
@@ -147,7 +147,7 @@
 | `0085` | provider vps orders | `crates/inventory/migrations/0085_provider_vps_orders.sql` | 18 |
 | `0086` | server metered billing | `crates/inventory/migrations/0086_server_metered_billing.sql` | 14 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (170)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (171)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -308,6 +308,7 @@
 | `POST` | `/admin/users/{id}/wireguard/regenerate` | `admin::user_regen_wireguard` |
 | `POST` | `/admin/users/{uid}/grants/{sid}/protocols/{pid}/disable` | `admin::grant_protocol_disable` |
 | `POST` | `/admin/users/{uid}/grants/{sid}/protocols/{pid}/enable` | `admin::grant_protocol_enable` |
+| `ANY` | `/admin/{*unmatched}` | `axum::routing::any(|| async { admin::not_found("page not found") })` |
 | `GET` | `/api/v1/app/config` | `handlers::vpn_router::get_config_root_catchall` |
 | `GET` | `/api/v1/app/config/` | `handlers::vpn_router::get_config_root_catchall` |
 | `GET` | `/api/v1/app/config/{*tail}` | `handlers::vpn_router::get_config` |

@@ -73,6 +73,19 @@ switch AES methods to per-user keys for revocation on deploy, or back to shared
 mode. After switching and deploying, every SS2022 user must re-import their
 profile. See the [compatibility contract](specs/migration-compatibility.md#shadowsocks-2022-per-user-keys-d7-01).
 
+### Operator web screens
+
+| Screen | Main actions and data |
+| --- | --- |
+| **Dashboard** | Overview shows fleet health, quality and alerts. Activity shows uptime and traffic for the selected window. Sharing risk shows 30-day signals and links to user evidence. |
+| **Servers** | Add an SSH-managed node or order the first VPS from a configured provider. Open Billing for renewal dates, metered charges and provider balances. The dashboard marks nodes enrolled in [automatic replacement](specs/serverscamp-autoreplacement.md). |
+| **Server details** | Status shows the latest probe, readiness and assurance. Activity shows traffic and server audit events. Protocols controls enabled and published protocols and [Boosty speed tiers](specs/boosty-bandwidth-tiers.md). Grants manages assigned users. Setup contains routing, subscription naming, billing and recovery settings. |
+| **Users** | Filter and sort by fleet server and activity. Open an account to manage access, give the user [one import artifact](specs/operator-provisioning-delivery.md), and investigate activity or traffic. |
+| **Monitoring** | Review fleet security and failed checks, run private reachability checks, and open [Cheburcheck](specs/cheburcheck.md) for node-specific results. |
+| **Alerts, Audit, Settings** | Acknowledge alerts, filter or export audit events, and manage appearance, backups, notifications and controller settings. |
+| **Boosty** | Connect the author account, review the last sync and manage subscriber links. The configured [author integration](specs/boosty-author-dashboard.md) adds subscriber, finance and inbox views. |
+| **Corp** | The [corporate operator console](specs/corp-policy-operator.md) manages companies, routing policy, egress and delivery. The separate [company portal](specs/corp-portal-usability.md) exposes enrollment and diagnostics on its configured origin. |
+
 ### Deployment state and service quality
 
 Automatic deploy requests coalesce per server and reconcile the latest saved

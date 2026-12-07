@@ -885,6 +885,10 @@ async fn server_detail_audit_timeline_renders_server_scoped_rows() {
         "server-scoped audit row must list the deploy action"
     );
     assert!(
+        html.contains(r#"href="/admin/audit?target=s0""#),
+        "the audit link must carry the focused server's filter"
+    );
+    assert!(
         html.contains("ed-time-row"),
         "audit timeline must reuse the .ed-time editorial component"
     );

@@ -254,7 +254,7 @@ pub(crate) async fn monitoring(
                     "Скользящие окна sing_box_active от node_probe-поллера. «up» = сервис показал active в момент пробы; неопределённые пробы не входят в знаменатель.",
                 )) { (icon("info")) }
             }
-            table.ed-grid style="margin-top: 8px;" {
+            table.ed-grid tabindex="0" aria-label=(tr(lang, "Uptime by server", "Аптайм по серверам")) style="margin-top: 8px;" {
                 thead {
                     tr {
                         th { (tr(lang, "server", "сервер")) }
@@ -314,7 +314,7 @@ pub(crate) async fn monitoring(
                     "10-минутные снимки проб, старое → новое. Растущая линия = медленная утечка; плоская с одним пиком = кратковременный всплеск. Тёплый max = метрика пересекла отметку внутри окна.",
                 )) { (icon("info")) }
             }
-            table.ed-grid style="margin-top: 8px;" {
+            table.ed-grid tabindex="0" aria-label=(tr(lang, "Resource trends by server", "Тренды ресурсов по серверам")) style="margin-top: 8px;" {
                 thead {
                     tr {
                         th style="width: 70px;" { (tr(lang, "server", "сервер")) }
@@ -383,7 +383,7 @@ pub(crate) async fn monitoring(
                         "Отметки, которые монитор здоровья проверяет на каждой пробе. Пересечение открывает алерт; восстановление закрывает его само (с гистерезисом на диске/памяти). Тёплые ячейки от 70% в таблицах — только визуальная отметка; алерты срабатывают на значениях ниже.",
                     )) { (icon("info")) }
                 }
-                table.ed-grid style="margin-top: 8px;" {
+                table.ed-grid tabindex="0" aria-label=(tr(lang, "Alert thresholds", "Пороги оповещений")) style="margin-top: 8px;" {
                     thead {
                         tr {
                             th { (tr(lang, "metric", "метрика")) }

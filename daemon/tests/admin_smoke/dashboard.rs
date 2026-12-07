@@ -543,27 +543,6 @@ async fn dashboard_fleet_uptime_excludes_unpolled_server_from_polled_ratio() {
 }
 
 #[tokio::test]
-async fn dashboard_idle_users_panel_omitted_when_no_users() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
-    assert!(
-        !html.contains("id=\"idle-users\""),
-        "idle-users panel must be omitted on an empty inventory"
-    );
-}
-
-#[tokio::test]
 async fn dashboard_users_tile_omits_paused_subline_when_zero() {
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);
@@ -981,6 +960,84 @@ async fn dashboard_traffic_24h_sums_attributed_and_remainder() {
         html.contains("2.0 KiB"),
         "traffic 24h must use full 2000 NIC bytes instead of 1000 VPN bytes"
     );
+}
+
+#[tokio::test]
+async fn dashboard_marks_only_unassigned_servers_with_confirmed_zero_traffic_and_no_flows() {
+    use vpnctld::clash_api::{Connection, ConnectionMeta, Snapshot};
+
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 6, 2, &[(0, 1), (1, 1)]).await;
+    s.inv
+        .set_user_disabled(&UserId("u1".into()), true)
+        .await
+        .unwrap();
+    let pool =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("inv.db").display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE points(minutes_ago) AS (
+             VALUES (1) UNION ALL SELECT minutes_ago + 10 FROM points WHERE minutes_ago < 1431
+         )
+         INSERT INTO node_health (sample_id, ts, server_id, nic_iface, nic_rx_bytes, nic_tx_bytes)
+         SELECT s.id || '-' || p.minutes_ago,
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || p.minutes_ago || ' minutes'),
+                s.id, 'eth0', CASE WHEN s.id = 's2' AND p.minutes_ago = 1 THEN 1000 ELSE 0 END, 0
+         FROM servers s CROSS JOIN points p
+         WHERE s.id <> 's3' AND (s.id <> 's4' OR p.minutes_ago <= 21)
+         ORDER BY s.id, p.minutes_ago DESC",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    s.snapshot_cache.store(
+        ServerId("s5".into()),
+        Snapshot {
+            connections: vec![Connection {
+                id: "live".into(),
+                upload: 0,
+                download: 0,
+                start: chrono::Utc::now().to_rfc3339(),
+                metadata: ConnectionMeta::default(),
+            }],
+            ..Snapshot::default()
+        },
+    );
+    let html = fetch_html(router(s), "/admin/").await;
+    assert_summary_stat(&html, "2", "grants");
+    for panel in ["fleet-at-a-glance", "fleet-quality-ranking"] {
+        let section = html
+            .split_once(&format!(r#"id="{panel}""#))
+            .unwrap()
+            .1
+            .split_once("</section>")
+            .unwrap()
+            .0;
+        for (index, grants) in [0, 2, 0, 0, 0, 0].into_iter().enumerate() {
+            let href = format!(r#"href="/admin/servers/s{index}""#);
+            let row = section
+                .split("<tr")
+                .find(|row| row.contains(&href))
+                .unwrap();
+            assert!(
+                row.contains(&format!(r#"data-server-grant-count="{grants}""#)),
+                "{panel} s{index}"
+            );
+            assert_eq!(
+                row.contains("data-server-idle"),
+                index == 0,
+                "{panel} s{index}"
+            );
+            assert_eq!(
+                row.contains("0 B traffic in 24 h"),
+                index == 0,
+                "{panel} s{index}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1407,7 +1464,16 @@ async fn dashboard_info_cards_headlines_ru() {
 async fn kernel_quality_release_renders_dashboard_ranking_and_detail() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
-    seed(&s.inv, 2, 0, &[]).await;
+    seed(&s.inv, 3, 0, &[]).await;
+    let named = ServerId("s0".into());
+    s.inv
+        .set_server_hoster(&named, "Example Hosting")
+        .await
+        .unwrap();
+    s.inv
+        .set_server_display_name(&named, Some("West <&> Relay"))
+        .await
+        .unwrap();
     for (id, healthy) in [("s0", true), ("s1", false)] {
         s.inv
             .audit("test", "server.deploy", Some(id), None)
@@ -1425,18 +1491,66 @@ async fn kernel_quality_release_renders_dashboard_ranking_and_detail() {
         }
     }
 
-    let dashboard = fetch_html(router(s.clone()), "/admin/").await;
-    let ranking = &dashboard[dashboard.find(r#"id="fleet-quality-ranking""#).unwrap()..];
-    assert!(ranking.contains("Fleet quality ranking · service path"));
-    assert!(ranking.contains("100/100"));
-    assert!(ranking.contains("0/100"));
-    assert!(
-        ranking.find(r#"data-quality-server="s0""#).unwrap()
-            < ranking.find(r#"data-quality-server="s1""#).unwrap()
-    );
+    let app = router(s.clone());
+    let dashboard = fetch_html(app.clone(), "/admin/").await;
+    let ranking = dashboard
+        .split_once(r#"id="fleet-quality-ranking""#)
+        .unwrap()
+        .1
+        .split_once("</section>")
+        .unwrap()
+        .0;
+    assert!(ranking.contains("Server quality ranking"));
+    assert_eq!(ranking.matches("VPN controller").count(), 1);
+    assert!(!ranking.contains("vpnctld control host"));
+    assert!(ranking.contains(r#"aria-sort="descending""#));
+    let mut rows = ranking.split("<tr data-quality-server=").skip(1);
+    let healthy = rows.next().unwrap();
+    assert!(healthy.starts_with(r#""s0""#));
+    assert!(healthy.contains(r#"href="/admin/servers/s0""#));
+    assert!(healthy.contains("Example Hosting · 10.0.0.0"));
+    assert!(healthy.contains("Name in panel · West &lt;&amp;&gt; Relay"));
+    assert!(healthy.contains("<strong>100/100</strong>"));
+    assert!(healthy.contains("<time datetime="));
+    let failed = rows.next().unwrap();
+    assert!(failed.starts_with(r#""s1""#));
+    assert!(failed.contains(">10.0.0.1</span>"));
+    assert!(failed.contains("<strong>0/100</strong>"));
+    let unknown = rows.next().unwrap();
+    assert!(unknown.starts_with(r#""s2""#));
+    assert!(unknown.contains("No measurements"));
+    assert!(unknown.contains("<strong>—</strong>"));
+    assert!(!unknown.contains("<time datetime="));
 
-    let detail = fetch_html(router(s), "/admin/servers/s0").await;
+    let detail = fetch_html(app.clone(), "/admin/servers/s0").await;
     assert!(detail.contains(r#"id="server-quality""#));
     assert!(detail.contains("Quality · service path"));
-    assert!(detail.contains("vpnctld control host"));
+    assert!(detail.contains("VPN controller"));
+
+    s.inv
+        .audit("test", "server.deploy", Some("s2"), None)
+        .await
+        .unwrap();
+    let mut custom = release_quality_sample("s2", 0, true);
+    custom.vantage = "Lab <&> Point".into();
+    s.inv
+        .record_service_quality_sample_for_targets(
+            &custom,
+            &["192.0.2.1:443".parse().unwrap()],
+            &["192.0.2.1:22".parse().unwrap()],
+        )
+        .await
+        .unwrap();
+    let russian = fetch_html_with_cookie(app, "/admin/", "vpnctl_lang=ru").await;
+    let mixed = russian
+        .split_once(r#"id="fleet-quality-ranking""#)
+        .unwrap()
+        .1
+        .split_once("</section>")
+        .unwrap()
+        .0;
+    assert!(mixed.contains("Рейтинг качества серверов"));
+    assert!(!mixed.contains("Источник замеров"));
+    assert!(mixed.contains("Контроллер VPN"));
+    assert!(mixed.contains("Lab &lt;&amp;&gt; Point"));
 }

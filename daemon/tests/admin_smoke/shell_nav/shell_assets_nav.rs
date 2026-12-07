@@ -8,6 +8,27 @@ use vpnctld::router;
 
 use crate::common::*;
 
+#[tokio::test]
+async fn missing_admin_page_renders_the_navigation_shell_for_browsers() {
+    let dir = TempDir::new().unwrap();
+    let response = router(state(&dir).await)
+        .oneshot(
+            Request::builder()
+                .uri("/admin/missing-operator-page")
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(html.contains("vpnctl admin: page not found"));
+    assert!(html.contains(r#"href="/admin/""#));
+}
+
 fn assert_inert_icon_sprite(svg: &str) -> std::collections::BTreeSet<&str> {
     let mut ids = std::collections::BTreeSet::new();
     let mut rest = svg;
@@ -698,6 +719,10 @@ async fn admin_audit_hides_snapshots_by_default_with_show_chip() {
     assert!(
         html.contains("hide snapshots"),
         "show-all view must offer the hide chip"
+    );
+    assert!(
+        html.contains(r#"<input type="hidden" name="hide" value="none">"#),
+        "filter submissions must keep snapshots visible"
     );
 }
 

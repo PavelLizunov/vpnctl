@@ -611,6 +611,10 @@ pub(crate) fn admin_router(state: AppState) -> Router {
             post(admin::server_set_traffic_limit),
         )
         .route("/admin/logout", post(admin::logout))
+        .route(
+            "/admin/{*unmatched}",
+            axum::routing::any(|| async { admin::not_found("page not found") }),
+        )
         .route_layer(RequestBodyLimitLayer::new(8 * 1024))
         .route(
             "/admin/users/{id}/note",

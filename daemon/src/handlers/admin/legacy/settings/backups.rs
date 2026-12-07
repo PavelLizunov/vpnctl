@@ -55,7 +55,8 @@ pub(crate) fn settings_disaster_recovery_section(
         div style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; margin-top: 16px;" {
             (tr(lang, "Where backups live · 3 tiers", "Где живут бэкапы · 3 уровня"))
         }
-        table style="width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; margin-top: 8px;" {
+        table tabindex="0" aria-label=(tr(lang, "Backup locations", "Расположение резервных копий"))
+              style="width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; margin-top: 8px;" {
             thead {
                 tr style="border-bottom: 1px solid var(--ink);" {
                     th style="text-align: left; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" {
