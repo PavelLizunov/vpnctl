@@ -6,7 +6,8 @@ use chrono::Duration;
 use tempfile::TempDir;
 use vpnctl_core::{Server, ServerId};
 use vpnctl_inventory::{
-    ServersCampAutoPolicy, ServersCampCutover, ServersCampJob, SqliteInventory, VpnStatsDelta,
+    ServerRole, ServersCampAutoPolicy, ServersCampCutover, ServersCampJob, SqliteInventory,
+    SqliteInventoryError, VpnStatsDelta,
 };
 
 const POLICY: &str = r#"{"mode":"automatic"}"#;
@@ -20,8 +21,8 @@ async fn open(dir: &TempDir) -> SqliteInventory {
         .unwrap()
 }
 
-async fn add_server(inv: &SqliteInventory, name: &str) -> Server {
-    let server = Server {
+fn server(name: &str) -> Server {
+    Server {
         id: ServerId(name.into()),
         address: format!("{name}.example.test"),
         ssh_port: 22,
@@ -32,9 +33,31 @@ async fn add_server(inv: &SqliteInventory, name: &str) -> Server {
         hoster: "serverscamp".into(),
         jump_via: None,
         usage_coefficient: 1.0,
-    };
+    }
+}
+
+async fn add_server(inv: &SqliteInventory, name: &str) -> Server {
+    let server = server(name);
     inv.add_server(&server).await.unwrap();
     server
+}
+
+async fn gateway_fixture(inv: &SqliteInventory, hoster: &str) -> (Server, ServerId) {
+    let gateway = Server {
+        address: "192.0.2.11".into(),
+        trusted_host_fingerprint: Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
+        hoster: "generic".into(),
+        ..server("gateway")
+    };
+    let edge = Server {
+        address: "192.0.2.10".into(),
+        trusted_host_fingerprint: Some("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA".into()),
+        hoster: hoster.into(),
+        ..server("edge")
+    };
+    inv.add_server(&gateway).await.unwrap();
+    inv.add_server(&edge).await.unwrap();
+    (edge, gateway.id)
 }
 
 fn job(server: &Server, step: &str, active: bool, held: bool) -> ServersCampJob {
@@ -83,6 +106,90 @@ async fn assert_job(inv: &SqliteInventory, expected: &ServersCampJob) {
 
 async fn audit_count(inv: &SqliteInventory) -> usize {
     inv.recent_audit(100).await.unwrap().len()
+}
+
+#[tokio::test]
+async fn serverscamp_with_configured_ssh_gateway_can_enable_and_queue_automatic_replacement() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let (edge, gateway) = gateway_fixture(&inv, "SeRvErSCaMp").await;
+    inv.set_server_routing_policy_as("admin", &edge.id, ServerRole::VpnExit, Some(&gateway))
+        .await
+        .unwrap();
+
+    let before = audit_count(&inv).await;
+    for _ in 0..2 {
+        inv.set_serverscamp_auto_policy(&edge.id, Some(POLICY))
+            .await
+            .unwrap();
+    }
+    assert_eq!(audit_count(&inv).await, before + 1);
+    assert_policy(&inv, &edge.id, POLICY, None).await;
+    let listed = inv.serverscamp_auto_policies().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].server_id, edge.id);
+    assert_eq!(listed[0].data, POLICY);
+
+    let queued = job(&edge, "queued", true, false);
+    let before = audit_count(&inv).await;
+    let stale = r#"{"mode": "automatic"}"#;
+    assert_eq!(enqueue(&inv, &queued, stale, START).await, None);
+    assert_eq!(audit_count(&inv).await, before);
+    assert!(inv.serverscamp_job(&edge.id).await.unwrap().is_none());
+    assert!(inv.recent_alerts(10, true).await.unwrap().is_empty());
+
+    let alert_id = enqueue(&inv, &queued, POLICY, START).await.unwrap();
+    assert_job(&inv, &queued).await;
+    assert_policy(&inv, &edge.id, POLICY, Some(START)).await;
+    assert_eq!(audit_count(&inv).await, before + 1);
+    let alerts = inv.recent_alerts(10, true).await.unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].id, alert_id);
+}
+
+#[tokio::test]
+async fn unsupported_gateway_routes_cannot_enable_or_queue_automatic_replacement() {
+    for (hoster, client_detour) in [
+        ("Clouding.io", false),
+        ("SeRvErSpAcE", false),
+        ("serverscamp.com", false),
+        ("serverscamp", true),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let inv = open(&dir).await;
+        let (edge, gateway) = gateway_fixture(&inv, hoster).await;
+        inv.set_serverscamp_auto_policy(&edge.id, Some(POLICY))
+            .await
+            .unwrap();
+        inv.set_server_routing_policy_as("admin", &edge.id, ServerRole::VpnExit, Some(&gateway))
+            .await
+            .unwrap();
+        if client_detour {
+            inv.set_client_detour_via_as("admin", &edge.id, Some(&gateway))
+                .await
+                .unwrap();
+        }
+
+        let before = audit_count(&inv).await;
+        let newer = r#"{"mode":"automatic","revision":2}"#;
+        assert!(
+            matches!(
+                inv.set_serverscamp_auto_policy(&edge.id, Some(newer)).await,
+                Err(SqliteInventoryError::Invalid(_))
+            ),
+            "{hoster}"
+        );
+        let queued = job(&edge, "queued", true, false);
+        assert_eq!(
+            enqueue(&inv, &queued, POLICY, START).await,
+            None,
+            "{hoster}"
+        );
+        assert_policy(&inv, &edge.id, POLICY, None).await;
+        assert!(inv.serverscamp_job(&edge.id).await.unwrap().is_none());
+        assert!(inv.recent_alerts(10, true).await.unwrap().is_empty());
+        assert_eq!(audit_count(&inv).await, before);
+    }
 }
 
 #[tokio::test]

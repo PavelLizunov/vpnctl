@@ -58,6 +58,9 @@ can continue when both the provider and DNS confirm the old endpoint is gone.
   ambiguous identity and a single failed round cannot queue a job.
 - Prove job, alert, cooldown and daily cap commit together and survive restart.
   Prove a concurrent start or changed policy cannot create a second job.
+- Prove a ServersCamp source with a configured SSH gateway and a direct client
+  route can enable a policy, read it back and queue a job. Clouding and
+  Serverspace still require direct SSH for automatic replacement.
 - Confirm live Admin opt-in, affected-route control and the configured alert
   sink. Use fixtures for the destructive provider path. A live test on the
   sole serving VPS would cause an outage.

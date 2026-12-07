@@ -10,6 +10,8 @@ use super::{Result, SqliteInventory, SqliteInventoryError};
 const AUTO_COOLDOWN_SECS: i64 = 3600;
 const AUTO_WINDOW_SECS: i64 = 24 * 60 * 60;
 const AUTO_START_LIMIT: i64 = 3;
+const AUTO_ROUTE_ELIGIBLE: &str = "(jump_via IS NULL OR
+    (hoster COLLATE NOCASE = 'serverscamp' AND client_detour_via IS NULL))";
 const AUTO_POLICY_SELECT: &str = "SELECT p.server_id, p.data, p.last_started_at,
     (SELECT started_at + ?1 FROM serverscamp_auto_starts WHERE server_id = p.server_id
      ORDER BY started_at DESC LIMIT 1 OFFSET ?2 - 1) AS rate_limited_until
@@ -196,15 +198,16 @@ impl SqliteInventory {
     ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = if let Some(data) = data {
-            let direct: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM servers WHERE id = ?1 AND jump_via IS NULL)",
-            )
-            .bind(&id.0)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !direct {
+            let sql = format!(
+                "SELECT EXISTS (SELECT 1 FROM servers WHERE id = ?1 AND {AUTO_ROUTE_ELIGIBLE})"
+            );
+            let eligible: bool = sqlx::query_scalar(&sql)
+                .bind(&id.0)
+                .fetch_one(&mut *tx)
+                .await?;
+            if !eligible {
                 return Err(SqliteInventoryError::Invalid(
-                    "Automatic replacement requires direct SSH access.".into(),
+                    "Automatic replacement requires direct SSH access. A ServersCamp source can use an SSH gateway if its client route is direct.".into(),
                 ));
             }
             sqlx::query(
@@ -255,7 +258,7 @@ impl SqliteInventory {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let sql = format!(
             "{AUTO_POLICY_SELECT} WHERE p.server_id = ?3 AND p.data = ?4
-             AND EXISTS (SELECT 1 FROM servers WHERE id = ?3 AND jump_via IS NULL)
+             AND EXISTS (SELECT 1 FROM servers WHERE id = ?3 AND {AUTO_ROUTE_ELIGIBLE})
              AND NOT EXISTS (SELECT 1 FROM serverscamp_replacements WHERE active = 1)"
         );
         let policy = sqlx::query_as::<_, AutoPolicyRow>(&sql)
