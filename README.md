@@ -3,8 +3,9 @@
 A Linux control plane for self-hosted VPN servers: manage nodes, users and
 subscriptions from one web admin UI, using SSH without a node-side agent.
 
-**[Deployment guide](docs/specs/deployment.md)** ·
-[Releases](https://github.com/PavelLizunov/vpnctl/releases) ·
+**[Download the latest release](https://github.com/PavelLizunov/vpnctl/releases/latest)**
+
+[Deployment guide](docs/specs/deployment.md) ·
 [Full guide](docs/guide.md)
 
 Linux x86_64 · Rust · SQLite · English and Russian admin UI.
@@ -18,8 +19,15 @@ Linux x86_64 · Rust · SQLite · English and Russian admin UI.
 
 - Add a server through the web wizard: enter its address and connect with an
   SSH key or password, then follow bootstrap and deployment progress.
+- Order an initial VPS from a configured Clouding or Serverspace vStack account
+  (see the [first-VPS contract](docs/specs/provider-first-vps.md)).
+- Enable automatic replacement in Admin for eligible Clouding, Serverspace
+  vStack and ServersCamp servers. See the
+  [provider capabilities](docs/guide.md#what-ships-today).
 - Create users and grant access; hand each user an importable subscription,
-  QR code or native configuration file.
+  QR code or native configuration file. A server can restrict its
+  subscription audience to one granted account, which then also applies to
+  token subscriptions, app configs and CLI output.
 - Manage several VPN protocols and node kernels through one inventory.
   See the [supported combinations](docs/guide.md#architecture).
 - Monitor current TCP availability, incident history, node health, traffic
@@ -66,6 +74,8 @@ stateless; the inventory owns mutable state and server secrets.
 
 - [Full guide: features, build, operator flows and known gaps](docs/guide.md)
 - [Specification index](docs/specs/README.md)
+- [Ordering a first VPS](docs/specs/provider-first-vps.md)
+- [Server subscription audience](docs/specs/server-subscription-audience.md)
 - [Commercial operations runbook (RU)](docs/specs/commercial-operations.md)
 - [backup/restore contract](docs/specs/backup-restore.md)
 - [Current TCP availability and incidents](docs/specs/current-path-availability.md)

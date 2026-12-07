@@ -4,7 +4,6 @@
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](../LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B%20(2024%20ed)-orange.svg)](../rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)](#project-size)
-[![Version](https://img.shields.io/badge/version-0.9.0-blue.svg)](#production-health-check)
 
 Lightweight, fail-safe, Linux-only **control plane** for self-hosted VPN
 infrastructure. CLI + daemon + admin UI from a single workspace; SSH-first,
@@ -17,18 +16,27 @@ admin UI that's the operator's **only** required surface — every CLI
 action also has a web button.
 
 > **Canonical home:** [github.com/PavelLizunov/vpnctl](https://github.com/PavelLizunov/vpnctl).
-> Issues and PRs go on GitHub.
+> Issues and PRs go on GitHub. For the latest published version and downloads,
+> use [Releases](https://github.com/PavelLizunov/vpnctl/releases/latest); the
+> guide describes the contracts at the current source revision.
 
 **Operating policy:** [Commercial operations runbook (RU)](specs/commercial-operations.md)
 classifies update risks, staged rollout and rollback gates, and commercial go-live
 prerequisites. It is a policy and acceptance checklist, not a production-readiness
 certificate or a zero-downtime guarantee.
 
-## Status — v0.9 in flight
+## Status
 
 Operating in production across multiple nodes, with a bilingual EN/RU
 admin UI, cumulative per-user sing-box V2Ray Stats accounting, and per-node
 clash-api health probing.
+
+Release and build are separate identities. A release is a tagged revision with
+published artifacts; the build is the stamp the running binary reports. v0.9.0
+is the [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0),
+built and tested from source `3b22340`. See
+[Production health check](#production-health-check) for how the build stamp is
+derived and why two daemons with the same SemVer need it to be compared.
 
 ### Project size
 
@@ -52,7 +60,9 @@ A quick sense of scale (the authoritative protocol/kernel lists live in
 | Inventory — sqlx + SQLite, migrations, audit_log, retention scheduler | ✅ |
 | Kernels — `sing-box`, `amneziawg`, `caddy` (naive / vless-ws cover site), `xray`, `dnstt`, `turnrelay`, `turnrelay-relay` | ✅ |
 | Protocols — `vless+reality`, `tuic-v5`, `hysteria2`, `wireguard`, `amneziawg3`, `naive`, `vless-ws`, `vless+xhttp`, `vless+grpc`, `dnstt`, `vmess`, `turnrelay`, `turnrelay-relay`, `trusttunnel`, `mieru` | ✅ (15 across 7 kernels) |
-| Hosters — DigitalOcean / Cloudzy / Generic (SSH port quirks) | ✅ |
+| SSH access — use the node's configured port, such as 22 for DigitalOcean or 2222 for Cloudzy | ✅ |
+| Provider actions — order a first VPS from a configured Clouding or Serverspace vStack account; operator-enabled automatic replacement on eligible [Clouding](specs/clouding-replacement.md), [Serverspace vStack](specs/serverspace-vps-replacement.md) and [ServersCamp](specs/serverscamp-autoreplacement.md) servers | ✅ |
+| Subscription audience — restrict a server to one granted account; token, app-config and CLI delivery follow it | ✅ |
 | Add-server **wizard** (Phase E) — paste IP+root password, SSE-streamed bootstrap | ✅ |
 | Backups — [hourly SQLite snapshots and daily encrypted DR bundles](specs/backup-restore.md), restore CLI/web self-test + CI-protected byte-equality (`restore_e2e`) + in-product Disaster Recovery section | ✅ |
 | Subscription endpoint — byte-equivalent migration from legacy Python server | ✅ |
@@ -162,7 +172,7 @@ with an HTTP/3 listener on UDP/8444 and a pinned node certificate.
 settings for both protocols. Deploy settings changes before distributing
 profiles. VPNRouter clients opt in with `trusttunnel-v1` or `mieru-v1`.
 
-### Known gaps (carried into v0.9)
+### Known gaps (still open after v0.9.0)
 
 - **Wave-3 EN/RU translation** — server-detail Kernels / Enabled-
   protocols / drift / deploy-key body (~600 lines) and user-detail
@@ -401,7 +411,7 @@ VPNCTL_TEST_KEY=$HOME/.ssh/id_ed25519 \
 - **v0.6** backups + bash-migration ✅
 - **v0.7** add-server wizard + protocol breadth (8 protocols) + monitoring + audit + UA fingerprint + Phase H node probe ✅
 - **v0.8** restore close-out · uptime SLO chips · bulk-ack alerts · subscription-server migration · DPI-risk tiers · bilingual EN/RU ✅
-- **v0.9** Xray/XHTTP · Boosty automation · fleet kernel versions and quality ranking 🚧 in flight
+- **v0.9** Xray/XHTTP · Boosty automation · fleet kernel versions and quality ranking · [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0) ✅
 - **v1.0** _"everything in roadmap shipped + months of operating experience without rolling back"_
 
 ## License
