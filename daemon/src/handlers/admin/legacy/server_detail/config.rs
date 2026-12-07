@@ -2,9 +2,70 @@ use std::collections::HashSet;
 
 use crate::handlers::admin::icons::icon;
 use maud::{Markup, html};
+use vpnctl_inventory::ServerSubscriptionAudience;
 
 use crate::handlers::admin::helpers::{ServerNames, kernel_priority, operator_server_option_label};
 use crate::http_util::path_segment_encode;
+
+pub(super) fn server_detail_subscription_audience_section(
+    server: &vpnctl_core::Server,
+    audience: &ServerSubscriptionAudience,
+    users: &[vpnctl_core::User],
+    lang: crate::i18n::Locale,
+) -> Markup {
+    use crate::i18n::tr;
+    let server_id = path_segment_encode(&server.id.0);
+    let selected_user = match audience {
+        ServerSubscriptionAudience::AllGranted => None,
+        ServerSubscriptionAudience::Restricted(user) => user.as_ref(),
+    };
+    html! {
+        section id="subscription-audience" class="ed-card" style="margin: 16px 0;" {
+            h2 { (tr(lang, "Subscription audience", "Получатели подписки")) }
+            p id="subscription-audience-help" class="ed-form-hint" {
+                (tr(
+                    lang,
+                    "Choose who receives this server in subscriptions. To remove existing VPN access, revoke the grant and deploy the updated configuration.",
+                    "Выберите, кто получает этот сервер в подписках. Чтобы отозвать доступ к VPN, отзовите грант и примените конфигурацию.",
+                ))
+            }
+            form.ed-form method="post" action=(format!("/admin/servers/{server_id}/subscription-audience")) {
+                div.ed-form-row.ed-form-row--inline.ed-form-row--grow {
+                    label.ed-form-label for="subscription-audience-select" {
+                        (tr(lang, "Deliver profiles to", "Выдавать профили"))
+                    }
+                    select.ed-field id="subscription-audience-select" name="audience"
+                        aria-describedby="subscription-audience-help" required {
+                        @match audience {
+                            ServerSubscriptionAudience::Restricted(None) => {
+                                option value="" selected disabled {
+                                    (tr(lang, "No recipients (account deleted)", "Нет получателей (аккаунт удалён)"))
+                                }
+                            }
+                            ServerSubscriptionAudience::Restricted(Some(user)) if !users.iter().any(|eligible| eligible.id == *user) => {
+                                option value="" selected disabled {
+                                    (user.0) (tr(lang, " (unavailable)", " (недоступен)"))
+                                }
+                            }
+                            _ => {}
+                        }
+                        option value="all" selected[matches!(audience, ServerSubscriptionAudience::AllGranted)] {
+                            (tr(lang, "All granted users", "Все пользователи с доступом"))
+                        }
+                        @for user in users {
+                            option value=(format!("user:{}", user.id.0)) selected[selected_user == Some(&user.id)] {
+                                (user.id.0)
+                            }
+                        }
+                    }
+                    button.ed-btn-primary type="submit" {
+                        (tr(lang, "Save", "Сохранить"))
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn server_detail_desktop_subscription_section(
     server: &vpnctl_core::Server,

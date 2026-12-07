@@ -33,8 +33,8 @@ pub use p100_requests::*;
 pub use provider_vps::ProviderVpsOrder;
 pub use server_security::ServerSecurityReport;
 pub use servers::{
-    ServerCallsignClaim, advance_date_by_cycle, convert_minor, monthly_equivalent,
-    validate_due_date, validate_server_hoster,
+    ServerCallsignClaim, ServerSubscriptionAudience, advance_date_by_cycle, convert_minor,
+    monthly_equivalent, validate_due_date, validate_server_hoster,
 };
 pub use serverscamp::{ServersCampAutoPolicy, ServersCampCutover, ServersCampJob};
 pub use subscription::SubscriptionServer;

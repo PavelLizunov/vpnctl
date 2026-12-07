@@ -16,7 +16,7 @@ use super::super::helpers::{
 use crate::AppState;
 use crate::http_util::{form_field, path_segment_encode};
 use crate::wizard_bootstrap::DeployGuard;
-use vpnctl_core::Server;
+use vpnctl_core::{Server, ServerId, UserId};
 use vpnctl_inventory::{SqliteInventory, SqliteInventoryError};
 
 const DELETE_INLINE_WAIT: Duration = Duration::from_secs(2);
@@ -179,6 +179,38 @@ pub(crate) async fn server_set_desktop_subscription(
         .into_response(),
         Ok(false) => not_found(&format!("no such server '{id}'")),
         Err(vpnctl_inventory::SqliteInventoryError::Invalid(message)) => bad_request(&message),
+        Err(error) => internal_error(anyhow::Error::new(error)),
+    }
+}
+
+pub(crate) async fn server_set_subscription_audience(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: String,
+) -> Response {
+    let audience = match form_field(&body, "audience").as_deref() {
+        Some("all") => None,
+        Some(value) => match value.strip_prefix("user:").filter(|user| !user.is_empty()) {
+            Some(user) => Some(UserId(user.to_owned())),
+            None => return bad_request("Select a subscription audience"),
+        },
+        None => return bad_request("Select a subscription audience"),
+    };
+    let server = ServerId(id);
+    match state
+        .inv
+        .set_server_subscription_audience(&server, audience.as_ref())
+        .await
+    {
+        Ok(()) => Redirect::to(&format!(
+            "/admin/servers/{}/setup#subscription-audience",
+            path_segment_encode(&server.0)
+        ))
+        .into_response(),
+        Err(SqliteInventoryError::Sqlx(sqlx::Error::RowNotFound)) => {
+            not_found(&format!("no such server '{}'", server.0))
+        }
+        Err(SqliteInventoryError::Invalid(message)) => bad_request(&message),
         Err(error) => internal_error(anyhow::Error::new(error)),
     }
 }

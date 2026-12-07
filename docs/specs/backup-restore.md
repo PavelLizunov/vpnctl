@@ -82,7 +82,8 @@
 
 - Inventory restore rejects SQLite snapshots without `_sqlx_migrations`,
   `users`, and `servers` tables before replacing the destination. Full SQLite
-  snapshots preserve calendar rental terms, metered estimates, and payment
+  snapshots preserve subscription audiences, including restricted servers with
+  no recipient, along with calendar rental terms, metered estimates, and payment
   history.
 - Inventory restore: `vpnctl restore <snapshot>` takes a decrypted SQLite
   snapshot (`inv.db` or an hourly `inv.db.<timestamp>.bak`), never an encrypted

@@ -33,8 +33,7 @@ pub(crate) async fn run(
 
     if ignore_policy {
         eprintln!(
-            "note: --ignore-policy set — output may include links the live subscription \
-             would suppress (disabled user, hidden/denied protocols, auto-suppressed servers)"
+            "note: --ignore-policy set — output may include links excluded from live subscriptions"
         );
     }
 
@@ -50,7 +49,7 @@ pub(crate) async fn run(
             } else {
                 println!(
                     "(no deliverable links for user '{user_id}' — no grants, or every \
-                     granted server/protocol is hidden or auto-suppressed)"
+                     granted server/protocol is restricted, hidden, or auto-suppressed)"
                 );
             }
             return Ok(());
@@ -77,7 +76,7 @@ async fn resolve_sub_targets(
     }
 
     let servers = if ignore_policy {
-        inv.subscription_servers_for_user(&user.id).await?
+        inv.subscription_servers_for_inspection(&user.id).await?
     } else {
         inv.subscription_servers_for_client(&user.id, None).await?
     };
@@ -298,6 +297,28 @@ mod tests {
         let (_d, inv) = setup().await;
         assert_eq!(
             targets(&inv, "alice", false).await,
+            vec!["de/tuic-v5", "de/vless+reality"]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_audience_filters_delivery_and_allows_operator_inspection() {
+        let (_d, inv) = setup().await;
+        let server = ServerId("de".into());
+        let bob = usr("bob");
+        inv.add_user(&bob).await.unwrap();
+        inv.grant(&bob.id, &server).await.unwrap();
+        inv.set_server_subscription_audience(&server, Some(&bob.id))
+            .await
+            .unwrap();
+
+        assert!(targets(&inv, "alice", false).await.is_empty());
+        assert_eq!(
+            targets(&inv, "alice", true).await,
+            targets(&inv, "bob", false).await
+        );
+        assert_eq!(
+            targets(&inv, "bob", false).await,
             vec!["de/tuic-v5", "de/vless+reality"]
         );
     }

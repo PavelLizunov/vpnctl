@@ -48,7 +48,7 @@ pub(crate) async fn user_detail_render(
 
     let servers = state
         .inv
-        .subscription_servers_for_user(&uid)
+        .subscription_servers_for_inspection(&uid)
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
 
@@ -250,31 +250,33 @@ pub(crate) async fn user_detail_render(
     };
     let pending_set: HashSet<vpnctl_core::ServerId> =
         pending_deploy_servers.iter().cloned().collect();
-    // The plain `/sub/<token>` endpoint applies the desktop-core policy and
-    // omits chain targets. Use its server set so a hidden/restricted grant
-    // cannot make the primary recommendation look populated. Without a
-    // sub-token, the app-config primary uses the full granted set.
-    let token_subscription_ids: Option<HashSet<vpnctl_core::ServerId>> =
-        if tab == UserTab::Delivery && sub_token.is_some() {
-            match state.inv.subscription_servers_for_client(&uid, None).await {
-                Ok(servers) => Some(servers.into_iter().map(|server| server.id).collect()),
-                Err(error) => {
-                    tracing::warn!(
-                        target = "vpnctld::admin",
-                        user = %uid.0,
-                        error = %error,
-                        "delivery readiness: token subscription server read failed"
-                    );
-                    Some(HashSet::new())
-                }
-            }
+    // The primary subscription uses the audience policy in both cases, plus
+    // the desktop-core policy for plain token subscriptions.
+    let delivery_subscription_ids: Option<HashSet<_>> = if tab == UserTab::Delivery {
+        let result = if sub_token.is_some() {
+            state.inv.subscription_servers_for_client(&uid, None).await
         } else {
-            None
+            state.inv.subscription_servers_for_user(&uid).await
         };
+        match result {
+            Ok(servers) => Some(servers.into_iter().map(|server| server.id).collect()),
+            Err(error) => {
+                tracing::warn!(
+                    target = "vpnctld::admin",
+                    user = %uid.0,
+                    error = %error,
+                    "delivery readiness: subscription server read failed"
+                );
+                Some(HashSet::new())
+            }
+        }
+    } else {
+        None
+    };
     let renderable_on_applied = |sid: &vpnctl_core::ServerId| {
         deploy_evidence.contains(sid)
             && !pending_set.contains(sid)
-            && token_subscription_ids
+            && delivery_subscription_ids
                 .as_ref()
                 .is_none_or(|ids| ids.contains(sid))
     };

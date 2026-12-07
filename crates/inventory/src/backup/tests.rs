@@ -200,7 +200,41 @@ async fn restore_preserves_destination_owner_group_and_mode() {
     assert_eq!(billing.hourly_rate_micros, None);
     assert_eq!(billing.cadence, crate::MeteredBillingCadence::TenMinutes);
     assert_eq!(billing.currency, "EUR");
+    assert_eq!(
+        restored
+            .get_server_subscription_audience(&vpnctl_core::ServerId("de".into()))
+            .await
+            .unwrap(),
+        crate::ServerSubscriptionAudience::Restricted(Some(vpnctl_core::UserId("alice".into())))
+    );
     restored.close().await;
+}
+
+#[tokio::test]
+async fn restore_keeps_empty_subscription_audience() {
+    use vpnctl_core::{ServerId, UserId};
+
+    let (dir, _) = populated_snapshot().await;
+    let inventory = SqliteInventory::open(&dir.path().join("inv.db"))
+        .await
+        .unwrap();
+    inventory
+        .remove_user(&UserId("alice".into()))
+        .await
+        .unwrap();
+    let snapshot = dir.path().join("empty-audience.db");
+    snapshot_to(&inventory, &snapshot).await.unwrap();
+
+    let target = dir.path().join("restored.db");
+    restore_from(&snapshot, &target).await.unwrap();
+    let restored = SqliteInventory::open(&target).await.unwrap();
+    assert_eq!(
+        restored
+            .get_server_subscription_audience(&ServerId("de".into()))
+            .await
+            .unwrap(),
+        crate::ServerSubscriptionAudience::Restricted(None)
+    );
 }
 
 #[tokio::test]
@@ -285,6 +319,9 @@ async fn populated_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
     .await
     .unwrap();
     inv.grant(&UserId("alice".into()), &ServerId("de".into()))
+        .await
+        .unwrap();
+    inv.set_server_subscription_audience(&ServerId("de".into()), Some(&UserId("alice".into())))
         .await
         .unwrap();
 
