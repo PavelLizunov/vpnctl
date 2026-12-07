@@ -555,8 +555,8 @@ pub(in crate::handlers::admin::legacy) fn dashboard_quality_ranking(
                                         }
                                     }
                                 }
-                                td.num { strong { (q24.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) } }
-                                td.num { (q7.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) }
+                                td.num style=(format!("color:color-mix(in oklab, {} 45%, var(--ink));", quality_score_color(q24.score))) { strong { (q24.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) } }
+                                td.num style=(format!("color:color-mix(in oklab, {} 45%, var(--ink));", quality_score_color(q7.score))) { (q7.score.map_or_else(|| "—".into(), |v| format!("{v}/100"))) }
                                 td.num { (q24.availability_pct.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))) }
                                 td.num { (q24.packet_loss_pct.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))) }
                                 td.num { (q24.p95_rtt_ms.map_or_else(|| "—".into(), |v| format!("{v} ms"))) }
