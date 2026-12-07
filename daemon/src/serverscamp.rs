@@ -17,7 +17,7 @@ use anyhow::{Context, anyhow, bail, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use vpnctl_core::{PinnedJumpRoute, Server, ServerId, SshTransport};
-use vpnctl_inventory::{ServersCampCutover, ServersCampJob, SqliteInventory};
+use vpnctl_inventory::{ServersCampCutover, ServersCampJob, SqliteInventory, SshAccessFailure};
 
 use crate::AppState;
 use crate::provider_first_vps::serverspace as vstack;
@@ -72,6 +72,8 @@ struct Job {
     source_confirmed: bool,
     #[serde(default)]
     source_delete_intent: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_gateway_dependents: Vec<ServerId>,
     plan: String,
     image: String,
     monthly_eur: f64,
@@ -160,14 +162,17 @@ async fn client(source: &Server) -> anyhow::Result<Api> {
     Api::new(provider, token.trim())
 }
 
-fn same_source(current: &Server, original: &Server) -> bool {
+fn same_source_identity(current: &Server, original: &Server) -> bool {
     current.id == original.id
         && current.address == original.address
         && current.hoster == original.hoster
         && current.ssh_user == original.ssh_user
         && current.ssh_port == original.ssh_port
-        && current.jump_via == original.jump_via
         && current.trusted_host_fingerprint == original.trusted_host_fingerprint
+}
+
+fn same_source(current: &Server, original: &Server) -> bool {
+    same_source_identity(current, original) && current.jump_via == original.jump_via
 }
 
 fn attempt_name(key: &str) -> String {
@@ -204,12 +209,13 @@ async fn source_for(
     }
     if source.jump_via.is_some() {
         ensure!(
-            allow_clouding_jump && provider == Provider::Clouding,
+            provider == Provider::ServersCamp
+                || (allow_clouding_jump && provider == Provider::Clouding),
             "This replacement requires direct SSH access."
         );
         ensure!(
             crate::provider_first_vps::order::public_ipv4(ip),
-            "A Clouding source with an SSH gateway requires a public IPv4."
+            "A source with an SSH gateway requires a public IPv4."
         );
     }
     ensure!(
@@ -349,6 +355,7 @@ async fn plan(
         source_vps: old.id,
         source_confirmed: bound,
         source_delete_intent: false,
+        required_gateway_dependents: Vec::new(),
         plan: old.plan_id,
         image: old.image,
         monthly_eur,
@@ -447,24 +454,125 @@ async fn verify_quote(api: &Api, job: &Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn verify_source_key(source: &Server, jump: Option<PinnedJumpRoute>) -> anyhow::Result<()> {
+async fn check_source_key(
+    source: &Server,
+    jump: Option<PinnedJumpRoute>,
+) -> Result<(), SshAccessFailure> {
     let fingerprint = source
         .trusted_host_fingerprint
         .as_deref()
-        .context("The original node needs a verified SSH fingerprint.")?;
-    crate::ssh_subprocess::SubprocessSshTransport::new(
-        &source.address,
-        &source.ssh_user,
-        crate::app::deploy_key_path(),
-    )
-    .port(source.ssh_port)
-    .trusted_fingerprint(Some(fingerprint.to_owned()))
-    .with_jump(jump)
-    .timeout(Duration::from_secs(20))
-    .exec("true")
-    .await
-    .map_err(|_| anyhow!("Replacement requires deploy-key access to the pinned original VPS."))?;
-    Ok(())
+        .and_then(vpnctl_host_fingerprint::canonicalize_sha256)
+        .ok_or(SshAccessFailure::InvalidRoute)?;
+    let key = crate::app::deploy_key_path();
+    if !key.is_file() {
+        return Err(SshAccessFailure::MissingKey);
+    }
+    crate::ssh_subprocess::SubprocessSshTransport::new(&source.address, &source.ssh_user, key)
+        .port(source.ssh_port)
+        .trusted_fingerprint(Some(fingerprint))
+        .with_jump(jump.clone())
+        .timeout(Duration::from_secs(20))
+        .exec("true")
+        .await
+        .map(|_| ())
+        .map_err(|error| source_ssh_failure(&error.to_string(), jump.as_ref()))
+}
+
+fn source_ssh_failure(message: &str, jump: Option<&PinnedJumpRoute>) -> SshAccessFailure {
+    let failure = crate::ssh_access::failure_reason(message);
+    if let Some(jump) = jump
+        && ((failure == SshAccessFailure::HostKey && message.contains("jump host"))
+            || (failure == SshAccessFailure::Authentication
+                && (message.contains("pinned jump scan via")
+                    || message
+                        .contains(&format!("{}@{}: Permission denied", jump.user, jump.host)))))
+    {
+        // Reject this gateway without treating its login failure as the source's.
+        return SshAccessFailure::Connection;
+    }
+    failure
+}
+
+async fn verify_source_key(source: &Server, jump: Option<PinnedJumpRoute>) -> anyhow::Result<()> {
+    check_source_key(source, jump)
+        .await
+        .map_err(|_| anyhow!("Replacement requires deploy-key access to the pinned original VPS."))
+}
+
+fn replacement_jump_route(source: &Server, gateway: &Server) -> Option<PinnedJumpRoute> {
+    let target = Server {
+        jump_via: Some(gateway.id.clone()),
+        ..source.clone()
+    };
+    vpnctl_inventory::resolve_jump_host(&target, Some(gateway))
+        .ok()
+        .flatten()
+}
+
+#[derive(Default)]
+struct SourceSshFailures {
+    access_denied: bool,
+}
+
+impl SourceSshFailures {
+    fn record(&mut self, failure: SshAccessFailure) -> anyhow::Result<()> {
+        ensure!(
+            failure != SshAccessFailure::HostKey,
+            "The source or gateway SSH host key differs from its trusted key."
+        );
+        self.access_denied |= !matches!(
+            failure,
+            SshAccessFailure::Connection | SshAccessFailure::Timeout
+        );
+        Ok(())
+    }
+
+    fn finish(self, previously_verified: bool) -> anyhow::Result<()> {
+        ensure!(
+            previously_verified && !self.access_denied,
+            "No pinned SSH route could authenticate to the original VPS."
+        );
+        Ok(())
+    }
+}
+
+async fn verify_replacement_source_key(
+    state: &AppState,
+    source: &Server,
+    configured_jump: Option<PinnedJumpRoute>,
+    previously_verified: bool,
+) -> anyhow::Result<()> {
+    if Provider::from_hoster(&source.hoster) != Some(Provider::ServersCamp) {
+        return verify_source_key(source, configured_jump).await;
+    }
+    let mut failures = SourceSshFailures::default();
+    for route in std::iter::once(None).chain(configured_jump.clone().map(Some)) {
+        match check_source_key(source, route).await {
+            Ok(()) => return Ok(()),
+            Err(failure) => failures.record(failure)?,
+        }
+    }
+    let servers = state.inv.list_servers().await?;
+    let mut routes = servers
+        .iter()
+        .filter_map(|gateway| replacement_jump_route(source, gateway))
+        .filter(|route| Some(route) != configured_jump.as_ref());
+    // Each SSH attempt has a timeout. Try every route with bounded concurrency
+    // so slow early gateways cannot starve a working route later in the fleet.
+    let mut probes = tokio::task::JoinSet::new();
+    loop {
+        for route in routes.by_ref().take(4 - probes.len()) {
+            let source = source.clone();
+            probes.spawn(async move { check_source_key(&source, Some(route)).await });
+        }
+        match probes.join_next().await {
+            Some(result) => match result? {
+                Ok(()) => return Ok(()),
+                Err(failure) => failures.record(failure)?,
+            },
+            None => return failures.finish(previously_verified),
+        }
+    }
 }
 
 async fn delete_source(
@@ -1054,11 +1162,23 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 "The original VPS changed. Review the replacement plan."
             );
             let bound = check_binding(state, &source, &job.source_vps).await?;
-            if job.source_jump.is_some() || (!bound && !job.source_confirmed) {
-                verify_source_key(&source, job.source_jump.clone()).await?;
+            let automatic_serverscamp =
+                api.provider == Provider::ServersCamp && job.automatic_route.is_some();
+            if automatic_serverscamp
+                || job.source_jump.is_some()
+                || (!bound && !job.source_confirmed)
+            {
+                verify_replacement_source_key(
+                    state,
+                    &source,
+                    job.source_jump.clone(),
+                    automatic_serverscamp && job.source_confirmed,
+                )
+                .await?;
                 let old = api.get(&job.source_vps).await?;
                 ensure!(
-                    old.as_ref().is_some_and(|vm| source_matches_vps(job, vm)),
+                    old.as_ref().is_some_and(|vm| source_matches_vps(job, vm)
+                        && (!automatic_serverscamp || vm.status == "running")),
                     "The provider binding changed while verifying the original VPS."
                 );
             }
@@ -1134,6 +1254,9 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 if !source_ready_to_delete(&api, job).await? {
                     return cancel_before_provider_mutation(state, row, job).await;
                 }
+                let revision = state.inv.deploy_input_revision(&source.id).await?;
+                let required_gateway_dependents =
+                    stage::reachable_gateway_dependents(state, &source, &revision).await?;
                 if let Some(name) = job.ws_domain.as_deref() {
                     let record = job
                         .suspended_record
@@ -1162,7 +1285,11 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 if !confirm_automatic_start(state, row, job).await? {
                     return Ok(());
                 }
+                if state.inv.deploy_input_revision(&source.id).await? != revision {
+                    return cancel_before_provider_mutation(state, row, job).await;
+                }
                 let mut committed = job.clone();
+                committed.required_gateway_dependents = required_gateway_dependents;
                 committed.source_delete_intent = true;
                 *row = persist(state, row, &committed, true).await?;
                 *job = committed;
@@ -1736,19 +1863,22 @@ async fn publish(
             return Err(error);
         }
     }
-    if job.source_jump.is_some() {
-        let verified = async {
+    let verified = async {
+        if job.source_jump.is_some() {
             stage::verify_direct_candidate(state, &source, ip, pin).await?;
             original_source(state, job).await?;
-            Ok::<_, anyhow::Error>(())
         }
-        .await;
-        if let Err(error) = verified {
+        stage::verify_gateway_candidate(state, job, &source, ip, pin, &revision).await
+    }
+    .await;
+    let forwarding_verified = match verified {
+        Ok(forwarding_verified) => forwarding_verified,
+        Err(error) => {
             restore_dns(job, api, ip).await?;
             job.phase = Phase::Stage;
             return Err(error);
         }
-    }
+    };
     let id = job
         .candidate_vps
         .as_deref()
@@ -1774,6 +1904,7 @@ async fn publish(
                 deploy_revision: &revision,
                 provider_vps_id: id,
                 clear_jump_via: job.source_jump.is_some(),
+                forwarding_verified,
             },
         )
         .await;

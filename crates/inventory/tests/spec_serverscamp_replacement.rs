@@ -78,6 +78,7 @@ fn endpoint<'a>(original: &'a Server, revision: &'a str) -> ServersCampCutover<'
         deploy_revision: revision,
         provider_vps_id: SERVERSCAMP_VPS_ID,
         clear_jump_via: false,
+        forwarding_verified: false,
     }
 }
 
@@ -457,7 +458,7 @@ async fn cutover_requires_explicit_intent_and_an_eligible_route_to_clear_the_jum
     for (hoster, provider_vps_id, has_jump, clear_jump_via, applies) in [
         ("Clouding", CLOUDING_VPS_ID, true, false, true),
         ("Clouding.io", CLOUDING_VPS_ID, false, true, false),
-        ("ServersCamp", SERVERSCAMP_VPS_ID, true, true, false),
+        ("ServersCamp", SERVERSCAMP_VPS_ID, true, true, true),
         ("SeRvErSpAcE", SERVERSPACE_VPS_ID, true, false, false),
         ("SeRvErSpAcE", SERVERSPACE_VPS_ID, true, true, false),
     ] {
@@ -487,7 +488,14 @@ async fn cutover_requires_explicit_intent_and_an_eligible_route_to_clear_the_jum
         );
 
         let saved = inv.get_server(&original.id).await.unwrap().unwrap();
-        assert_eq!(saved.jump_via, original.jump_via);
+        assert_eq!(
+            saved.jump_via,
+            if applies && clear_jump_via {
+                None
+            } else {
+                original.jump_via.clone()
+            }
+        );
         let binding = inv.serverscamp_provider_vps_id(&original.id).await.unwrap();
         let saved_job = inv.serverscamp_job(&original.id).await.unwrap();
         if applies {
@@ -694,4 +702,119 @@ async fn cutover_rolls_back_for_stale_revision_duplicate_address_or_stale_job() 
         assert!(inv.is_server_auto_suppressed(&original.id).await.unwrap());
         assert_delivery(&inv, &user, &original.id, None).await;
     }
+}
+
+#[tokio::test]
+async fn replacing_an_ssh_gateway_requires_verified_forwarding_and_a_current_revision() {
+    let (_temp, inv, original, user) = fixture("serverscamp").await;
+    let dependent = server("ssh-dependent", "203.0.113.40");
+    inv.add_server(&dependent).await.unwrap();
+    inv.set_server_routing_policy_as(
+        "admin",
+        &dependent.id,
+        ServerRole::VpnExit,
+        Some(&original.id),
+    )
+    .await
+    .unwrap();
+    let held = job(&original, "held", true, true);
+    assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+    let done = job(&original, "done", false, false);
+    let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+    let audit_count = inv.recent_audit(100).await.unwrap().len();
+
+    assert!(
+        !inv.commit_serverscamp_cutover(&done, &held.data, endpoint(&original, &revision))
+            .await
+            .unwrap()
+    );
+    let gateway = inv.get_server(&original.id).await.unwrap().unwrap();
+    let routed = inv.get_server(&dependent.id).await.unwrap().unwrap();
+    assert_eq!(gateway.address, original.address);
+    assert_eq!(gateway.trusted_host_fingerprint.as_deref(), Some(OLD_PIN));
+    assert_eq!(routed.address, dependent.address);
+    assert_eq!(
+        routed.trusted_host_fingerprint,
+        dependent.trusted_host_fingerprint
+    );
+    assert_eq!(routed.jump_via.as_ref(), Some(&original.id));
+    assert_eq!(
+        inv.serverscamp_provider_vps_id(&original.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        None
+    );
+    assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit_count);
+
+    inv.update_trusted_fingerprint(
+        &dependent.id,
+        "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA",
+    )
+    .await
+    .unwrap();
+    let current_revision = inv.deploy_input_revision(&original.id).await.unwrap();
+    assert_ne!(current_revision, revision);
+    let audit_count = inv.recent_audit(100).await.unwrap().len();
+    let mut stale = endpoint(&original, &revision);
+    stale.forwarding_verified = true;
+    assert!(
+        !inv.commit_serverscamp_cutover(&done, &held.data, stale)
+            .await
+            .unwrap()
+    );
+    assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit_count);
+
+    let mut verified = endpoint(&original, &current_revision);
+    verified.forwarding_verified = true;
+    assert!(
+        inv.commit_serverscamp_cutover(&done, &held.data, verified)
+            .await
+            .unwrap()
+    );
+    let replaced = inv.get_server(&original.id).await.unwrap().unwrap();
+    let routed = inv.get_server(&dependent.id).await.unwrap().unwrap();
+    assert_eq!(replaced.id, original.id);
+    assert_eq!(replaced.address, CANDIDATE.to_string());
+    assert_eq!(replaced.trusted_host_fingerprint.as_deref(), Some(NEW_PIN));
+    assert_eq!(routed.address, dependent.address);
+    assert_eq!(routed.jump_via.as_ref(), Some(&original.id));
+    let resolved = inv.resolve_jump_host(&routed).await.unwrap().unwrap();
+    assert_eq!(resolved.host, CANDIDATE.to_string());
+    assert_eq!(resolved.jump_fingerprint, NEW_PIN);
+    assert_eq!(
+        inv.serverscamp_provider_vps_id(&original.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(SERVERSCAMP_VPS_ID)
+    );
+    assert_identity(&inv, &user, &original).await;
+}
+
+#[tokio::test]
+async fn gateway_cutover_with_verified_forwarding_rejects_a_client_detour_dependency() {
+    let (_temp, inv, original, _user) = fixture("serverscamp").await;
+    let dependent = server("detour-dependent", "203.0.113.41");
+    inv.add_server(&dependent).await.unwrap();
+    inv.set_client_detour_via_as("admin", &dependent.id, Some(&original.id))
+        .await
+        .unwrap();
+    let held = job(&original, "held", true, true);
+    assert!(inv.save_serverscamp_job(&held, None).await.unwrap());
+    let done = job(&original, "done", false, false);
+    let revision = inv.deploy_input_revision(&original.id).await.unwrap();
+    let mut verified = endpoint(&original, &revision);
+    verified.forwarding_verified = true;
+    let audit_count = inv.recent_audit(100).await.unwrap().len();
+
+    assert!(
+        !inv.commit_serverscamp_cutover(&done, &held.data, verified)
+            .await
+            .unwrap()
+    );
+    let gateway = inv.get_server(&original.id).await.unwrap().unwrap();
+    assert_eq!(gateway.address, original.address);
+    assert_eq!(gateway.trusted_host_fingerprint.as_deref(), Some(OLD_PIN));
+    assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit_count);
 }

@@ -15,8 +15,8 @@ use crate::wizard_bootstrap::DeployGuard;
 
 use super::{CloudingProfile, Provider, serverspace, vstack};
 use super::{
-    Job, client, original_source, plan, probe, same_source, source_for, source_matches_vps,
-    verify_source_key,
+    Job, client, original_source, plan, probe, same_source, same_source_identity, source_for,
+    source_matches_vps, verify_replacement_source_key,
 };
 
 const INTERVAL: Duration = Duration::from_secs(120);
@@ -75,12 +75,12 @@ impl Evidence {
 }
 
 pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
-    let (source, _) = source_for(state, &job.source.id, false).await?;
+    let (source, jump) = source_for(state, &job.source.id, false).await?;
     ensure!(
-        same_source(&source, &job.source),
+        same_source(&source, &job.source) && jump == job.source_jump,
         "The original SSH endpoint changed."
     );
-    verify_source_key(&source, None).await?;
+    verify_replacement_source_key(state, &source, jump, false).await?;
     let api = client(&job.source).await?;
     super::check_credential(job, &api)?;
     ensure!(
@@ -214,7 +214,7 @@ async fn consider(
 ) -> anyhow::Result<()> {
     let policy: Policy =
         serde_json::from_str(&row.data).context("Invalid automatic replacement policy.")?;
-    let (source, _) = source_for(state, &row.server_id, false).await?;
+    let (source, jump) = source_for(state, &row.server_id, false).await?;
     let provider =
         Provider::from_hoster(&source.hoster).context("The VPS provider is unsupported.")?;
     ensure!(
@@ -227,7 +227,11 @@ async fn consider(
         .await?;
     if bound.as_deref().is_none_or(|id| id == policy.initial_vps) {
         ensure!(
-            same_source(&source, &policy.initial_source),
+            if provider == Provider::ServersCamp {
+                same_source_identity(&source, &policy.initial_source)
+            } else {
+                same_source(&source, &policy.initial_source)
+            },
             "The approved original endpoint changed."
         );
     }
@@ -269,7 +273,7 @@ async fn consider(
     let Some(_guard) = DeployGuard::try_acquire(&source.id.0) else {
         return Ok(());
     };
-    let mut job = plan(state, source, None, policy.delete_first).await?;
+    let mut job = plan(state, source, jump, policy.delete_first).await?;
     ensure!(
         bound.as_deref().unwrap_or(&policy.initial_vps) == job.source_vps
             && policy.plan == job.plan

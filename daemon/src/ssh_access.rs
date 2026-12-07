@@ -184,7 +184,7 @@ async fn observe(
     }
 }
 
-fn failure_reason(message: &str) -> SshAccessFailure {
+pub(crate) fn failure_reason(message: &str) -> SshAccessFailure {
     let message = message.to_ascii_lowercase();
     if message.contains("timed out") || message.contains("timeout") {
         SshAccessFailure::Timeout
