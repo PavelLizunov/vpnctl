@@ -18,18 +18,12 @@ Linux x86_64 · Rust · SQLite · English and Russian admin UI.
 ## What it does
 
 - Add a server through the web wizard: enter its address and connect with an
-  SSH key or password, then follow bootstrap and deployment progress. An
-  existing SSH-reachable host can be enrolled the same way; no node-side agent
-  is installed.
+  SSH key or password, then follow bootstrap and deployment progress.
 - Order an initial VPS from a configured Clouding or Serverspace vStack account
   (see the [first-VPS contract](docs/specs/provider-first-vps.md)).
-- Enable automatic replacement on eligible Clouding, Serverspace vStack and
-  ServersCamp servers, when the operator turns the policy on. Trigger evidence
-  and one-slot versus parallel behaviour are provider-specific: see the
-  [Clouding](docs/specs/clouding-replacement.md),
-  [Serverspace vStack](docs/specs/serverspace-vps-replacement.md) and
-  [ServersCamp](docs/specs/serverscamp-autoreplacement.md) contracts. Other
-  providers are replaced manually.
+- Enable automatic replacement in Admin for eligible Clouding, Serverspace
+  vStack and ServersCamp servers. See the
+  [provider capabilities](docs/guide.md#what-ships-today).
 - Create users and grant access; hand each user an importable subscription,
   QR code or native configuration file. A server can restrict its
   subscription audience to one granted account, which then also applies to

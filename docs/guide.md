@@ -60,7 +60,7 @@ A quick sense of scale (the authoritative protocol/kernel lists live in
 | Inventory — sqlx + SQLite, migrations, audit_log, retention scheduler | ✅ |
 | Kernels — `sing-box`, `amneziawg`, `caddy` (naive / vless-ws cover site), `xray`, `dnstt`, `turnrelay`, `turnrelay-relay` | ✅ |
 | Protocols — `vless+reality`, `tuic-v5`, `hysteria2`, `wireguard`, `amneziawg3`, `naive`, `vless-ws`, `vless+xhttp`, `vless+grpc`, `dnstt`, `vmess`, `turnrelay`, `turnrelay-relay`, `trusttunnel`, `mieru` | ✅ (15 across 7 kernels) |
-| Hosters — DigitalOcean / Cloudzy / Generic (SSH port quirks) | ✅ |
+| SSH access — use the node's configured port, such as 22 for DigitalOcean or 2222 for Cloudzy | ✅ |
 | Provider actions — order a first VPS from a configured Clouding or Serverspace vStack account; operator-enabled automatic replacement on eligible [Clouding](specs/clouding-replacement.md), [Serverspace vStack](specs/serverspace-vps-replacement.md) and [ServersCamp](specs/serverscamp-autoreplacement.md) servers | ✅ |
 | Subscription audience — restrict a server to one granted account; token, app-config and CLI delivery follow it | ✅ |
 | Add-server **wizard** (Phase E) — paste IP+root password, SSE-streamed bootstrap | ✅ |
