@@ -16,7 +16,7 @@ use crate::wizard_bootstrap::DeployGuard;
 
 use super::{
     Job, Phase, Provider, RetireRetry, automatic, client, decode, order_expired, plan,
-    reconcile_order, reset_order, save, source_for,
+    reconcile_order, reset_order, save, serverspace_order_may_be_abandoned, source_for,
 };
 
 pub(crate) fn path(id: &ServerId) -> String {
@@ -32,6 +32,9 @@ pub(crate) fn title(lang: Locale, provider: Option<Provider>) -> &'static str {
             tr(lang, "Replace ServersCamp VPS", "Заменить VPS ServersCamp")
         }
         Some(Provider::Clouding) => tr(lang, "Replace Clouding VPS", "Заменить VPS Clouding"),
+        Some(Provider::Serverspace) => {
+            tr(lang, "Replace Serverspace VPS", "Заменить VPS Serverspace")
+        }
         None => tr(lang, "Replace VPS", "Заменить VPS"),
     }
 }
@@ -61,12 +64,23 @@ fn plan_fingerprint(secret: &str, job: &Job) -> anyhow::Result<String> {
         mac.update(b"\0vpnctl:replacement-approval:source-jump:v1\0");
         mac.update(&serde_json::to_vec(jump)?);
     }
+    if let Some(profile) = &job.serverspace_profile {
+        mac.update(b"\0vpnctl:replacement-approval:serverspace:v1\0");
+        mac.update(&serde_json::to_vec(&(
+            profile,
+            &job.serverspace_monthly,
+            &job.serverspace_source,
+        ))?);
+    }
     Ok(format!("{:x}", mac.finalize().into_bytes()))
 }
 
 fn price(job: &Job, lang: Locale) -> Markup {
     html! {
-        @if let Some(hourly) = job.hourly_eur {
+        @if let Some(monthly) = &job.serverspace_monthly {
+            "€" (monthly) " " (tr(lang, "estimated per month, billed every 10 minutes",
+                "ориентировочно в месяц, списание каждые 10 минут"))
+        } @else if let Some(hourly) = job.hourly_eur {
             (format!("€{hourly}")) " " (tr(lang, "per hour", "в час")) " · "
             (format!("€{:.2}", job.monthly_eur)) " "
             (tr(lang, "estimated per month", "ориентировочно в месяц"))
@@ -78,6 +92,7 @@ fn price(job: &Job, lang: Locale) -> Markup {
 }
 
 fn phase(job: &Job, lang: Locale) -> &'static str {
+    let provider = Provider::from_hoster(&job.source.hoster);
     match job.phase {
         Phase::Preflight => tr(
             lang,
@@ -95,30 +110,36 @@ fn phase(job: &Job, lang: Locale) -> &'static str {
             "Восстановление прежнего WebSocket-адреса",
         ),
         Phase::Create => tr(lang, "Ordering the replacement", "Заказ нового VPS"),
-        Phase::Wait if Provider::from_hoster(&job.source.hoster) == Some(Provider::ServersCamp) => {
-            tr(
-                lang,
-                "Waiting for ServersCamp to start the VPS",
-                "Ожидание запуска VPS",
-            )
-        }
-        Phase::Wait => tr(
+        Phase::Wait if provider == Some(Provider::Serverspace) => tr(
+            lang,
+            "Waiting for Serverspace to start the VPS",
+            "Ожидание запуска VPS в Serverspace",
+        ),
+        Phase::Wait if provider == Some(Provider::Clouding) => tr(
             lang,
             "Waiting for Clouding to start the VPS",
             "Ожидание запуска VPS в Clouding",
+        ),
+        Phase::Wait => tr(
+            lang,
+            "Waiting for ServersCamp to start the VPS",
+            "Ожидание запуска VPS",
         ),
         Phase::Stage => tr(
             lang,
             "Deploying and testing the replacement",
             "Развёртывание и проверка замены",
         ),
-        Phase::Discard if Provider::from_hoster(&job.source.hoster) == Some(Provider::Clouding) => {
-            tr(
-                lang,
-                "Deleting the unpublished Clouding VPS",
-                "Удаление неопубликованного VPS Clouding",
-            )
-        }
+        Phase::Discard if provider == Some(Provider::Clouding) => tr(
+            lang,
+            "Deleting the unpublished Clouding VPS",
+            "Удаление неопубликованного VPS Clouding",
+        ),
+        Phase::Discard if provider == Some(Provider::Serverspace) => tr(
+            lang,
+            "Deleting the unpublished Serverspace VPS",
+            "Удаление неопубликованного VPS Serverspace",
+        ),
         Phase::Discard => tr(
             lang,
             "Replacing the failed candidate",
@@ -135,14 +156,19 @@ fn phase(job: &Job, lang: Locale) -> &'static str {
     }
 }
 
+fn requires_parallel(provider: Option<Provider>) -> bool {
+    matches!(provider, Some(Provider::Clouding | Provider::Serverspace))
+}
+
 fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
     let destination = path(&row.server_id);
     let provider = Provider::from_hoster(&job.source.hoster);
     let clouding = provider == Some(Provider::Clouding);
-    let unresolved = clouding_order_unresolved(job);
+    let parallel = requires_parallel(provider);
+    let unresolved = parallel_order_unresolved(job);
     html! {
         h2 { (phase(job, lang)) }
-        @if clouding {
+        @if parallel {
             @if let Some(route) = job.automatic_route {
                 p {
                     (tr(lang, "Automatic start after repeated SSH and VPN timeouts from probe route",
@@ -158,8 +184,14 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
             @if job.first_request.is_some() {
                 p {
                     (tr(lang, "Order attempt name", "Имя попытки заказа")) " " code { (job.name) } " · "
-                    a href="https://panel.clouding.io/" {
-                        (tr(lang, "Open Clouding console", "Открыть панель Clouding"))
+                    @if clouding {
+                        a href="https://panel.clouding.io/" {
+                            (tr(lang, "Open Clouding console", "Открыть панель Clouding"))
+                        }
+                    } @else {
+                        a href="https://my.serverspace.io/" {
+                            (tr(lang, "Open Serverspace console", "Открыть панель Serverspace"))
+                        }
                     }
                 }
             }
@@ -230,13 +262,16 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
                         @if clouding {
                             (tr(lang, "Clouding bills the new VPS until it is deleted. This action cancels the replacement and turns off automatic starts.",
                                 "Clouding начисляет плату за новый VPS до его удаления. Это действие отменит замену и отключит автозапуск."))
+                        } @else if parallel {
+                            (tr(lang, "Serverspace bills the new VPS until it is deleted. This action cancels the replacement and turns off automatic starts.",
+                                "Serverspace начисляет плату за новый VPS до его удаления. Это действие отменит замену и отключит автозапуск."))
                         } @else {
                             (tr(lang, "The candidate is billed hourly until deleted. Ordering another VPS starts a new charge.",
                                 "Кандидат оплачивается почасово до удаления. Новый заказ начнёт отдельное списание."))
                         }
                     }
                     button.ed-abtn.ed-abtn--danger type="submit" {
-                        @if clouding {
+                        @if parallel {
                             (tr(lang, "Delete the new VPS and cancel replacement", "Удалить новый VPS и отменить замену"))
                         } @else {
                             (tr(lang, "Delete candidate and order another VPS", "Удалить кандидата и заказать другой VPS"))
@@ -255,30 +290,56 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
                 input type="hidden" name="action" value="read-back";
                 input type="hidden" name="attempt" value=(&job.create_key);
                 button.ed-abtn.ed-abtn--primary type="submit" {
-                    (tr(lang, "Check Clouding for this order", "Проверить заказ в Clouding"))
+                    @if clouding {
+                        (tr(lang, "Check Clouding for this order", "Проверить заказ в Clouding"))
+                    } @else {
+                        (tr(lang, "Check Serverspace for this order", "Проверить заказ в Serverspace"))
+                    }
                 }
             }
-            @if can_abandon_clouding_order(job, row) {
+            @if can_abandon_order(job, row) {
                 form.ed-form method="post" action=(&destination) {
-                    input type="hidden" name="action" value="abandon-clouding";
+                    input type="hidden" name="action" value=(if clouding { "abandon-clouding" } else { "abandon-serverspace" });
                     input type="hidden" name="attempt" value=(&job.create_key);
+                    @if !clouding {
+                        label {
+                            (tr(lang, "Order attempt name", "Имя попытки заказа"))
+                            input.ed-field type="text" name="attempt_name" autocomplete="off" required;
+                        }
+                    }
                     label {
                         input type="checkbox" name="confirmed_absent" value="1" required;
-                        " " (tr(lang, "I checked the Clouding console and confirmed there is no VPS for this attempt.",
-                            "Я проверил панель Clouding и подтвердил, что VPS для этой попытки отсутствует."))
+                        " "
+                        @if clouding {
+                            (tr(lang, "I checked the Clouding console and confirmed there is no VPS for this attempt.",
+                                "Я проверил панель Clouding и подтвердил, что VPS для этой попытки отсутствует."))
+                        } @else {
+                            (tr(lang, "I checked the Serverspace console and confirmed there is no VPS for this attempt.",
+                                "Я проверил панель Serverspace и подтвердил, что VPS для этой попытки отсутствует."))
+                        }
                     }
                     p.ed-form-hint {
-                        (tr(lang, "vpnctl checks Clouding again. If it finds the VPS, replacement resumes. If the VPS is absent, vpnctl closes the attempt and turns off automatic starts.",
-                            "vpnctl снова проверит Clouding. Если VPS найдётся, замена продолжится. Если VPS отсутствует, vpnctl закроет попытку и отключит автозапуск."))
+                        @if clouding {
+                            (tr(lang, "vpnctl checks Clouding again. If it finds the VPS, replacement resumes. If the VPS is absent, vpnctl closes the attempt and turns off automatic starts.",
+                                "vpnctl снова проверит Clouding. Если VPS найдётся, замена продолжится. Если VPS отсутствует, vpnctl закроет попытку и отключит автозапуск."))
+                        } @else {
+                            (tr(lang, "vpnctl checks the saved attempt again before closing it and turning off automatic starts.",
+                                "Перед закрытием попытки и отключением автозапуска vpnctl ещё раз сверит сохранённый заказ."))
+                        }
                     }
                     button.ed-abtn.ed-abtn--danger type="submit" {
                         (tr(lang, "Abandon unresolved order", "Закрыть неподтверждённый заказ"))
                     }
                 }
-            } @else if !order_expired(job) {
+            } @else if clouding && !order_expired(job) {
                 p.ed-form-hint {
                     (tr(lang, "If Clouding still shows no VPS for this attempt after 24 hours, you can confirm and close it here.",
                         "Если через 24 часа в Clouding по-прежнему не будет VPS для этой попытки, её можно будет закрыть здесь после подтверждения."))
+                }
+            } @else if !clouding && !order_expired(job) {
+                p.ed-form-hint {
+                    (tr(lang, "After 24 hours, you can close the attempt here if Serverspace confirms the create task failed and no VPS exists.",
+                        "Через 24 часа попытку можно закрыть здесь, если Serverspace подтвердит сбой задачи создания и отсутствие VPS."))
                 }
             }
         }
@@ -294,20 +355,24 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
     }
 }
 
-fn clouding_order_unresolved(job: &Job) -> bool {
-    Provider::from_hoster(&job.source.hoster) == Some(Provider::Clouding)
+fn parallel_order_unresolved(job: &Job) -> bool {
+    requires_parallel(Provider::from_hoster(&job.source.hoster))
         && job.phase == Phase::Create
         && job.first_request.is_some()
         && job.candidate_vps.is_none()
 }
 
-fn can_abandon_clouding_order(job: &Job, row: &ServersCampJob) -> bool {
+fn can_abandon_order(job: &Job, row: &ServersCampJob) -> bool {
     row.active
         && !row.held
         && !job.delete_first
         && !job.source_delete_intent
-        && clouding_order_unresolved(job)
-        && order_expired(job)
+        && parallel_order_unresolved(job)
+        && if Provider::from_hoster(&job.source.hoster) == Some(Provider::Serverspace) {
+            super::serverspace::abandonment_window_open(job)
+        } else {
+            order_expired(job)
+        }
 }
 
 fn can_discard(job: &Job, row: &ServersCampJob) -> bool {
@@ -316,12 +381,12 @@ fn can_discard(job: &Job, row: &ServersCampJob) -> bool {
         && matches!(job.phase, Phase::Wait | Phase::Stage | Phase::Publish)
         && job.candidate_vps.is_some()
         && !job.dns_intent
-        && (Provider::from_hoster(&job.source.hoster) != Some(Provider::Clouding)
+        && (!requires_parallel(Provider::from_hoster(&job.source.hoster))
             || (!row.held && !job.delete_first && !job.source_delete_intent))
 }
 
 fn can_cancel(job: &Job, row: &ServersCampJob) -> bool {
-    if Provider::from_hoster(&job.source.hoster) == Some(Provider::Clouding) {
+    if requires_parallel(Provider::from_hoster(&job.source.hoster)) {
         return !row.held
             && !job.delete_first
             && !job.source_delete_intent
@@ -399,6 +464,11 @@ pub(crate) async fn view(
                 (tr(lang, "Clouding requires a free VPS slot. The original VPS stays published until the replacement passes verification.",
                     "Clouding требует свободный слот VPS. Исходный VPS остаётся в подписках, пока замена не пройдёт проверку."))
             }
+        } @else if provider == Some(Provider::Serverspace) {
+            p {
+                (tr(lang, "Serverspace requires room for a second VPS. The original VPS stays published until the replacement passes verification.",
+                    "Для замены нужен свободный слот в Serverspace. Исходный VPS остаётся в подписках, пока замена не пройдёт проверку."))
+            }
         }
         @if let Some((job, row)) = existing.as_ref() { (status(job, row, lang)) }
         @if automatic_enabled {
@@ -457,6 +527,9 @@ pub(crate) async fn view(
                         @if provider == Some(Provider::Clouding) {
                             (tr(lang, "Approve future paid orders at the quoted hourly rate when repeated SSH and VPN timeouts confirm an outage and a slot is available.",
                                 "Разрешите будущие платные заказы по указанной почасовой цене, если повторные тайм-ауты SSH и VPN подтвердят сбой и будет свободный слот."))
+                        } @else if provider == Some(Provider::Serverspace) {
+                            (tr(lang, "Approve future paid orders at the quoted rate when repeated SSH and VPN timeouts confirm an outage and a slot is available.",
+                                "Разрешите будущие платные заказы по указанному тарифу, если повторные тайм-ауты SSH и VPN подтвердят сбой и будет свободный слот."))
                         } @else {
                             (tr(lang, "Enable future paid replacements at this price and in the selected mode after a confirmed outage. With one slot, this also allows deleting the original VPS before ordering.",
                                 "Разрешите будущие платные замены по этой цене и в выбранном режиме после подтверждённого сбоя. При одном слоте это также разрешает удалить прежний VPS до заказа."))
@@ -509,12 +582,14 @@ pub(crate) async fn submit(
                 Err(error) => return bad_request(&error.to_string()),
             };
             let delete_first = form_field(&body, "delete_first");
-            if Provider::from_hoster(&source.hoster) == Some(Provider::Clouding)
+            if let Some(provider @ (Provider::Clouding | Provider::Serverspace)) =
+                Provider::from_hoster(&source.hoster)
                 && delete_first.is_some()
             {
-                return bad_request(
-                    "Clouding replacement requires a free slot for parallel setup.",
-                );
+                return bad_request(&format!(
+                    "{} replacement requires a free slot for parallel setup.",
+                    provider.name(),
+                ));
             }
             if existing.as_ref().is_some_and(|row| row.active) {
                 return Redirect::to(&path(&id)).into_response();
@@ -569,8 +644,14 @@ pub(crate) async fn submit(
             }
         }
         Some(
-            action @ ("resume" | "one-slot" | "discard" | "cancel" | "retry-expired" | "read-back"
-            | "abandon-clouding"),
+            action @ ("resume"
+            | "one-slot"
+            | "discard"
+            | "cancel"
+            | "retry-expired"
+            | "read-back"
+            | "abandon-clouding"
+            | "abandon-serverspace"),
         ) => {
             let Some(row) = existing.filter(|row| row.active) else {
                 return bad_request("There is no active replacement to resume.");
@@ -586,6 +667,14 @@ pub(crate) async fn submit(
             {
                 return bad_request(
                     "Confirm that the Clouding console has no VPS for this attempt.",
+                );
+            }
+            if action == "abandon-serverspace"
+                && (form_field(&body, "confirmed_absent").as_deref() != Some("1")
+                    || form_field(&body, "attempt_name").as_deref() != Some(job.name.as_str()))
+            {
+                return bad_request(
+                    "Confirm absence and enter the exact saved Serverspace attempt name.",
                 );
             }
             if let Err(error) = recover(&state, &row, &mut job, action).await {
@@ -613,6 +702,8 @@ async fn recover(
 ) -> anyhow::Result<()> {
     let provider = Provider::from_hoster(&job.source.hoster);
     let serverscamp = provider == Some(Provider::ServersCamp);
+    let serverspace = provider == Some(Provider::Serverspace);
+    let parallel = requires_parallel(provider);
     let allowed = match action {
         "cancel" => can_cancel(job, row),
         "one-slot" => {
@@ -620,43 +711,67 @@ async fn recover(
         }
         "retry-expired" => serverscamp && job.phase == Phase::Create && order_expired(job),
         "discard" => can_discard(job, row),
-        "resume" => !clouding_order_unresolved(job),
-        "read-back" => clouding_order_unresolved(job),
-        "abandon-clouding" => can_abandon_clouding_order(job, row),
+        "resume" => !parallel_order_unresolved(job),
+        "read-back" => parallel_order_unresolved(job),
+        "abandon-clouding" => provider == Some(Provider::Clouding) && can_abandon_order(job, row),
+        "abandon-serverspace" => serverspace && can_abandon_order(job, row),
         _ => false,
     };
     anyhow::ensure!(
         allowed
-            && (matches!(action, "cancel" | "read-back" | "abandon-clouding")
-                || job.error.is_some()),
+            && (matches!(
+                action,
+                "cancel" | "read-back" | "abandon-clouding" | "abandon-serverspace"
+            ) || job.error.is_some()),
         "This action is unavailable at the current replacement step."
     );
-    if matches!(action, "read-back" | "abandon-clouding") {
-        if reconcile_order(job, &client(&job.source)?).await? {
+    if matches!(
+        action,
+        "read-back" | "abandon-clouding" | "abandon-serverspace"
+    ) {
+        let api = client(&job.source).await?;
+        if reconcile_order(job, &api).await? {
             return save(state, row, job, row.held).await;
         }
         if action == "read-back" {
+            if serverspace {
+                anyhow::bail!(
+                    "Serverspace has not confirmed a VPS for this attempt. Check the Serverspace console and refresh the replacement page."
+                );
+            }
             anyhow::bail!(
                 "Clouding does not yet list a VPS for this attempt. Check the Clouding console and refresh the replacement page."
+            );
+        }
+        if action == "abandon-serverspace" {
+            anyhow::ensure!(
+                serverspace_order_may_be_abandoned(job, &api).await?,
+                "Serverspace has not ruled out a VPS for this attempt. Leave the order open for reconciliation."
             );
         }
     }
     if matches!(action, "cancel" | "one-slot" | "retry-expired")
         && job.phase == Phase::Create
         && job.first_request.is_some()
-        && reconcile_order(job, &client(&job.source)?).await?
+        && reconcile_order(job, &client(&job.source).await?).await?
     {
         return save(state, row, job, row.held).await;
     }
-    if provider == Some(Provider::Clouding) && matches!(action, "discard" | "abandon-clouding") {
+    if parallel
+        && matches!(
+            action,
+            "discard" | "abandon-clouding" | "abandon-serverspace"
+        )
+    {
         disable_automatic(state, &row.server_id).await?;
     }
     // Only an explicit operator Resume can authorize another deletion check.
     if action == "resume"
-        && provider == Some(Provider::Clouding)
+        && parallel
         && matches!(job.phase, Phase::Retire | Phase::Discard)
         && job.retire_requested_at.is_some()
         && job.retire_retry != RetireRetry::Requested
+        && (!serverspace || job.retire_retry != RetireRetry::Used)
     {
         job.retire_retry = RetireRetry::Requested;
     }
@@ -672,7 +787,7 @@ async fn recover(
         }
         "retry-expired" => reset_order(job),
         "discard" => job.phase = Phase::Discard,
-        "abandon-clouding" => job.phase = Phase::Cancelled,
+        "abandon-clouding" | "abandon-serverspace" => job.phase = Phase::Cancelled,
         _ => {
             job.quota_blocked = false;
             if job.phase == Phase::Wait {
@@ -733,41 +848,41 @@ mod tests {
         let (mut job, mut row) = clouding_fixture();
         let now = chrono::Utc::now().timestamp();
         assert!(can_cancel(&job, &row));
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
 
         job.first_request = Some(now);
-        assert!(clouding_order_unresolved(&job));
+        assert!(parallel_order_unresolved(&job));
         assert!(!can_cancel(&job, &row));
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
 
         job.first_request = Some(now - super::super::CREATE_WINDOW - 60);
         assert!(!can_cancel(&job, &row));
-        assert!(can_abandon_clouding_order(&job, &row));
+        assert!(can_abandon_order(&job, &row));
         assert!(
             status(&job, &row, Locale::En)
                 .into_string()
                 .contains("closes the attempt and turns off automatic starts")
         );
         row.active = false;
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
         row.active = true;
         row.held = true;
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
         row.held = false;
         job.source_delete_intent = true;
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
         job.source_delete_intent = false;
         job.delete_first = true;
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
         job.delete_first = false;
         job.candidate_vps = Some("fixture-candidate".into());
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
         job.candidate_vps = None;
         job.phase = Phase::Wait;
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
         job.phase = Phase::Create;
         job.source.hoster = "ServersCamp".into();
-        assert!(!can_abandon_clouding_order(&job, &row));
+        assert!(!can_abandon_order(&job, &row));
         assert!(can_cancel(&job, &row));
     }
 
@@ -863,5 +978,63 @@ mod tests {
                 fingerprint
             );
         }
+    }
+
+    #[test]
+    fn serverspace_quote_binds_exact_price_and_profile() {
+        let (mut job, _) = clouding_fixture();
+        job.source.hoster = "Serverspace".into();
+        job.clouding = None;
+        job.hourly_eur = None;
+        job.monthly_eur = 4.63;
+        job.serverspace_monthly = Some("4.63".into());
+        job.serverspace_profile = Some(crate::provider_first_vps::serverspace::Profile {
+            location_id: "fixture-location".into(),
+            image_id: "fixture-image".into(),
+            cpu: 1,
+            ram_mb: 512,
+            boot_mb: 10_240,
+            bandwidth_mbps: 50,
+        });
+        let approval = plan_fingerprint("fixture-signing-key", &job).unwrap();
+        let html = price(&job, Locale::En).into_string();
+        assert!(html.contains("€4.63 estimated per month, billed every 10 minutes"));
+        job.serverspace_monthly = Some("4.63001".into());
+        assert_ne!(
+            plan_fingerprint("fixture-signing-key", &job).unwrap(),
+            approval
+        );
+        job.serverspace_monthly = Some("4.63".into());
+        job.serverspace_profile.as_mut().unwrap().location_id = "other-location".into();
+        assert_ne!(
+            plan_fingerprint("fixture-signing-key", &job).unwrap(),
+            approval
+        );
+    }
+
+    #[test]
+    fn unresolved_serverspace_order_offers_read_back_and_exact_name_after_expiry() {
+        let (mut job, row) = clouding_fixture();
+        job.source.hoster = "serverspace".into();
+        let now = chrono::Utc::now().timestamp();
+        assert!(can_cancel(&job, &row));
+
+        job.first_request = Some(now);
+        job.error = Some("fixture paused".into());
+        let html = status(&job, &row, Locale::En).into_string();
+        assert!(html.contains("Check Serverspace for this order"));
+        assert!(!html.contains("value=\"cancel\""));
+        assert!(!html.contains("value=\"resume\""));
+        assert!(!html.contains("value=\"abandon-serverspace\""));
+
+        job.serverspace_create_rejected = true;
+        assert!(can_abandon_order(&job, &row));
+        job.serverspace_create_rejected = false;
+
+        job.first_request = Some(now - super::super::CREATE_WINDOW - 60);
+        let html = status(&job, &row, Locale::En).into_string();
+        assert!(html.contains("value=\"abandon-serverspace\""));
+        assert!(html.contains("name=\"attempt_name\""));
+        assert!(html.contains("name=\"confirmed_absent\""));
     }
 }

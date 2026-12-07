@@ -1,6 +1,6 @@
 pub(crate) mod order;
 pub(crate) mod platform;
-mod serverspace;
+pub(crate) mod serverspace;
 mod serverspace_flow;
 pub(crate) mod web;
 

@@ -21,6 +21,15 @@ pub fn valid_clouding_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// Validate an opaque Serverspace vStack identifier for use as a URL path segment.
+pub fn valid_serverspace_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
+
 /// Validate an operator-created user ID for URLs and protocol configurations.
 pub fn valid_user_id(id: &str) -> bool {
     let len = id.len();

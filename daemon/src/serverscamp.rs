@@ -1,6 +1,7 @@
 pub(crate) mod api;
 mod automatic;
 mod probe;
+mod serverspace;
 mod stage;
 pub(crate) mod web;
 
@@ -19,9 +20,11 @@ use vpnctl_core::{PinnedJumpRoute, Server, ServerId, SshTransport};
 use vpnctl_inventory::{ServersCampCutover, ServersCampJob, SqliteInventory};
 
 use crate::AppState;
+use crate::provider_first_vps::serverspace as vstack;
 use crate::wizard_bootstrap::DeployGuard;
 pub(crate) use api::Provider;
 use api::{ActionStatus, Api, CloudingProfile, CreateError, SshKeyId};
+use serverspace::serverspace_order_may_be_abandoned;
 
 const TOKEN_FILE: &str = "VPNCTLD_SERVERSCAMP_TOKEN_FILE";
 const CLOUDING_TOKEN_FILE: &str = "VPNCTLD_CLOUDING_TOKEN_FILE";
@@ -76,6 +79,16 @@ struct Job {
     hourly_eur: Option<f64>,
     #[serde(default)]
     clouding: Option<CloudingProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serverspace_profile: Option<vstack::Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serverspace_monthly: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serverspace_source: Option<serverspace::SourceIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serverspace_create_vps: Option<String>,
+    #[serde(default)]
+    serverspace_create_rejected: bool,
     #[serde(default)]
     bootstrap_key_fingerprint: Option<String>,
     name: String,
@@ -132,12 +145,13 @@ fn decode(row: &ServersCampJob) -> anyhow::Result<Job> {
     Ok(job)
 }
 
-fn client(source: &Server) -> anyhow::Result<Api> {
+async fn client(source: &Server) -> anyhow::Result<Api> {
     let provider =
         Provider::from_hoster(&source.hoster).context("The VPS provider is unsupported.")?;
     let setting = match provider {
         Provider::ServersCamp => TOKEN_FILE,
         Provider::Clouding => CLOUDING_TOKEN_FILE,
+        Provider::Serverspace => return Ok(Api::from_serverspace(vstack::Api::from_env().await?)),
     };
     let path = std::env::var_os(setting)
         .with_context(|| format!("{} API access is not configured.", provider.name()))?;
@@ -181,6 +195,13 @@ async fn source_for(
         .ok()
         .filter(|_| source.ssh_user == "root" && source.ssh_port == 22)
         .context("Replacement requires IPv4, root and SSH port 22.")?;
+    if provider == Provider::Serverspace {
+        ensure!(
+            crate::provider_first_vps::order::public_ipv4(ip)
+                && source.trusted_host_fingerprint.is_some(),
+            "Serverspace replacement requires a public IPv4 and pinned SSH identity."
+        );
+    }
     if source.jump_via.is_some() {
         ensure!(
             allow_clouding_jump && provider == Provider::Clouding,
@@ -251,11 +272,14 @@ async fn plan(
     source_jump: Option<PinnedJumpRoute>,
     delete_first: bool,
 ) -> anyhow::Result<Job> {
+    let provider =
+        Provider::from_hoster(&source.hoster).context("The VPS provider is unsupported.")?;
     ensure!(
-        Provider::from_hoster(&source.hoster) != Some(Provider::Clouding) || !delete_first,
-        "Clouding replacement requires a free slot for parallel setup."
+        provider == Provider::ServersCamp || !delete_first,
+        "{} replacement requires a free slot for parallel setup.",
+        provider.name()
     );
-    let api = client(&source)?;
+    let api = client(&source).await?;
     let ip: Ipv4Addr = source.address.parse()?;
     let mut candidates = api.list().await?.into_iter().filter(|v| v.ipv4 == Some(ip));
     let listed = candidates
@@ -266,31 +290,53 @@ async fn plan(
         "More than one VPS matches the current IPv4."
     );
     let bound = check_binding(state, &source, &listed.id).await?;
-    let old = if api.provider == Provider::Clouding {
-        let detail = api
-            .get(&listed.id)
-            .await?
-            .context("The original Clouding VPS is absent.")?;
-        ensure!(
-            detail.id == listed.id && detail.ipv4 == Some(ip),
-            "The Clouding VPS address changed during planning."
-        );
-        detail
-    } else {
-        listed
+    let old = match provider {
+        Provider::ServersCamp => listed,
+        Provider::Clouding => {
+            let detail = api
+                .get(&listed.id)
+                .await?
+                .context("The original Clouding VPS is absent.")?;
+            ensure!(
+                detail.id == listed.id && detail.ipv4 == Some(ip),
+                "The Clouding VPS address changed during planning."
+            );
+            detail
+        }
+        Provider::Serverspace => serverspace::planning_source(&api, &listed, ip).await?,
     };
     ensure!(
         matches!(old.status.as_str(), "running" | "stopped"),
         "The provider must report the source VPS running or stopped."
     );
-    let quote = api
-        .preflight(&old.plan_id, &old.image, old.clouding.as_ref())
-        .await?;
-    let bootstrap_key_fingerprint = if api.provider == Provider::Clouding {
-        let (_, public) = stage::clouding_key().await?;
-        Some(stage::digest(&public))
-    } else {
-        None
+    let (monthly_eur, hourly_eur, serverspace_profile, serverspace_monthly, serverspace_source) =
+        if let Some(detail) = &old.serverspace {
+            let profile = detail
+                .replacement_profile()
+                .context("The original Serverspace VPS configuration is unsupported.")?;
+            let monthly = serverspace::monthly_quote(&api, &profile).await?;
+            let display_price: f64 = monthly.parse().context("The VPS price is invalid.")?;
+            ensure!(display_price.is_finite(), "The VPS price is invalid.");
+            (
+                display_price,
+                None,
+                Some(profile),
+                Some(monthly),
+                Some(serverspace::SourceIdentity::from_server(detail)?),
+            )
+        } else {
+            let quote = api
+                .preflight(&old.plan_id, &old.image, old.clouding.as_ref())
+                .await?;
+            (quote.monthly_eur, quote.hourly_eur, None, None, None)
+        };
+    let bootstrap_key_fingerprint = match provider {
+        Provider::ServersCamp => None,
+        Provider::Clouding => {
+            let (_, public) = stage::clouding_key().await?;
+            Some(stage::digest(&public))
+        }
+        Provider::Serverspace => Some(stage::digest(&serverspace::deploy_public_key()?)),
     };
     let ws_domain = stage::validate_source(state, &source).await?;
     let create_key = vpnctl_crypto::gen_uuid();
@@ -305,9 +351,14 @@ async fn plan(
         source_delete_intent: false,
         plan: old.plan_id,
         image: old.image,
-        monthly_eur: quote.monthly_eur,
-        hourly_eur: quote.hourly_eur,
+        monthly_eur,
+        hourly_eur,
         clouding: old.clouding,
+        serverspace_profile,
+        serverspace_monthly,
+        serverspace_source,
+        serverspace_create_vps: None,
+        serverspace_create_rejected: false,
         bootstrap_key_fingerprint,
         name,
         create_key,
@@ -378,9 +429,14 @@ fn source_matches_vps(job: &Job, vm: &api::Vps) -> bool {
         && vm.plan_id == job.plan
         && vm.image == job.image
         && vm.clouding == job.clouding
+        && (Provider::from_hoster(&job.source.hoster) != Some(Provider::Serverspace)
+            || serverspace::source_matches(job, vm))
 }
 
 async fn verify_quote(api: &Api, job: &Job) -> anyhow::Result<()> {
+    if api.provider == Provider::Serverspace {
+        return serverspace::verify_quote(api, job).await;
+    }
     let quote = api
         .preflight(&job.plan, &job.image, job.clouding.as_ref())
         .await?;
@@ -418,12 +474,19 @@ async fn delete_source(
     job: &mut Job,
 ) -> anyhow::Result<bool> {
     check_credential(job, api)?;
-    if api.provider == Provider::Clouding {
-        ensure!(
-            job.phase == Phase::Retire,
-            "Clouding uses parallel replacement."
-        );
-        return remove_clouding_vps(state, row, api, job).await;
+    match api.provider {
+        Provider::Clouding | Provider::Serverspace => {
+            ensure!(
+                job.phase == Phase::Retire,
+                "This provider uses parallel replacement."
+            );
+            return if api.provider == Provider::Clouding {
+                remove_clouding_vps(state, row, api, job).await
+            } else {
+                serverspace::remove_vps(state, row, api, job).await
+            };
+        }
+        Provider::ServersCamp => {}
     }
     if let Some(old) = api.get(&job.source_vps).await? {
         if old.status == "deleting" {
@@ -581,10 +644,10 @@ async fn remove_clouding_vps(
         );
         stage::verify_direct_candidate(state, &current, ip, pin).await?;
     }
-    request_clouding_delete(state, row, api, job, &id, observing).await
+    request_parallel_delete(state, row, api, job, &id, observing).await
 }
 
-async fn request_clouding_delete(
+async fn request_parallel_delete(
     state: &AppState,
     row: &mut ServersCampJob,
     api: &Api,
@@ -767,9 +830,12 @@ async fn resume_cleanup(
 ) -> anyhow::Result<()> {
     if job.phase == Phase::Create
         && job.first_request.is_some()
-        && Provider::from_hoster(&job.source.hoster) == Some(Provider::Clouding)
+        && matches!(
+            Provider::from_hoster(&job.source.hoster),
+            Some(Provider::Clouding | Provider::Serverspace)
+        )
     {
-        let api = client(&job.source)?;
+        let api = client(&job.source).await?;
         if reconcile_order(job, &api).await? {
             save(state, row, job, row.held).await?;
         }
@@ -777,7 +843,7 @@ async fn resume_cleanup(
     }
     if job.phase == Phase::DeleteSource && job.source_delete_intent && job.automatic_route.is_some()
     {
-        let api = client(&job.source)?;
+        let api = client(&job.source).await?;
         check_credential(job, &api)?;
         if api.get(&job.source_vps).await?.is_none()
             && !api.list().await?.iter().any(|vm| vm.id == job.source_vps)
@@ -807,7 +873,7 @@ async fn resume_cleanup(
             probe::withdraw_candidate_dns(name, ip).await?;
             job.withdraw_candidate_dns_pending = false;
         } else if job.phase == Phase::Publish && job.dns_intent {
-            let api = client(&job.source)?;
+            let api = client(&job.source).await?;
             check_credential(job, &api)?;
             let ip = job
                 .candidate_ip
@@ -849,7 +915,7 @@ async fn revoke_pending_probe(
     secret: &str,
     job: &Job,
 ) -> anyhow::Result<()> {
-    let api = client(&job.source)?;
+    let api = client(&job.source).await?;
     check_credential(job, &api)?;
     let id = job
         .candidate_vps
@@ -966,8 +1032,12 @@ async fn prepare_inventory_recovery(
 }
 
 async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> anyhow::Result<()> {
-    let api = client(&job.source)?;
+    let api = client(&job.source).await?;
     check_credential(job, &api)?;
+    ensure!(
+        api.provider != Provider::Serverspace || (!job.delete_first && !job.source_delete_intent),
+        "Serverspace uses parallel replacement."
+    );
     match job.phase {
         Phase::Preflight => {
             let source = original_source(state, job).await?;
@@ -993,6 +1063,9 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 );
             }
             job.source_confirmed = true;
+            if api.provider == Provider::Serverspace {
+                serverspace::verify_source(&api, job).await?;
+            }
             verify_quote(&api, job).await?;
             ensure!(
                 stage::validate_source(state, &source).await? == job.ws_domain,
@@ -1016,6 +1089,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                     crate::ssh_subprocess::read_public_key(&crate::app::deploy_key_path())
                         .context("Controller deploy public key is unavailable.")?
                 }
+                Provider::Serverspace => serverspace::verify_deploy_key(job)?,
                 Provider::Clouding => {
                     let (_, public) = stage::clouding_key().await?;
                     ensure!(
@@ -1257,13 +1331,18 @@ async fn discard_candidate(
         id != job.source_vps,
         "The original VPS cannot be discarded as a candidate."
     );
-    if api.provider == Provider::Clouding {
+    if matches!(api.provider, Provider::Clouding | Provider::Serverspace) {
         original_source(state, job).await?;
         ensure!(
             !row.held && !job.delete_first,
             "The original endpoint is no longer active in vpnctl."
         );
-        if !remove_clouding_vps(state, row, api, job).await? {
+        let removed = if api.provider == Provider::Clouding {
+            remove_clouding_vps(state, row, api, job).await?
+        } else {
+            serverspace::remove_vps(state, row, api, job).await?
+        };
+        if !removed {
             return Ok(());
         }
         job.probe_pending = false;
@@ -1297,6 +1376,8 @@ fn reset_order(job: &mut Job) {
     job.name = attempt_name(&job.create_key);
     job.first_request = None;
     job.create_action_id = None;
+    job.serverspace_create_vps = None;
+    job.serverspace_create_rejected = false;
     job.retire_action_id = None;
     job.retire_requested_at = None;
     job.retire_retry = RetireRetry::Available;
@@ -1342,6 +1423,9 @@ fn record_candidate(job: &mut Job, id: String) {
 
 async fn reconcile_order(job: &mut Job, api: &Api) -> anyhow::Result<bool> {
     check_credential(job, api)?;
+    if api.provider == Provider::Serverspace {
+        return serverspace::reconcile_order(job, api).await;
+    }
     let Some(id) = match_order(job, api.list().await?)? else {
         return Ok(false);
     };
@@ -1355,6 +1439,9 @@ async fn create(
     job: &mut Job,
     api: &Api,
 ) -> anyhow::Result<()> {
+    if api.provider == Provider::Serverspace {
+        return serverspace::create(state, row, api, job).await;
+    }
     let clouding = api.provider == Provider::Clouding;
     ensure!(
         !clouding || !job.delete_first,
@@ -1481,6 +1568,8 @@ fn candidate_matches(job: &Job, id: &str, vm: &api::Vps) -> bool {
         && vm.name == job.name
         && vm.plan_id == job.plan
         && vm.image == job.image
+        && (Provider::from_hoster(&job.source.hoster) != Some(Provider::Serverspace)
+            || serverspace::candidate_matches(job, vm))
         && job
             .clouding
             .as_ref()
@@ -1513,7 +1602,13 @@ async fn wait_for_candidate(
     api: &Api,
 ) -> anyhow::Result<()> {
     check_credential(job, api)?;
-    let vm = if api.provider == Provider::Clouding {
+    let vm = if api.provider == Provider::Serverspace {
+        if serverspace::create_completed(api, job).await? {
+            candidate_if_present(api, job).await?
+        } else {
+            None
+        }
+    } else if api.provider == Provider::Clouding {
         let id = job
             .candidate_vps
             .as_deref()

@@ -291,6 +291,7 @@ impl Server {
             ipv4: endpoint(&self.public_ports),
             disk_gb: Some(self.volume_size_gb),
             clouding: profile,
+            serverspace: None,
         })
     }
 }

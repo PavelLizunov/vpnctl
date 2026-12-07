@@ -639,7 +639,7 @@ async fn dashboard_shows_auto_replacement_state_for_each_server() {
     for (id, hoster) in [
         ("s0", "serverscamp"),
         ("s1", "clouding"),
-        ("s2", "clouding"),
+        ("s2", "serverspace"),
         ("s3", "clouding"),
     ] {
         let id = ServerId(id.into());
@@ -654,7 +654,7 @@ async fn dashboard_shows_auto_replacement_state_for_each_server() {
         .await
         .unwrap();
     s.inv
-        .set_server_hoster(&ServerId("s3".into()), "serverspace")
+        .set_server_hoster(&ServerId("s3".into()), "aruba")
         .await
         .unwrap();
 
