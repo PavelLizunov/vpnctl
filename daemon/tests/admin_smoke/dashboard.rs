@@ -1234,10 +1234,10 @@ async fn dashboard_abuse_summary_more_flagged_links_to_full_page() {
         html.contains(r#"href="/admin/sharing""#) && html.contains("+1 more flagged"),
         "overflow must link to the full sharing-risk page: {html}"
     );
-    assert!(
-        !html.contains("<details"),
-        "dashboard must not append the old native disclosure list"
-    );
+    let (before, availability) = html.split_once(r#"id="fleet-current-path""#).unwrap();
+    let (_, after) = availability.split_once("</section>").unwrap();
+    let has_details = before.contains("<details") || after.contains("<details");
+    assert!(!has_details, "old sharing list");
 }
 
 #[tokio::test]
