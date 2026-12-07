@@ -269,7 +269,7 @@ pub(super) async fn check_sub_fetch_without_traffic_with_cache(
         );
         let coverage = match cache {
             Some(cache) => inv
-                .subscription_servers_for_user(&u.user_id)
+                .subscription_servers_for_inspection(&u.user_id)
                 .await
                 .ok()
                 .map(|nodes| {

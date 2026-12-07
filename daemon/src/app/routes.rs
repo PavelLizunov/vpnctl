@@ -305,6 +305,10 @@ pub(crate) fn admin_router(state: AppState) -> Router {
             post(admin::server_set_desktop_subscription),
         )
         .route(
+            "/admin/servers/{id}/subscription-audience",
+            post(admin::server_set_subscription_audience),
+        )
+        .route(
             "/admin/servers/{id}/display-name",
             post(admin::server_set_display_name),
         )

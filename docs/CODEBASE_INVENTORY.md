@@ -5,26 +5,26 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 642 (410 prod / 232 test)
-- **Total Rust LOC:** 266,038 (144,339 prod / 121,699 test)
-- **Database Migrations:** 86
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 171
+- **Tracked Rust Files:** 645 (411 prod / 234 test)
+- **Total Rust LOC:** 266,952 (144,641 prod / 122,311 test)
+- **Database Migrations:** 87
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 172
 
 ## Workspace Crates & Targets
 
 | Crate | Path | Version | Targets | Prod LOC (Files) | Test LOC (Files) | Total LOC |
 |---|---|---|---|---|---|---|
-| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,477 (20) | 1,617 (3) | **8,094** |
+| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,494 (20) | 1,617 (3) | **8,111** |
 | `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.9.0 | lib, 2 tests | 1,494 (6) | 1,345 (2) | **2,839** |
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 68 tests | 22,240 (70) | 33,165 (74) | **55,405** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 69 tests | 22,410 (71) | 33,562 (75) | **55,972** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,204 (244) | 73,313 (116) | **167,517** |
-| **Total** | | | | **144,339 (410)** | **121,699 (232)** | **266,038** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,319 (244) | 73,528 (117) | **167,847** |
+| **Total** | | | | **144,641 (411)** | **122,311 (234)** | **266,952** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -56,7 +56,7 @@
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,452 | `daemon` | Test |
 | `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,444 | `daemon` | Prod |
 
-## Database Migrations (86)
+## Database Migrations (87)
 
 | Version | Migration Name | File | Lines |
 |---|---|---|---|
@@ -146,8 +146,9 @@
 | `0084` | serverscamp auto policy | `crates/inventory/migrations/0084_serverscamp_auto_policy.sql` | 17 |
 | `0085` | provider vps orders | `crates/inventory/migrations/0085_provider_vps_orders.sql` | 18 |
 | `0086` | server metered billing | `crates/inventory/migrations/0086_server_metered_billing.sql` | 14 |
+| `0087` | server subscription audience | `crates/inventory/migrations/0087_server_subscription_audience.sql` | 6 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (171)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (172)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -247,6 +248,7 @@
 | `POST` | `/admin/servers/{id}/ss2022-mode` | `admin::server_set_ss2022_mode` |
 | `POST` | `/admin/servers/{id}/ssh-check` | `admin::ssh_access::recheck` |
 | `GET` | `/admin/servers/{id}/status` | `admin::server_detail` |
+| `POST` | `/admin/servers/{id}/subscription-audience` | `admin::server_set_subscription_audience` |
 | `POST` | `/admin/servers/{id}/traffic-limit` | `admin::server_set_traffic_limit` |
 | `POST` | `/admin/servers/{id}/trusttunnel-config` | `admin::server_set_trusttunnel_config` |
 | `POST` | `/admin/servers/{id}/turnrelay-config` | `admin::server_set_turnrelay_config` |

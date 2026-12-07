@@ -214,6 +214,7 @@ async fn expected_upgraded_contents(legacy_pool: &SqlitePool) -> Vec<(String, Ve
             "p100_tokens",
             "provider_vps_orders",
             "server_metered_billing",
+            "server_subscription_audience",
             "serverscamp_auto_policies",
             "serverscamp_auto_starts",
             "serverscamp_replacements",
@@ -241,6 +242,12 @@ async fn assert_current_migrations(pool: &SqlitePool) {
     assert_eq!(rows[2].0, 72);
     assert!(rows[2].2);
     assert_eq!(marker(pool, 70).await.checksum, frozen_checksum());
+    let audience_migration = marker(pool, 87).await;
+    assert!(audience_migration.success);
+    assert_eq!(
+        audience_migration.description,
+        "server subscription audience"
+    );
     let tables = table_names(pool).await;
     for table in [
         "corp_policy_settings",

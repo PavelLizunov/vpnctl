@@ -70,6 +70,17 @@ pub(super) async fn server_detail_render(
     } else {
         None
     };
+    let subscription_audience = if tab == ServerTab::Setup {
+        Some(
+            state
+                .inv
+                .get_server_subscription_audience(&sid)
+                .await
+                .map_err(|error| internal_error(anyhow::Error::new(error)))?,
+        )
+    } else {
+        None
+    };
 
     let users = state
         .inv
@@ -1224,6 +1235,11 @@ pub(super) async fn server_detail_render(
             (server_detail_fingerprint_section(&server, lang))
             (server_detail_routing_policy_section(&server, server_role, &routing_candidates, &names, routing_error.as_deref(), lang))
             (server_detail_client_detour_section(&server, client_detour_via.as_ref(), &client_detour_candidates, &names, lang))
+            @if server_role == vpnctl_inventory::ServerRole::VpnExit {
+                @if let Some(audience) = &subscription_audience {
+                    (server_detail_subscription_audience_section(&server, audience, &users, lang))
+                }
+            }
             (server_detail_desktop_subscription_section(&server, desktop_subscription_core.as_deref(), lang))
             (server_detail_display_name_section(&server, display_name.as_deref(), legacy_subscription_label.as_deref(), lang))
             (server_detail_billing_section(&server, server_billing.as_ref(), metered_billing.as_ref(), lang))

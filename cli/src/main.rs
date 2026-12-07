@@ -104,18 +104,14 @@ enum Cmd {
         key: Option<PathBuf>,
     },
     /// Print available share links for the servers and protocols granted to the user. Applies the same subscription
-    /// policy as the live `/sub` endpoint (disabled user → empty;
-    /// auto-suppressed servers + hidden / per-user-denied protocols
-    /// filtered).
+    /// policy as the live `/sub` endpoint, including server audience and protocol visibility.
     Sub {
         user: String,
         /// Render an ASCII QR code under each link (for phone scanning).
         #[arg(long)]
         qr: bool,
         /// Bypass subscription policy and print every raw link, including
-        /// those the live `/sub` endpoint would suppress (disabled user,
-        /// hidden / per-user-denied protocols, auto-suppressed servers).
-        /// For debugging only.
+        /// those the live `/sub` endpoint would suppress. For debugging only.
         #[arg(long)]
         ignore_policy: bool,
     },

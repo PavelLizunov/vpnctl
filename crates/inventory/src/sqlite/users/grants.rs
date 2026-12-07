@@ -7,6 +7,13 @@ use sqlx::Row;
 use std::collections::HashMap;
 use vpnctl_core::{ProtocolId, Server, ServerId, User, UserId};
 
+#[derive(Clone, Copy)]
+enum SubscriptionSelection<'a> {
+    Inspection,
+    Metadata,
+    Client { desktop_core: Option<&'a str> },
+}
+
 pub(super) async fn find_effective_uuid_conflict<'e, E>(
     executor: E,
     server_id: &str,
@@ -286,9 +293,16 @@ impl SqliteInventory {
         self.get_servers_batch(&sids).await
     }
 
-    /// Granted exits for operator and metadata views.
+    /// Granted exits for client metadata, without a desktop-core constraint.
     pub async fn subscription_servers_for_user(&self, user: &UserId) -> Result<Vec<Server>> {
-        self.list_subscription_servers(user, false, None).await
+        self.list_subscription_servers(user, SubscriptionSelection::Metadata)
+            .await
+    }
+
+    /// Granted exits for operator inspection, regardless of subscription audience.
+    pub async fn subscription_servers_for_inspection(&self, user: &UserId) -> Result<Vec<Server>> {
+        self.list_subscription_servers(user, SubscriptionSelection::Inspection)
+            .await
     }
 
     /// Granted exits eligible for profile delivery. Token subscriptions pass no desktop core;
@@ -298,30 +312,33 @@ impl SqliteInventory {
         user: &UserId,
         desktop_core: Option<&str>,
     ) -> Result<Vec<Server>> {
-        self.list_subscription_servers(user, true, desktop_core)
+        self.list_subscription_servers(user, SubscriptionSelection::Client { desktop_core })
             .await
     }
 
     async fn list_subscription_servers(
         &self,
         user: &UserId,
-        desktop_policy: bool,
-        desktop_core: Option<&str>,
+        selection: SubscriptionSelection<'_>,
     ) -> Result<Vec<Server>> {
         let rows = sqlx::query(
             "SELECT g.server_id, s.desktop_subscription_core FROM grants g
              INNER JOIN servers s ON s.id = g.server_id
+             INNER JOIN users u ON u.id = g.user_id
+             LEFT JOIN server_subscription_audience a ON a.server_id = s.id
              WHERE g.user_id = ?1 AND s.role = 'vpn-exit'
+               AND (?2 OR a.server_id IS NULL OR (a.user_id = g.user_id AND u.disabled = 0))
                AND NOT EXISTS (SELECT 1 FROM serverscamp_replacements r
                                WHERE r.server_id = s.id AND r.held = 1)
              ORDER BY g.server_id",
         )
         .bind(&user.0)
+        .bind(matches!(selection, SubscriptionSelection::Inspection))
         .fetch_all(&self.pool)
         .await?;
         let mut sids = Vec::with_capacity(rows.len());
         for row in rows {
-            if desktop_policy
+            if let SubscriptionSelection::Client { desktop_core } = selection
                 && let Some(minimum) =
                     row.try_get::<Option<String>, _>("desktop_subscription_core")?
                 && !desktop_core.is_some_and(|core| managed_core_at_least(core, &minimum))

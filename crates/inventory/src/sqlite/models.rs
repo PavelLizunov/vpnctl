@@ -14,6 +14,8 @@ pub enum SqliteInventoryError {
     Invalid(String),
     #[error("already exists: {0}")]
     AlreadyExists(String),
+    #[error("server not found")]
+    ServerNotFound,
     #[error("io (rng): {0}")]
     CryptoIo(std::io::Error),
 }
