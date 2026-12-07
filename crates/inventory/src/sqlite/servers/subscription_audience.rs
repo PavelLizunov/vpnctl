@@ -92,8 +92,9 @@ async fn read_audience<'e>(
          WHERE s.id = ?1",
     )
     .bind(&server.0)
-    .fetch_one(executor)
-    .await?;
+    .fetch_optional(executor)
+    .await?
+    .ok_or(SqliteInventoryError::ServerNotFound)?;
     Ok(if restricted {
         ServerSubscriptionAudience::Restricted(user.map(UserId))
     } else {

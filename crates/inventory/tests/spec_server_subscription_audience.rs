@@ -3,7 +3,9 @@
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tempfile::TempDir;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
-use vpnctl_inventory::{ServerSubscriptionAudience, SqliteInventory, restore_from, snapshot_to};
+use vpnctl_inventory::{
+    ServerSubscriptionAudience, SqliteInventory, SqliteInventoryError, restore_from, snapshot_to,
+};
 
 #[path = "support/legacy_70.rs"]
 mod legacy_70;
@@ -259,18 +261,20 @@ async fn selection_rejects_ineligible_accounts_and_missing_servers_without_chang
     }
 
     let missing = ServerId("missing".into());
+    let error = f.inv.get_server_subscription_audience(&missing).await.err();
     assert!(
-        f.inv
-            .get_server_subscription_audience(&missing)
-            .await
-            .is_err()
+        matches!(&error, Some(SqliteInventoryError::ServerNotFound)),
+        "expected ServerNotFound when reading the missing server's audience, got {error:?}"
     );
     for selection in [Some(&f.alice), None] {
+        let error = f
+            .inv
+            .set_server_subscription_audience(&missing, selection)
+            .await
+            .err();
         assert!(
-            f.inv
-                .set_server_subscription_audience(&missing, selection)
-                .await
-                .is_err()
+            matches!(&error, Some(SqliteInventoryError::ServerNotFound)),
+            "expected ServerNotFound when saving {selection:?} for the missing server, got {error:?}"
         );
     }
     assert_restricted(&f.inv, &f.restricted, Some(&f.alice)).await;

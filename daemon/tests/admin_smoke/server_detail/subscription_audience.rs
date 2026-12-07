@@ -20,9 +20,9 @@ const ACTION: &str = "/admin/servers/s1/subscription-audience";
 const PUBLIC_HOST: &str = "10.0.0.0";
 const PRIVATE_HOST: &str = "10.0.0.1";
 
-async fn save_audience(app: &Router, body: &str) -> Response {
+async fn save_audience(app: &Router, action: &str, body: &str) -> Response {
     let request = add_same_origin(
-        Request::post(ACTION).header("content-type", "application/x-www-form-urlencoded"),
+        Request::post(action).header("content-type", "application/x-www-form-urlencoded"),
     )
     .body(Body::from(body.to_owned()))
     .unwrap();
@@ -75,6 +75,23 @@ fn profile_text(body: &str, encoded: bool) -> String {
 }
 
 #[tokio::test]
+async fn saving_subscription_audience_for_unknown_server_returns_not_found() {
+    let dir = TempDir::new().unwrap();
+    let st = state(&dir).await;
+    seed(&st.inv, 1, 1, &[(0, 0)]).await;
+    let app = router(st);
+    let action = "/admin/servers/missing/subscription-audience";
+
+    for body in ["audience=all", "audience=user%3Au0"] {
+        assert_eq!(
+            save_audience(&app, action, body).await.status(),
+            StatusCode::NOT_FOUND,
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn setup_subscription_audience_keeps_allowed_profiles_byte_equal() {
     let dir = TempDir::new().unwrap();
     let mut st = state(&dir).await;
@@ -103,7 +120,7 @@ async fn setup_subscription_audience_keeps_allowed_profiles_byte_equal() {
     assert!(!options.contains("user:u3"), "user without a grant");
     for body in ["other=value", "audience=user%3Au2", "audience=user%3Au3"] {
         assert_eq!(
-            save_audience(&app, body).await.status(),
+            save_audience(&app, ACTION, body).await.status(),
             StatusCode::BAD_REQUEST
         );
     }
@@ -135,7 +152,7 @@ async fn setup_subscription_audience_keeps_allowed_profiles_byte_equal() {
         }
     }
 
-    let response = save_audience(&app, "audience=user%3Au0").await;
+    let response = save_audience(&app, ACTION, "audience=user%3Au0").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers().get("location").unwrap(),
@@ -180,7 +197,7 @@ async fn setup_subscription_audience_keeps_allowed_profiles_byte_equal() {
             .contains("No recipients (account deleted)")
     );
     assert_eq!(
-        save_audience(&app, "audience=all").await.status(),
+        save_audience(&app, ACTION, "audience=all").await.status(),
         StatusCode::SEE_OTHER
     );
     assert!(

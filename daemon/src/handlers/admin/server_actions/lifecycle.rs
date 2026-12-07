@@ -207,7 +207,7 @@ pub(crate) async fn server_set_subscription_audience(
             path_segment_encode(&server.0)
         ))
         .into_response(),
-        Err(SqliteInventoryError::Sqlx(sqlx::Error::RowNotFound)) => {
+        Err(SqliteInventoryError::ServerNotFound) => {
             not_found(&format!("no such server '{}'", server.0))
         }
         Err(SqliteInventoryError::Invalid(message)) => bad_request(&message),
