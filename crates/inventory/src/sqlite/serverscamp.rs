@@ -37,6 +37,8 @@ pub struct ServersCampCutover<'a> {
     pub provider_vps_id: &'a str,
     /// Leave false to preserve the original SSH gateway.
     pub clear_jump_via: bool,
+    /// A pinned login through the candidate confirmed it can forward SSH.
+    pub forwarding_verified: bool,
 }
 
 fn is_clouding(hoster: &str) -> bool {
@@ -414,8 +416,7 @@ impl SqliteInventory {
             || !vpnctl_host_fingerprint::validate_shape(change.fingerprint)
             || !valid_provider_vps_id(&original.hoster, change.provider_vps_id)
             || (is_serverspace(&original.hoster) && original.jump_via.is_some())
-            || (change.clear_jump_via
-                && (!is_clouding(&original.hoster) || original.jump_via.is_none()))
+            || (change.clear_jump_via && original.jump_via.is_none())
         {
             return Ok(false);
         }
@@ -446,7 +447,8 @@ impl SqliteInventory {
                AND trusted_host_fingerprint IS ?7 AND hoster = ?8 AND jump_via IS ?9
                AND role = 'vpn-exit' AND client_detour_via IS NULL
                AND NOT EXISTS (SELECT 1 FROM servers AS other WHERE other.id != ?3
-                   AND (other.address = ?1 OR other.jump_via = ?3 OR other.client_detour_via = ?3))
+                   AND (other.address = ?1 OR other.client_detour_via = ?3
+                        OR (other.jump_via = ?3 AND NOT ?11)))
                AND NOT EXISTS (SELECT 1 FROM server_resolved_addresses AS other
                    WHERE other.address = ?1 AND other.server_id != ?3)",
         )
@@ -460,6 +462,7 @@ impl SqliteInventory {
         .bind(&original.hoster)
         .bind(original.jump_via.as_ref().map(|id| id.0.as_str()))
         .bind(change.clear_jump_via)
+        .bind(change.forwarding_verified && (original.jump_via.is_none() || change.clear_jump_via))
         .execute(&mut *tx)
         .await?;
         if changed.rows_affected() != 1 {

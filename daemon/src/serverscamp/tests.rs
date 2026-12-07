@@ -116,6 +116,7 @@ pub(super) fn queued_job() -> Job {
         credential_id: "fixture-credential".into(),
         source_confirmed: true,
         source_delete_intent: false,
+        required_gateway_dependents: Vec::new(),
         plan: "fixture-plan".into(),
         image: "fixture-image".into(),
         monthly_eur: 1.50,
@@ -1278,4 +1279,109 @@ fn legacy_serverscamp_job_keeps_its_numeric_key_and_retry_state() {
     assert!(job.clouding.is_none() && job.hourly_eur.is_none() && job.source_jump.is_none());
     assert!(job.retire_retry == RetireRetry::Available);
     assert!(job.serverspace_profile.is_none() && job.serverspace_monthly.is_none());
+}
+
+#[test]
+fn replacement_can_verify_source_through_another_pinned_single_hop() {
+    let pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut source = queued_job().source;
+    source.trusted_host_fingerprint = Some(pin.into());
+    source.jump_via = Some(ServerId("old-gateway".into()));
+    let gateway = Server {
+        id: ServerId("healthy-gateway".into()),
+        address: "192.0.2.11".into(),
+        jump_via: None,
+        ..source.clone()
+    };
+
+    let route = replacement_jump_route(&source, &gateway).unwrap();
+    assert_eq!(route.host, gateway.address);
+    assert_eq!(route.jump_fingerprint, pin);
+    assert_eq!(route.target_fingerprint, pin);
+    assert_eq!(source.jump_via, Some(ServerId("old-gateway".into())));
+
+    for invalid in [
+        source.clone(),
+        Server {
+            address: source.address.clone(),
+            ..gateway.clone()
+        },
+        Server {
+            trusted_host_fingerprint: None,
+            ..gateway.clone()
+        },
+        Server {
+            jump_via: Some(ServerId("nested".into())),
+            ..gateway
+        },
+    ] {
+        assert!(replacement_jump_route(&source, &invalid).is_none());
+    }
+}
+
+#[test]
+fn serverscamp_approval_can_outlive_a_gateway_change_without_accepting_a_new_host() {
+    let approved = queued_job().source;
+    let mut current = approved.clone();
+    current.jump_via = Some(ServerId("gateway".into()));
+    assert!(same_source_identity(&current, &approved));
+    assert!(!same_source(&current, &approved));
+
+    current.trusted_host_fingerprint =
+        Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+    assert!(!same_source_identity(&current, &approved));
+}
+
+#[test]
+fn automatic_source_recovery_needs_previous_proof_when_ssh_is_unreachable() {
+    for previously_verified in [false, true] {
+        let mut failures = SourceSshFailures::default();
+        failures.record(SshAccessFailure::Timeout).unwrap();
+        failures.record(SshAccessFailure::Connection).unwrap();
+        assert_eq!(
+            failures.finish(previously_verified).is_ok(),
+            previously_verified
+        );
+    }
+
+    let mut failures = SourceSshFailures::default();
+    failures.record(SshAccessFailure::Authentication).unwrap();
+    assert!(failures.finish(true).is_err());
+    assert!(
+        SourceSshFailures::default()
+            .record(SshAccessFailure::HostKey)
+            .is_err()
+    );
+}
+
+#[test]
+fn an_alternate_gateway_login_failure_is_not_a_source_credential_failure() {
+    let gateway = PinnedJumpRoute {
+        host: "192.0.2.11".into(),
+        user: "root".into(),
+        port: 22,
+        jump_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        target_fingerprint: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA".into(),
+    };
+    assert_eq!(
+        source_ssh_failure(
+            "pinned jump scan via 192.0.2.11:22 failed: Permission denied (publickey)",
+            Some(&gateway),
+        ),
+        SshAccessFailure::Connection
+    );
+    assert_eq!(
+        source_ssh_failure(
+            "root@192.0.2.10: Permission denied (publickey)",
+            Some(&gateway)
+        ),
+        SshAccessFailure::Authentication
+    );
+    assert_eq!(
+        source_ssh_failure(
+            "target host 192.0.2.10:22 did not present its pinned host key",
+            Some(&gateway)
+        ),
+        SshAccessFailure::HostKey
+    );
 }

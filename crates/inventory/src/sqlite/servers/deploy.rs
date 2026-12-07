@@ -7,6 +7,11 @@ use vpnctl_core::{ServerId, UserId};
 pub(crate) const DEPLOY_INPUT_REVISION_SQL: &str = "SELECT json_object(
         'server', (SELECT json_array(address, ssh_port, ssh_user, reserved_ports)
                    FROM servers WHERE id = ?1),
+        'ssh_dependents', json((SELECT json_group_array(json_object(
+                               'id', id, 'address', address, 'ssh_port', ssh_port, 'ssh_user', ssh_user,
+                               'trusted_host_fingerprint', trusted_host_fingerprint))
+                               FROM (SELECT id, address, ssh_port, ssh_user, trusted_host_fingerprint
+                                     FROM servers WHERE jump_via = ?1 ORDER BY id))),
         'kernels', (SELECT json_group_array(kernel_id) FROM
                    (SELECT kernel_id FROM server_kernels
                     WHERE server_id = ?1 ORDER BY kernel_id)),
