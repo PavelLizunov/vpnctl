@@ -4,12 +4,15 @@
 
 An operator can enable automatic starts for an eligible node from its
 replacement page. Enabling verifies the original provider VPS ID against pinned
-SSH while the original is reachable. The policy approves the current plan,
+SSH while the original is reachable. ServersCamp can verify the source through
+a working SSH gateway. The policy approves the current plan,
 image, credential fingerprint and price. ServersCamp offers parallel or
 one-slot mode. One-slot approval covers deleting the original and the resulting
 outage. [Clouding](clouding-replacement.md) and
 [Serverspace](serverspace-vps-replacement.md) use parallel mode. A quota error
-in parallel mode does not change the approved mode.
+in parallel mode does not change the approved mode. An approved gateway can
+itself be replaced under its own policy. See
+[SSH gateway replacement](replacement-ssh-failover.md).
 
 Every two minutes, a trusted helper first verifies its direct egress and then
 checks SSH and every configured TCP VPN port on the original IPv4 from the

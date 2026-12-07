@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 645 (411 prod / 234 test)
-- **Total Rust LOC:** 266,166 (144,125 prod / 122,041 test)
+- **Total Rust LOC:** 266,703 (144,538 prod / 122,165 test)
 - **Database Migrations:** 87
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 172
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 69 tests | 22,399 (71) | 33,331 (75) | **55,730** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 69 tests | 22,407 (71) | 33,455 (75) | **55,862** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 93,814 (244) | 73,489 (117) | **167,303** |
-| **Total** | | | | **144,125 (411)** | **122,041 (234)** | **266,166** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,219 (244) | 73,489 (117) | **167,708** |
+| **Total** | | | | **144,538 (411)** | **122,165 (234)** | **266,703** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -36,10 +36,10 @@
 | `crates/inventory/src/sqlite/tests.rs` | 2,236 | `crates/inventory` | Prod |
 | `daemon/src/handlers/p100_spec_tests.rs` | 2,197 | `daemon` | Test |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
+| `daemon/src/serverscamp.rs` | 1,978 | `daemon` | Prod |
 | `crates/kernels/src/sing_box/tests.rs` | 1,890 | `crates/kernels` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
 | `crates/ssh/src/subprocess.rs` | 1,865 | `crates/ssh` | Prod |
-| `daemon/src/serverscamp.rs` | 1,847 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/servers.rs` | 1,821 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |

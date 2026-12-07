@@ -517,7 +517,7 @@ pub(crate) async fn view(
                 button.ed-abtn.ed-abtn--primary type="submit" name="action" value="start" {
                     (tr(lang, "Start replacement", "Начать замену"))
                 }
-                @if quote.source_jump.is_some() {
+                @if quote.source_jump.is_some() && provider == Some(Provider::Clouding) {
                     p.ed-form-hint {
                         (tr(lang, "Automatic starts require direct SSH access to the original VPS.",
                             "Для автозапуска нужен прямой доступ по SSH к исходному VPS."))
@@ -531,6 +531,8 @@ pub(crate) async fn view(
                             (tr(lang, "Approve future paid orders at the quoted rate when repeated SSH and VPN timeouts confirm an outage and a slot is available.",
                                 "Разрешите будущие платные заказы по указанному тарифу, если повторные тайм-ауты SSH и VPN подтвердят сбой и будет свободный слот."))
                         } @else {
+                            (tr(lang, "If direct SSH fails, vpnctld checks the original through available inventory gateways.",
+                                "Если прямой SSH недоступен, vpnctld проверит исходный VPS через доступные шлюзы из списка серверов.")) " "
                             (tr(lang, "Enable future paid replacements at this price and in the selected mode after a confirmed outage. With one slot, this also allows deleting the original VPS before ordering.",
                                 "Разрешите будущие платные замены по этой цене и в выбранном режиме после подтверждённого сбоя. При одном слоте это также разрешает удалить прежний VPS до заказа."))
                         }
