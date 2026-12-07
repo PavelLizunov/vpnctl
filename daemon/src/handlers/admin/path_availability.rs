@@ -1,4 +1,7 @@
-use crate::handlers::admin::helpers::format_msk_iso;
+use crate::handlers::admin::helpers::{
+    format_local_with_pattern, format_msk_iso, operator_panel_name, operator_server_reference,
+    operator_server_title,
+};
 use crate::http_util::path_segment_encode;
 use crate::i18n::{Locale, tr};
 use maud::{Markup, html};
@@ -245,6 +248,34 @@ fn status_label(status: Status, lang: Locale) -> (&'static str, &'static str, &'
     }
 }
 
+fn udp_coverage(udp: &UdpAvailability, lang: Locale) -> Markup {
+    let UdpAvailability {
+        verified,
+        total,
+        failed,
+        ..
+    } = *udp;
+    let unknown = total.saturating_sub(verified + failed);
+    html! {
+        (match lang {
+            Locale::En => format!("{verified}/{total} verified"),
+            Locale::Ru => format!("Проверено {verified} из {total}"),
+        })
+        @if failed > 0 {
+            " · " (match lang {
+                Locale::En => format!("{failed} failed"),
+                Locale::Ru => format!("{failed} с ошибкой"),
+            })
+        }
+        @if unknown > 0 {
+            " · " (match lang {
+                Locale::En => format!("{unknown} unverified"),
+                Locale::Ru => format!("{unknown} без подтверждения"),
+            })
+        }
+    }
+}
+
 pub(super) fn status_badge(observation: Option<&Availability>, lang: Locale) -> Markup {
     html! {
         @if let Some(status) = tcp_status(observation) {
@@ -260,28 +291,73 @@ pub(super) fn status_badge(observation: Option<&Availability>, lang: Locale) -> 
             @let (code, label, color) = status_label(udp.status(), lang);
             span data-path-transport="udp" data-path-status=(code) style=(format!("display:block;color: {color};")) { (label) }
             @if let Some(at) = udp.checked_at {
-                @let UdpAvailability { verified, total, failed, .. } = *udp;
-                @let unknown = total.saturating_sub(verified + failed);
                 small.ed-grid__mut style="display:block;" {
-                    (match lang {
-                        Locale::En => format!("{verified}/{total} verified"),
-                        Locale::Ru => format!("Проверено {verified} из {total}"),
-                    })
-                    @if failed > 0 {
-                        " · " (match lang {
-                            Locale::En => format!("{failed} failed"),
-                            Locale::Ru => format!("{failed} с ошибкой"),
-                        })
-                    }
-                    @if unknown > 0 {
-                        " · " (match lang {
-                            Locale::En => format!("{unknown} unverified"),
-                            Locale::Ru => format!("{unknown} без подтверждения"),
-                        })
-                    }
+                    (udp_coverage(udp, lang))
                     " · " (format_msk_iso(at))
                 }
             }
+        }
+    }
+}
+
+fn compact_check_time(at: DateTime<Utc>) -> Markup {
+    html! {
+        time datetime=(at.to_rfc3339()) { (format_local_with_pattern(at, "%H:%M")) }
+    }
+}
+
+fn fleet_transport_status(observation: Option<&Availability>, lang: Locale) -> Markup {
+    html! {
+        @if let Some(status) = tcp_status(observation) {
+            @let (code, label, color) = status_label(status, lang);
+            span.ed-availability__status data-path-transport="tcp" data-path-status=(code) style=(format!("color:{color};")) {
+                (label)
+                @if let Some(state) = observation.and_then(|record| record.tcp.as_ref()) {
+                    (compact_check_time(state.checked_at))
+                }
+            }
+        }
+        @if let Some(udp) = observation.and_then(|record| record.udp.as_ref()) {
+            @let (code, label, color) = status_label(udp.status(), lang);
+            span.ed-availability__status data-path-transport="udp" data-path-status=(code) style=(format!("color:{color};")) {
+                (label)
+                @if let Some(at) = udp.checked_at {
+                    small { (udp_coverage(udp, lang)) }
+                    (compact_check_time(at))
+                }
+            }
+        }
+    }
+}
+
+fn fleet_observations(observation: Option<&Availability>, lang: Locale) -> Markup {
+    let tcp = observation.and_then(|record| record.tcp.as_ref());
+    let udp_at = observation
+        .and_then(|record| record.udp.as_ref())
+        .and_then(|udp| udp.checked_at);
+    let statuses = fleet_transport_status(observation, lang);
+    html! {
+        @if tcp.is_some() || udp_at.is_some() {
+            details.ed-availability__transports {
+                summary { (statuses) }
+                dl.ed-availability__checks {
+                    @if let Some(path) = tcp {
+                        dt { "TCP" }
+                        dd {
+                            (path.vantage) " · "
+                            time datetime=(path.checked_at.to_rfc3339()) { (format_msk_iso(path.checked_at)) }
+                        }
+                    }
+                    @if let Some(at) = udp_at {
+                        dt { "UDP" }
+                        dd {
+                            time datetime=(at.to_rfc3339()) { (format_msk_iso(at)) }
+                        }
+                    }
+                }
+            }
+        } @else {
+            div.ed-availability__transports { (statuses) }
         }
     }
 }
@@ -311,13 +387,24 @@ pub(super) fn fleet_summary(
                 .is_some_and(|udp| udp.status() == status),
         }
     };
+    let mut ordered: Vec<_> = servers.iter().collect();
+    ordered.sort_by_key(|server| {
+        attention_status(paths.get(&server.id))
+            .and_then(|status| statuses.iter().position(|item| *item == status))
+            .unwrap_or(statuses.len())
+    });
     html! {
-        section #fleet-current-path style="margin-top:18px;" {
-            h2 { (tr(lang, "Availability now", "Доступность сейчас")) }
-            p.ed-grid__mut {
-                (tr(lang,
-                    "TCP results show port reachability. Two failed rounds confirm an outage. Two successful rounds confirm recovery. UDP results come from external VPN client tests. Counts are per transport.",
-                    "Для TCP показана доступность портов. Два неудачных раунда подтверждают отказ. Два успешных раунда подтверждают восстановление. Для UDP показаны результаты внешних проверок VPN. Счётчики ведутся отдельно по каждому транспорту."))
+        section #fleet-current-path.ed-availability {
+            div.ed-availability__heading {
+                h2 { (tr(lang, "Availability now", "Доступность сейчас")) }
+                @if !servers.is_empty() {
+                    span.ed-availability__total {
+                        (match lang {
+                            Locale::En => format!("{} total", servers.len()),
+                            Locale::Ru => format!("Всего {}", servers.len()),
+                        })
+                    }
+                }
             }
             @if servers.is_empty() {
                 p {
@@ -325,30 +412,43 @@ pub(super) fn fleet_summary(
                     a href="/admin/servers/new" { (tr(lang, "Add server", "Добавить сервер")) }
                 }
             } @else {
-                div style="display:flex;flex-wrap:wrap;gap:8px 20px;" {
+                div.ed-availability__counts {
                     @for status in statuses {
                         @let (code, label, color) = status_label(status, lang);
                         @let count = servers.iter().filter(|s| has_status(s, status)).count();
                         @if matches!(status, Status::Tcp(_)) || count > 0 {
                             span data-path-count=(code) style=(format!("color:{color};")) {
-                                (label) ": " b { (count) }
+                                (label) " " b { (count) }
                             }
                         }
                     }
                 }
-                div style="display:flex;flex-wrap:wrap;gap:12px 24px;margin-top:12px;" {
-                    @for status in statuses {
-                        @for server in servers.iter().filter(|s| attention_status(paths.get(&s.id)) == Some(status)) {
-                            div data-path-server=(server.id.0) style="min-width:0;max-width:100%;" {
-                                a.ed-grid__id href=(format!("/admin/servers/{}/status#current-path-availability", path_segment_encode(&server.id.0))) {
-                                    (crate::handlers::admin::helpers::operator_server_identity(
-                                        &server.id, names.configured(&server.id), &server.address, &server.hoster, lang,
-                                    ))
+                ul.ed-availability__list role="list" {
+                    @for server in ordered {
+                        @let title = operator_server_title(&server.address, &server.hoster);
+                        @let name = operator_panel_name(&server.id, names.configured(&server.id), &server.address);
+                        li.ed-availability__row data-path-server=(server.id.0) {
+                            a.ed-availability__server href=(format!("/admin/servers/{}/status#current-path-availability", path_segment_encode(&server.id.0))) {
+                                @if title.is_empty() {
+                                    (name.map_or_else(|| operator_server_reference(&server.id, lang), str::to_owned))
+                                } @else {
+                                    (title)
+                                    @if let Some(name) = name {
+                                        " " small { (name) }
+                                    }
                                 }
-                                div { (status_badge(paths.get(&server.id), lang)) }
                             }
+                            (fleet_observations(paths.get(&server.id), lang))
                         }
                     }
+                }
+            }
+            details.ed-availability__help {
+                summary { (tr(lang, "How checks work", "Как проверяем доступность")) }
+                p {
+                    (tr(lang,
+                        "TCP results show port reachability. Two failed rounds confirm an outage. Two successful rounds confirm recovery. UDP results come from external VPN client tests. Counts are per transport.",
+                        "Для TCP показана доступность портов. Два неудачных раунда подтверждают отказ. Два успешных раунда подтверждают восстановление. Для UDP показаны результаты внешних проверок VPN. Счётчики ведутся отдельно по каждому транспорту."))
                 }
             }
         }

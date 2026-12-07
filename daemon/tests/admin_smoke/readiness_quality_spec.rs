@@ -352,7 +352,9 @@ async fn udp_availability_reports_partial_verified_coverage_on_each_admin_surfac
     let dashboard = fetch_html(app, "/admin/").await;
     let summary = section(&dashboard, "fleet-current-path");
     assert!(summary.contains(r#"data-path-count="udp_verified""#));
-    assert!(!summary.contains(r#"data-path-server="s0""#));
+    assert_eq!(summary.matches(r#"data-path-server="s0""#).count(), 1);
+    assert!(summary.contains(r#"data-path-status="udp_verified""#));
+    assert!(summary.contains("2/2 verified"));
 }
 
 #[tokio::test]
