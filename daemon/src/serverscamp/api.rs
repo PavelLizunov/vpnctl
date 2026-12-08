@@ -148,6 +148,7 @@ pub(super) enum CreateError {
     Quota,
     Stock,
     Funds,
+    InvalidName,
     Ambiguous,
     Rejected,
 }
@@ -158,6 +159,7 @@ impl std::fmt::Display for CreateError {
             Self::Quota => "The provider reports that the account has no available VPS slot.",
             Self::Stock => "The provider reports that the VPS plan is out of stock.",
             Self::Funds => "The provider requires more account balance for this order.",
+            Self::InvalidName => "ServersCamp rejected the VPS name.",
             Self::Ambiguous => {
                 "The provider did not confirm the result. Resume to reconcile the same order."
             }
@@ -206,6 +208,16 @@ fn detail_path(id: &str) -> anyhow::Result<String> {
 fn classify(status: StatusCode, body: &[u8]) -> CreateError {
     if status == StatusCode::PAYMENT_REQUIRED {
         return CreateError::Funds;
+    }
+    if status == StatusCode::BAD_REQUEST
+        && serde_json::from_slice::<Value>(body).is_ok_and(|response| {
+            response["detail"].as_str()
+                == Some(
+                    "Name: 3 to 24 lowercase letters, digits and hyphens, starting with a letter.",
+                )
+        })
+    {
+        return CreateError::InvalidName;
     }
     if matches!(status, StatusCode::FORBIDDEN | StatusCode::CONFLICT) {
         let reason = String::from_utf8_lossy(body).to_ascii_lowercase();
@@ -669,5 +681,14 @@ mod tests {
             CreateError::Funds
         );
         assert!(detail_path("../../vps").is_err());
+    }
+
+    #[test]
+    fn bad_request_without_the_name_error_is_a_generic_rejection() {
+        let other = br#"{"detail":"Invalid SSH key."}"#;
+        assert_eq!(
+            classify(StatusCode::BAD_REQUEST, other),
+            CreateError::Rejected
+        );
     }
 }

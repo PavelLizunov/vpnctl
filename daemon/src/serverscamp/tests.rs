@@ -49,14 +49,21 @@ async fn replacement_recovery_keeps_one_verified_snapshot_in_the_configured_dire
 struct ServersCampFixture {
     orders: Mutex<Vec<(String, Value)>>,
     visible_after_order: bool,
+    create_status: Option<StatusCode>,
 }
 
 async fn provider_list(State(provider): State<Arc<ServersCampFixture>>) -> Json<Value> {
     let orders = provider.orders.lock().unwrap();
     let items = if provider.visible_after_order && !orders.is_empty() {
+        let name = orders[0].1["name"].as_str().unwrap();
+        let name = if provider.create_status == Some(StatusCode::BAD_REQUEST) {
+            name.get(..ATTEMPT_NAME_LIMIT).unwrap_or(name)
+        } else {
+            name
+        };
         json!([{
             "vps_uuid": CANDIDATE,
-            "name": orders[0].1["name"],
+            "name": name,
             "plan_id": "fixture-plan",
             "image": "fixture-image",
             "status": "creating",
@@ -76,6 +83,10 @@ async fn provider_create(
     let key = headers["idempotency-key"].to_str().unwrap().to_owned();
     let mut orders = provider.orders.lock().unwrap();
     orders.push((key, order));
+    if let Some(status) = provider.create_status {
+        let detail = "Name: 3 to 24 lowercase letters, digits and hyphens, starting with a letter.";
+        return (status, Json(json!({"detail": detail}))).into_response();
+    }
     if orders.len() == 1 {
         return StatusCode::GATEWAY_TIMEOUT.into_response();
     }
@@ -83,8 +94,16 @@ async fn provider_create(
 }
 
 async fn fixture_provider(visible_after_order: bool) -> (Api, Arc<ServersCampFixture>) {
+    fixture_provider_with(visible_after_order, None).await
+}
+
+async fn fixture_provider_with(
+    visible_after_order: bool,
+    create_status: Option<StatusCode>,
+) -> (Api, Arc<ServersCampFixture>) {
     let provider = Arc::new(ServersCampFixture {
         visible_after_order,
+        create_status,
         ..Default::default()
     });
     let router = Router::new()
@@ -201,6 +220,105 @@ async fn lost_order_response_reconciles_after_restart_or_replays_identical_reque
         assert_eq!(orders[0].0, job.create_key);
         writer.abort();
     }
+}
+
+#[test]
+fn names_obey_the_provider_limit_and_recognize_the_legacy_shape() {
+    let name = attempt_name("d4f7c0d0-9a1e-4a2a-b7f0-112233445566");
+    assert_eq!(name, "vpnctl-mini-d4f7c0d09a1e");
+    assert_eq!(name.len(), ATTEMPT_NAME_LIMIT);
+    assert!(!legacy_attempt_name(&name));
+    assert!(legacy_attempt_name("vpnctl-mini-0123456789abcdef"));
+    assert!(!legacy_attempt_name("vpnctl-mini-0123456789abcdef0"));
+    assert!(!legacy_attempt_name("vpnctl-mini-0123456789abcdeg"));
+}
+
+#[tokio::test]
+async fn over_limit_legacy_attempt_recovers_through_admin_resume() {
+    for visible_after_order in [false, true] {
+        check_resumed_legacy_attempt(visible_after_order).await;
+    }
+}
+
+async fn check_resumed_legacy_attempt(visible_after_order: bool) {
+    let (api, provider) =
+        fixture_provider_with(visible_after_order, Some(StatusCode::BAD_REQUEST)).await;
+    let dir = tempdir().unwrap();
+    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
+        .await
+        .unwrap();
+    let mut job = queued_job();
+    job.source.id = ServerId("fixture-legacy-name".into());
+    job.delete_first = true;
+    job.name = format!("vpnctl-mini-{}", "0123456789abcdef");
+    job.create_key = vpnctl_crypto::gen_uuid();
+    job.source_delete_intent = true;
+    // The live paused state: durable old name/key, recorded request time and a
+    // definitive rejection from the provider.
+    job.error = Some("The provider rejected the order. Check the API access and plan.".into());
+    let legacy_key = job.create_key.clone();
+    let legacy_name = job.name.clone();
+    inv.add_server(&job.source).await.unwrap();
+    let row = ServersCampJob {
+        server_id: job.source.id.clone(),
+        data: serde_json::to_string(&job).unwrap(),
+        active: true,
+        held: true,
+    };
+    assert!(inv.save_serverscamp_job(&row, None).await.unwrap());
+    let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
+
+    // Admin Resume clears the pause and keeps the durable order intent.
+    let response = web::submit(
+        State(state.clone()),
+        Path(job.source.id.0.clone()),
+        format!("action=resume&attempt={legacy_key}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(provider.orders.lock().unwrap().is_empty());
+    let after_resume = decode(&state.inv.active_serverscamp_job().await.unwrap().unwrap()).unwrap();
+    assert!(
+        after_resume.error.is_none(),
+        "Admin Resume cleared the pause"
+    );
+    assert_eq!(after_resume.create_key, legacy_key);
+    assert_eq!(after_resume.name, legacy_name);
+
+    // The resumed job replays the recorded attempt, which the provider rejects
+    // because of the name length, so only then is the order durably replaced.
+    let mut row = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let mut resumed = decode(&row).unwrap();
+    let result = create(&state, &mut row, &mut resumed, &api).await;
+    {
+        let orders = provider.orders.lock().unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].0, legacy_key);
+        assert_eq!(orders[0].1["name"], json!(legacy_name));
+    }
+    let stored = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let reset = decode(&stored).unwrap();
+    assert!(stored.held && stored.active);
+    assert!(reset.phase == Phase::Create);
+    assert!(reset.source_delete_intent);
+    if visible_after_order {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("lists a possible VPS")
+        );
+        assert_eq!(reset.create_key, legacy_key);
+        assert_eq!(reset.name, legacy_name);
+        assert!(reset.first_request.is_some());
+    } else {
+        result.unwrap();
+        assert_ne!(reset.create_key, legacy_key);
+        assert_eq!(reset.name, attempt_name(&reset.create_key));
+        assert!(reset.first_request.is_none() && reset.error.is_none());
+    }
+    assert!(!reset.quota_blocked);
+    writer.abort();
 }
 
 #[tokio::test]

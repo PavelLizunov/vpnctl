@@ -93,9 +93,13 @@ credentials are read separately from their configured sources. A repeat
 request or restart reconciles the same order before another mutation. If the
 credential file changes during an active order, the job pauses until the
 original credential is restored, keeping retries in the original account.
-Each order has a unique provider name containing `mini`. The existing node's
-display name and bandwidth settings are carried forward. If the 24-hour retry
-window expires, the operator can reconcile the previous order
+Each order has a unique provider name containing `mini` and 48 bits from its
+request ID. The name fits the ServersCamp limit of 24 characters. After an
+explicit name validation rejection, an older 28-character attempt can receive a
+new name and `Idempotency-Key` only when the provider list contains neither the
+recorded name nor its 24-character truncation. The existing node's display
+name and bandwidth settings are carried forward. If the
+24-hour retry window expires, the operator can reconcile the previous order
 and explicitly authorize a new one if the VPS remains absent. A fresh verified
 inventory snapshot precedes destructive work. On a controller that needs a
 separate recovery destination, set `VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR` to an

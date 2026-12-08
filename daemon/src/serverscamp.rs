@@ -33,6 +33,10 @@ const SNAPSHOT_DIR: &str = "VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR";
 const CREATE_WINDOW: i64 = 24 * 60 * 60;
 const POLL_LIMIT: i64 = 8 * 60;
 const TICK: Duration = Duration::from_secs(5);
+/// ServersCamp rejects a VPS name longer than this with HTTP 400.
+const ATTEMPT_NAME_LIMIT: usize = 24;
+const ATTEMPT_NAME_PREFIX: &str = "vpnctl-mini-";
+const ATTEMPT_NAME_SUFFIX_LEN: usize = ATTEMPT_NAME_LIMIT - ATTEMPT_NAME_PREFIX.len();
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -176,10 +180,23 @@ fn same_source(current: &Server, original: &Server) -> bool {
 }
 
 fn attempt_name(key: &str) -> String {
-    format!(
-        "vpnctl-mini-{}",
-        key.replace('-', "").chars().take(16).collect::<String>()
-    )
+    let suffix = key
+        .replace('-', "")
+        .chars()
+        .take(ATTEMPT_NAME_SUFFIX_LEN)
+        .collect::<String>();
+    format!("{ATTEMPT_NAME_PREFIX}{suffix}")
+}
+
+/// An older vpnctl release recorded 16 hex characters, exceeding the current limit.
+fn legacy_attempt_name(name: &str) -> bool {
+    name.strip_prefix(ATTEMPT_NAME_PREFIX)
+        .is_some_and(|suffix| {
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 async fn source_for(
@@ -1676,6 +1693,20 @@ async fn submit_order(
             Ok(())
         }
         Err(error) if api.provider == Provider::Clouding => Err(error.into()),
+        Err(CreateError::InvalidName)
+            if api.provider == Provider::ServersCamp && legacy_attempt_name(&job.name) =>
+        {
+            let truncated = job.name.get(..ATTEMPT_NAME_LIMIT);
+            ensure!(
+                !api.list()
+                    .await?
+                    .iter()
+                    .any(|vm| { vm.name == job.name || Some(vm.name.as_str()) == truncated }),
+                "ServersCamp lists a possible VPS for the rejected order. Review the provider list before resuming."
+            );
+            reset_order(job);
+            save(state, row, job, row.held).await
+        }
         Err(CreateError::Quota)
             if row.held && Utc::now().timestamp() - first_request < POLL_LIMIT =>
         {

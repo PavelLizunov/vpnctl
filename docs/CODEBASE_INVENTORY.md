@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 645 (411 prod / 234 test)
-- **Total Rust LOC:** 266,958 (144,647 prod / 122,311 test)
+- **Total Rust LOC:** 267,128 (144,817 prod / 122,311 test)
 - **Database Migrations:** 87
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 172
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,325 (244) | 73,528 (117) | **167,853** |
-| **Total** | | | | **144,647 (411)** | **122,311 (234)** | **266,958** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,495 (244) | 73,528 (117) | **168,023** |
+| **Total** | | | | **144,817 (411)** | **122,311 (234)** | **267,128** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -36,7 +36,7 @@
 | `crates/inventory/src/sqlite/tests.rs` | 2,236 | `crates/inventory` | Prod |
 | `daemon/src/handlers/p100_spec_tests.rs` | 2,197 | `daemon` | Test |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
-| `daemon/src/serverscamp.rs` | 1,978 | `daemon` | Prod |
+| `daemon/src/serverscamp.rs` | 2,009 | `daemon` | Prod |
 | `crates/kernels/src/sing_box/tests.rs` | 1,890 | `crates/kernels` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
 | `crates/ssh/src/subprocess.rs` | 1,865 | `crates/ssh` | Prod |
@@ -52,9 +52,9 @@
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 | `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,553 | `daemon` | Prod |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
+| `daemon/src/serverscamp/tests.rs` | 1,505 | `daemon` | Prod |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,482 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,452 | `daemon` | Test |
-| `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,444 | `daemon` | Prod |
 
 ## Database Migrations (87)
 
