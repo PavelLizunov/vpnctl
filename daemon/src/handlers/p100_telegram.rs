@@ -422,7 +422,6 @@ async fn create_request(
     Extension(runtime): Extension<Option<Arc<P100Runtime>>>,
     request: Request,
 ) -> Result<Json<RequestReply>, P100Error> {
-    let runtime = active_runtime(&state, runtime.as_deref()).await?;
     enforce_meta_ip(&state, request.headers(), request.extensions())?;
     let account = authorize_subscriber(&state, request.headers()).await?;
     if !state
@@ -433,6 +432,7 @@ async fn create_request(
     {
         return Err(P100Error::SubscriptionExpired);
     }
+    let runtime = active_runtime(&state, runtime.as_deref()).await?;
     limits::acquire(&state.rate_limiter, b"p100:request:user", &account.id, 6)
         .map_err(|retry| P100Error::Quota(Some(retry)))?;
     let Json(EmptyRequest {}) = Json::<EmptyRequest>::from_request(request, &state)
