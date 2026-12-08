@@ -930,3 +930,87 @@ async fn a_lapsed_boosty_link_is_visible_to_the_entitlement_check() {
     inv.observe_boosty_lapse(&user, None).await.unwrap();
     assert!(inv.p100_subscription_active(&user).await.unwrap());
 }
+
+#[tokio::test]
+async fn bundle_requires_fresh_positive_paid_evidence_for_the_current_blog() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    add_user(&inv, "alice").await;
+    let user = UserId("alice".into());
+    let settings = vpnctl_inventory::BoostySettings {
+        enabled: true,
+        blog_url: Some("synthetic-blog".into()),
+        access_token: Some("synthetic-initial-credential".into()),
+        ..Default::default()
+    };
+    inv.set_boosty_settings(&settings).await.unwrap();
+    inv.link_boosty_subscriber(&user, 42).await.unwrap();
+    assert!(!inv.has_active_boosty_bundle(&user).await.unwrap());
+    let generation = inv
+        .boosty_bundle_generation_for(&settings)
+        .await
+        .unwrap()
+        .unwrap();
+    inv.publish_boosty_bundle_report(generation, "not valid JSON", &[])
+        .await
+        .unwrap();
+    assert!(!inv.has_active_boosty_bundle(&user).await.unwrap());
+    let now = Utc::now().timestamp();
+    for (timestamp, paid, expected) in [
+        (now - 90000, vec![42], false),
+        (now - 1, vec![17], false),
+        (now - 1, vec![42], true),
+    ] {
+        inv.publish_boosty_bundle_report(
+            generation,
+            &serde_json::json!({"observed_at": timestamp,
+            "suflyor_paid_subscribers": paid})
+            .to_string(),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(inv.has_active_boosty_bundle(&user).await.unwrap(), expected);
+    }
+    inv.observe_boosty_lapse(&user, Some(now)).await.unwrap();
+    assert!(!inv.has_active_boosty_bundle(&user).await.unwrap());
+    inv.observe_boosty_lapse(&user, None).await.unwrap();
+    assert!(inv.has_active_boosty_bundle(&user).await.unwrap());
+    let fresh_report =
+        serde_json::json!({"observed_at": now, "suflyor_paid_subscribers": [42]}).to_string();
+    let mut changed = settings.clone();
+    changed.access_token = Some("synthetic-other-credential".into());
+    inv.set_boosty_settings(&changed).await.unwrap();
+    assert!(!inv.has_active_boosty_bundle(&user).await.unwrap());
+    assert!(
+        !inv.publish_boosty_bundle_report(generation, &fresh_report, &[])
+            .await
+            .unwrap()
+    );
+    assert!(
+        inv.boosty_bundle_generation_for(&settings)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    inv.set_boosty_settings(&settings).await.unwrap();
+    assert!(
+        !inv.publish_boosty_bundle_report(generation, &fresh_report, &[])
+            .await
+            .unwrap()
+    );
+    let current = inv
+        .boosty_bundle_generation_for(&settings)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current, generation);
+    assert!(
+        inv.publish_boosty_bundle_report(current, &fresh_report, &[])
+            .await
+            .unwrap()
+    );
+    assert!(inv.has_active_boosty_bundle(&user).await.unwrap());
+    inv.unlink_boosty_subscriber(&user).await.unwrap();
+    assert!(!inv.has_active_boosty_bundle(&user).await.unwrap());
+}

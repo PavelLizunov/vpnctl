@@ -457,6 +457,7 @@ pub(super) async fn authorize(
 
 pub(super) struct AuthorizedAccount {
     pub(super) id: String,
+    pub(super) identity: Identity,
     pub(super) presented: Zeroizing<String>,
     pub(super) alternate: Option<Zeroizing<String>>,
 }
@@ -487,6 +488,7 @@ pub(super) async fn authorized_account(
     };
     Ok(AuthorizedAccount {
         id: user.id.0,
+        identity,
         presented: Zeroizing::new(token.to_owned()),
         alternate: alternate.map(Zeroizing::new),
     })

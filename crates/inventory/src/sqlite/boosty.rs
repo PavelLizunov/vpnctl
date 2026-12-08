@@ -2,6 +2,49 @@ use super::*;
 use vpnctl_core::{User, UserId};
 
 impl SqliteInventory {
+    pub async fn has_active_boosty_bundle(&self, user: &UserId) -> Result<bool> {
+        let allowed: bool = sqlx::query_scalar(
+            "WITH settings AS (
+                SELECT poll_interval_secs,
+                    CASE WHEN json_valid(last_report_json) THEN last_report_json ELSE '{}' END AS report
+                FROM boosty_settings WHERE id = 1 AND enabled = 1 AND bundle_generation = bundle_report_generation
+            )
+            SELECT EXISTS (
+                SELECT 1 FROM users AS account
+                CROSS JOIN settings
+                JOIN json_each(settings.report, '$.suflyor_paid_subscribers') AS paid
+                    ON paid.type = 'integer' AND paid.value = account.boosty_subscriber_id
+                WHERE account.id = ?1 AND account.disabled = 0 AND account.boosty_lapsed_since IS NULL
+                    AND json_type(settings.report, '$.suflyor_paid_subscribers') = 'array'
+                    AND json_type(settings.report, '$.observed_at') = 'integer'
+                    AND json_extract(settings.report, '$.observed_at') BETWEEN
+                        unixepoch() - min(86400, max(300, settings.poll_interval_secs) * 2) AND unixepoch()
+            )",
+        )
+        .bind(&user.0)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(allowed)
+    }
+
+    pub async fn boosty_bundle_generation_for(
+        &self,
+        settings: &BoostySettings,
+    ) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT bundle_generation FROM boosty_settings WHERE id = 1
+             AND enabled IS ?1 AND blog_url IS ?2 AND access_token IS ?3
+             AND refresh_token IS ?4 AND device_id IS ?5",
+        )
+        .bind(i64::from(settings.enabled))
+        .bind(&settings.blog_url)
+        .bind(&settings.access_token)
+        .bind(&settings.refresh_token)
+        .bind(&settings.device_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub async fn list_boosty_links(&self) -> Result<Vec<(UserId, i64)>> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT id, boosty_subscriber_id FROM users
@@ -272,7 +315,11 @@ impl SqliteInventory {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE boosty_settings
-                SET enabled = ?1, blog_url = ?2, access_token = ?3,
+                SET bundle_generation = bundle_generation + CASE WHEN
+                        enabled IS NOT ?1 OR blog_url IS NOT ?2 OR access_token IS NOT ?3
+                        OR refresh_token IS NOT COALESCE(?4, refresh_token) OR device_id IS NOT ?5
+                    THEN 1 ELSE 0 END,
+                    enabled = ?1, blog_url = ?2, access_token = ?3,
                     refresh_token = COALESCE(?4, refresh_token), device_id = ?5, poll_interval_secs = ?6,
                     auto_disable_lapsed = ?7,
                     grace_days = ?8, auto_create_users = ?9,
@@ -322,9 +369,9 @@ impl SqliteInventory {
     pub async fn set_boosty_refresh_token(&self, refresh_token: &str) -> Result<()> {
         sqlx::query(
             "UPDATE boosty_settings
-                SET refresh_token = ?1,
+                SET bundle_generation = bundle_generation + 1, refresh_token = ?1,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-              WHERE id = 1",
+              WHERE id = 1 AND refresh_token IS NOT ?1",
         )
         .bind(refresh_token)
         .execute(&self.pool)
@@ -410,7 +457,7 @@ impl SqliteInventory {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE boosty_settings
-                SET access_token = NULL,
+                SET bundle_generation = bundle_generation + 1, access_token = NULL,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
               WHERE id = 1 AND access_token = ?1",
         )
@@ -535,7 +582,40 @@ impl SqliteInventory {
         report_json: &str,
         events: &[(String, Option<String>, serde_json::Value)],
     ) -> Result<()> {
+        self.write_boosty_report(None, report_json, events).await?;
+        Ok(())
+    }
+
+    pub async fn publish_boosty_bundle_report(
+        &self,
+        generation: i64,
+        report_json: &str,
+        events: &[(String, Option<String>, serde_json::Value)],
+    ) -> Result<bool> {
+        self.write_boosty_report(Some(generation), report_json, events)
+            .await
+    }
+
+    async fn write_boosty_report(
+        &self,
+        generation: Option<i64>,
+        report_json: &str,
+        events: &[(String, Option<String>, serde_json::Value)],
+    ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE boosty_settings SET last_report_json = ?1, bundle_report_generation = ?2,
+                last_sync_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = 1 AND (?2 IS NULL OR bundle_generation = ?2)",
+        )
+        .bind(report_json)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Ok(false);
+        }
         for (action, target, payload) in events {
             sqlx::query(
                 "INSERT INTO audit_log (actor, action, target, payload)
@@ -547,17 +627,8 @@ impl SqliteInventory {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query(
-            "UPDATE boosty_settings
-                SET last_report_json = ?1,
-                     last_sync_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-               WHERE id = 1",
-        )
-        .bind(report_json)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn boosty_last_report(&self) -> Result<Option<(String, String)>> {

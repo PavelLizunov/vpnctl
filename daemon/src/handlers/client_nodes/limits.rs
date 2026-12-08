@@ -40,6 +40,9 @@ impl PollLimits {
                 | b"vpnrouter:assistant:ip"
                 | b"vpnrouter:source-diagnosis:ip"
                 | b"suflyor:assistant:ip"
+                | b"suflyor:capabilities:ip"
+                | b"suflyor:services:connect:ip"
+                | b"suflyor:services:data:ip"
                 | b"p100:meta:ip"
                 | b"p100:inference:ip"
         );
@@ -101,6 +104,7 @@ fn pool(namespace: &[u8]) -> &'static OnceLock<Mutex<PollLimits>> {
     static VPNROUTER_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static VPNROUTER_SOURCE_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static SUFLYOR_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
+    static SUFLYOR_SERVICES_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static P100_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     if namespace.starts_with(b"nina:") {
         &NINA_LIMITS
@@ -110,6 +114,10 @@ fn pool(namespace: &[u8]) -> &'static OnceLock<Mutex<PollLimits>> {
         &VPNROUTER_SOURCE_LIMITS
     } else if namespace.starts_with(b"suflyor:assistant:") {
         &SUFLYOR_LIMITS
+    } else if namespace.starts_with(b"suflyor:services:")
+        || namespace.starts_with(b"suflyor:capabilities:")
+    {
+        &SUFLYOR_SERVICES_LIMITS
     } else if namespace.starts_with(b"p100:") {
         &P100_LIMITS
     } else {

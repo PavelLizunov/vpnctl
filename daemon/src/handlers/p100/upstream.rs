@@ -95,7 +95,7 @@ pub(crate) struct P100 {
 impl std::fmt::Debug for P100 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("P100")
-            .field("configured", &self.upstream.is_some())
+            .field("configured", &self.is_configured())
             .field("model", &self.model)
             .field("available_permits", &self.admission.available_permits())
             .finish()
@@ -164,6 +164,10 @@ impl P100 {
             admission: Arc::new(Semaphore::new(1)),
             timeouts: Timeouts::default(),
         })
+    }
+
+    pub(super) fn is_configured(&self) -> bool {
+        self.upstream.is_some()
     }
 
     pub(super) fn model(&self) -> String {

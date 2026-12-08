@@ -61,6 +61,7 @@ impl Default for SubscriberSnapshot {
 #[serde(default)]
 pub struct SyncReport {
     pub observed_at: i64,
+    pub suflyor_paid_subscribers: Vec<i64>,
     pub total_subscribers: usize,
     pub active_subscribers: usize,
     pub excluded_unpaid: usize,

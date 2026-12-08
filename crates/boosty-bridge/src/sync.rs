@@ -98,6 +98,12 @@ pub async fn sync_from_settings_at(
         .filter(|b| !b.is_empty())
         .ok_or_else(|| BridgeError::Config("blog_url not set".into()))?;
 
+    let generation = if mode == ApplyMode::DryRun {
+        None
+    } else {
+        inv.boosty_bundle_generation_for(settings).await?
+    };
+
     let client = build_client(settings, base_url).await?;
     let used_bearer = settings
         .access_token
@@ -150,9 +156,7 @@ pub async fn sync_from_settings_at(
         .await;
     }
 
-    if mode != ApplyMode::DryRun
-        && let Ok(report) = &mut result
-    {
+    if let (Some(generation), Ok(report)) = (generation, &mut result) {
         let previous = inv
             .boosty_last_report()
             .await
@@ -162,7 +166,10 @@ pub async fn sync_from_settings_at(
         let events = subscriber_events(previous.as_ref(), report);
         match serde_json::to_string(report) {
             Ok(json) => {
-                if let Err(e) = inv.set_boosty_report_and_events(&json, &events).await {
+                if let Err(e) = inv
+                    .publish_boosty_bundle_report(generation, &json, &events)
+                    .await
+                {
                     tracing::warn!(
                         target = "boosty_bridge",
                         error = %e,
@@ -309,6 +316,11 @@ pub async fn sync_once_with_policy(
 
     let mut report = SyncReport {
         observed_at: now,
+        suflyor_paid_subscribers: states
+            .iter()
+            .filter(|subscriber| subscriber.active)
+            .map(|subscriber| subscriber.subscriber_id)
+            .collect(),
         total_subscribers: subscribers.len(),
         active_subscribers: active_count,
         excluded_unpaid,

@@ -237,6 +237,7 @@ async fn free_followers_are_excluded_from_vpn() {
     );
     assert_eq!(report.new_subscribers.len(), 1);
     assert_eq!(report.new_subscribers[0].subscriber_id, 300);
+    assert_eq!(report.suflyor_paid_subscribers, vec![300]);
     assert!(
         report
             .new_subscribers
@@ -244,6 +245,63 @@ async fn free_followers_are_excluded_from_vpn() {
             .all(|s| s.subscriber_id != 400),
         "free follower must NOT be surfaced to link"
     );
+}
+
+#[tokio::test]
+async fn successful_paid_sync_activates_the_bundle_but_dry_run_does_not() {
+    let mut server = mockito::Server::new_async().await;
+    let body = json!({
+        "data": [subscriber(300, "Payer", "active"), follower(400, "Follower", "active")],
+        "total": 2, "limit": 100, "offset": 0
+    });
+    let roster = server
+        .mock("GET", "/v1/blog/ninitux/subscribers")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(body.to_string())
+        .expect(2)
+        .create_async()
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let inventory = SqliteInventory::open(&dir.path().join("inventory.db"))
+        .await
+        .unwrap();
+    let settings = BoostySettings {
+        enabled: true,
+        blog_url: Some("ninitux".into()),
+        access_token: Some("synthetic-sync-credential".into()),
+        ..Default::default()
+    };
+    inventory.set_boosty_settings(&settings).await.unwrap();
+    let payer = user("payer", false);
+    let follower = user("follower", false);
+    inventory.add_user(&payer).await.unwrap();
+    inventory.add_user(&follower).await.unwrap();
+    inventory
+        .link_boosty_subscriber(&payer.id, 300)
+        .await
+        .unwrap();
+    inventory
+        .link_boosty_subscriber(&follower.id, 400)
+        .await
+        .unwrap();
+
+    sync_from_settings_at(&inventory, &settings, ApplyMode::DryRun, &server.url())
+        .await
+        .unwrap();
+    assert!(!inventory.has_active_boosty_bundle(&payer.id).await.unwrap());
+    sync_from_settings_at(&inventory, &settings, ApplyMode::EnableOnly, &server.url())
+        .await
+        .unwrap();
+    assert!(inventory.has_active_boosty_bundle(&payer.id).await.unwrap());
+    assert!(
+        !inventory
+            .has_active_boosty_bundle(&follower.id)
+            .await
+            .unwrap()
+    );
+    roster.assert_async().await;
 }
 
 #[tokio::test]

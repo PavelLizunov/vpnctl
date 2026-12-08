@@ -37,6 +37,7 @@ const TELEGRAM_BOT_TOKEN: &str = "1234567890:synthetic_p100_bot";
 const TELEGRAM_BOT_USERNAME: &str = "synthetic_p100_bot";
 const TELEGRAM_OWNER_ID: i64 = 777;
 
+const CAPABILITIES_PATH: &str = "/api/v1/suflyor/subscription/capabilities";
 const STATUS_PATH: &str = "/api/v1/suflyor/p100/status";
 const CONNECT_PATH: &str = "/api/v1/suflyor/p100/connect";
 const REQUEST_PATH: &str = "/api/v1/suflyor/p100/request";
@@ -1048,6 +1049,74 @@ async fn busy_connect_is_409_and_request_still_issues_one_link() {
 }
 
 #[tokio::test]
+async fn production_catalogue_returns_only_p100_without_probing_or_issuing_access() {
+    let fixture = Fixture::new(StrataConfig::available()).await;
+    let account = fixture.user(1, false).await;
+    let boosty_account = fixture.user(2, false).await;
+    fixture.lapse(&boosty_account, 2).await;
+    fixture.recover(&boosty_account).await;
+
+    for user in [&account, &boosty_account] {
+        for (identity, credential) in credentials(user) {
+            let response = fixture
+                .full(p100_request(CAPABILITIES_PATH, identity, credential))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_no_store(&response);
+            assert_eq!(
+                response_json(response).await,
+                json!({"version": 1, "answers": [{"id": "p100", "name": "P100"}], "stt": [], "tts": []})
+            );
+        }
+        assert!(
+            fixture
+                .inventory
+                .p100_token_for_user(&user.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let [(identity, credential), _] = credentials(&account);
+    let response = fixture
+        .full(p100_body_request(
+            CAPABILITIES_PATH,
+            identity,
+            credential,
+            r#"{"answers":[]}"#.to_owned(),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_no_store(&response);
+    assert_eq!(
+        response_json(response).await,
+        json!({"error": "invalid_request"})
+    );
+    assert!(fixture.strata.calls().is_empty());
+    assert_eq!(fixture.telegram_api.all_calls(), 0);
+}
+
+#[tokio::test]
+async fn production_catalogue_does_not_advertise_unconfigured_p100() {
+    let fixture = Fixture::new(StrataConfig::available()).await;
+    let user = fixture.user(1, false).await;
+    let [(identity, credential), _] = credentials(&user);
+    let (state, writer) =
+        crate::app::make_app_state_for_tests(fixture.inventory.clone(), test_registry());
+    let response = crate::app::router(state)
+        .oneshot(p100_request(CAPABILITIES_PATH, identity, credential))
+        .await
+        .unwrap();
+    writer.abort();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_no_store(&response);
+    assert_eq!(
+        response_json(response).await,
+        json!({"error": "p100_offline"})
+    );
+}
+
+#[tokio::test]
 async fn meta_routes_reject_missing_unknown_disabled_and_lapsed_identities() {
     let fixture = Fixture::new(StrataConfig::available()).await;
     let active = fixture.user(1, false).await;
@@ -1057,7 +1126,7 @@ async fn meta_routes_reject_missing_unknown_disabled_and_lapsed_identities() {
     let [(subscription, token), _] = credentials(&active);
     let body = "{}".to_owned();
 
-    for path in [STATUS_PATH, CONNECT_PATH] {
+    for path in [STATUS_PATH, CONNECT_PATH, CAPABILITIES_PATH] {
         for (name, authorization, identity) in [
             ("missing bearer", None, Some(("subscription", token))),
             ("missing identity", Some(("subscription", token)), None),

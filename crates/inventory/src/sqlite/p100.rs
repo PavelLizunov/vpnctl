@@ -24,6 +24,23 @@ fn token_hash(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
+pub enum ScopedSubscriptionState {
+    Disabled,
+    Lapsed,
+    Active {
+        subscription: Option<String>,
+        device: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for ScopedSubscriptionState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScopedSubscriptionState")
+            .finish_non_exhaustive()
+    }
+}
+
 impl SqliteInventory {
     /// Whether the account may use P100 right now.
     ///
@@ -44,6 +61,31 @@ impl SqliteInventory {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.is_some_and(|(disabled, lapsed_since)| disabled == 0 && lapsed_since.is_none()))
+    }
+
+    pub async fn scoped_subscription_state(
+        &self,
+        user: &UserId,
+    ) -> Result<Option<ScopedSubscriptionState>> {
+        type IdentityRow = (i64, Option<i64>, Option<String>, Option<String>);
+        let row: Option<IdentityRow> = sqlx::query_as(
+            "SELECT disabled, boosty_lapsed_since, sub_token, vpn_router_device_id FROM users WHERE id = ?1",
+        )
+        .bind(&user.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(disabled, lapsed, subscription, device)| {
+            if disabled != 0 {
+                ScopedSubscriptionState::Disabled
+            } else if lapsed.is_some() {
+                ScopedSubscriptionState::Lapsed
+            } else {
+                ScopedSubscriptionState::Active {
+                    subscription,
+                    device,
+                }
+            }
+        }))
     }
 
     /// Account-id form used by the Telegram request route. Missing users fail

@@ -35,6 +35,24 @@
 
 ## 2. Interface / Data Contract
 
+### Subscription capabilities (version 1)
+
+`POST /api/v1/suflyor/subscription/capabilities` uses the same authenticated
+account and entitlement as status/connect. It accepts `{}` as JSON (4 KiB
+limit) and sends `Cache-Control: no-store`. Missing/invalid credentials return
+401; disabled and lapsed accounts return 403 `subscription_disabled` and
+`subscription_lapsed`, respectively. If P100 and the optional scoped services
+are both unconfigured, a valid entitlement returns 503 `p100_offline`.
+
+```json
+{"version":1,"answers":[{"id":"p100","name":"P100"}],"stt":[],"tts":[]}
+```
+
+The catalogue describes grants, not live slot capacity. It neither probes the
+upstream nor issues an inference token. Status/connect remain authoritative for
+live availability. By default only P100 is granted. Additional answer and
+speech aliases require [explicit scoped-service setup](suflyor-subscription-services.md).
+
 ### Status and connect
 
 Both are `POST`, exactly `{}` (`application/json`, 4 KiB body cap), with
@@ -202,15 +220,18 @@ The server always calls `/health`, `/slots`, `/v1/models` and
 `/v1/chat/completions`; it never calls `/v1/slots` (that route returns 404 on
 the live P100).
 
-Public ingress must route the `/api/v1/suflyor/p100/` prefix to vpnctld,
-preserve `Authorization`, `X-Vpnctl-Identity` and the trusted `X-Real-IP`, keep
-the body limits above, disable buffering for SSE, and not cache any response.
-No existing ingress rule or key is changed by this spec.
+Public ingress must route the `/api/v1/suflyor/p100/` prefix and the exact
+`/api/v1/suflyor/subscription/capabilities` path to vpnctld, preserve
+`Authorization`, `X-Vpnctl-Identity` and the trusted `X-Real-IP`, keep the body
+limits above, disable buffering for SSE, and not cache any response. No existing
+ingress rule or key is changed by this spec.
 
 ### Limits
 
 | Bucket | Capacity |
 |---|---|
+| `suflyor:capabilities:ip` | 120/min per source |
+| `suflyor:capabilities:user` | 120/min per account |
 | `p100:meta:ip` (status/connect) | 120/min per source |
 | `p100:status:user` | 120/min per account |
 | `p100:connect:user` | 12/min per account |

@@ -48,6 +48,7 @@ use super::client_nodes::limits;
 use super::nina_assistant::{ApiError, AuthorizedAccount, authorized_account, read_report};
 use crate::app::AppState;
 
+const CAPABILITIES_PATH: &str = "/api/v1/suflyor/subscription/capabilities";
 const STATUS_PATH: &str = "/api/v1/suflyor/p100/status";
 const CONNECT_PATH: &str = "/api/v1/suflyor/p100/connect";
 const MODELS_PATH: &str = "/api/v1/suflyor/p100/v1/models";
@@ -61,6 +62,8 @@ const STREAM_TIMEOUT_EVENT: &[u8] = b"data: {\"error\":{\"message\":\"P100 upstr
 const MAX_CHAT_BODY: usize = 256 * 1024;
 const META_BODY_LIMIT: usize = 4 * 1024;
 const META_TIMEOUT: Duration = Duration::from_secs(15);
+const META_IP_BUCKET: &[u8] = b"p100:meta:ip";
+const CAPABILITIES_ACCOUNT_LIMIT: u32 = 120;
 const STATUS_ACCOUNT_LIMIT: u32 = 120;
 const CONNECT_ACCOUNT_LIMIT: u32 = 12;
 const INFERENCE_IP_LIMIT: u32 = 240;
@@ -150,6 +153,7 @@ struct ModelCard {
 pub(crate) fn router(state: AppState) -> Router {
     // Keep middleware off the fallback that Axum merges into the legacy router.
     let meta = Router::new()
+        .route(CAPABILITIES_PATH, post(capabilities))
         .route(STATUS_PATH, post(status))
         .route(CONNECT_PATH, post(connect))
         .route_layer(RequestBodyLimitLayer::new(META_BODY_LIMIT))
@@ -169,6 +173,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route_layer(axum::middleware::from_fn(require_webhook_secret_header));
     meta.merge(inference)
         .merge(telegram)
+        .merge(super::suflyor_services::routes())
         .with_state(state)
         .route_layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
@@ -184,6 +189,32 @@ pub(crate) fn router(state: AppState) -> Router {
         ))
 }
 
+async fn capabilities(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, P100Error> {
+    let account = authorize_meta(
+        &state,
+        request.headers(),
+        request.extensions(),
+        b"suflyor:capabilities:ip",
+        b"suflyor:capabilities:user",
+        CAPABILITIES_ACCOUNT_LIMIT,
+    )
+    .await?;
+    let _: Empty = read_empty(request, &state).await?;
+    let p100 = state.p100.is_configured();
+    if !p100 && !state.suflyor_services.is_configured() {
+        return Err(P100Error::Offline);
+    }
+    Ok(Json(
+        state
+            .suflyor_services
+            .catalogue(&state, &account, p100)
+            .await,
+    ))
+}
+
 async fn status(
     State(state): State<AppState>,
     request: Request,
@@ -194,6 +225,7 @@ async fn status(
         &state,
         &headers,
         &extensions,
+        META_IP_BUCKET,
         b"p100:status:user",
         STATUS_ACCOUNT_LIMIT,
     )
@@ -224,6 +256,7 @@ async fn connect(
         &state,
         &headers,
         &extensions,
+        META_IP_BUCKET,
         b"p100:connect:user",
         CONNECT_ACCOUNT_LIMIT,
     )
@@ -310,14 +343,15 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
     }
 }
 
-async fn authorize_meta(
+pub(super) async fn authorize_meta(
     state: &AppState,
     headers: &HeaderMap,
     extensions: &Extensions,
+    ip_bucket: &[u8],
     account_bucket: &[u8],
     account_limit: u32,
 ) -> Result<AuthorizedAccount, P100Error> {
-    let account = authorized_account(state, headers, extensions, b"p100:meta:ip")
+    let account = authorized_account(state, headers, extensions, ip_bucket)
         .await
         .map_err(|error| map_auth_error(&error))?;
     if !state
@@ -385,7 +419,7 @@ async fn authorize_inference(
     Ok(user.id.0)
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let values = headers.get_all(header::AUTHORIZATION);
     let mut values = values.iter();
     let value = values.next()?.to_str().ok()?;
@@ -411,7 +445,7 @@ async fn require_webhook_secret_header(request: Request, next: axum::middleware:
     next.run(request).await
 }
 
-fn map_read_error(error: &ApiError) -> P100Error {
+pub(super) fn map_read_error(error: &ApiError) -> P100Error {
     match error {
         ApiError::TooLarge => P100Error::TooLarge,
         ApiError::Quota(retry) => P100Error::Quota(*retry),
