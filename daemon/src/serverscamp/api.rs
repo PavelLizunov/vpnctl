@@ -213,6 +213,7 @@ fn classify(status: StatusCode, body: &[u8]) -> CreateError {
             "vps_limit_reached",
             "vps_quota_exceeded",
             "vps limit reached",
+            "virtual private servers limit reached",
             "vps limit of the account is reached",
             "vps quota exceeded",
         ]
@@ -643,6 +644,11 @@ mod tests {
             CreateError::Stock
         );
         assert_eq!(classify(StatusCode::CONFLICT, b""), CreateError::Ambiguous);
+        let exhausted = br#"{"detail":"Virtual private servers limit reached (1/1)."}"#;
+        assert_eq!(
+            classify(StatusCode::CONFLICT, exhausted),
+            CreateError::Quota
+        );
         assert_eq!(
             classify(
                 StatusCode::FORBIDDEN,
