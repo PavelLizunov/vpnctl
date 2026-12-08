@@ -7,11 +7,12 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use reqwest::{Client, Url, multipart, redirect};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use super::super::nina_assistant::{DEEPSEEK_FLASH, OPENCODE_GO};
 use super::super::p100::P100Error;
-use super::{JSON, Operation, Setting, VERSION, WAV, contains_bytes, has_type};
+use super::{AnswerThinking, JSON, Operation, Setting, VERSION, WAV, contains_bytes, has_type};
 
 pub(super) const MAX_PROMPT: usize = 64 * 1024;
 const MAX_ANSWER: usize = 24 * 1024;
@@ -22,6 +23,7 @@ pub(super) const MAX_STT_BYTES: usize = WAV_HEADER_BYTES + 16_000 * 60 * 2;
 const MAX_TTS_BYTES: usize = WAV_HEADER_BYTES + 48_000 * 90 * 2;
 const KEY_FILE_BYTES: u64 = 1024;
 const MAX_JSON_BYTES: usize = 256 * 1024;
+const HY4_FLASH: &str = "hy4-flash";
 
 pub(super) struct Upstream {
     client: Client,
@@ -30,10 +32,11 @@ pub(super) struct Upstream {
     voice: Option<String>,
     authorization: HeaderValue,
     secret: Zeroizing<String>,
+    supports_no_thinking: bool,
 }
 
 pub(super) enum Input {
-    Answer(String),
+    Answer(String, AnswerThinking),
     Stt(Vec<u8>),
     Tts(String),
 }
@@ -41,7 +44,7 @@ pub(super) enum Input {
 impl Input {
     pub(super) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Answer(text) | Self::Tts(text) => text.as_bytes(),
+            Self::Answer(text, _) | Self::Tts(text) => text.as_bytes(),
             Self::Stt(audio) => audio,
         }
     }
@@ -89,6 +92,13 @@ impl Upstream {
 
     pub(super) fn build(item: &Setting, key: &str, allow_http_fixture: bool) -> Option<Self> {
         let endpoint = Url::parse(&item.endpoint).ok()?;
+        let supports_no_thinking = item.active_boosty
+            && item.operation == Operation::Answers
+            && endpoint.as_str() == OPENCODE_GO
+            && matches!(
+                (item.id.as_str(), item.model.as_str()),
+                ("deepseek", DEEPSEEK_FLASH) | ("hy", HY4_FLASH)
+            );
         let suffix = match item.operation {
             Operation::Answers => "/chat/completions",
             Operation::Stt => "/audio/transcriptions",
@@ -136,6 +146,7 @@ impl Upstream {
             voice: item.voice.clone(),
             authorization,
             secret: Zeroizing::new(key.to_owned()),
+            supports_no_thinking,
         })
     }
 
@@ -143,25 +154,86 @@ impl Upstream {
         contains_bytes(body, self.secret.as_bytes())
     }
 
-    pub(super) async fn complete(&self, input: Input) -> Result<Output, P100Error> {
-        let request = self
-            .client
+    fn request(&self) -> reqwest::RequestBuilder {
+        self.client
             .post(self.endpoint.clone())
-            .header(header::AUTHORIZATION, self.authorization.clone());
+            .header(header::AUTHORIZATION, self.authorization.clone())
+    }
+
+    pub(super) fn answer_request(
+        &self,
+        prompt: &str,
+        thinking: AnswerThinking,
+    ) -> Result<reqwest::RequestBuilder, P100Error> {
+        if thinking == AnswerThinking::Disabled && !self.supports_no_thinking {
+            return Err(P100Error::Unavailable);
+        }
+        let mut payload = json!({"model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 4096, "stream": false});
+        let mut request = self
+            .request()
+            .header(header::ACCEPT, JSON)
+            .header(header::CONTENT_TYPE, JSON);
+        if thinking == AnswerThinking::Disabled {
+            request = request
+                .header(header::USER_AGENT, "Suflyor-Subscription/1.0")
+                .header("x-opencode-session", vpnctl_crypto::gen_uuid());
+            payload["thinking"] = json!({"type": "disabled"});
+        }
+        Ok(request.body(payload.to_string()))
+    }
+
+    pub(super) fn decode_answer(
+        &self,
+        body: &[u8],
+        thinking: AnswerThinking,
+    ) -> Result<Output, P100Error> {
+        let content = if thinking == AnswerThinking::Disabled {
+            let decoded = VerifiedCompletion::parse(body)?;
+            let [choice] = decoded.choices;
+            let message = choice.message;
+            if decoded.model != self.model
+                || decoded.usage.completion_tokens_details.reasoning_tokens != 0
+                || !message.reasoning_content.unwrap_or_default().is_empty()
+                || !message.reasoning.unwrap_or_default().is_empty()
+                || !message.reasoning_text.unwrap_or_default().is_empty()
+                || !message.reasoning_details.unwrap_or_default().is_empty()
+            {
+                return Err(P100Error::Upstream);
+            }
+            message.content
+        } else {
+            let decoded: Completion =
+                serde_json::from_slice(body).map_err(|_| P100Error::Upstream)?;
+            let mut choices = decoded.choices.into_iter();
+            let choice = choices.next().ok_or(P100Error::Upstream)?;
+            if choices.next().is_some() {
+                return Err(P100Error::Upstream);
+            }
+            choice.message.content
+        };
+        if !valid_text(&content, MAX_ANSWER) {
+            return Err(P100Error::Upstream);
+        }
+        Ok(Output::Text(content))
+    }
+
+    pub(super) async fn complete(&self, input: Input) -> Result<Output, P100Error> {
+        let thinking = match &input {
+            Input::Answer(_, thinking) => *thinking,
+            _ => AnswerThinking::Default,
+        };
         let (operation, request) = match input {
-            Input::Answer(prompt) => (Operation::Answers, request
-                .header(header::ACCEPT, JSON).header(header::CONTENT_TYPE, JSON)
-                .body(json!({"model": self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 4096, "stream": false}).to_string())),
+            Input::Answer(prompt, thinking) => (Operation::Answers, self.answer_request(&prompt, thinking)?),
             Input::Stt(bytes) => {
                 let audio = multipart::Part::bytes(bytes).file_name("audio.wav")
                     .mime_str(WAV).map_err(|_| P100Error::Upstream)?;
                 let body = multipart::Form::new().part("file", audio)
                     .text("model", self.model.clone()).text("response_format", "json");
-                (Operation::Stt, request.header(header::ACCEPT, JSON).multipart(body))
+                (Operation::Stt, self.request().header(header::ACCEPT, JSON).multipart(body))
             }
-            Input::Tts(text) => (Operation::Tts, request
+            Input::Tts(text) => (Operation::Tts, self.request()
                 .header(header::ACCEPT, WAV).header(header::CONTENT_TYPE, JSON)
                 .body(json!({"model": self.model, "voice": self.voice.as_deref().ok_or(P100Error::Unavailable)?,
                     "input": text, "response_format": "wav"}).to_string())),
@@ -176,16 +248,7 @@ impl Upstream {
             .map_err(|error| request_error(&error))?;
         let body = read_bounded(response, media, limit).await?;
         match operation {
-            Operation::Answers => {
-                let decoded: Completion =
-                    serde_json::from_slice(&body).map_err(|_| P100Error::Upstream)?;
-                let mut choices = decoded.choices.into_iter();
-                let choice = choices.next().ok_or(P100Error::Upstream)?;
-                if choices.next().is_some() || !valid_text(&choice.message.content, MAX_ANSWER) {
-                    return Err(P100Error::Upstream);
-                }
-                Ok(Output::Text(choice.message.content))
-            }
+            Operation::Answers => self.decode_answer(&body, thinking),
             Operation::Stt => {
                 let decoded: Transcription =
                     serde_json::from_slice(&body).map_err(|_| P100Error::Upstream)?;
@@ -259,6 +322,56 @@ struct Choice {
 #[derive(Deserialize)]
 struct Message {
     content: String,
+}
+
+#[derive(Deserialize)]
+struct VerifiedCompletion {
+    choices: [VerifiedChoice; 1],
+    model: String,
+    usage: Usage,
+}
+
+impl VerifiedCompletion {
+    fn parse(body: &[u8]) -> Result<Self, P100Error> {
+        let shape: Value = serde_json::from_slice(body).map_err(|_| P100Error::Upstream)?;
+        if ![
+            "",
+            "/choices/0",
+            "/choices/0/message",
+            "/usage",
+            "/usage/completion_tokens_details",
+        ]
+        .iter()
+        .all(|path| shape.pointer(path).is_some_and(Value::is_object))
+        {
+            return Err(P100Error::Upstream);
+        }
+        serde_json::from_slice(body).map_err(|_| P100Error::Upstream)
+    }
+}
+
+#[derive(Deserialize)]
+struct VerifiedChoice {
+    message: VerifiedMessage,
+}
+
+#[derive(Deserialize)]
+struct VerifiedMessage {
+    content: String,
+    reasoning_content: Option<String>,
+    reasoning: Option<String>,
+    reasoning_text: Option<String>,
+    reasoning_details: Option<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    completion_tokens_details: CompletionDetails,
+}
+
+#[derive(Deserialize)]
+struct CompletionDetails {
+    reasoning_tokens: u64,
 }
 
 #[derive(Deserialize)]

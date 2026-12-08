@@ -28,6 +28,7 @@ const DEFAULT_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// actual P100 profile; do not guess for arbitrary models.
 const VERIFIED_REASONING_MODELS: &[&str] =
     &["Qwen3.8-Flash-Next-UD-IQ2_XS", "qwen3.8-flash-next-iq2_xs"];
+const VERIFIED_QWEN4: &str = "Qwen4-35B-A3B-Q8_0-BF16";
 
 #[derive(Clone, Copy, Debug)]
 struct Timeouts {
@@ -648,7 +649,16 @@ pub(super) fn prepare_chat(body: Value, expected_model: &str) -> Result<Prepared
     if force_n_one {
         prepared.insert("n".to_owned(), json!(1));
     }
-    if requires_reasoning_disabled(expected_model) {
+    let requested_qwen4_off = expected_model == VERIFIED_QWEN4
+        && object.get("chat_template_kwargs") == Some(&json!({"enable_thinking": false}))
+        && object
+            .get("reasoning_budget_tokens")
+            .and_then(Value::as_u64)
+            == Some(0);
+    if requested_qwen4_off {
+        prepared.remove("reasoning_effort");
+    }
+    if requested_qwen4_off || requires_reasoning_disabled(expected_model) {
         prepared.insert(
             "chat_template_kwargs".to_owned(),
             json!({"enable_thinking": false}),

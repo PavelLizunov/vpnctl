@@ -214,6 +214,233 @@ fn setting(operation: Operation, id: &str, endpoint: String) -> Setting {
     }
 }
 
+#[test]
+fn boosty_flash_answers_use_the_verified_no_thinking_endpoint() {
+    use super::super::nina_assistant::OPENCODE_GO;
+
+    for (id, model) in [("deepseek", "deepseek-v4.1-flash"), ("hy", "hy4-flash")] {
+        let mut item = setting(Operation::Answers, id, OPENCODE_GO.into());
+        item.active_boosty = true;
+        item.accounts.clear();
+        item.model = model.into();
+        let upstream = Upstream::build(&item, PROVIDER_KEY, false).unwrap();
+        let request = upstream
+            .answer_request("synthetic question", AnswerThinking::Disabled)
+            .unwrap()
+            .build()
+            .unwrap();
+        let next = upstream
+            .answer_request("second question", AnswerThinking::Default)
+            .unwrap()
+            .build()
+            .unwrap();
+        let second_off = upstream
+            .answer_request("third question", AnswerThinking::Disabled)
+            .unwrap()
+            .build()
+            .unwrap();
+        let legacy =
+            serde_json::from_slice::<Value>(next.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            legacy,
+            json!({"model":model,"messages":[{"role":"user","content":"second question"}],
+                "stream":false,"max_tokens":4096})
+        );
+        assert!(!next.headers().contains_key(header::USER_AGENT));
+        assert!(!next.headers().contains_key("x-opencode-session"));
+        assert_eq!(request.url().as_str(), OPENCODE_GO);
+        assert_eq!(
+            request.headers()[header::USER_AGENT],
+            "Suflyor-Subscription/1.0"
+        );
+        assert_ne!(
+            request.headers()["x-opencode-session"],
+            second_off.headers()["x-opencode-session"]
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(request.body().unwrap().as_bytes().unwrap()).unwrap(),
+            json!({"model": model, "messages": [{"role": "user", "content": "synthetic question"}],
+                "stream": false, "max_tokens": 4096, "thinking": {"type": "disabled"}})
+        );
+
+        let response = |model, tokens, message| {
+            json!({"model": model, "usage": {"completion_tokens_details": {"reasoning_tokens": tokens}},
+                "choices": [{"message": message}]}).to_string()
+        };
+        let answer = json!({"content":"synthetic answer", "reasoning_content":null});
+        let body = response(model, Some(0), answer.clone());
+        assert_eq!(
+            upstream
+                .decode_answer(body.as_bytes(), AnswerThinking::Disabled)
+                .unwrap()
+                .bytes(),
+            b"synthetic answer"
+        );
+        let default_body = response(model, Some(1), answer.clone());
+        assert!(
+            upstream
+                .decode_answer(default_body.as_bytes(), AnswerThinking::Default)
+                .is_ok()
+        );
+        let object_body: Value = serde_json::from_str(&body).unwrap();
+        for (path, positional) in [
+            ("/usage/completion_tokens_details", json!([0])),
+            (
+                "/choices/0/message",
+                json!(["synthetic answer", null, null, null, null]),
+            ),
+        ] {
+            let mut malformed = object_body.clone();
+            *malformed.pointer_mut(path).unwrap() = positional;
+            assert!(
+                upstream
+                    .decode_answer(malformed.to_string().as_bytes(), AnswerThinking::Disabled)
+                    .is_err(),
+                "{path}"
+            );
+        }
+        for details in [Value::Null, json!([])] {
+            let body = response(
+                model,
+                Some(0),
+                json!({"content":"synthetic answer", "reasoning_details":details}),
+            );
+            assert!(
+                upstream
+                    .decode_answer(body.as_bytes(), AnswerThinking::Disabled)
+                    .is_ok()
+            );
+        }
+        for body in [
+            response(model, Some(1), answer.clone()),
+            response(model, None, answer.clone()),
+            response("wrong-model", Some(0), answer),
+            response(
+                model,
+                Some(0),
+                json!({"content":"synthetic answer", "reasoning_content":"ignored off setting"}),
+            ),
+            response(
+                model,
+                Some(0),
+                json!({"content":"synthetic answer", "reasoning":"ignored off setting"}),
+            ),
+            response(
+                model,
+                Some(0),
+                json!({"content":"synthetic answer", "reasoning_text":"ignored off setting"}),
+            ),
+            response(
+                model,
+                Some(0),
+                json!({"content":"synthetic answer", "reasoning_details":[{"type":"reasoning.text", "text":"ignored off setting"}]}),
+            ),
+            response(
+                model,
+                Some(0),
+                json!({"content":"synthetic answer", "reasoning_details":{}}),
+            ),
+            body.replacen(
+                "\"reasoning_content\":null",
+                "\"reasoning_details\":[],\"reasoning_details\":null",
+                1,
+            ),
+            body.replacen("\"model\":", "\"model\":\"wrong-model\",\"model\":", 1),
+            body.replacen(
+                "\"reasoning_tokens\":0",
+                "\"reasoning_tokens\":1,\"reasoning_tokens\":0",
+                1,
+            ),
+            body.replacen(
+                "\"reasoning_content\":null",
+                "\"reasoning_content\":\"ignored off setting\",\"reasoning_content\":null",
+                1,
+            ),
+        ] {
+            assert!(
+                upstream
+                    .decode_answer(body.as_bytes(), AnswerThinking::Disabled)
+                    .is_err()
+            );
+        }
+
+        item.active_boosty = false;
+        item.accounts.push(ACCOUNT.into());
+        let account_only = Upstream::build(&item, PROVIDER_KEY, false).unwrap();
+        assert!(matches!(
+            account_only.answer_request("synthetic question", AnswerThinking::Disabled),
+            Err(P100Error::Unavailable)
+        ));
+        assert!(
+            account_only
+                .answer_request("synthetic question", AnswerThinking::Default)
+                .is_ok()
+        );
+        item.active_boosty = true;
+        item.accounts.clear();
+        item.endpoint = "https://other-provider.invalid/v1/chat/completions".into();
+        let external = Upstream::build(&item, PROVIDER_KEY, false).unwrap();
+        assert!(
+            external
+                .answer_request("synthetic question", AnswerThinking::Disabled)
+                .is_err()
+        );
+        assert!(
+            external
+                .answer_request("synthetic question", AnswerThinking::Default)
+                .is_ok()
+        );
+        item.endpoint = OPENCODE_GO.into();
+        item.model = "different-model".into();
+        let unknown = Upstream::build(&item, PROVIDER_KEY, false).unwrap();
+        assert!(
+            unknown
+                .answer_request("synthetic question", AnswerThinking::Disabled)
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn answer_wire_disables_thinking_only_when_requested() {
+    for (body, expected) in [
+        (
+            r#"{"version":1,"prompt":"synthetic question"}"#,
+            AnswerThinking::Default,
+        ),
+        (
+            r#"{"version":1,"prompt":"synthetic question","thinking":"disabled"}"#,
+            AnswerThinking::Disabled,
+        ),
+    ] {
+        let request = HttpRequest::builder()
+            .header(header::CONTENT_TYPE, JSON)
+            .body(Body::from(body))
+            .unwrap();
+        assert!(matches!(read_input(Operation::Answers, request).await,
+                Ok(Input::Answer(prompt, thinking)) if prompt == "synthetic question" && thinking == expected));
+    }
+    let fixture = Fixture::new().await;
+    let grant = fixture
+        .connect("answers", "sample-answer", "subscription", SUBSCRIPTION)
+        .await;
+    for thinking in ["disabled", "enabled"] {
+        let body = json!({"version":1,"prompt":"synthetic question","thinking":thinking});
+        let response = fixture
+            .request("answers", &grant, None, JSON, body.to_string())
+            .await;
+        assert_eq!(
+            response.status(),
+            if thinking == "disabled" {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        );
+    }
+    assert!(fixture.calls.lock().unwrap().is_empty());
+}
+
 async fn provider(State(fake): State<FakeUpstream>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, 2 * 1024 * 1024).await.unwrap().to_vec();

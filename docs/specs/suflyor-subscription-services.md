@@ -34,6 +34,50 @@ disables the entire supplemental gateway. Configuration is loaded on restart;
 restrict the environment and key file to the operator/daemon. Do not copy
 credentials into aliases. The URLs must be trusted provider endpoint URLs.
 
+### Boosty Flash answers: thinking disabled
+
+Suflyor requests `"thinking":"disabled"` for the scoped `deepseek` and `hy`
+answers. To honor it, configure `deepseek` with `deepseek-v4.1-flash` and `hy`
+with `hy4-flash` at the fixed OpenCode Go Chat Completions endpoint
+`https://opencode.ai/inference/go/openai/v1/chat/completions` with an OpenCode
+Go key file provisioned on the server. An explicit off request to any other
+route fails before calling the provider. The previously probed Ninitux route
+did not honor this setting. These settings apply only to the scoped Suflyor
+adapter, not the shared gateway, keys, or models used by other clients.
+
+Example service entries (replace the key file placeholder before deploying):
+
+```json
+[
+  {
+    "operation": "answers", "id": "deepseek", "name": "DeepSeek Flash",
+    "endpoint": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+    "model": "deepseek-v4.1-flash", "key_file": "<OPEN_CODE_GO_KEY_FILE>",
+    "active_boosty": true
+  },
+  {
+    "operation": "answers", "id": "hy", "name": "HY4 Flash",
+    "endpoint": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+    "model": "hy4-flash", "key_file": "<OPEN_CODE_GO_KEY_FILE>",
+    "active_boosty": true
+  }
+]
+```
+
+Only an explicit off request adds the Suflyor user agent, a fresh
+`x-opencode-session` and `thinking: {"type":"disabled"}`. Account-only answers
+cannot opt into these controls. Both verified models returned normal answers, zero
+reasoning tokens, and no reasoning content. The server rejects a different
+model, missing or nonzero `usage.completion_tokens_details.reasoning_tokens`,
+or nonempty reasoning content on these requests, without retrying or changing
+models. Without the flag, answers keep the previous request headers, body and
+provider-default thinking. Other answer, STT and TTS protocols are unchanged. P100 uses
+its separately verified [Qwen controls](suflyor-p100.md#openai-compatible-inference).
+
+Roll out the scoped adapter and configure its two aliases before shipping the
+new Suflyor client. Old adapters reject the new field; the client never retries
+without it. Old clients omit it and remain compatible with the new adapter.
+
 All routes are POSTs below `/api/v1/suflyor/subscription`. `capabilities`
 adds only configured aliases explicitly allowed for the current account,
 independently of P100 configuration. `connect` uses the same NINA/P100 account
@@ -50,7 +94,8 @@ scope is no longer authorized, the daemon discards the output; it cannot undo
 data already sent to the provider. Rotation of either VPN credential invalidates
 an old scope. Restart clears every scope. Legacy `p100` uses its existing paths only.
 
-`answers` takes `{ "version": 1, "prompt": "…" }`; `stt` takes canonical mono
+`answers` takes `{ "version": 1, "prompt": "…" }` plus an optional `thinking`
+mode (`"default"` or `"disabled"`; omitted means `"default"`). `stt` takes canonical mono
 16 kHz PCM16 `audio/wav` (maximum 60 seconds). Both return
 `{ "version": 1, "text": "…" }`. `tts` takes `{ "version": 1, "text": "…" }`
 and returns `audio/wav` (canonical mono PCM16, 8–48 kHz, up to 90 seconds).
@@ -73,6 +118,10 @@ if running multiple daemon instances. No input or output is written to disk.
 - Assert catalogue filtering and default-off behavior with or without P100.
 - Assert speech connects echo their configured processor and answers omit it.
 - Exercise each route and upstream request shape against synthetic HTTP fakes.
+- Verify both Flash routes honor an explicit off request and leave old requests
+  alone, use separate session IDs, reject an incompatible route, and reject an
+  unverified or reasoning-enabled reply. Check nonempty answers and zero
+  reasoning tokens against both live model routes before rollout.
 - Assert wrong-scope, invalid bodies, lapse, disable, and identity revocation
   deny before upstream; provider failures never echo data or headers.
 - Revoke an account while a fake upstream is paused and deny its output.

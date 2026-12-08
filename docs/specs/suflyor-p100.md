@@ -123,9 +123,11 @@ contains `max_completion_tokens`.
 For the verified `Qwen3.8-Flash-Next-UD-IQ2_XS` profile (and its
 `qwen3.8-flash-next-iq2_xs` alias), the server always sends
 `chat_template_kwargs.enable_thinking=false` and `reasoning_budget_tokens=0`,
-regardless of the client body, so a short probe cannot spend the budget on
-hidden reasoning. No other model receives these fields without a fresh live
-verification.
+as before. For `Qwen4-35B-A3B-Q8_0-BF16`, Suflyor sends both fields on every
+request. The adapter forwards that exact pair only when present together and
+drops conflicting `reasoning_effort` on that request. Requests without the
+pair and other models keep their prior behavior. No shared model default
+or general pass-through for arbitrary template options is added.
 
 These top-level fields are rejected, never forwarded:
 `url`, `base_url`, `api_base`, `api_key`, `api-key`, `key`, `endpoint`,
@@ -265,9 +267,9 @@ assistant, NINA or VPNRouter buckets.
 - [ ] Chat bodies with a URL/API-key/backend field are rejected; arbitrary
       unknown fields are not forwarded; output tokens are capped.
 - [ ] Both `max_tokens` and `max_completion_tokens` normalize to one capped
-      `max_tokens`; `n` is forced to one; the verified Qwen3.8 Flash profile
-      always receives `enable_thinking=false` and `reasoning_budget_tokens=0`;
-      other models receive neither field.
+      `max_tokens`; `n` is forced to one; Qwen3.8 keeps its existing controls;
+      Qwen4 receives the verified off pair only on explicit requests. Requests
+      without the pair and other profiles keep their existing behavior.
 - [ ] Response-header, non-stream body and SSE idle waits time out with 504 or a
       terminal `upstream_timeout` SSE event, release the admission permit and
       never retry inference.

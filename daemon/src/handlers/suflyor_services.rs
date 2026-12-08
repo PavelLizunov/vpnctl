@@ -658,11 +658,21 @@ fn has_type(headers: &HeaderMap, expected: &str) -> bool {
             .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AnswerThinking {
+    #[default]
+    Default,
+    Disabled,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnswerInput {
     version: u8,
     prompt: String,
+    #[serde(default)]
+    thinking: AnswerThinking,
 }
 
 #[derive(Deserialize)]
@@ -690,7 +700,7 @@ async fn read_input(operation: Operation, request: Request) -> Result<Input> {
                 serde_json::from_slice(&body).map_err(|_| P100Error::Invalid)?;
             if value.version == VERSION && upstream::valid_text(&value.prompt, upstream::MAX_PROMPT)
             {
-                return Ok(Input::Answer(value.prompt));
+                return Ok(Input::Answer(value.prompt, value.thinking));
             }
         }
         Operation::Stt => {

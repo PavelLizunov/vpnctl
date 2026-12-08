@@ -16,8 +16,8 @@ use super::client_nodes::{Identity, limits};
 use crate::app::AppState;
 
 const PATH: &str = "/api/v1/assistant/diagnose";
-const OPENCODE_GO: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
-const DEEPSEEK_FLASH: &str = "deepseek-v4.1-flash";
+pub(super) const OPENCODE_GO: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
+pub(super) const DEEPSEEK_FLASH: &str = "deepseek-v4.1-flash";
 const UPSTREAM_LIMIT: usize = 32 * 1024;
 const DEFAULT_UPSTREAM_RETRY_AFTER: u64 = 60;
 const MAX_UPSTREAM_RETRY_AFTER: u64 = 24 * 60 * 60;

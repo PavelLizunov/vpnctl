@@ -127,26 +127,72 @@ fn n_is_forced_to_one_and_omitted_when_absent() {
 }
 
 #[test]
-fn verified_qwen_flash_always_disables_reasoning() {
-    const VERIFIED: &str = "Qwen3.8-Flash-Next-UD-IQ2_XS";
-    let prepared = prepare_chat(
-        json!({
-            "messages": messages(),
-            "chat_template_kwargs": {"enable_thinking": true},
-            "reasoning_budget_tokens": 999,
-        }),
-        VERIFIED,
+fn verified_qwen_profiles_always_disable_reasoning() {
+    for model in ["Qwen3.8-Flash-Next-UD-IQ2_XS", "qwen3.8-flash-next-iq2_xs"] {
+        for input in [
+            json!({"messages": messages()}),
+            json!({
+                "messages": messages(),
+                "chat_template_kwargs": {"enable_thinking": true},
+                "reasoning_budget_tokens": 999,
+                "reasoning_effort": "high",
+            }),
+        ] {
+            let prepared = prepare_chat(input, model).unwrap();
+            assert_eq!(
+                prepared.body["chat_template_kwargs"],
+                json!({"enable_thinking": false}),
+                "{model}"
+            );
+            assert_eq!(prepared.body["reasoning_budget_tokens"], 0, "{model}");
+        }
+    }
+}
+
+#[test]
+fn unverified_p100_model_keeps_existing_reasoning_passthrough() {
+    let other = prepare_chat(
+        json!({"messages": messages(), "reasoning_effort": "high"}),
+        "other-model",
     )
     .unwrap();
-    assert_eq!(
-        prepared.body["chat_template_kwargs"],
-        json!({"enable_thinking": false})
-    );
-    assert_eq!(prepared.body["reasoning_budget_tokens"], 0);
-
-    let other = prepare_chat(json!({"messages": messages()}), "other-model").unwrap();
     assert!(other.body.get("chat_template_kwargs").is_none());
     assert!(other.body.get("reasoning_budget_tokens").is_none());
+    assert_eq!(other.body["reasoning_effort"], "high");
+}
+
+#[test]
+fn qwen4_disables_thinking_only_when_the_client_sends_both_controls() {
+    let model = "Qwen4-35B-A3B-Q8_0-BF16";
+    let untouched = prepare_chat(
+        json!({"messages": messages(), "reasoning_effort": "high"}),
+        model,
+    )
+    .unwrap();
+    assert_eq!(untouched.body["reasoning_effort"], "high");
+    assert!(untouched.body.get("chat_template_kwargs").is_none());
+    assert!(untouched.body.get("reasoning_budget_tokens").is_none());
+
+    let request = json!({"messages": messages(), "reasoning_effort": "high",
+        "chat_template_kwargs": {"enable_thinking": false}, "reasoning_budget_tokens": 0});
+    let disabled = prepare_chat(request.clone(), model).unwrap();
+    assert_eq!(
+        disabled.body["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
+    assert_eq!(disabled.body["reasoning_budget_tokens"], 0);
+    assert!(disabled.body.get("reasoning_effort").is_none());
+    let mut partial = request.clone();
+    partial
+        .as_object_mut()
+        .unwrap()
+        .remove("reasoning_budget_tokens");
+    let partial = prepare_chat(partial, model).unwrap();
+    assert_eq!(partial.body["reasoning_effort"], "high");
+    assert!(partial.body.get("chat_template_kwargs").is_none());
+    let other = prepare_chat(request, "unverified-model").unwrap();
+    assert_eq!(other.body["reasoning_effort"], "high");
+    assert!(other.body.get("chat_template_kwargs").is_none());
 }
 
 #[derive(Clone, Copy)]
