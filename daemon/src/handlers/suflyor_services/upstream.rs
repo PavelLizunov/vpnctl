@@ -36,7 +36,7 @@ pub(super) struct Upstream {
 }
 
 pub(super) enum Input {
-    Answer(String, AnswerThinking),
+    Answer(String, AnswerThinking, Option<u32>),
     Stt(Vec<u8>),
     Tts(String),
 }
@@ -44,21 +44,21 @@ pub(super) enum Input {
 impl Input {
     pub(super) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Answer(text, _) | Self::Tts(text) => text.as_bytes(),
+            Self::Answer(text, _, _) | Self::Tts(text) => text.as_bytes(),
             Self::Stt(audio) => audio,
         }
     }
 }
 
 pub(super) enum Output {
-    Text(String),
+    Text(String, Option<String>),
     Wav(Vec<u8>),
 }
 
 impl Output {
     pub(super) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Text(text) => text.as_bytes(),
+            Self::Text(text, _) => text.as_bytes(),
             Self::Wav(audio) => audio,
         }
     }
@@ -67,7 +67,15 @@ impl Output {
 impl IntoResponse for Output {
     fn into_response(self) -> Response {
         match self {
-            Self::Text(text) => Json(json!({"version": VERSION, "text": text})).into_response(),
+            Self::Text(text, None) => {
+                Json(json!({"version": VERSION, "text": text})).into_response()
+            }
+            Self::Text(text, Some(finish_reason)) => Json(json!({
+                "version": VERSION,
+                "text": text,
+                "finish_reason": finish_reason,
+            }))
+            .into_response(),
             Self::Wav(bytes) => ([(header::CONTENT_TYPE, WAV)], bytes).into_response(),
         }
     }
@@ -160,17 +168,28 @@ impl Upstream {
             .header(header::AUTHORIZATION, self.authorization.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn answer_request(
         &self,
         prompt: &str,
         thinking: AnswerThinking,
     ) -> Result<reqwest::RequestBuilder, P100Error> {
+        self.answer_request_with_limit(prompt, thinking, None)
+    }
+
+    pub(super) fn answer_request_with_limit(
+        &self,
+        prompt: &str,
+        thinking: AnswerThinking,
+        max_tokens: Option<u32>,
+    ) -> Result<reqwest::RequestBuilder, P100Error> {
         if thinking == AnswerThinking::Disabled && !self.supports_no_thinking {
             return Err(P100Error::Unavailable);
         }
+        let max_tokens = max_tokens.unwrap_or(super::MAX_ANSWER_TOKENS);
         let mut payload = json!({"model": self.model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 4096, "stream": false});
+            "max_tokens": max_tokens, "stream": false});
         let mut request = self
             .request()
             .header(header::ACCEPT, JSON)
@@ -184,12 +203,22 @@ impl Upstream {
         Ok(request.body(payload.to_string()))
     }
 
+    #[cfg(test)]
     pub(super) fn decode_answer(
         &self,
         body: &[u8],
         thinking: AnswerThinking,
     ) -> Result<Output, P100Error> {
-        let content = if thinking == AnswerThinking::Disabled {
+        self.decode_answer_with_reason(body, thinking, false)
+    }
+
+    pub(super) fn decode_answer_with_reason(
+        &self,
+        body: &[u8],
+        thinking: AnswerThinking,
+        include_finish_reason: bool,
+    ) -> Result<Output, P100Error> {
+        let (content, finish_reason) = if thinking == AnswerThinking::Disabled {
             let decoded = VerifiedCompletion::parse(body)?;
             let [choice] = decoded.choices;
             let message = choice.message;
@@ -202,7 +231,7 @@ impl Upstream {
             {
                 return Err(P100Error::Upstream);
             }
-            message.content
+            (message.content, choice.finish_reason)
         } else {
             let decoded: Completion =
                 serde_json::from_slice(body).map_err(|_| P100Error::Upstream)?;
@@ -211,21 +240,29 @@ impl Upstream {
             if choices.next().is_some() {
                 return Err(P100Error::Upstream);
             }
-            choice.message.content
+            (choice.message.content, choice.finish_reason)
         };
         if !valid_text(&content, MAX_ANSWER) {
             return Err(P100Error::Upstream);
         }
-        Ok(Output::Text(content))
+        let finish_reason = if include_finish_reason {
+            finish_reason.and_then(normalize_finish_reason)
+        } else {
+            None
+        };
+        Ok(Output::Text(content, finish_reason))
     }
 
     pub(super) async fn complete(&self, input: Input) -> Result<Output, P100Error> {
-        let thinking = match &input {
-            Input::Answer(_, thinking) => *thinking,
-            _ => AnswerThinking::Default,
+        let (thinking, include_finish_reason) = match &input {
+            Input::Answer(_, thinking, max_tokens) => (*thinking, max_tokens.is_some()),
+            _ => (AnswerThinking::Default, false),
         };
         let (operation, request) = match input {
-            Input::Answer(prompt, thinking) => (Operation::Answers, self.answer_request(&prompt, thinking)?),
+            Input::Answer(prompt, thinking, max_tokens) => (
+                Operation::Answers,
+                self.answer_request_with_limit(&prompt, thinking, max_tokens)?,
+            ),
             Input::Stt(bytes) => {
                 let audio = multipart::Part::bytes(bytes).file_name("audio.wav")
                     .mime_str(WAV).map_err(|_| P100Error::Upstream)?;
@@ -248,14 +285,16 @@ impl Upstream {
             .map_err(|error| request_error(&error))?;
         let body = read_bounded(response, media, limit).await?;
         match operation {
-            Operation::Answers => self.decode_answer(&body, thinking),
+            Operation::Answers => {
+                self.decode_answer_with_reason(&body, thinking, include_finish_reason)
+            }
             Operation::Stt => {
                 let decoded: Transcription =
                     serde_json::from_slice(&body).map_err(|_| P100Error::Upstream)?;
                 if !valid_text(&decoded.text, MAX_TRANSCRIPT) {
                     return Err(P100Error::Upstream);
                 }
-                Ok(Output::Text(decoded.text))
+                Ok(Output::Text(decoded.text, None))
             }
             Operation::Tts => {
                 if !valid_wav(&body, 8_000, 48_000, 90) {
@@ -317,6 +356,8 @@ struct Completion {
 #[derive(Deserialize)]
 struct Choice {
     message: Message,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +394,21 @@ impl VerifiedCompletion {
 #[derive(Deserialize)]
 struct VerifiedChoice {
     message: VerifiedMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+fn normalize_finish_reason(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 #[derive(Deserialize)]

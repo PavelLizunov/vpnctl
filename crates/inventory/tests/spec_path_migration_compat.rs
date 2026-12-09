@@ -196,10 +196,10 @@ async fn retained_contents(pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)>
         {
             continue;
         }
-        let new_columns: &[&str] = if table == "servers" {
-            &["desktop_subscription_core", "legacy_subscription_label"]
-        } else {
-            &[]
+        let new_columns: &[&str] = match table.as_str() {
+            "servers" => &["desktop_subscription_core", "legacy_subscription_label"],
+            "boosty_settings" => &["bundle_generation", "bundle_report_generation"],
+            _ => &[],
         };
         let contents = table_contents_excluding(pool, &table, new_columns).await;
         tables.push((table, contents));
@@ -248,6 +248,16 @@ async fn assert_current_migrations(pool: &SqlitePool) {
         audience_migration.description,
         "server subscription audience"
     );
+    let bundle_migration = marker(pool, 88).await;
+    assert!(bundle_migration.success);
+    assert_eq!(bundle_migration.description, "boosty bundle generation");
+    let bundle_defaults: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT bundle_generation, bundle_report_generation FROM boosty_settings WHERE id = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(bundle_defaults, (0, None));
     let tables = table_names(pool).await;
     for table in [
         "corp_policy_settings",

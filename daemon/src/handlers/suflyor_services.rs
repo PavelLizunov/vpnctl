@@ -666,6 +666,8 @@ enum AnswerThinking {
     Disabled,
 }
 
+const MAX_ANSWER_TOKENS: u32 = 4096;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnswerInput {
@@ -673,6 +675,8 @@ struct AnswerInput {
     prompt: String,
     #[serde(default)]
     thinking: AnswerThinking,
+    #[serde(default)]
+    max_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -698,9 +702,17 @@ async fn read_input(operation: Operation, request: Request) -> Result<Input> {
         Operation::Answers => {
             let value: AnswerInput =
                 serde_json::from_slice(&body).map_err(|_| P100Error::Invalid)?;
-            if value.version == VERSION && upstream::valid_text(&value.prompt, upstream::MAX_PROMPT)
+            if value.version == VERSION
+                && upstream::valid_text(&value.prompt, upstream::MAX_PROMPT)
+                && value
+                    .max_tokens
+                    .is_none_or(|limit| (1..=MAX_ANSWER_TOKENS).contains(&limit))
             {
-                return Ok(Input::Answer(value.prompt, value.thinking));
+                return Ok(Input::Answer(
+                    value.prompt,
+                    value.thinking,
+                    value.max_tokens,
+                ));
             }
         }
         Operation::Stt => {

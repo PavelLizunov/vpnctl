@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};
 
@@ -418,7 +418,7 @@ async fn answer_wire_disables_thinking_only_when_requested() {
             .body(Body::from(body))
             .unwrap();
         assert!(matches!(read_input(Operation::Answers, request).await,
-                Ok(Input::Answer(prompt, thinking)) if prompt == "synthetic question" && thinking == expected));
+                Ok(Input::Answer(prompt, thinking, None)) if prompt == "synthetic question" && thinking == expected));
     }
     let fixture = Fixture::new().await;
     let grant = fixture
@@ -1144,4 +1144,56 @@ async fn paid_bundle_for_two_models_revalidates_existing_grants() {
         );
     }
     assert_eq!(fixture.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn answer_max_tokens_and_finish_reason_are_forwarded_only_when_requested() {
+    use super::super::nina_assistant::{DEEPSEEK_FLASH, OPENCODE_GO};
+    let item = Setting {
+        operation: Operation::Answers,
+        id: "deepseek".into(),
+        name: "DeepSeek Flash".into(),
+        processor: None,
+        endpoint: OPENCODE_GO.into(),
+        model: DEEPSEEK_FLASH.into(),
+        key_file: std::path::PathBuf::from("/dev/null"),
+        voice: None,
+        active_boosty: true,
+        accounts: Vec::new(),
+    };
+    let upstream = Upstream::build(&item, PROVIDER_KEY, false).unwrap();
+    let bounded = upstream
+        .answer_request_with_limit("synthetic question", AnswerThinking::Disabled, Some(512))
+        .unwrap()
+        .build()
+        .unwrap();
+    let payload: Value =
+        serde_json::from_slice(bounded.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert_eq!(payload["max_tokens"], 512);
+    assert_eq!(payload["thinking"], json!({"type": "disabled"}));
+
+    let body = json!({
+        "model": DEEPSEEK_FLASH,
+        "choices": [{
+            "message": {"content": "partial answer"},
+            "finish_reason": "length"
+        }],
+        "usage": {"completion_tokens_details": {"reasoning_tokens": 0}}
+    })
+    .to_string();
+    let with_reason = upstream
+        .decode_answer_with_reason(body.as_bytes(), AnswerThinking::Disabled, true)
+        .unwrap();
+    assert!(matches!(
+        with_reason,
+        upstream::Output::Text(ref text, Some(ref reason))
+            if text == "partial answer" && reason == "length"
+    ));
+    let legacy = upstream
+        .decode_answer_with_reason(body.as_bytes(), AnswerThinking::Disabled, false)
+        .unwrap();
+    assert!(matches!(
+        legacy,
+        upstream::Output::Text(ref text, None) if text == "partial answer"
+    ));
 }
