@@ -55,7 +55,7 @@ fn router_with_admin_auth(
     if let Ok(Some(admin)) = &auth {
         config.share_admin_sessions(admin);
     }
-    let credential_free = matches!(auth, Ok(None));
+    let allow_legacy_alias_redirects = !matches!(auth, Ok(None));
     let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
         let matched = req
             .extensions()
@@ -154,17 +154,9 @@ fn router_with_admin_auth(
         ));
 
     let legacy = legacy.merge(p100_router);
-    let operator = crate::corp_operator::isolate(legacy, state.clone(), config);
-    let app = crate::corp_portal::isolate(operator, state);
-    let app = if credential_free {
-        // Check the Host before the alternate host routers can handle the request.
-        app.layer(axum::middleware::from_fn(
-            crate::handlers::csrf::require_loopback_host,
-        ))
-    } else {
-        app
-    };
-    app.layer(trace_layer)
+    let operator =
+        crate::corp_operator::isolate(legacy, state.clone(), config, allow_legacy_alias_redirects);
+    crate::corp_portal::isolate(operator, state).layer(trace_layer)
 }
 
 pub(crate) fn admin_assets_dir() -> PathBuf {
@@ -720,7 +712,9 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
             auth,
             crate::handlers::auth::require_basic_auth,
         )),
-        Ok(None) => with_security_headers,
+        Ok(None) => with_security_headers.route_layer(axum::middleware::from_fn(
+            crate::handlers::csrf::require_loopback_host,
+        )),
         Err(e) => {
             tracing::error!(
                 target = "vpnctld::auth",
@@ -841,6 +835,8 @@ mod tests {
         let app = router_with_admin_auth(state, config, Ok(None));
         for (method, path, success) in [
             ("GET", "/admin/", StatusCode::OK),
+            ("GET", "/admin/assets/icons.svg", StatusCode::OK),
+            ("GET", "/api/v1/stats/sub-access", StatusCode::OK),
             ("POST", "/admin/tweak/theme", StatusCode::SEE_OTHER),
         ] {
             for (hosts, expected) in [
@@ -853,7 +849,7 @@ mod tests {
                 (&["localhost:65536"][..], StatusCode::FORBIDDEN),
                 (&["localhost:"][..], StatusCode::FORBIDDEN),
                 (&["localhost@127.0.0.1"][..], StatusCode::FORBIDDEN),
-                (&["localhost", "localhost"][..], StatusCode::FORBIDDEN),
+                (&["localhost", "localhost"][..], StatusCode::BAD_REQUEST),
                 (&[][..], StatusCode::FORBIDDEN),
             ] {
                 let mut request = Request::builder().method(method).uri(path);
@@ -868,7 +864,7 @@ mod tests {
                     .body(Body::from("value=foxed"))
                     .unwrap();
                 let response = app.clone().oneshot(request).await.unwrap();
-                assert_eq!(response.status(), expected, "{method} {hosts:?}");
+                assert_eq!(response.status(), expected, "{method} {path} {hosts:?}");
             }
         }
         let ambiguous = Request::builder()
@@ -878,7 +874,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.oneshot(ambiguous).await.unwrap().status(),
-            StatusCode::FORBIDDEN
+            StatusCode::BAD_REQUEST
         );
     }
 

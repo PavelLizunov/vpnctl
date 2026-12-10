@@ -4,16 +4,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 pub(crate) async fn require_loopback_host(req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    let credential_free_admin = matches!(path, "/admin" | "/api/v1/stats/sub-access")
-        || (path.starts_with("/admin/") && !crate::corp_operator::is_operator_path(path));
-    if !credential_free_admin
-        || loopback_host(req.headers()).is_some_and(|host| {
-            req.uri()
-                .authority()
-                .is_none_or(|authority| authority.as_str().eq_ignore_ascii_case(host))
-        })
-    {
+    if loopback_host(req.headers()).is_some_and(|host| {
+        req.uri()
+            .authority()
+            .is_none_or(|authority| authority.as_str().eq_ignore_ascii_case(host))
+    }) {
         next.run(req).await
     } else {
         (

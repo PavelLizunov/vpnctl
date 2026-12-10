@@ -88,11 +88,16 @@ struct OperatorState {
     config: OperatorConfig,
 }
 
-pub(crate) fn is_operator_path(path: &str) -> bool {
+fn is_operator_path(path: &str) -> bool {
     path == "/admin/corp" || path.starts_with("/admin/corp/")
 }
 
-pub(crate) fn isolate(legacy: Router, app: AppState, config: OperatorConfig) -> Router {
+pub(crate) fn isolate(
+    legacy: Router,
+    app: AppState,
+    config: OperatorConfig,
+    allow_legacy_alias_redirects: bool,
+) -> Router {
     let operator_configured = config.auth.is_some();
     let canonical_origin = config.origin.clone();
     let canonical_authority = config.authority.clone();
@@ -111,7 +116,11 @@ pub(crate) fn isolate(legacy: Router, app: AppState, config: OperatorConfig) -> 
         let canonical_authority = canonical_authority.clone();
         async move {
             let path = request.uri().path();
-            if operator_configured && (path == "/admin" || path.starts_with("/admin/"))
+            let operator_path = is_operator_path(path);
+            let admin_path = path == "/admin" || path.starts_with("/admin/");
+            if operator_configured
+                && admin_path
+                && (operator_path || allow_legacy_alias_redirects)
                 && let (Some(origin), Some(authority)) = (canonical_origin.as_deref(), canonical_authority.as_deref())
                 && authority.ends_with(".ts.net")
                 && let Some(short) = authority.split('.').next()
@@ -127,7 +136,7 @@ pub(crate) fn isolate(legacy: Router, app: AppState, config: OperatorConfig) -> 
                 }
                 return Ok(crate::corp_portal::secure(error(StatusCode::FORBIDDEN, "Откройте панель через её защищённый HTTPS-адрес и повторите действие.")));
             }
-            if !is_operator_path(path) {
+            if !operator_path {
                 return legacy.oneshot(request).await;
             }
             let response = operator.oneshot(request).await?;

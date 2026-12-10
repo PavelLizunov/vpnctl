@@ -509,7 +509,13 @@ mod spec {
                 .await;
             assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
             security_headers(&response);
-            for path in ["/admin/", "/api/v1/health", "/sub/fake-token", "/unknown"] {
+            for path in [
+                "/admin/",
+                "/api/v1/health",
+                "/api/v1/stats/sub-access",
+                "/sub/fake-token",
+                "/unknown",
+            ] {
                 let response = fixture
                     .call(request("GET", path, Some(host), Body::empty()))
                     .await;
@@ -1847,16 +1853,10 @@ mod spec {
     async fn legacy_form_body_limit_remains_8192_bytes_and_does_not_create_user() {
         let fixture = Fixture::new(false, false).await;
         let body = format!("id=spec-limit-user&pad={}", "x".repeat(8192));
-        let mut request = request(
-            "POST",
-            "/admin/users",
-            Some("operator.example"),
-            Body::from(body),
-        );
-        request.headers_mut().insert(
-            "origin",
-            HeaderValue::from_static("http://operator.example"),
-        );
+        let mut request = request("POST", "/admin/users", Some("localhost"), Body::from(body));
+        request
+            .headers_mut()
+            .insert("origin", HeaderValue::from_static("http://localhost"));
         request.headers_mut().insert(
             "content-type",
             HeaderValue::from_static("application/x-www-form-urlencoded"),
