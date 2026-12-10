@@ -158,17 +158,18 @@ fn awg_apply_script() -> String {
             HOOKS_CHANGED=0
             ROLLBACK_ON_EXIT=0
             rollback_awg() {{
+                awg_unit=awg-quick@awg0
                 if [ "$HAD_PREV" = 1 ] && [ -f /etc/amnezia/amneziawg/awg0.conf.bak ]; then
                     echo "rolling back to previous awg0 config" >&2
-                    if [ "$HOOKS_CHANGED" = 1 ]; then systemctl stop awg-quick@awg0 || true; fi
+                    if [ "$HOOKS_CHANGED" = 1 ]; then systemctl stop "$awg_unit" || true; fi
                     mv /etc/amnezia/amneziawg/awg0.conf.bak /etc/amnezia/amneziawg/awg0.conf || true
                     chown root:root /etc/amnezia/amneziawg/awg0.conf || true
                     chmod 0600 /etc/amnezia/amneziawg/awg0.conf || true
-                    systemctl reload-or-restart awg-quick@awg0 || true
+                    systemctl reload-or-restart "$awg_unit" || true
                 else
                     echo "no previous config — removing failed deploy" >&2
-                    systemctl stop awg-quick@awg0 || true
-                    systemctl disable awg-quick@awg0 || true
+                    systemctl stop "$awg_unit" || true
+                    systemctl disable "$awg_unit" || true
                     rm -f /etc/amnezia/amneziawg/awg0.conf
                 fi
             }}
