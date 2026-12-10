@@ -47,6 +47,7 @@ async fn fetch_profile(app: &Router, path: &str, ua: &str) -> String {
         .clone()
         .oneshot(
             Request::get(path)
+                .header("host", "localhost")
                 .header("user-agent", ua)
                 .body(Body::empty())
                 .unwrap(),

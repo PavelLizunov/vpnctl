@@ -41,6 +41,7 @@ async fn private_checks_use_inventory_ports_and_same_origin() {
         .oneshot(
             Request::builder()
                 .uri("/admin/monitoring/private-checks")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -68,7 +69,7 @@ async fn private_checks_use_inventory_ports_and_same_origin() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/monitoring/private-checks")
-                .header("host", "local.test")
+                .header("host", "localhost")
                 .header("origin", "http://evil.test")
                 .body(Body::empty())
                 .unwrap(),
@@ -81,8 +82,8 @@ async fn private_checks_use_inventory_ports_and_same_origin() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/monitoring/private-checks")
-                .header("host", "local.test")
-                .header("origin", "http://local.test")
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

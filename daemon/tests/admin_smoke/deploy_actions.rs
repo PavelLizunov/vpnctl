@@ -39,7 +39,13 @@ async fn deploy_all_sse_terminal_ok_on_empty_inventory() {
 
     let sse_uri = ticketed_sse_uri(&app, "/admin/servers/deploy-all/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -91,7 +97,13 @@ async fn deploy_all_sse_terminal_error_on_missing_deploy_key() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/servers/deploy-all/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -140,7 +152,13 @@ async fn deploy_all_sse_waits_for_in_flight_deploy() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/servers/deploy-all/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -166,6 +184,7 @@ async fn deploy_all_sse_refuses_unticketed_trigger() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/deploy-all/sse")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -221,12 +240,24 @@ async fn sse_ticket_issue_is_csrf_checked_and_single_use() {
     let uri = ticketed_sse_uri(&app, "/admin/servers/deploy-all/sse").await;
     let first = app
         .clone()
-        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(first.status(), StatusCode::OK);
     let replay = app
-        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -258,7 +289,13 @@ async fn user_deploy_pending_sse_terminal_ok_when_nothing_pending() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/users/da-user-nopending/deploy-pending/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -327,7 +364,13 @@ async fn user_deploy_pending_sse_terminal_error_when_pending_server_fails() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/users/da-user-pend-err/deploy-pending/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -389,7 +432,13 @@ async fn user_deploy_pending_sse_waits_for_in_flight_deploy() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/users/da-user-pend-lock/deploy-pending/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -462,7 +511,13 @@ async fn user_deploy_pending_sse_idempotent_after_server_deploy() {
     let app1 = router(s.clone());
     let sse_uri = ticketed_sse_uri(&app1, "/admin/users/da-user-idemp/deploy-pending/sse").await;
     let resp1 = app1
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
@@ -473,7 +528,13 @@ async fn user_deploy_pending_sse_idempotent_after_server_deploy() {
     let app2 = router(s);
     let sse_uri = ticketed_sse_uri(&app2, "/admin/users/da-user-idemp/deploy-pending/sse").await;
     let resp2 = app2
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
@@ -490,7 +551,13 @@ async fn user_deploy_pending_sse_unknown_user_404s() {
 
     let sse_uri = ticketed_sse_uri(&app, "/admin/users/no-such-user-999/deploy-pending/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -521,6 +588,7 @@ async fn user_deploy_pending_sse_refuses_cross_origin_trigger() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/da-user-csrf/deploy-pending/sse")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -538,7 +606,13 @@ async fn server_deploy_sse_unknown_server_404s() {
 
     let sse_uri = ticketed_sse_uri(&app, "/admin/servers/no-such-srv/deploy/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -559,6 +633,7 @@ async fn server_deploy_sse_refuses_cross_origin() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/da-srv-csrf/deploy/sse")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -587,7 +662,13 @@ async fn server_deploy_sse_waits_for_in_flight_deploy() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, &format!("/admin/servers/{srv_id}/deploy/sse")).await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -612,7 +693,13 @@ async fn server_update_kernels_sse_unknown_server_404s() {
     let sse_uri =
         ticketed_sse_uri(&app, "/admin/servers/no-such-server-uk/update-kernels/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -633,6 +720,7 @@ async fn server_update_kernels_sse_refuses_cross_origin() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/da-uk-csrf/update-kernels/sse")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -658,7 +746,13 @@ async fn server_update_kernels_sse_lock_reports_error_when_deploy_or_update_in_f
     let sse_uri =
         ticketed_sse_uri(&app, &format!("/admin/servers/{srv_id}/update-kernels/sse")).await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -676,7 +770,13 @@ async fn servers_update_kernels_all_sse_terminal_ok_on_empty_fleet() {
 
     let sse_uri = ticketed_sse_uri(&app, "/admin/servers/update-kernels-all/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -714,7 +814,13 @@ async fn servers_update_kernels_all_sse_reports_failures_in_stream_steps() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/servers/update-kernels-all/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -746,7 +852,13 @@ async fn servers_update_kernels_all_sse_lock_reports_error_when_server_locked() 
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/servers/update-kernels-all/sse").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -769,6 +881,7 @@ async fn servers_update_kernels_all_sse_refuses_cross_origin() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/update-kernels-all/sse")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

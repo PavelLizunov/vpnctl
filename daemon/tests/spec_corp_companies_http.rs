@@ -514,7 +514,18 @@ async fn short_operator_entry_redirects_safe_reads_and_never_replays_form_posts(
             "synthetic-install-secret",
         ),
     );
-    for path in ["/admin/", "/admin/corp", "/admin/corp/companies"] {
+    let legacy = router
+        .clone()
+        .oneshot(
+            Request::get("/admin/")
+                .header("host", "vpnctld")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::FORBIDDEN);
+    for path in ["/admin/corp", "/admin/corp/companies"] {
         let response = router
             .clone()
             .oneshot(

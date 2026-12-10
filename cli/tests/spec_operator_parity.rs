@@ -588,6 +588,7 @@ fn cli_registration_rejects_retired_protocols_before_accessing_keys() {
             "192.0.2.1",
             "--root-password",
             "fixture",
+            "--accept-new-host-key",
             "--pubkey",
             "absent-fixture.pub",
             "--protocols",

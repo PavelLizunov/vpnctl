@@ -387,6 +387,7 @@ async fn admin_user_wireguard_conf_download_serves_attachment() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/dltest/wireguard/conf/dlsrv")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -496,6 +497,7 @@ async fn admin_user_wireguard_conf_download_refuses_disabled_user() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/dltest/wireguard/conf/dlsrv")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -516,6 +518,7 @@ async fn admin_user_wireguard_conf_download_404_on_unknown_user() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/nope/wireguard/conf/whatever")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -546,6 +549,7 @@ async fn admin_user_wireguard_conf_download_404_on_unknown_server_when_user_exis
         .oneshot(
             Request::builder()
                 .uri("/admin/users/u/wireguard/conf/nosuch")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -604,6 +608,7 @@ async fn admin_user_wireguard_conf_download_refuses_when_user_not_granted_server
         .oneshot(
             Request::builder()
                 .uri("/admin/users/ungranted-user/wireguard/conf/ungranted-srv")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -683,6 +688,7 @@ async fn admin_user_wg_conf_peer_octet_differs_per_user_index() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/alex/wireguard/conf/multi")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -692,6 +698,7 @@ async fn admin_user_wg_conf_peer_octet_differs_per_user_index() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/bob/wireguard/conf/multi")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -751,6 +758,7 @@ async fn admin_user_wireguard_conf_download_400_when_server_lacks_wg_protocol() 
         .oneshot(
             Request::builder()
                 .uri("/admin/users/u1/wireguard/conf/nowg2")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -875,6 +883,7 @@ async fn admin_wireguard_download_visibility_refusal_and_restore_byte_equal() {
                 .oneshot(
                     Request::builder()
                         .uri("/admin/users/dltest/wireguard/conf/dlsrv")
+                        .header("host", "localhost")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -937,6 +946,7 @@ async fn admin_wireguard_download_visibility_refusal_and_restore_byte_equal() {
                 .oneshot(
                     Request::builder()
                         .uri("/admin/users/dltest/wireguard/conf/dlsrv")
+                        .header("host", "localhost")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -984,6 +994,7 @@ async fn admin_user_wireguard_conf_download_refuses_incomplete_keys_without_muta
             .oneshot(
                 Request::builder()
                     .uri("/admin/users/incomplete/wireguard/conf/dlsrv")
+                    .header("host", "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )

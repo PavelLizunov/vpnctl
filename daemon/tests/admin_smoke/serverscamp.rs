@@ -143,6 +143,7 @@ async fn clouding_setup_links_to_clouding_replacement_without_a_token() {
         .clone()
         .oneshot(
             Request::get("/admin/servers/cloud-node/replace-serverscamp")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

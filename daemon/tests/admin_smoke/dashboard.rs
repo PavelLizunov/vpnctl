@@ -375,6 +375,7 @@ async fn dashboard_fleet_uptime_section_omitted_when_no_servers_polled() {
         .oneshot(
             Request::builder()
                 .uri("/admin/activity")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -442,6 +443,7 @@ async fn dashboard_fleet_uptime_section_renders_with_probe_data() {
         .oneshot(
             Request::builder()
                 .uri("/admin/activity")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -519,6 +521,7 @@ async fn dashboard_fleet_uptime_excludes_unpolled_server_from_polled_ratio() {
         .oneshot(
             Request::builder()
                 .uri("/admin/activity")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -550,6 +553,7 @@ async fn dashboard_users_tile_omits_paused_subline_when_zero() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -612,6 +616,7 @@ async fn dashboard_users_tile_renders_paused_subline_when_nonzero() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

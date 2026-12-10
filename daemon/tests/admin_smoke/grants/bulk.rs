@@ -113,6 +113,7 @@ async fn user_create_with_grant_all_renders_checked_checkbox_in_form() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -409,6 +410,7 @@ async fn server_detail_revoke_all_renders_a_required_confirmation_input() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/srv.example/grants")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

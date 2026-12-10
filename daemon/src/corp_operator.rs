@@ -9,7 +9,10 @@ use axum::{
 };
 use tower::ServiceExt;
 
-use crate::{AppState, handlers::auth::BasicAuth};
+use crate::{
+    AppState,
+    handlers::auth::{BasicAuth, OperatorAuth},
+};
 mod actions;
 mod credentials;
 mod views;
@@ -38,6 +41,13 @@ impl OperatorConfig {
         origin: Option<String>,
         install_secret: &str,
     ) -> Self {
+        let auth = BasicAuth::from_parts(user, password, install_secret)
+            .ok()
+            .flatten();
+        Self::from_auth(auth, origin)
+    }
+
+    pub(crate) fn from_auth(auth: Option<BasicAuth>, origin: Option<String>) -> Self {
         let origin = origin.filter(|raw| {
             let Ok(url) = url::Url::parse(raw) else {
                 return false;
@@ -53,12 +63,16 @@ impl OperatorConfig {
         });
         let authority = origin.as_ref().map(|value| value[8..].to_owned());
         Self {
-            auth: BasicAuth::from_parts(user, password, install_secret)
-                .ok()
-                .flatten(),
+            auth,
             origin,
             authority,
             clock: Arc::new(|| chrono::Utc::now().timestamp()),
+        }
+    }
+
+    pub(crate) fn share_admin_sessions(&mut self, admin: &BasicAuth) {
+        if let Some(auth) = &mut self.auth {
+            auth.share_sessions_with(admin);
         }
     }
 
@@ -74,7 +88,17 @@ struct OperatorState {
     config: OperatorConfig,
 }
 
-pub(crate) fn isolate(legacy: Router, app: AppState, config: OperatorConfig) -> Router {
+fn is_operator_path(path: &str) -> bool {
+    path == "/admin/corp" || path.starts_with("/admin/corp/")
+}
+
+pub(crate) fn isolate(
+    legacy: Router,
+    app: AppState,
+    config: OperatorConfig,
+    allow_legacy_alias_redirects: bool,
+) -> Router {
+    let operator_configured = config.auth.is_some();
     let canonical_origin = config.origin.clone();
     let canonical_authority = config.authority.clone();
     let operator = Router::new()
@@ -92,7 +116,11 @@ pub(crate) fn isolate(legacy: Router, app: AppState, config: OperatorConfig) -> 
         let canonical_authority = canonical_authority.clone();
         async move {
             let path = request.uri().path();
-            if (path == "/admin" || path.starts_with("/admin/"))
+            let operator_path = is_operator_path(path);
+            let admin_path = path == "/admin" || path.starts_with("/admin/");
+            if operator_configured
+                && admin_path
+                && (operator_path || allow_legacy_alias_redirects)
                 && let (Some(origin), Some(authority)) = (canonical_origin.as_deref(), canonical_authority.as_deref())
                 && authority.ends_with(".ts.net")
                 && let Some(short) = authority.split('.').next()
@@ -108,7 +136,7 @@ pub(crate) fn isolate(legacy: Router, app: AppState, config: OperatorConfig) -> 
                 }
                 return Ok(crate::corp_portal::secure(error(StatusCode::FORBIDDEN, "Откройте панель через её защищённый HTTPS-адрес и повторите действие.")));
             }
-            if path != "/admin/corp" && !path.starts_with("/admin/corp/") {
+            if !operator_path {
                 return legacy.oneshot(request).await;
             }
             let response = operator.oneshot(request).await?;
@@ -156,16 +184,8 @@ async fn handle(
     axum::extract::State(state): axum::extract::State<OperatorState>,
     request: Request,
 ) -> Response {
-    let result = process(&state, request).await;
-    match result {
-        Ok(mut response) => {
-            if let Some(auth) = &state.config.auth
-                && let Ok(cookie) = HeaderValue::from_str(&auth.operator_session_cookie())
-            {
-                response.headers_mut().append("set-cookie", cookie);
-            }
-            response
-        }
+    match process(&state, request).await {
+        Ok(response) => response,
         Err(error) => *error,
     }
 }
@@ -222,9 +242,10 @@ async fn process(state: &OperatorState, request: Request) -> Result<Response> {
     {
         return Err(fail(StatusCode::BAD_REQUEST));
     }
-    if !auth.authenticate_operator(headers).await {
-        return Err(fail(StatusCode::UNAUTHORIZED));
-    }
+    let authenticated = auth
+        .authenticate_operator(headers)
+        .await
+        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED))?;
     if request.uri().query().is_some() {
         return Err(fail(StatusCode::UNPROCESSABLE_ENTITY));
     }
@@ -234,6 +255,23 @@ async fn process(state: &OperatorState, request: Request) -> Result<Response> {
     {
         return Err(fail(StatusCode::FORBIDDEN));
     }
+    let mut response = dispatch(state, request, origin, auth).await?;
+    if authenticated == OperatorAuth::Password
+        && let Some(cookie) = auth.operator_session_cookie()
+        && let Ok(cookie) = HeaderValue::from_str(&cookie)
+    {
+        response.headers_mut().append("set-cookie", cookie);
+    }
+    Ok(response)
+}
+
+async fn dispatch(
+    state: &OperatorState,
+    request: Request,
+    origin: &str,
+    auth: &BasicAuth,
+) -> Result<Response> {
+    let headers = request.headers();
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
     if method == Method::GET {

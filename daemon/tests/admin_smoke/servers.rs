@@ -633,6 +633,7 @@ async fn servers_update_kernels_all_sse_cross_site_is_403() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/update-kernels-all/sse")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1010,6 +1011,7 @@ async fn admin_server_delete_under_write_lock_returns_pending_then_finishes() {
         .oneshot(
             Request::builder()
                 .uri(confirm_path.as_str())
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1036,6 +1038,7 @@ async fn admin_server_delete_under_write_lock_returns_pending_then_finishes() {
             .oneshot(
                 Request::builder()
                     .uri(confirm_path.as_str())
+                    .header("host", "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )

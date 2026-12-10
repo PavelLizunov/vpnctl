@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::upstream::{
@@ -23,6 +24,26 @@ const MOCK_MODEL: &str = "synthetic-p100-model";
 
 fn messages() -> Value {
     json!([{"role": "user", "content": "hello"}])
+}
+
+#[tokio::test(start_paused = true)]
+async fn telegram_upload_deadline_does_not_reset_after_a_chunk() {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    let body = Body::from_stream(ReceiverStream::new(receiver));
+    let mut upload = super::TimedTelegramUpload {
+        body: body.into_data_stream(),
+        deadline: Some(Box::pin(tokio::time::sleep(Duration::from_secs(15)))),
+    };
+    tokio::time::advance(Duration::from_secs(10)).await;
+    sender.send(Ok(Bytes::from_static(b"{"))).await.unwrap();
+    assert_eq!(
+        upload.next().await.unwrap().unwrap(),
+        Bytes::from_static(b"{")
+    );
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(upload.next().await.unwrap().is_err());
+    assert!(upload.next().await.is_none());
 }
 
 #[test]
@@ -154,6 +175,7 @@ enum ChatMode {
     HeadersDelay,
     BodyDelay,
     SseIdle,
+    SseBackpressure,
 }
 
 #[derive(Clone)]
@@ -254,6 +276,15 @@ async fn mock_chat(State(state): State<MockState>) -> Response {
                 .body(Body::from_stream(ReceiverStream::new(receiver)))
                 .unwrap()
         }
+        ChatMode::SseBackpressure => {
+            let frame = Bytes::from(format!("data: {}\n\n", "x".repeat(32 * 1024)));
+            let frames = (0..64).map(move |_| Ok::<_, std::io::Error>(frame.clone()));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(tokio_stream::iter(frames)))
+                .unwrap()
+        }
     }
 }
 
@@ -345,4 +376,36 @@ async fn sse_idle_timeout_ends_body_and_releases_admission() {
     assert!(String::from_utf8_lossy(&bytes).contains("upstream_timeout"));
     wait_available(&p100).await;
     assert_eq!(mock.chats(), 1, "a timeout must not retry inference");
+}
+
+#[tokio::test]
+async fn sse_backpressure_releases_admission_while_the_client_keeps_the_body_open() {
+    let mock = MockUpstream::start(ChatMode::SseBackpressure).await;
+    let p100 = P100::for_tests_with_timeouts(
+        mock.base(),
+        MOCK_MODEL,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+    );
+    let outcome = p100
+        .chat(json!({"messages": messages(), "stream": true}))
+        .await
+        .unwrap();
+    let ChatOutcome::Stream {
+        response,
+        admission,
+    } = outcome
+    else {
+        panic!("expected a stream");
+    };
+    let body = super::stream_response(response, admission, p100.sse_idle_timeout()).into_body();
+    assert_eq!(p100.admission_available_for_tests(), 0);
+    wait_available(&p100).await;
+
+    assert!(
+        axum::body::to_bytes(body, 1024 * 1024).await.is_err(),
+        "downstream timeout must terminate with a stream error instead of clean EOF"
+    );
+    assert_eq!(mock.chats(), 1);
 }

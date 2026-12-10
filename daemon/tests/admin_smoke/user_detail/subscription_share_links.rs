@@ -94,7 +94,7 @@ async fn admin_user_detail_renders_qr_grants_and_share_links() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/u0")
-                .header("host", "192.168.0.236:18402")
+                .header("host", "127.0.0.1:18402")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -109,7 +109,7 @@ async fn admin_user_detail_renders_qr_grants_and_share_links() {
         html.contains("border: 1px solid var(--rule)"),
         "QR card border styling missing"
     );
-    let expected_url = format!("http://192.168.0.236:18402/sub/{token}");
+    let expected_url = format!("http://127.0.0.1:18402/sub/{token}");
     assert!(
         html.contains(&expected_url),
         "sub URL should use the Host header (expected {expected_url})"
@@ -126,7 +126,7 @@ async fn admin_user_detail_renders_qr_grants_and_share_links() {
                 .oneshot(
                     Request::builder()
                         .uri(uri)
-                        .header("host", "192.168.0.236:18402")
+                        .header("host", "127.0.0.1:18402")
                         .body(Body::empty())
                         .unwrap(),
                 )

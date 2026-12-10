@@ -17,6 +17,7 @@ async fn probe_all_csrf_rejection_missing_or_mismatched_origin() {
     let req = Request::builder()
         .method("POST")
         .uri("/admin/monitoring/probe-all")
+        .header("host", "localhost")
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -55,6 +56,7 @@ async fn probe_all_rejects_get_method() {
     let req = Request::builder()
         .method("GET")
         .uri("/admin/monitoring/probe-all")
+        .header("host", "localhost")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();

@@ -315,7 +315,7 @@ the user's Delivery tab and deploy the server.
 
 | Goal | Web | CLI |
 |---|---|---|
-| Add a new server | `/admin/servers/new` wizard, SSE-streamed bootstrap | `vpnctl bootstrap <id> --address <ip>` (password via `--root-password` or `VPNCTL_ROOT_PW`), then `vpnctl deploy <id>` |
+| Add a new server | `/admin/servers/new` wizard, SSE-streamed bootstrap | `vpnctl bootstrap <id> --address <ip> --trusted-fingerprint <SHA256:...>` (password via `--root-password` or `VPNCTL_ROOT_PW`; pass `--accept-new-host-key` only for explicit first-contact trust), then `vpnctl deploy <id>` |
 | Add a user | `/admin/users` + form | `vpnctl user add <name>` |
 | Grant a user access to a server | `/admin/users/<id>` per-server toggle | `vpnctl grant <user> <server>` |
 | Get subscription URL / QR / config | `/admin/users/<id>` (clipboard / QR / `.conf` download) | `vpnctl sub <user>` |

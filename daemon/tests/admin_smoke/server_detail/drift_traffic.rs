@@ -548,6 +548,7 @@ async fn server_detail_renders_traffic_gap_section() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/gaptest/activity")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

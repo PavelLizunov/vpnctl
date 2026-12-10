@@ -107,6 +107,7 @@ async fn internal_error_body_does_not_leak_anyhow_chain() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/no-such-user")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -139,6 +140,7 @@ async fn search_empty_q_renders_prompt_no_groups() {
         .oneshot(
             Request::builder()
                 .uri("/admin/search")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -178,6 +180,7 @@ async fn search_finds_user_by_id_substring() {
         .oneshot(
             Request::builder()
                 .uri("/admin/search?q=nini")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -222,6 +225,7 @@ async fn search_finds_server_by_address_substring() {
         .oneshot(
             Request::builder()
                 .uri("/admin/search?q=198.51.100")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -247,6 +251,7 @@ async fn search_zero_hits_renders_friendly_empty_state() {
         .oneshot(
             Request::builder()
                 .uri("/admin/search?q=nothing-matches-this")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
