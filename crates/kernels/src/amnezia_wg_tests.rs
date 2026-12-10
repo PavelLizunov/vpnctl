@@ -476,6 +476,139 @@ fn render_config_uses_egress_placeholder_not_hardcoded_eth0() {
 }
 
 #[test]
+fn firewall_hooks_insert_and_remove_every_deny_rule_before_allowing_forwarding() {
+    let server = dummy_server();
+    let secrets = server_secrets();
+    let ctx = RenderCtx::new(&server, &secrets);
+    let config = AmneziaWg::new()
+        .render_config(&ctx, &[], &[&WireGuard::new()])
+        .unwrap();
+    let config = std::str::from_utf8(&config).unwrap();
+    let hook = |key| {
+        config
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap()
+            .replace("%i", "awg0")
+            .replace(EGRESS_IFACE_PLACEHOLDER, "eth0")
+    };
+    let up = hook("PostUp = ");
+    let down = hook("PostDown = ");
+    let mock = r#"
+        PATH=
+        declare -A rules
+        xtables() {
+            local tool=$1 operation=$3
+            [ "$2" = -w ] || return 2
+            shift 3
+            local rule="$tool $*"
+            case "$operation" in
+                -C) [ "${rules[$rule]:-}" = 1 ]; return $? ;;
+                -I|-A) [ "${rules[$rule]:-}" != 1 ] || return 2; rules[$rule]=1 ;;
+                -D) [ "${rules[$rule]:-}" = 1 ] || return 2; unset 'rules[$rule]' ;;
+                *) return 2 ;;
+            esac
+            printf '%s %s\n' "$operation" "$rule"
+        }
+        iptables() { xtables iptables "$@"; }
+        if [ "$IPV6" = yes ]; then
+            ip6tables() { xtables ip6tables "$@"; }
+        fi
+    "#;
+    for ipv6 in ["yes", "no"] {
+        let output = std::process::Command::new("bash")
+            .args(["-c", &format!("{mock}\n{up}\n{up}\n{down}\n{down}")])
+            .env("IPV6", ipv6)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let commands = String::from_utf8(output.stdout).unwrap();
+        let mut input_expected = vec!["-I iptables INPUT -i awg0 -j DROP".to_string()];
+        if ipv6 == "yes" {
+            input_expected.push("-I ip6tables INPUT -i awg0 -j DROP".to_string());
+        }
+        let mut forward_deny = Vec::new();
+        for cidr in crate::USER_TRAFFIC_DENIED_CIDRS {
+            let tool = if cidr.contains(':') {
+                if ipv6 == "no" {
+                    continue;
+                }
+                "ip6tables"
+            } else {
+                "iptables"
+            };
+            forward_deny.push(format!("-I {tool} FORWARD -i awg0 -d {cidr} -j DROP"));
+        }
+        let nat = "iptables POSTROUTING -t nat -s 10.66.0.0/24 -o eth0 -j MASQUERADE";
+        let forward = "iptables FORWARD -i awg0 -j ACCEPT";
+        let mut expected = input_expected.clone();
+        expected.extend(forward_deny.iter().cloned());
+        expected.extend([
+            format!("-A {nat}"),
+            format!("-A {forward}"),
+            format!("-D {forward}"),
+            format!("-D {nat}"),
+        ]);
+        expected.extend(forward_deny.iter().map(|rule| rule.replacen("-I", "-D", 1)));
+        expected.extend(
+            input_expected
+                .iter()
+                .map(|rule| rule.replacen("-I", "-D", 1)),
+        );
+        assert_eq!(commands.lines().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn apply_script_stops_using_old_hooks_before_activating_changed_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join("bin");
+    let config_dir = root.join("etc/amnezia/amneziawg");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let stub = bin.join("awg-quick");
+    std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = config_dir.join("awg0.conf");
+    let log = root.join("actions");
+    std::fs::write(&config, "PostUp = old hook\n").unwrap();
+    std::fs::write(config_dir.join("awg0.conf.new"), "PostUp = new hook\n").unwrap();
+    let script = awg_apply_script().replace("/etc/", &format!("{}/etc/", root.display()));
+    let mocks = r#"
+        ip() { :; }
+        sysctl() { :; }
+        chown() { :; }
+        systemctl() {
+            case "$1" in
+                is-active) printf 'active\n' ;;
+                stop|reload-or-restart)
+                    printf '%s %s\n' "$1" "$(cat "$TEST_CONFIG")" >> "$TEST_LOG" ;;
+            esac
+        }
+    "#;
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = std::process::Command::new("sh")
+        .args(["-c", &format!("{mocks}\n{script}")])
+        .env("PATH", path)
+        .env("TEST_CONFIG", config)
+        .env("TEST_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "stop PostUp = old hook\nreload-or-restart PostUp = new hook\n"
+    );
+}
+
+#[test]
 fn apply_script_failed_reload_rolls_back_without_leaking_keys() {
     let dir = tempfile::TempDir::new().unwrap();
     let root = dir.path();

@@ -164,10 +164,9 @@ fn render_config_counts_every_user_on_loopback_v2ray_api() {
 
 #[test]
 fn managed_install_requires_v2ray_api_and_blocks_apt_clobber() {
-    let uploaded_sing_box = "/tmp/vpnctl-sing-box.123.1";
-    let uploaded_helper = "/tmp/vpnctl-singbox-stats-helper.123.1";
-    let script = install_managed_artifacts_script(uploaded_sing_box, uploaded_helper);
-    let cleanup = cleanup_remote_artifacts_script(uploaded_sing_box, uploaded_helper);
+    let stage = "/var/tmp/vpnctl-singbox-stage.Ab123x";
+    let script = install_managed_artifacts_script(stage, "sb-fixture-digest", "sh-fixture-digest");
+    let cleanup = cleanup_remote_artifacts_script(stage);
     assert!(script.contains("with_v2ray_api"));
     assert!(script.contains("apt-mark hold sing-box"));
     assert!(script.contains("sing-box.vpnctl-stock"));
@@ -183,21 +182,19 @@ fn managed_install_requires_v2ray_api_and_blocks_apt_clobber() {
     assert!(script.contains("sing-box.rollback-new"));
     assert!(script.contains("$LIVE_HELPER.rollback-new"));
     assert!(script.contains("systemctl is-active --quiet sing-box"));
-    assert!(script.contains("install -m 0755 \"$UPLOADED_SB\" \"$MANAGED_SB\""));
+    assert!(script.contains("install -m 0600 \"$UPLOAD_STAGE/sing-box\" \"$MANAGED_SB\""));
     assert!(script.contains("trap cleanup_stages EXIT"));
     assert!(script.contains("exec 9>/run/lock/vpnctl-singbox-install.lock"));
     assert!(
         script.find("flock -w 300 9") < script.find("cp -a /usr/bin/sing-box"),
         "the node-local lock must cover every shared backup and live path"
     );
-    assert!(script.contains("UPLOADED_SB=/tmp/vpnctl-sing-box.123.1"));
-    assert!(script.contains("UPLOADED_HELPER=/tmp/vpnctl-singbox-stats-helper.123.1"));
-    assert!(cleanup.contains(uploaded_sing_box));
-    assert!(cleanup.contains(uploaded_helper));
+    assert!(script.contains(&format!("UPLOAD_STAGE='{stage}'")));
+    assert_eq!(cleanup, format!("rm -rf -- '{stage}'"));
     assert!(
-        script.find("install -m 0755 \"$UPLOADED_SB\" \"$MANAGED_SB\"")
+        script.find("install -m 0600 \"$UPLOAD_STAGE/sing-box\" \"$MANAGED_SB\"")
             < script.find("\"$MANAGED_SB\" version"),
-        "the uploaded binary must move off noexec /tmp before execution"
+        "the uploaded binary must move onto executable storage before execution"
     );
     assert!(
         script.contains("cmp -s"),
@@ -281,16 +278,18 @@ fn resolve_sing_box_artifact_path_resolves_expected_arch_defaults_and_overrides(
 }
 
 #[test]
-fn managed_upload_paths_are_unique_and_shell_safe() {
-    let first = remote_artifact_paths();
-    let second = remote_artifact_paths();
-    assert_ne!(first, second);
-    for path in [first.0, first.1, second.0, second.1] {
-        assert!(path.starts_with("/tmp/vpnctl-"));
-        assert!(
-            path.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.'))
-        );
+fn managed_upload_rejects_unexpected_staging_paths() {
+    let path = "/var/tmp/vpnctl-singbox-stage.Ab123x";
+    assert_eq!(remote_artifact_stage(&format!("{path}\n")).unwrap(), path);
+    for invalid in [
+        "",
+        "/var/tmp",
+        "/var/tmp/vpnctl-singbox-stage.abcdef/child",
+        "/var/tmp/vpnctl-singbox-stage.abcd../",
+        "/var/tmp/vpnctl-singbox-stage.abcd;x",
+        "/var/tmp/vpnctl-singbox-stage.Abc123\n/somewhere-else",
+    ] {
+        assert!(remote_artifact_stage(invalid).is_err(), "{invalid:?}");
     }
 }
 
@@ -316,9 +315,109 @@ fn setup_script_provisions_shared_tls_cert() {
         "cert generation must be guarded on absence (idempotent)"
     );
     assert!(
-        s.contains("chmod 600 /etc/sing-box/key.pem"),
-        "private key must be mode 0600"
+        s.contains("chmod 0640 \"$tls_stage/key.pem\"")
+            && s.contains("-m 0640 /etc/sing-box/key.pem"),
+        "only root and the sing-box group may read the private key"
     );
+}
+
+fn provision_test_tls(directory: &std::path::Path) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stubs = tempfile::tempdir().unwrap();
+    let apt_stub = stubs.path().join("apt-get");
+    std::fs::write(&apt_stub, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&apt_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (head, _) = SING_BOX_SETUP_SCRIPT.split_once("    NEED=0").unwrap();
+    let snippet = format!("{head}{SING_BOX_TLS_PROVISION_SCRIPT}")
+        .replace("/etc/sing-box", directory.to_str().unwrap())
+        .replace("-o root -g sing-box ", "");
+    let mocks = r#"
+        chown() {
+            if [ "$1" = -h ]; then shift; fi
+            [ "$1" = root:sing-box ]
+        }
+        openssl() {
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -keyout) key=$2; shift ;;
+                    -out) cert=$2; shift ;;
+                esac
+                shift
+            done
+            [ "$(stat -c %a "$(dirname "$key")")" = 700 ]
+            printf 'fixture key\n' > "$key"
+            printf 'fixture cert\n' > "$cert"
+        }
+    "#;
+    let path = format!(
+        "{}:{}",
+        stubs.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    std::process::Command::new("sh")
+        .args(["-c", &format!("{mocks}\n{snippet}")])
+        .env("PATH", path)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn setup_tls_publishes_private_key_and_migrates_existing_pair_without_rotation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("sing-box");
+    let cert = config.join("cert.pem");
+    let key = config.join("key.pem");
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for existing_pair in [false, true] {
+        let (cert_bytes, key_bytes) = if existing_pair {
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o777)).unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o666)).unwrap();
+            std::fs::write(&cert, "old cert\n").unwrap();
+            std::fs::write(&key, "old key\n").unwrap();
+            ("old cert\n", "old key\n")
+        } else {
+            ("fixture cert\n", "fixture key\n")
+        };
+        let output = provision_test_tls(&config);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read_to_string(&cert).unwrap(), cert_bytes);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), key_bytes);
+        assert_eq!(mode(&config), 0o750);
+        assert_eq!(mode(&key), 0o640);
+        assert_eq!(mode(&cert), 0o644);
+        assert_eq!(std::fs::read_dir(&config).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn setup_tls_refuses_links_for_config_directory_and_each_tls_file() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    let config = dir.path().join("sing-box");
+    std::fs::create_dir(&outside).unwrap();
+    symlink(&outside, &config).unwrap();
+    assert!(!provision_test_tls(&config).status.success());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+
+    // Dangling links are refused as well as links with existing targets.
+    for filename in ["cert.pem", "key.pem"] {
+        let link = config.join(filename);
+        symlink(outside.join(filename), &link).unwrap();
+        let output = provision_test_tls(&config);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_file(link).unwrap();
+    }
 }
 
 #[test]
@@ -1532,6 +1631,83 @@ fn apply_script_restart_failure_reaches_rollback() {
     );
 }
 
+fn managed_install_fixture(root: &std::path::Path, binary: &str, helper: &str) -> String {
+    let stage = root.join("upload-stage");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("sing-box"), binary).unwrap();
+    std::fs::write(stage.join("singbox-stats-helper"), helper).unwrap();
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    std::fs::create_dir_all(root.join("run/lock")).unwrap();
+    install_managed_artifacts_script(
+        stage.to_str().unwrap(),
+        &format!("{:x}", Sha256::digest(binary.as_bytes())),
+        &format!("{:x}", Sha256::digest(helper.as_bytes())),
+    )
+    .replace(
+        "/usr/local/libexec",
+        &format!("{}/usr/local/libexec", root.display()),
+    )
+    .replace(
+        "/usr/bin/sing-box",
+        &format!("{}/usr/bin/sing-box", root.display()),
+    )
+    .replace("/run/lock", &format!("{}/run/lock", root.display()))
+    .replace("-o root -g root ", "")
+}
+
+#[test]
+fn managed_install_verifies_both_digests_before_executing_or_replacing_artifacts() {
+    for corrupt in ["sing-box", "singbox-stats-helper"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let binary = "#!/bin/sh\ntouch \"$TEST_ROOT/executed\"\necho with_v2ray_api\n";
+        let script = managed_install_fixture(root, binary, "fixture helper");
+        let stage = root.join("upload-stage");
+        std::fs::write(stage.join(corrupt), format!("{binary}\n# changed")).unwrap();
+        let live = root.join("usr/bin/sing-box");
+        std::fs::write(&live, b"OLD").unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("TEST_ROOT", root)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("SHA-256 verification failed"));
+        assert!(!root.join("executed").exists());
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(&live).unwrap(), b"OLD");
+        assert_eq!(
+            std::fs::read_dir(root.join("usr/local/libexec/vpnctl"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn managed_install_cleans_both_staging_directories_on_signals() {
+    for signal in ["HUP", "INT", "TERM"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let script = managed_install_fixture(root, "fixture binary", "fixture helper");
+        let script =
+            format!("chmod() {{ command chmod \"$@\"; kill -s {signal} \"$$\"; }}\n{script}");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{signal}: {output:?}");
+        assert!(!root.join("upload-stage").exists());
+        assert_eq!(
+            std::fs::read_dir(root.join("usr/local/libexec/vpnctl"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
 #[test]
 fn managed_install_restarts_active_vlessws_and_rolls_back_on_failure() {
     use std::os::unix::fs::PermissionsExt;
@@ -1539,27 +1715,12 @@ fn managed_install_restarts_active_vlessws_and_rolls_back_on_failure() {
     for (active, fail_restart) in [(false, false), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
-        std::fs::create_dir_all(root.join("run/lock")).unwrap();
         let live = root.join("usr/bin/sing-box");
-        let uploaded = root.join("uploaded-sing-box");
-        let helper = root.join("uploaded-helper");
         let old = "#!/bin/sh\necho old-with_v2ray_api\n";
         let new = "#!/bin/sh\necho new-with_v2ray_api\n";
+        let script = managed_install_fixture(root, new, "fixture helper");
         std::fs::write(&live, old).unwrap();
-        std::fs::write(&uploaded, new).unwrap();
-        std::fs::write(&helper, "fixture helper").unwrap();
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let script = install_managed_artifacts_script(
-            &uploaded.to_string_lossy(),
-            &helper.to_string_lossy(),
-        )
-        .replace(
-            "/usr/local/libexec",
-            &format!("{}/usr/local/libexec", root.display()),
-        )
-        .replace("/usr/bin/sing-box", &live.to_string_lossy())
-        .replace("/run/lock", &format!("{}/run/lock", root.display()));
         let log = root.join("systemctl.log");
         let failed = root.join("restart-failed");
         let mocks = format!(
@@ -1596,6 +1757,16 @@ fn managed_install_restarts_active_vlessws_and_rolls_back_on_failure() {
         assert_eq!(
             std::fs::read_to_string(&live).unwrap(),
             if fail_restart { old } else { new }
+        );
+        assert!(!root.join("upload-stage").exists());
+        assert!(
+            std::fs::read_dir(root.join("usr/local/libexec/vpnctl"))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".artifact-stage."))
         );
         let commands = std::fs::read_to_string(log).unwrap();
         let restarts = commands
@@ -1662,26 +1833,11 @@ fn managed_install_starts_and_verifies_inactive_service_with_unchanged_binary() 
     {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
-        std::fs::create_dir_all(root.join("run/lock")).unwrap();
         let live = root.join("usr/bin/sing-box");
-        let uploaded = root.join("uploaded-sing-box");
-        let helper = root.join("uploaded-helper");
         let binary = "#!/bin/sh\necho with_v2ray_api\n";
+        let script = managed_install_fixture(root, binary, "fixture helper");
         std::fs::write(&live, binary).unwrap();
-        std::fs::write(&uploaded, binary).unwrap();
-        std::fs::write(&helper, "fixture helper").unwrap();
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let script = install_managed_artifacts_script(
-            &uploaded.to_string_lossy(),
-            &helper.to_string_lossy(),
-        )
-        .replace(
-            "/usr/local/libexec",
-            &format!("{}/usr/local/libexec", root.display()),
-        )
-        .replace("/usr/bin/sing-box", &live.to_string_lossy())
-        .replace("/run/lock", &format!("{}/run/lock", root.display()));
         let log = root.join("systemctl.log");
         let mocks = format!(
             r#"

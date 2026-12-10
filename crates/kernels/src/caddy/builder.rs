@@ -143,13 +143,23 @@ pub(crate) fn caddy_runtime_provision_script() -> String {
         set -eu
         id caddy >/dev/null 2>&1 \
             || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy
-        install -d -o caddy -g caddy -m 0755 /var/lib/caddy /var/www/naive-site
+        install -d -o caddy -g caddy -m 0755 /var/lib/caddy
         install -d -m 0755 /etc/caddy
 
         # Masquerade site (constant — provisioned here).
-        cat > /var/www/naive-site/index.html <<'NAIVE_SITE_EOF'
+        test ! -L /var/www/naive-site
+        install -d -o root -g root -m 0755 /var/www/naive-site
+        (
+            index_stage=$(mktemp /var/www/naive-site/.index.html.XXXXXX)
+            trap 'rm -f -- "$index_stage"' EXIT
+            trap 'exit 1' HUP INT TERM
+            cat > "$index_stage" <<'NAIVE_SITE_EOF'
 {site}NAIVE_SITE_EOF
-        chown -R caddy:caddy /var/www/naive-site
+            chown root:root "$index_stage"
+            chmod 0644 "$index_stage"
+            mv -fT -- "$index_stage" /var/www/naive-site/index.html
+            find /var/www/naive-site -mindepth 1 -maxdepth 1 ! -name index.html -exec rm -rf -- {{}} +
+        )
 
         # systemd unit. Type=notify + CAP_NET_BIND_SERVICE so the non-root
         # caddy user can bind 80/443.

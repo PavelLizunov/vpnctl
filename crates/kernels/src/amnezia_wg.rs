@@ -88,13 +88,96 @@ struct EnvelopePeer {
 
 const EGRESS_IFACE_PLACEHOLDER: &str = "__EGRESS_IFACE__";
 
+fn ipv4_network_cidr(address_cidr: &str) -> Result<String> {
+    let (ip_str, prefix_str) = address_cidr.split_once('/').ok_or_else(|| {
+        CoreError::Render(format!(
+            "amneziawg address_cidr missing prefix: {address_cidr}"
+        ))
+    })?;
+    let ip: std::net::Ipv4Addr = ip_str.parse().map_err(|e| {
+        CoreError::Render(format!(
+            "amneziawg address_cidr invalid IPv4 '{ip_str}': {e}"
+        ))
+    })?;
+    let prefix: u32 = prefix_str.parse().map_err(|e| {
+        CoreError::Render(format!(
+            "amneziawg address_cidr invalid prefix '{prefix_str}': {e}"
+        ))
+    })?;
+    if prefix > 32 {
+        return Err(CoreError::Render(format!(
+            "amneziawg address_cidr prefix out of range: {prefix}"
+        )));
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let network = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    Ok(format!("{network}/{prefix}"))
+}
+
+fn awg_firewall_hooks(subnet: &str) -> String {
+    let input_deny = "firewall_rule iptables -I INPUT -i %i -j DROP; \
+         if command -v ip6tables >/dev/null 2>&1; then \
+         firewall_rule ip6tables -I INPUT -i %i -j DROP; fi";
+    let deny = format!(
+        "for cidr in {}; do \
+         case \"$cidr\" in \
+         *:*) command -v ip6tables >/dev/null 2>&1 || continue; firewall=ip6tables ;; \
+         *) firewall=iptables ;; esac; \
+         firewall_rule \"$firewall\" -I FORWARD -i %i -d \"$cidr\" -j DROP; done",
+        crate::USER_TRAFFIC_DENIED_CIDRS.join(" "),
+    );
+    let nat = format!(
+        "firewall_rule iptables -A POSTROUTING -t nat -s {subnet} -o {EGRESS_IFACE_PLACEHOLDER} -j MASQUERADE"
+    );
+    let forward = "firewall_rule iptables -A FORWARD -i %i -j ACCEPT";
+    // Block all node-local services on tunnel ingress (including the node's
+    // public IP; outer UDP handshakes arrive on the physical interface, not %i),
+    // insert FORWARD denies ahead of ACCEPT, and scope NAT to the AWG subnet.
+    format!(
+        "PostUp = set -e; firewall_rule() {{ firewall_cmd=$1; action=$2; shift 2; \
+         \"$firewall_cmd\" -w -C \"$@\" 2>/dev/null || \"$firewall_cmd\" -w \"$action\" \"$@\"; }}; \
+         {input_deny}; {deny}; {nat}; {forward}\n\
+         PostDown = failed=0; firewall_rule() {{ firewall_cmd=$1; shift 2; \
+         if \"$firewall_cmd\" -w -C \"$@\" 2>/dev/null; then \
+         \"$firewall_cmd\" -w -D \"$@\" || failed=1; fi; }}; \
+         {forward}; {nat}; {deny}; {input_deny}; test \"$failed\" = 0\n"
+    )
+}
+
 fn awg_apply_script() -> String {
     format!(
         r#"
             set -eu
             umask 077
             _awgval=
+            HAD_PREV=0
+            HOOKS_CHANGED=0
+            ROLLBACK_ON_EXIT=0
+            rollback_awg() {{
+                if [ "$HAD_PREV" = 1 ] && [ -f /etc/amnezia/amneziawg/awg0.conf.bak ]; then
+                    echo "rolling back to previous awg0 config" >&2
+                    if [ "$HOOKS_CHANGED" = 1 ]; then systemctl stop awg-quick@awg0 || true; fi
+                    mv /etc/amnezia/amneziawg/awg0.conf.bak /etc/amnezia/amneziawg/awg0.conf || true
+                    chown root:root /etc/amnezia/amneziawg/awg0.conf || true
+                    chmod 0600 /etc/amnezia/amneziawg/awg0.conf || true
+                    systemctl reload-or-restart awg-quick@awg0 || true
+                else
+                    echo "no previous config — removing failed deploy" >&2
+                    systemctl stop awg-quick@awg0 || true
+                    systemctl disable awg-quick@awg0 || true
+                    rm -f /etc/amnezia/amneziawg/awg0.conf
+                fi
+            }}
             cleanup() {{
+                if [ "$ROLLBACK_ON_EXIT" = 1 ]; then
+                    ROLLBACK_ON_EXIT=0
+                    set +e
+                    rollback_awg
+                fi
                 rm -f /etc/amnezia/amneziawg/awg0.conf.new
                 if [ -n "$_awgval" ]; then rm -rf "$_awgval"; fi
             }}
@@ -135,16 +218,28 @@ fn awg_apply_script() -> String {
 
             # ── Snapshot the live config for rollback (only if it
             #    exists — first deploy has none; -a preserves perms).
-            HAD_PREV=0
             if [ -f /etc/amnezia/amneziawg/awg0.conf ]; then
                 cp -a /etc/amnezia/amneziawg/awg0.conf /etc/amnezia/amneziawg/awg0.conf.bak.new
                 mv /etc/amnezia/amneziawg/awg0.conf.bak.new /etc/amnezia/amneziawg/awg0.conf.bak
                 HAD_PREV=1
+                firewall_hooks() {{ sed -n '/^PostUp[[:space:]]*=/p; /^PostDown[[:space:]]*=/p' "$1"; }}
+                if [ "$(firewall_hooks /etc/amnezia/amneziawg/awg0.conf)" != \
+                     "$(firewall_hooks /etc/amnezia/amneziawg/awg0.conf.new)" ]; then
+                    HOOKS_CHANGED=1
+                fi
             fi
 
+            chown root:root /etc/amnezia/amneziawg/awg0.conf.new
+            chmod 0600 /etc/amnezia/amneziawg/awg0.conf.new
+            # Arm rollback before the first live mutation so any failure or signal
+            # restores the previous active tunnel.
+            ROLLBACK_ON_EXIT=1
+            # A reload only syncs peers. Stop with the old config so awg-quick
+            # runs its old PostDown before the new config's PostUp takes effect.
+            if [ "$HOOKS_CHANGED" = 1 ] && systemctl is-active --quiet awg-quick@awg0; then
+                systemctl stop awg-quick@awg0
+            fi
             mv /etc/amnezia/amneziawg/awg0.conf.new /etc/amnezia/amneziawg/awg0.conf
-            chown root:root /etc/amnezia/amneziawg/awg0.conf
-            chmod 0600 /etc/amnezia/amneziawg/awg0.conf
 
             systemctl enable awg-quick@awg0 >/dev/null 2>&1 || true
             # A failed reload/restart goes straight to the rollback below: under
@@ -160,6 +255,7 @@ fn awg_apply_script() -> String {
                 for i in 1 2 3 4 5 6 7 8; do
                     state=$(systemctl is-active awg-quick@awg0 || true)
                     if [ "$state" = "active" ]; then
+                        ROLLBACK_ON_EXIT=0
                         rm -f /etc/amnezia/amneziawg/awg0.conf.bak
                         exit 0
                     fi
@@ -167,21 +263,9 @@ fn awg_apply_script() -> String {
                 done
             fi
 
-            # Failed to come up. Dump diagnostics, then ROLL BACK.
+            # Failed to come up. Dump diagnostics, then EXIT trap rolls back.
             echo "awg-quick@awg0 did not become active. Last 20 log lines:" >&2
             journalctl -u awg-quick@awg0 --no-pager -n 20 >&2 || true
-            if [ "$HAD_PREV" = 1 ] && [ -f /etc/amnezia/amneziawg/awg0.conf.bak ]; then
-                echo "rolling back to previous awg0 config" >&2
-                mv /etc/amnezia/amneziawg/awg0.conf.bak /etc/amnezia/amneziawg/awg0.conf || true
-                chown root:root /etc/amnezia/amneziawg/awg0.conf || true
-                chmod 0600 /etc/amnezia/amneziawg/awg0.conf || true
-                systemctl reload-or-restart awg-quick@awg0 || true
-            else
-                echo "no previous config — removing failed deploy" >&2
-                systemctl stop awg-quick@awg0 || true
-                systemctl disable awg-quick@awg0 || true
-                rm -f /etc/amnezia/amneziawg/awg0.conf
-            fi
             exit 1
         "#,
         placeholder = EGRESS_IFACE_PLACEHOLDER,
@@ -245,12 +329,8 @@ impl Kernel for AmneziaWg {
             out.push_str(&format!("{ini_key} = {value}\n"));
         }
 
-        out.push_str(&format!(
-            "PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o {EGRESS_IFACE_PLACEHOLDER} -j MASQUERADE\n",
-        ));
-        out.push_str(&format!(
-            "PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o {EGRESS_IFACE_PLACEHOLDER} -j MASQUERADE\n",
-        ));
+        let subnet = ipv4_network_cidr(&env.address_cidr)?;
+        out.push_str(&awg_firewall_hooks(&subnet));
 
         for peer in &env.peers {
             out.push('\n');

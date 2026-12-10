@@ -1,7 +1,10 @@
 use serde::Deserialize;
 use vpnctl_core::{CoreError, Protocol, RenderCtx, Result, User};
 
+use crate::sing_box::{user_traffic_dns_config, user_traffic_route};
+
 pub(crate) const VLESSWS_BACKEND_PORT: u16 = 11443;
+const VLESSWS_INBOUND_TAG: &str = "vlessws-in";
 
 pub(crate) const CADDYFILE_PATH: &str = "/etc/caddy/Caddyfile";
 pub(crate) const VLESSWS_SINGBOX_CONFIG: &str = "/etc/caddy/vlessws-singbox.json";
@@ -113,7 +116,7 @@ pub(crate) fn render_vlessws_bundle(
             .collect();
         serde_json::json!([{
             "type": "vless",
-            "tag": "vlessws-in",
+            "tag": VLESSWS_INBOUND_TAG,
             "listen": "127.0.0.1",
             "listen_port": VLESSWS_BACKEND_PORT,
             "users": users_json,
@@ -122,10 +125,17 @@ pub(crate) fn render_vlessws_bundle(
     } else {
         serde_json::json!([])
     };
+    let proxy_tags: &[&str] = if has_users {
+        &[VLESSWS_INBOUND_TAG]
+    } else {
+        &[]
+    };
     let sb = serde_json::json!({
         "log": { "level": "warn" },
+        "dns": user_traffic_dns_config(),
         "inbounds": inbounds,
-        "outbounds": [ { "type": "direct", "tag": "direct" } ]
+        "outbounds": [ { "type": "direct", "tag": "direct" } ],
+        "route": user_traffic_route(proxy_tags, &[], ctx.server.address.parse().ok())
     });
     let sb_json = serde_json::to_string_pretty(&sb)
         .map_err(|e| CoreError::Render(format!("vless-ws sing-box config marshal: {e}")))?;
