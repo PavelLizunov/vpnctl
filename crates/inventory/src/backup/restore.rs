@@ -1,15 +1,22 @@
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, fchown};
 use std::path::{Path, PathBuf};
 
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
 use crate::sqlite::SqliteInventoryError;
+
+use super::snapshot::{database_parent, private_staging_dir, vacuum_into};
 
 pub async fn restore_from(
     snapshot_path: &Path,
     db_path: &Path,
 ) -> Result<(), SqliteInventoryError> {
-    let validate_opts = sqlx::sqlite::SqliteConnectOptions::new()
+    let validate_opts = SqliteConnectOptions::new()
         .filename(snapshot_path)
         .read_only(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+    let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(validate_opts)
         .await
@@ -38,97 +45,114 @@ pub async fn restore_from(
             snapshot_path.display()
         )));
     }
+    let staging = private_staging_dir(db_path)?;
+    let tmp_path = staging.path().join("inv.db");
+    // Read through SQLite so committed WAL frames are part of the restored database.
+    let materialized = vacuum_into(&pool, &tmp_path).await;
     pool.close().await;
-
-    let tmp_path = restore_tmp_path(db_path);
-    tokio::task::spawn_blocking({
-        let snapshot_path = snapshot_path.to_path_buf();
-        let tmp_path = tmp_path.clone();
-        move || {
-            if tmp_path.exists() {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-            std::fs::copy(&snapshot_path, &tmp_path)
-        }
-    })
-    .await
-    .map_err(|e| SqliteInventoryError::Invalid(format!("spawn_blocking failed: {e}")))?
-    .map_err(|e| {
+    materialized.map_err(|e| {
         SqliteInventoryError::Invalid(format!(
-            "copy {} -> {}: {e}",
-            snapshot_path.display(),
-            tmp_path.display()
+            "materialize snapshot {}: {e}",
+            snapshot_path.display()
         ))
     })?;
-    let migrate_opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&tmp_path);
-    let migrate_pool = sqlx::sqlite::SqlitePoolOptions::new()
+
+    let migrate_opts = SqliteConnectOptions::new()
+        .filename(&tmp_path)
+        .journal_mode(SqliteJournalMode::Delete);
+    let migrate_pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(migrate_opts)
         .await
         .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
             SqliteInventoryError::Invalid(format!("open tmp restore {}: {e}", tmp_path.display()))
         })?;
-    if let Err(e) = crate::sqlite::run_migrations(&migrate_pool).await {
-        migrate_pool.close().await;
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(SqliteInventoryError::Invalid(format!(
-            "snapshot {} schema incompatible with current binary: {e}",
-            snapshot_path.display()
-        )));
-    }
-    migrate_pool.close().await;
-    tokio::task::spawn_blocking({
-        let tmp_path = tmp_path.clone();
-        let db_path = db_path.to_path_buf();
-        move || {
-            match std::fs::metadata(&db_path) {
-                Ok(metadata) => {
-                    use std::os::unix::fs::{MetadataExt, chown};
-                    chown(&tmp_path, Some(metadata.uid()), Some(metadata.gid()))?;
-                    std::fs::set_permissions(&tmp_path, metadata.permissions())?;
-                }
-                // No previous DB: give the file to whoever owns its directory
-                // (the service user owns /var/lib/vpnctl), so a restore run as
-                // root still leaves a DB the daemon can open.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    use std::os::unix::fs::{MetadataExt, chown};
-                    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        let dir = std::fs::metadata(parent)?;
-                        chown(&tmp_path, Some(dir.uid()), Some(dir.gid()))?;
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-            if let Ok(f) = std::fs::OpenOptions::new().read(true).open(&tmp_path) {
-                let _ = f.sync_all();
-            }
-            std::fs::rename(&tmp_path, &db_path)
+    let validated = async {
+        let integrity = sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_all(&migrate_pool)
+            .await?;
+        if !matches!(integrity.as_slice(), [result] if result == "ok") {
+            return Err(SqliteInventoryError::Invalid(
+                "restore integrity_check failed".into(),
+            ));
         }
+        if sqlx::query("PRAGMA foreign_key_check")
+            .fetch_optional(&migrate_pool)
+            .await?
+            .is_some()
+        {
+            return Err(SqliteInventoryError::Invalid(
+                "restore foreign_key_check failed".into(),
+            ));
+        }
+        crate::sqlite::run_migrations(&migrate_pool)
+            .await
+            .map_err(|e| {
+                SqliteInventoryError::Invalid(format!(
+                    "snapshot {} schema incompatible with current binary: {e}",
+                    snapshot_path.display()
+                ))
+            })
+    }
+    .await;
+    migrate_pool.close().await;
+    validated?;
+
+    let destination = db_path.to_owned();
+    let snapshot = snapshot_path.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let parent = File::open(database_parent(&destination))?;
+        let file = File::open(&tmp_path)?;
+        let permissions = match fs::metadata(&destination) {
+            Ok(metadata) => {
+                fchown(&file, Some(metadata.uid()), Some(metadata.gid()))?;
+                metadata.permissions()
+            }
+            // A new service database inherits the directory owner and the snapshot mode.
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if destination
+                    .parent()
+                    .is_some_and(|p| !p.as_os_str().is_empty())
+                {
+                    let directory = parent.metadata()?;
+                    fchown(&file, Some(directory.uid()), Some(directory.gid()))?;
+                }
+                fs::metadata(&snapshot)?.permissions()
+            }
+            Err(e) => return Err(e),
+        };
+        file.set_permissions(permissions)?;
+        file.sync_all()?;
+        // Remove stale sidecars BEFORE publishing the replacement so a crash or
+        // unlink failure can never leave an old rollback journal or WAL beside
+        // the newly restored database.
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let sidecar = sidecar_path(&destination, suffix);
+            match fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "could not remove stale sidecar {} before cutover: {e}",
+                            sidecar.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        parent.sync_all()?;
+        fs::rename(&tmp_path, &destination)?;
+        staging.close()?;
+        parent.sync_all()
     })
     .await
     .map_err(|e| SqliteInventoryError::Invalid(format!("spawn_blocking failed: {e}")))?
     .map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        SqliteInventoryError::Invalid(format!(
-            "preserve metadata / rename {} -> {}: {e}",
-            tmp_path.display(),
-            db_path.display()
-        ))
+        SqliteInventoryError::Invalid(format!("install restored DB at {}: {e}", db_path.display()))
     })?;
-    for ext in ["-wal", "-shm"] {
-        let sidecar = sidecar_path(db_path, ext);
-        if sidecar.exists() {
-            let _ = std::fs::remove_file(&sidecar);
-        }
-    }
     Ok(())
-}
-
-fn restore_tmp_path(db: &Path) -> PathBuf {
-    let mut s = db.as_os_str().to_os_string();
-    s.push(".restore.tmp");
-    PathBuf::from(s)
 }
 
 fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {

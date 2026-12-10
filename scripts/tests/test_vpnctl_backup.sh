@@ -85,19 +85,6 @@ trap 'rm -rf "$TMP_TEST_DIR"' EXIT
 MOCK_BIN="$TMP_TEST_DIR/bin"
 mkdir -p "$MOCK_BIN"
 
-cat <<'EOF' > "$MOCK_BIN/sqlite3"
-#!/usr/bin/env bash
-for arg in "$@"; do
-    if [[ "$arg" =~ ^\.backup ]]; then
-        dest=$(echo "$arg" | sed -E "s/^\.backup '([^']+)'/\1/")
-        echo "MOCK SQLITE DB" > "$dest"
-        exit 0
-    fi
-done
-exit 0
-EOF
-chmod +x "$MOCK_BIN/sqlite3"
-
 cat <<'EOF' > "$MOCK_BIN/age"
 #!/usr/bin/env bash
 out=""
@@ -132,7 +119,13 @@ EOF
 chmod +x "$MOCK_BIN/ssh"
 
 DB_FILE="$TMP_TEST_DIR/inv.db"
-touch "$DB_FILE"
+sqlite3 "$DB_FILE" '
+    CREATE TABLE users (id INTEGER);
+    CREATE TABLE servers (id INTEGER);
+    CREATE TABLE grants (id INTEGER);
+    CREATE TABLE sub_access_log (id INTEGER);
+    CREATE TABLE _sqlx_migrations (id INTEGER);
+'
 ENV_FILE="$TMP_TEST_DIR/vpnctld.env"
 echo "SECRET_ENV_VAR=super_secret_value" > "$ENV_FILE"
 ASSETS_DIR="$TMP_TEST_DIR/assets"
@@ -239,6 +232,49 @@ TAR_LOG_CONTENT=$(cat "$TAR_ENTRIES_LOG")
 assert_contains "$TAR_LOG_CONTENT" "$DEPLOY_KEY_FILE" "Tar archive input contains resolved deploy key"
 assert_contains "$TAR_LOG_CONTENT" "$DEPLOY_KEY_PUB_FILE" "Tar archive input contains derived public deploy key"
 
+echo "Test 9: Invalid inventories leave existing backups and delivery untouched"
+check_invalid_db() {
+    local source="$1" reason="$2" case_name="$3" status=0
+    local dest="$TMP_TEST_DIR/invalid-$case_name"
+    mkdir "$dest"
+    printf 'previous backup' > "$dest/old.tar.zst.age"
+    touch -d '60 days ago' "$dest/old.tar.zst.age"
+    : > "$SCP_LOG"
+    : > "$SSH_LOG"
+    : > "$TAR_ENTRIES_LOG"
+    OUTPUT=$(env PATH="$MOCK_BIN:$PATH" DB_PATH="$source" ENV_FILE="$ENV_FILE" \
+        ASSETS_DIR="$ASSETS_DIR" RECIPIENT_FILE="$RECIPIENT_FILE" BACKUP_DIR="$dest" \
+        DEPLOY_KEY="$DEPLOY_KEY_FILE" TARGET_HOST="user@remote.primary" \
+        OFFSITE_HOST="root@remote.offsite" TMPDIR="$TMP_TEST_DIR/tmp 'invalid'" \
+        bash "$SCRIPT_PATH" 2>&1) || status=$?
+    assert_eq 10 "$status" "$case_name exits with inventory failure"
+    assert_contains "$OUTPUT" "$reason" "$case_name reports the failed check"
+    assert_eq 'old.tar.zst.age' "$(find "$dest" -maxdepth 1 -name '*.tar.zst.age' -printf '%f\n')" \
+        "$case_name preserves the existing archive"
+    assert_eq '' "$(cat "$SCP_LOG" "$SSH_LOG" "$TAR_ENTRIES_LOG")" \
+        "$case_name skips packaging, upload, and remote retention"
+}
+
+BAD_SOURCE='inventory DB missing, empty, unreadable or symlinked'
+check_invalid_db "$TMP_TEST_DIR/missing.db" "$BAD_SOURCE" missing
+missing_status=0
+[ ! -e "$TMP_TEST_DIR/missing.db" ] || missing_status=$?
+assert_eq 0 "$missing_status" 'Missing source DB is not created'
+touch "$TMP_TEST_DIR/empty.db"
+check_invalid_db "$TMP_TEST_DIR/empty.db" "$BAD_SOURCE" empty
+ln -s "$DB_FILE" "$TMP_TEST_DIR/symlink.db"
+check_invalid_db "$TMP_TEST_DIR/symlink.db" "$BAD_SOURCE" symlink
+cp -- "$DB_FILE" "$TMP_TEST_DIR/incomplete.db"
+sqlite3 "$TMP_TEST_DIR/incomplete.db" 'DROP TABLE sub_access_log'
+check_invalid_db "$TMP_TEST_DIR/incomplete.db" 'missing required vpnctl tables' incomplete-schema
+cp -- "$DB_FILE" "$TMP_TEST_DIR/invalid.db"
+sqlite3 "$TMP_TEST_DIR/invalid.db" '
+    CREATE TABLE integrity_probe (value INTEGER CHECK (value > 0));
+    PRAGMA ignore_check_constraints = ON;
+    INSERT INTO integrity_probe VALUES (-1);
+'
+check_invalid_db "$TMP_TEST_DIR/invalid.db" 'failed integrity_check' failed-integrity
+
 cat <<'EOF' > "$MOCK_BIN/scp"
 #!/usr/bin/env bash
 case "$*" in
@@ -303,10 +339,9 @@ check_result empty-key 13 "$KEY_DIR/empty" root@remote.offsite
 ln -s "$DEPLOY_KEY_FILE" "$KEY_DIR/symlink"
 check_result symlink-key 13 "$KEY_DIR/symlink" root@remote.offsite
 
-echo "Test 9: Provider credential archive and restore"
+echo "Test 10: Provider credential archive and restore"
 # Use real SQLite, tar and zstd. Pass the compressed bundle through the age
 # fixture so the existing restore script can verify and extract it in CI.
-rm "$MOCK_BIN/sqlite3"
 cat <<'EOF' > "$MOCK_BIN/age"
 #!/usr/bin/env bash
 set -eu
@@ -316,14 +351,6 @@ case "$1" in
     *) exit 1 ;;
 esac
 EOF
-sqlite3 "$DB_FILE" '
-    CREATE TABLE users (id INTEGER);
-    CREATE TABLE servers (id INTEGER);
-    CREATE TABLE grants (id INTEGER);
-    CREATE TABLE sub_access_log (id INTEGER);
-    CREATE TABLE _sqlx_migrations (id INTEGER);
-'
-
 CLOUDING_DIR="$TMP_TEST_DIR/clouding credentials"
 mkdir -m 0700 "$CLOUDING_DIR"
 CLOUDING_TOKEN="$CLOUDING_DIR/token"

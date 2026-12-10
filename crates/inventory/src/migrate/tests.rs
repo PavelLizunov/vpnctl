@@ -431,42 +431,34 @@ async fn migration_audit_payloads_omit_user_and_grant_uuids() {
 }
 
 #[tokio::test]
-async fn apply_with_overwrite_replaces_existing_user_uuid() {
-    use vpnctl_core::{User, UserId};
+async fn apply_with_overwrite_updates_single_server_grant_and_fills_missing_tuic_password() {
     let inv = open_test_inv().await;
-    inv.add_user(&User {
-        id: UserId("alice".into()),
-        uuid: "00000000-0000-0000-0000-000000000001".into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: Some("stale".into()),
-        vpn_router_device_id: None,
-        disabled: false,
-    })
-    .await
-    .unwrap();
-
-    let plan = plan_with_one_user("srv-b", "alice", "00000000-0000-0000-0000-000000000002");
-    let outcome = apply_migration_plan(&inv, &plan, false).await.unwrap();
-    assert_eq!(outcome.users_skipped_existing, vec!["alice".to_string()]);
-    let after_no_overwrite = inv
-        .get_user(&UserId("alice".into()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        after_no_overwrite.uuid,
-        "00000000-0000-0000-0000-000000000001"
-    );
+    let original = plan_with_one_user("srv-b", "alice", "00000000-0000-0000-0000-000000000001");
+    apply_migration_plan(&inv, &original, false).await.unwrap();
+    let mut plan = plan_with_one_user("srv-b", "alice", "00000000-0000-0000-0000-000000000002");
+    plan.users_to_import[0].tuic_password = Some("fixture-tuic".into());
+    let imported = &plan.users_to_import[0];
     let outcome = apply_migration_plan(&inv, &plan, true).await.unwrap();
     assert_eq!(outcome.users_overwritten, vec!["alice".to_string()]);
-    let after_overwrite = inv
-        .get_user(&UserId("alice".into()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_overwrite.uuid, "00000000-0000-0000-0000-000000000002");
+    let stored = inv.get_user(&imported.id).await.unwrap().unwrap();
+    assert_eq!(stored.uuid, original.users_to_import[0].uuid);
+    assert_eq!(stored.tuic_password, imported.tuic_password);
+    assert_eq!(
+        inv.client_uuid_for(&imported.id, &plan.server.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(imported.uuid.as_str())
+    );
+
+    apply_migration_plan(&inv, &original, true).await.unwrap();
+    assert_eq!(
+        inv.client_uuid_for(&imported.id, &plan.server.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(stored.uuid.as_str())
+    );
 }
 
 #[tokio::test]
@@ -503,8 +495,9 @@ async fn apply_with_overwrite_preserves_user_grants_on_other_servers() {
         .await
         .unwrap();
 
-    let plan = plan_with_one_user("srv-bash", "alice", "NEW-uuid");
+    let plan = plan_with_one_user("srv-bash", "alice", "00000000-0000-0000-0000-000000000002");
     let outcome = apply_migration_plan(&inv, &plan, true).await.unwrap();
+    assert_eq!(outcome.grants_made, 1);
 
     let servers = inv.servers_for_user(&UserId("alice".into())).await.unwrap();
     let ids: std::collections::HashSet<String> = servers.iter().map(|s| s.id.0.clone()).collect();
@@ -521,6 +514,137 @@ async fn apply_with_overwrite_preserves_user_grants_on_other_servers() {
         vec!["alice|existing-other".to_string()],
         "outcome must report the preserved grant for audit visibility"
     );
+}
+
+#[tokio::test]
+async fn overwrite_preserves_disabled_multi_server_user_and_unrelated_grant() {
+    let inv = open_test_inv().await;
+    let global_uuid = "00000000-0000-0000-0000-000000000001";
+    let mut original = plan_with_one_user("srv-a", "alice", global_uuid);
+    let original_user = &mut original.users_to_import[0];
+    original_user.disabled = true;
+    original_user.sub_token = Some("fixture-existing-token".into());
+    original_user.wireguard_pubkey = Some("fixture-wg-public".into());
+    original_user.wireguard_private = Some("fixture-wg-private".into());
+    original_user.vpn_router_device_id = Some("fixture-device".into());
+    original_user.tuic_password = Some("fixture-existing-tuic".into());
+    apply_migration_plan(&inv, &original, false).await.unwrap();
+    let original_user = &original.users_to_import[0];
+    let other = plan_with_one_user("srv-b", "alice", global_uuid);
+    apply_migration_plan(&inv, &other, false).await.unwrap();
+    inv.set_user_admin_note(&original_user.id, "keep this note", "test")
+        .await
+        .unwrap();
+
+    let other_grant = "SELECT client_uuid, created_at, granted_at, wg_octet
+                       FROM grants WHERE user_id = 'alice' AND server_id = 'srv-b'";
+    type GrantRow = (Option<String>, String, Option<String>, Option<i64>);
+    let before: GrantRow = sqlx::query_as(other_grant)
+        .fetch_one(&inv.pool)
+        .await
+        .unwrap();
+    let imported_uuid = "00000000-0000-0000-0000-000000000002";
+    let replacement = plan_with_one_user("srv-a", "alice", imported_uuid);
+    apply_migration_plan(&inv, &replacement, true)
+        .await
+        .unwrap();
+
+    let stored = inv.get_user(&original_user.id).await.unwrap().unwrap();
+    assert!(stored.disabled);
+    assert_eq!(stored.uuid, global_uuid);
+    assert_eq!(stored.sub_token, original_user.sub_token);
+    assert_eq!(stored.wireguard_pubkey, original_user.wireguard_pubkey);
+    assert_eq!(stored.wireguard_private, original_user.wireguard_private);
+    assert_eq!(
+        stored.vpn_router_device_id,
+        original_user.vpn_router_device_id
+    );
+    assert_eq!(stored.tuic_password, original_user.tuic_password);
+    assert_eq!(
+        inv.user_admin_note(&stored.id).await.unwrap().as_deref(),
+        Some("keep this note")
+    );
+    let after: GrantRow = sqlx::query_as(other_grant)
+        .fetch_one(&inv.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(
+        inv.client_uuid_for(&stored.id, &other.server.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(global_uuid)
+    );
+    assert_eq!(
+        inv.client_uuid_for(&stored.id, &original.server.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(imported_uuid)
+    );
+
+    let audit = inv.recent_audit(100).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|row| row.action == "user.replace" && row.target.as_deref() == Some("alice"))
+    );
+    let outcome = apply_migration_plan(&inv, &replacement, true)
+        .await
+        .unwrap();
+    assert!(outcome.users_overwritten.is_empty());
+    assert_eq!(inv.recent_audit(100).await.unwrap().len(), audit.len());
+}
+
+#[tokio::test]
+async fn overwrite_rejects_conflicting_tuic_password_without_leaking_secret() {
+    let inv = open_test_inv().await;
+    let global_uuid = "00000000-0000-0000-0000-000000000001";
+    let mut original = plan_with_one_user("srv-a", "alice", global_uuid);
+    original.users_to_import[0].tuic_password = Some("fixture-existing-tuic".into());
+    apply_migration_plan(&inv, &original, false).await.unwrap();
+
+    let mut replacement =
+        plan_with_one_user("srv-a", "alice", "00000000-0000-0000-0000-000000000002");
+    replacement.users_to_import[0].tuic_password = Some("fixture-imported-tuic".into());
+    let err = apply_migration_plan(&inv, &replacement, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains("fixture-existing-tuic") && !err.contains("fixture-imported-tuic"),
+        "error must not leak TUIC credentials: {err}"
+    );
+    assert_eq!(
+        inv.client_uuid_for(&original.users_to_import[0].id, &original.server.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(global_uuid)
+    );
+}
+
+#[tokio::test]
+async fn overwrite_does_not_create_grant_when_omitted_from_plan_grants() {
+    let inv = open_test_inv().await;
+    let global_uuid = "00000000-0000-0000-0000-000000000001";
+    let original = plan_with_one_user("srv-a", "alice", global_uuid);
+    apply_migration_plan(&inv, &original, false).await.unwrap();
+
+    let mut replacement =
+        plan_with_one_user("srv-b", "alice", "00000000-0000-0000-0000-000000000002");
+    replacement.grants.clear();
+    let outcome = apply_migration_plan(&inv, &replacement, true)
+        .await
+        .unwrap();
+    assert_eq!(outcome.grants_made, 0);
+    let servers = inv
+        .servers_for_user(&original.users_to_import[0].id)
+        .await
+        .unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].id.0, "srv-a");
 }
 
 #[tokio::test]
@@ -597,10 +721,16 @@ fn build_plan_real_fixture_end_to_end() {
 async fn overwrite_uuid_conflict_preserves_user_and_grants_atomically() {
     use vpnctl_core::UserId;
     let inv = open_test_inv().await;
-    let original = plan_with_one_user("srv-a", "alice", "uuid-alice");
+    let alice_uuid = "00000000-0000-0000-0000-000000000001";
+    let bob_uuid = "00000000-0000-0000-0000-000000000002";
+    let bob_pinned_uuid = "00000000-0000-0000-0000-000000000003";
+    let original = plan_with_one_user("srv-a", "alice", alice_uuid);
     apply_migration_plan(&inv, &original, false).await.unwrap();
-    let bob = plan_with_one_user("srv-b", "bob", "uuid-bob");
+    let bob = plan_with_one_user("srv-a", "bob", bob_uuid);
     apply_migration_plan(&inv, &bob, false).await.unwrap();
+    inv.set_grant_client_uuid(&bob.users_to_import[0].id, &bob.server.id, bob_pinned_uuid)
+        .await
+        .unwrap();
     let before: Vec<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
         "SELECT server_id, client_uuid, created_at, granted_at FROM grants WHERE user_id = 'alice'",
     )
@@ -609,18 +739,22 @@ async fn overwrite_uuid_conflict_preserves_user_and_grants_atomically() {
     .unwrap();
     let audit_before = inv.recent_audit(100).await.unwrap().len();
     let mut conflicting = original.clone();
-    conflicting.users_to_import[0].uuid = "uuid-bob".into();
-    assert!(
-        apply_migration_plan(&inv, &conflicting, true)
-            .await
-            .is_err()
-    );
+    conflicting.users_to_import[0].uuid = bob_pinned_uuid.into();
+    conflicting.users_to_import[0].tuic_password = Some("fixture-tuic".into());
+    let error = apply_migration_plan(&inv, &conflicting, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::SqliteInventoryError::AlreadyExists(_)
+    ));
     let alice = inv
         .get_user(&UserId("alice".into()))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(alice.uuid, "uuid-alice");
+    assert_eq!(alice.uuid, alice_uuid);
+    assert_eq!(alice.tuic_password, None);
     assert_eq!(alice.sub_token, original.users_to_import[0].sub_token);
     let after: Vec<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
         "SELECT server_id, client_uuid, created_at, granted_at FROM grants WHERE user_id = 'alice'",
@@ -770,7 +904,7 @@ async fn import_assigns_wg_octets_and_overwrite_preserves_existing_reservations(
         before,
         vec![("srv-a".into(), Some(3)), ("srv-b".into(), Some(2))]
     );
-    let replacement = plan_with_one_user("srv-a", "alice", "uuid-alice-replaced");
+    let replacement = plan_with_one_user("srv-a", "alice", "00000000-0000-0000-0000-000000000002");
     apply_migration_plan(&inv, &replacement, true)
         .await
         .unwrap();
