@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 645 (411 prod / 234 test)
-- **Total Rust LOC:** 267,128 (144,817 prod / 122,311 test)
+- **Total Rust LOC:** 268,052 (145,367 prod / 122,685 test)
 - **Database Migrations:** 87
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 172
 
@@ -14,7 +14,7 @@
 
 | Crate | Path | Version | Targets | Prod LOC (Files) | Test LOC (Files) | Total LOC |
 |---|---|---|---|---|---|---|
-| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,494 (20) | 1,617 (3) | **8,111** |
+| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,558 (20) | 1,618 (3) | **8,176** |
 | `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.9.0 | lib, 2 tests | 1,494 (6) | 1,345 (2) | **2,839** |
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
@@ -23,38 +23,38 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,495 (244) | 73,528 (117) | **168,023** |
-| **Total** | | | | **144,817 (411)** | **122,311 (234)** | **267,128** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,981 (244) | 73,901 (117) | **168,882** |
+| **Total** | | | | **145,367 (411)** | **122,685 (234)** | **268,052** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
-| `daemon/tests/admin_smoke/settings_integrations.rs` | 2,578 | `daemon` | Test |
+| `daemon/tests/admin_smoke/settings_integrations.rs` | 2,655 | `daemon` | Test |
 | `crates/inventory/tests/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
 | `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
+| `daemon/src/handlers/p100_spec_tests.rs` | 2,239 | `daemon` | Test |
 | `crates/inventory/src/sqlite/tests.rs` | 2,236 | `crates/inventory` | Prod |
-| `daemon/src/handlers/p100_spec_tests.rs` | 2,197 | `daemon` | Test |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
 | `daemon/src/serverscamp.rs` | 2,009 | `daemon` | Prod |
 | `crates/kernels/src/sing_box/tests.rs` | 1,890 | `crates/kernels` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
 | `crates/ssh/src/subprocess.rs` | 1,865 | `crates/ssh` | Prod |
-| `daemon/tests/admin_smoke/servers.rs` | 1,821 | `daemon` | Test |
+| `daemon/tests/admin_smoke/servers.rs` | 1,824 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |
-| `daemon/tests/admin_smoke/users.rs` | 1,742 | `daemon` | Test |
+| `daemon/tests/admin_smoke/users.rs` | 1,743 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,614 | `daemon` | Test |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,623 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,556 | `daemon` | Test |
+| `daemon/tests/admin_smoke/dashboard.rs` | 1,561 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 | `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,553 | `daemon` | Prod |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 1,505 | `daemon` | Prod |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,482 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,452 | `daemon` | Test |
+| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,453 | `daemon` | Test |
 
 ## Database Migrations (87)
 
