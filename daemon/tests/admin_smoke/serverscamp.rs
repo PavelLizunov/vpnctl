@@ -185,7 +185,7 @@ async fn clouding_setup_accepts_a_pinned_gateway_for_manual_replacement_only() {
     assert!(std::env::var_os("VPNCTLD_CLOUDING_TOKEN_FILE").is_none());
     let dir = TempDir::new().unwrap();
     let state = state(&dir).await;
-    let edge = ServerId("cloud-node".into());
+    let edge = ServerId("cloud-pinned-gateway".into());
     let gateway = ServerId("gateway".into());
     add_server(&state, &edge.0, "93.184.216.34", "Clouding.io").await;
     add_server(&state, &gateway.0, "10.0.0.9", "generic").await;
@@ -207,12 +207,12 @@ async fn clouding_setup_accepts_a_pinned_gateway_for_manual_replacement_only() {
         .await
         .unwrap();
     let router = vpnctld::router(state.clone());
-    let setup = fetch_html(router.clone(), "/admin/servers/cloud-node/setup").await;
+    let setup = fetch_html(router.clone(), &format!("/admin/servers/{edge}/setup")).await;
     assert!(setup.contains("Replace Clouding VPS"));
     assert!(setup.contains("Manual replacement uses the SSH gateway"));
-    let page = fetch_html(router.clone(), CLOUDING_REPLACEMENT).await;
-    assert_clouding_credential_required(&page);
-    let request = add_same_origin(Request::post(CLOUDING_REPLACEMENT))
+    let replacement = format!("/admin/servers/{edge}/serverscamp-replacement");
+    assert_clouding_credential_required(&fetch_html(router.clone(), &replacement).await);
+    let request = add_same_origin(Request::post(replacement.as_str()))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from("action=enable-auto&source=93.184.216.34"))
         .unwrap();
@@ -237,6 +237,6 @@ async fn clouding_setup_accepts_a_pinned_gateway_for_manual_replacement_only() {
         .set_client_detour_via_as("test", &edge, Some(&gateway))
         .await
         .unwrap();
-    let page = fetch_html(router, CLOUDING_REPLACEMENT).await;
+    let page = fetch_html(router, &replacement).await;
     assert!(page.contains("The source must use a direct client route."));
 }
