@@ -23,6 +23,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use vpnctl_core::{User, UserId};
@@ -1591,6 +1592,47 @@ async fn streaming_forwards_the_first_sse_chunk_before_the_upstream_finishes() {
     wait_for_admission(&fixture, 1).await;
     let status = status_body(&fixture, &user).await;
     assert_eq!(status["state"], "available");
+}
+
+#[tokio::test]
+async fn stalled_chat_upload_times_out_before_upstream_admission() {
+    let fixture = Fixture::new(StrataConfig::available()).await;
+    let user = fixture.user(1, false).await;
+    let token = fixture
+        .connect("subscription", user.sub_token.as_deref().unwrap())
+        .await;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let stream = tokio_stream::once(started_tx)
+        .map(|tx| {
+            let _ = tx.send(());
+            Ok::<_, std::io::Error>(Bytes::from_static(b"{"))
+        })
+        .chain(tokio_stream::pending());
+    let request = Request::post(CHAT_PATH)
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(stream))
+        .unwrap();
+    let response = tokio::spawn(fixture.gateway.clone().oneshot(request));
+    tokio::time::timeout(Duration::from_secs(3), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    tokio::time::pause();
+    let response = tokio::time::timeout(Duration::from_secs(16), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(
+        response_json(response).await["error"]["code"],
+        "request_timeout"
+    );
+    assert_eq!(fixture.p100.admission_available_for_tests(), 1);
+    assert!(fixture.strata.chat_calls().is_empty());
 }
 
 #[tokio::test]

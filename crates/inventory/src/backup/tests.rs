@@ -41,6 +41,26 @@ async fn snapshot_now_creates_file_and_lists() {
 }
 
 #[tokio::test]
+async fn snapshot_to_publishes_private_file_in_shared_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+        .await
+        .unwrap();
+    let backup_dir = dir.path().join("shared");
+    std::fs::create_dir(&backup_dir).unwrap();
+    std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let snapshot = backup_dir.join("snapshot.db");
+    snapshot_to(&inv, &snapshot).await.unwrap();
+    assert_eq!(
+        snapshot.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(backup_dir.read_dir().unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn snapshot_refuses_to_overwrite_existing_file() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("inv.db");
@@ -138,7 +158,7 @@ async fn restore_swaps_db_when_snapshot_valid() {
     })
     .await
     .unwrap();
-    drop(inv);
+    inv.close().await;
     restore_from(&snap, &db).await.unwrap();
     let restored = SqliteInventory::open(&db).await.unwrap();
     let servers = restored.list_servers().await.unwrap();
@@ -151,6 +171,59 @@ async fn restore_swaps_db_when_snapshot_valid() {
         !ids.contains("after-snapshot"),
         "restored DB must NOT contain post-snapshot row"
     );
+}
+
+#[tokio::test]
+async fn restore_includes_committed_wal_frames_and_removes_destination_sidecars() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use vpnctl_core::{ServerId, UserId};
+
+    let (dir, snapshot) = populated_snapshot().await;
+    let writer = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&snapshot)
+                .journal_mode(SqliteJournalMode::Wal)
+                .pragma("wal_autocheckpoint", "0"),
+        )
+        .await
+        .unwrap();
+    let main_file = std::fs::read(&snapshot).unwrap();
+    let wal_only_uuid = "00000000-0000-0000-0000-000000000002";
+    let mut tx = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("INSERT INTO users (id, uuid, sub_token) VALUES ('wal-user', ?1, 'fixture-token')")
+        .bind(wal_only_uuid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO grants (user_id, server_id) VALUES ('wal-user', 'de')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(std::fs::read(&snapshot).unwrap(), main_file);
+
+    let target = dir.path().join("restored.db");
+    let sidecars = ["restored.db-wal", "restored.db-shm", "restored.db-journal"];
+    std::fs::write(&target, b"previous inventory").unwrap();
+    for name in sidecars {
+        std::fs::write(dir.path().join(name), b"stale sidecar").unwrap();
+    }
+    restore_from(&snapshot, &target).await.unwrap();
+    for name in sidecars {
+        assert!(!dir.path().join(name).exists(), "stale sidecar {name}");
+    }
+    let restored = SqliteInventory::open(&target).await.unwrap();
+    assert_eq!(
+        restored
+            .client_uuid_for(&UserId("wal-user".into()), &ServerId("de".into()))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(wal_only_uuid)
+    );
+    writer.close().await;
 }
 
 #[tokio::test]
@@ -544,8 +617,38 @@ async fn restore_rejects_foreign_sqlite_without_replacing_target() {
         let err = restore_from(&snapshot, &target).await.unwrap_err();
         assert!(err.to_string().contains("not a vpnctl backup"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"original target");
-        assert!(!dir.path().join("inv.db.restore.tmp").exists());
     }
+}
+
+#[tokio::test]
+async fn restore_rejects_foreign_key_violations_before_cutover() {
+    let (dir, snapshot) = populated_snapshot().await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&snapshot)
+                .foreign_keys(false),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE grants SET user_id = 'missing-parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let target = dir.path().join("restored.db");
+    std::fs::write(&target, b"original inventory").unwrap();
+    let err = restore_from(&snapshot, &target).await.unwrap_err();
+    assert!(err.to_string().contains("foreign_key_check"), "{err}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"original inventory");
+    assert!(!dir.path().read_dir().unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".vpnctl-stage-")
+    }));
 }
 
 #[tokio::test]

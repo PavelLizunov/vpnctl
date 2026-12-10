@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use vpnctl_core::{ServerId, UserId};
+use tokio::sync::{RwLock, RwLockReadGuard};
+use vpnctl_core::{PinnedJumpRoute, Server, ServerId, UserId};
 use vpnctl_inventory::{SqliteInventory, VpnStatsDelta};
 
 use crate::clash_api::{ClashApiError, ClashClient, Snapshot};
@@ -38,6 +39,9 @@ fn is_real_client_ip(ip: &str, known_server_addrs: &HashSet<IpAddr>) -> bool {
 pub(crate) const DEFAULT_INTERVAL_SECS: u64 = 5 * 60;
 const POLL_CONCURRENCY: usize = 4;
 
+// Serialize the endpoint check and telemetry writes with the cutover commit.
+pub(crate) static ENDPOINT_CUTOVER: RwLock<()> = RwLock::const_new(());
+
 pub(crate) fn poll_interval_secs() -> u64 {
     crate::config::parse_positive_secs("VPNCTLD_POLL_INTERVAL_SECS", DEFAULT_INTERVAL_SECS)
 }
@@ -54,7 +58,7 @@ pub fn spawn_clash_poller(
     tokio::spawn(async move {
         let inv_for_poll = inv.clone();
         let cache_for_poll = snapshot_cache.clone();
-        let poll_fn = move |server: vpnctl_core::Server,
+        let poll_fn = move |server_id: ServerId,
                             round,
                             known_users: Arc<KnownUsers>,
                             known_addrs: Arc<HashSet<IpAddr>>|
@@ -65,7 +69,7 @@ pub fn spawn_clash_poller(
                 sweep_server(
                     &inv,
                     &cache,
-                    &server,
+                    &server_id,
                     &known_addrs,
                     &known_users,
                     read_deadline,
@@ -145,11 +149,8 @@ async fn run_round(
 }
 
 type PollFuture = Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-type PollFn = Arc<
-    dyn Fn(vpnctl_core::Server, u64, Arc<KnownUsers>, Arc<HashSet<IpAddr>>) -> PollFuture
-        + Send
-        + Sync,
->;
+type PollFn =
+    Arc<dyn Fn(ServerId, u64, Arc<KnownUsers>, Arc<HashSet<IpAddr>>) -> PollFuture + Send + Sync>;
 
 /// Keeps finished work, bounded concurrency and per-node exclusivity apart from
 /// what a sweep actually does, so both can be exercised without SSH.
@@ -234,7 +235,7 @@ impl Supervisor {
 
     fn launch(
         &mut self,
-        server: &vpnctl_core::Server,
+        server: &Server,
         known_users: &Arc<KnownUsers>,
         known_server_addrs: &Arc<HashSet<IpAddr>>,
     ) {
@@ -256,7 +257,7 @@ impl Supervisor {
         };
         let poll = Arc::clone(&self.poll);
         let permits = Arc::clone(&self.permits);
-        let server = server.clone();
+        let server_id = server.id.clone();
         let known_users = Arc::clone(known_users);
         let addrs = Arc::clone(known_server_addrs);
         let round = self.round;
@@ -265,7 +266,7 @@ impl Supervisor {
             let Ok(_permit) = permits.acquire_owned().await else {
                 return;
             };
-            poll(server, round, known_users, addrs).await;
+            poll(server_id, round, known_users, addrs).await;
         });
     }
 }
@@ -305,40 +306,102 @@ fn stats_failure(error: &StatsError) -> TelemetryFailure {
     }
 }
 
+async fn pollable_server(inv: &SqliteInventory, server_id: &ServerId) -> Option<Server> {
+    match inv.get_server(server_id).await {
+        Ok(server) => server.filter(|server| server.kernels.iter().any(|k| k.0 == "sing-box")),
+        Err(error) => {
+            tracing::warn!(
+                target = "vpnctld::poller", server = %server_id.0, %error,
+                "could not reload the telemetry endpoint"
+            );
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PollTarget<'a> {
+    server: &'a Server,
+    jump: Option<&'a PinnedJumpRoute>,
+}
+
+impl PollTarget<'_> {
+    async fn persistence_guard(
+        self,
+        inv: &SqliteInventory,
+    ) -> Option<RwLockReadGuard<'static, ()>> {
+        let guard = ENDPOINT_CUTOVER.read().await;
+        let server = self.server;
+        if let Some(current) = pollable_server(inv, &server.id).await
+            && current.address == server.address
+            && current.ssh_port == server.ssh_port
+            && current.ssh_user == server.ssh_user
+            && current.trusted_host_fingerprint == server.trusted_host_fingerprint
+            && current.jump_via == server.jump_via
+        {
+            match inv.resolve_jump_host(&current).await {
+                Ok(jump) if jump.as_ref() == self.jump => return Some(guard),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    target = "vpnctld::poller", server = %server.id.0, %error,
+                    "could not recheck the telemetry jump host"
+                ),
+            }
+        }
+        tracing::trace!(
+            target = "vpnctld::poller", server = %server.id.0,
+            "discarding telemetry because the polled SSH endpoint is no longer current"
+        );
+        None
+    }
+}
+
 async fn sweep_server(
     inv: &SqliteInventory,
     snapshot_cache: &SnapshotCache,
-    server: &vpnctl_core::Server,
+    server_id: &ServerId,
     known_server_addrs: &HashSet<IpAddr>,
     known_users: &KnownUsers,
     read_deadline: Duration,
     round: u64,
 ) {
-    let key_path = crate::app::deploy_key_path();
-    if !key_path.exists() {
-        tracing::info!(
-            target = "vpnctld::poller",
-            server = %server.id.0,
-            key = %key_path.display(),
-            "skipping: deploy SSH key not yet on the control host"
-        );
-        snapshot_cache.record_clash_failure(&server.id, TelemetryFailure::Configuration);
-        snapshot_cache.record_stats_result(&server.id, Err(TelemetryFailure::Configuration));
-        return;
-    }
-
-    let jump = match inv.resolve_jump_host(server).await {
-        Ok(jump) => jump,
-        Err(error) => {
-            tracing::warn!(
+    let (server, key_path, jump) = {
+        let _cutover = ENDPOINT_CUTOVER.read().await;
+        let Some(server) = pollable_server(inv, server_id).await else {
+            return;
+        };
+        let key_path = crate::app::deploy_key_path();
+        if !key_path.exists() {
+            tracing::info!(
                 target = "vpnctld::poller",
                 server = %server.id.0,
-                "jump host resolution failed: {error}"
+                key = %key_path.display(),
+                "skipping: deploy SSH key not yet on the control host"
             );
             snapshot_cache.record_clash_failure(&server.id, TelemetryFailure::Configuration);
             snapshot_cache.record_stats_result(&server.id, Err(TelemetryFailure::Configuration));
             return;
         }
+
+        let jump = match inv.resolve_jump_host(&server).await {
+            Ok(jump) => jump,
+            Err(error) => {
+                tracing::warn!(
+                    target = "vpnctld::poller",
+                    server = %server.id.0,
+                    "jump host resolution failed: {error}"
+                );
+                snapshot_cache.record_clash_failure(&server.id, TelemetryFailure::Configuration);
+                snapshot_cache
+                    .record_stats_result(&server.id, Err(TelemetryFailure::Configuration));
+                return;
+            }
+        };
+        (server, key_path, jump)
+    };
+    let target = PollTarget {
+        server: &server,
+        jump: jump.as_ref(),
     };
 
     let ssh = crate::ssh_subprocess::SubprocessSshTransport::new(
@@ -348,7 +411,7 @@ async fn sweep_server(
     )
     .port(server.ssh_port)
     .trusted_fingerprint(server.trusted_host_fingerprint.clone())
-    .with_jump(jump)
+    .with_jump(jump.clone())
     .timeout(read_deadline);
 
     let clash = crate::clash_api::SshClashClient::new(&ssh);
@@ -362,7 +425,7 @@ async fn sweep_server(
             persist_clash(
                 inv,
                 snapshot_cache,
-                server,
+                target,
                 reading,
                 known_server_addrs,
                 known_users,
@@ -372,7 +435,7 @@ async fn sweep_server(
         },
         async {
             let reading = read_stats(&stats).await;
-            persist_stats(inv, snapshot_cache, server, reading).await;
+            persist_stats(inv, snapshot_cache, target, reading).await;
         },
     );
 }
@@ -380,12 +443,16 @@ async fn sweep_server(
 async fn persist_clash(
     inv: &SqliteInventory,
     cache: &SnapshotCache,
-    server: &vpnctl_core::Server,
+    target: PollTarget<'_>,
     reading: Result<(Snapshot, DateTime<Utc>), TelemetryFailure>,
     known_server_addrs: &HashSet<IpAddr>,
     known_users: &KnownUsers,
     round: u64,
 ) {
+    let Some(_guard) = target.persistence_guard(inv).await else {
+        return;
+    };
+    let server = target.server;
     let (mut snapshot, observed_at) = match reading {
         Ok(reading) => reading,
         Err(failure) => {
@@ -429,9 +496,13 @@ async fn persist_clash(
 async fn persist_stats(
     inv: &SqliteInventory,
     snapshot_cache: &SnapshotCache,
-    server: &vpnctl_core::Server,
+    target: PollTarget<'_>,
     reading: Result<CumulativeSnapshot, TelemetryFailure>,
 ) {
+    let Some(_guard) = target.persistence_guard(inv).await else {
+        return;
+    };
+    let server = target.server;
     match reading {
         Ok(cumulative) => {
             let tick = vpnctl_inventory::VpnCumulativeTick {
@@ -482,7 +553,7 @@ async fn persist_stats(
 /// are recorded, and every failure is logged without aborting the rest.
 async fn record_attribution(
     inv: &SqliteInventory,
-    server: &vpnctl_core::Server,
+    server: &Server,
     snapshot: &Snapshot,
     attribution: &Attribution,
     known_users: &KnownUsers,
@@ -725,7 +796,7 @@ mod tests {
         released: Arc<tokio::sync::Notify>,
     ) -> PollFn {
         Arc::new(
-            move |server: vpnctl_core::Server,
+            move |server_id: ServerId,
                   _round,
                   _known: Arc<KnownUsers>,
                   _addrs: Arc<HashSet<IpAddr>>|
@@ -734,7 +805,7 @@ mod tests {
                 let fast_runs = Arc::clone(&fast_runs);
                 let released = Arc::clone(&released);
                 Box::pin(async move {
-                    if server.id.0 == slow {
+                    if server_id.0 == slow {
                         slow_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         released.notified().await;
                     } else {
@@ -745,8 +816,8 @@ mod tests {
         )
     }
 
-    fn test_server(id: &str) -> vpnctl_core::Server {
-        vpnctl_core::Server {
+    fn test_server(id: &str) -> Server {
+        Server {
             id: ServerId(id.into()),
             address: "203.0.113.20".into(),
             ssh_port: 22,
@@ -852,14 +923,15 @@ mod tests {
     async fn persist_sources(
         inv: &SqliteInventory,
         cache: &SnapshotCache,
-        server: &vpnctl_core::Server,
+        server: &Server,
         reads: SourceReads,
         addrs: &HashSet<IpAddr>,
         known: &KnownUsers,
     ) {
+        let target = PollTarget { server, jump: None };
         tokio::join!(
-            persist_clash(inv, cache, server, reads.clash, addrs, known, 0),
-            persist_stats(inv, cache, server, reads.stats),
+            persist_clash(inv, cache, target, reads.clash, addrs, known, 0),
+            persist_stats(inv, cache, target, reads.stats),
         );
     }
 
@@ -902,6 +974,48 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[tokio::test]
+    async fn endpoint_change_during_poll_discards_both_sources() {
+        use crate::snapshot_cache::ObservationStatus;
+
+        for (address, port) in [("203.0.113.21", 22), ("203.0.113.20", 2222)] {
+            let (_dir, inv) = inventory_with_server().await;
+            let cache = SnapshotCache::new();
+            let server = pollable_server(&inv, &ServerId("de".into())).await.unwrap();
+            let reads = SourceReads {
+                clash: Ok((
+                    snapshot(vec![connection(Some("alice"), "198.51.100.7")]),
+                    Utc::now(),
+                )),
+                stats: Ok(cumulative(1000, 2000)),
+            };
+            inv.update_server_address(&server.id, address, port, &server.ssh_user)
+                .await
+                .unwrap();
+
+            persist_sources(
+                &inv,
+                &cache,
+                &server,
+                reads,
+                &HashSet::new(),
+                &verified(&["alice"]),
+            )
+            .await;
+
+            let (live, clash, stats) = cache.observations(&server.id);
+            assert!(live.is_none());
+            assert_eq!(clash, ObservationStatus::Waiting);
+            assert_eq!(stats, ObservationStatus::Waiting);
+            assert!(
+                inv.recent_vpn_stats_for_server(&server.id, 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[tokio::test]

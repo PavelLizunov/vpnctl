@@ -148,6 +148,7 @@ async fn admin_alerts_empty_state_renders_with_copy_contract() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -206,6 +207,7 @@ async fn admin_alerts_renders_unreachable_kind_row() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -305,6 +307,7 @@ async fn dispatch_alerts_banned_self_writes_row_with_payload() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -548,6 +551,7 @@ async fn admin_alerts_renders_banned_self_kind_row() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -781,6 +785,7 @@ async fn api_stats_sub_access_returns_well_formed_json() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/stats/sub-access")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -815,6 +820,7 @@ async fn api_stats_sub_access_rejects_invalid_bucket() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/stats/sub-access?bucket=fortnight")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1377,6 +1383,7 @@ async fn alerts_page_renders_ack_all_button_when_unacked_total_nonzero() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1416,6 +1423,7 @@ async fn alerts_page_ack_all_uses_data_confirm_not_inline_js() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1442,6 +1450,7 @@ async fn alerts_page_omits_ack_all_button_when_no_unacked() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

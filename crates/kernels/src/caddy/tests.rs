@@ -292,6 +292,32 @@ fn vlessws_render_is_a_bundle_with_reverse_proxy_and_singbox() {
     assert!(!text.contains("\"tls\""));
     assert!(text.contains("VLESSWS_FRONT_PORT=8443"));
     assert_eq!(bytes.iter().filter(|&&b| b == b'\r').count(), 0);
+
+    let (_, backend) = text
+        .split_once("====FILE: /etc/caddy/vlessws-singbox.json====\n")
+        .unwrap();
+    let (backend, _) = backend.split_once(BUNDLE_DELIMITER).unwrap();
+    let backend: serde_json::Value = serde_json::from_str(backend).unwrap();
+    let rules = backend["route"]["rules"].as_array().unwrap();
+    let inbound = serde_json::json!([backend["inbounds"][0]["tag"]]);
+    assert_eq!(backend["route"]["default_domain_resolver"], "dns-cf");
+    assert_eq!(backend["dns"]["servers"][0]["tag"], "dns-cf");
+    assert_eq!(backend["route"]["final"], "direct");
+    assert_eq!(
+        rules[0],
+        serde_json::json!({"inbound": inbound, "action": "resolve"})
+    );
+    assert_eq!(
+        rules[1],
+        serde_json::json!({
+            "inbound": inbound, "ip_is_private": true, "action": "reject"
+        })
+    );
+    assert_eq!(rules[2]["inbound"], inbound);
+    assert_eq!(rules[2]["action"], "reject");
+    let mut denied = crate::USER_TRAFFIC_DENIED_CIDRS.to_vec();
+    denied.push("203.0.113.9/32");
+    assert_eq!(rules[2]["ip_cidr"], serde_json::json!(denied));
 }
 
 #[test]
@@ -308,6 +334,7 @@ fn vlessws_no_users_renders_decoy_only_no_proxy() {
     assert!(!text.contains("@vlessws"));
     assert!(text.contains("root /var/www/naive-site"));
     assert!(text.contains("\"inbounds\": []"));
+    assert!(!text.contains("vlessws-in"));
 }
 
 #[test]
@@ -1712,6 +1739,63 @@ async fn caddy_and_amneziawg_open_firewall_for_effective_protocol_ports() {
 #[test]
 fn runtime_provision_leaves_firewall_to_apply() {
     assert!(!caddy_runtime_provision_script().contains("ufw"));
+}
+
+#[test]
+fn runtime_provision_publishes_a_root_owned_site_without_following_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let site = root.join("var/www/naive-site");
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let other_index = outside.join("index.html");
+    std::fs::write(&other_index, "unchanged").unwrap();
+    std::fs::create_dir_all(site.parent().unwrap()).unwrap();
+    symlink(&outside, &site).unwrap();
+
+    let runtime = caddy_runtime_provision_script();
+    let (provision, _) = runtime.split_once("# systemd unit").unwrap();
+    assert!(provision.contains("install -d -o root -g root -m 0755 /var/www/naive-site"));
+    let provision = provision
+        .replace("/var/", &format!("{}/var/", root.display()))
+        .replace("/etc/", &format!("{}/etc/", root.display()))
+        .replace("-o root -g root ", "")
+        .replace("-o caddy -g caddy ", "");
+    let script = format!("id() {{ :; }}\nchown() {{ [ \"$1\" = root:root ]; }}\n{provision}");
+    let run = || {
+        std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    assert!(!run().status.success());
+    assert_eq!(std::fs::read_to_string(&other_index).unwrap(), "unchanged");
+    std::fs::remove_file(&site).unwrap();
+    std::fs::create_dir(&site).unwrap();
+    std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let index = site.join("index.html");
+    symlink(&other_index, &index).unwrap();
+    symlink(&other_index, site.join("sibling-link.html")).unwrap();
+    let output = run();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!std::fs::symlink_metadata(&index).unwrap().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&index).unwrap(),
+        MASQUERADE_INDEX_HTML
+    );
+    assert_eq!(std::fs::read_to_string(&other_index).unwrap(), "unchanged");
+    assert_eq!(
+        std::fs::metadata(&site).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        std::fs::metadata(&index).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(std::fs::read_dir(&site).unwrap().count(), 1);
 }
 
 #[test]

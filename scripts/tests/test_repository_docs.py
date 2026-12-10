@@ -15,7 +15,11 @@ class RepositoryDocsTest(unittest.TestCase):
         row = next(line for line in read("docs/guide.md").splitlines()
                    if line.startswith("| Add a new server |"))
         self.assertIn("`/admin/servers/new` wizard", row)
-        self.assertIn("`vpnctl bootstrap <id> --address <ip>`", row)
+        self.assertIn(
+            "`vpnctl bootstrap <id> --address <ip> --trusted-fingerprint <SHA256:...>`",
+            row,
+        )
+        self.assertIn("`--accept-new-host-key`", row)
         self.assertIn("`--root-password` or `VPNCTL_ROOT_PW`", row)
         self.assertIn("`vpnctl deploy <id>`", row)
         self.assertNotIn("quick-add", row)

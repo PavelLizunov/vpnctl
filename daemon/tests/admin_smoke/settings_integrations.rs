@@ -311,13 +311,42 @@ async fn boosty_settings_save_via_web() {
     assert_eq!(got.refresh_token.as_deref(), Some("rotated-refresh"));
 }
 
+fn boosty_origin_test_auth(test: &str) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    const CHILD: &str = "VPNCTL_TEST_BOOSTY_ORIGIN_CHILD";
+    const USER: &str = "fixture-operator";
+    const PASSWORD: &str = "fixture-password";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("VPNCTLD_ADMIN_USER", USER)
+            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return None;
+    }
+    Some(format!(
+        "Basic {}",
+        STANDARD.encode(format!("{USER}:{PASSWORD}"))
+    ))
+}
+
 #[tokio::test]
 async fn boosty_page_sanitizes_untrusted_proto_and_malformed_host() {
+    let Some(auth) = boosty_origin_test_auth(
+        "settings_integrations::boosty_page_sanitizes_untrusted_proto_and_malformed_host",
+    ) else {
+        return;
+    };
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);
 
     let req = Request::builder()
         .uri("/admin/boosty")
+        .header("authorization", auth)
         .header("host", "evil.com/bad#")
         .header("x-forwarded-proto", "javascript:alert(1)")
         .body(Body::empty())
@@ -339,6 +368,11 @@ async fn boosty_page_ignores_untrusted_https_and_preserves_ipv6() {
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
 
+    let Some(auth) = boosty_origin_test_auth(
+        "settings_integrations::boosty_page_ignores_untrusted_https_and_preserves_ipv6",
+    ) else {
+        return;
+    };
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);
     for host in [
@@ -348,6 +382,7 @@ async fn boosty_page_ignores_untrusted_https_and_preserves_ipv6() {
     ] {
         let mut req = Request::builder()
             .uri("/admin/boosty")
+            .header("authorization", &auth)
             .header("host", host)
             .header("x-forwarded-proto", "https")
             .body(Body::empty())
@@ -823,6 +858,7 @@ async fn settings_telegram_section_renders_with_disabled_status_by_default() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -884,6 +920,7 @@ async fn settings_telegram_save_roundtrip_masks_token_on_render() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1052,6 +1089,7 @@ async fn settings_telegram_proxy_dropdown_lists_inventory_servers() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1082,6 +1120,7 @@ async fn settings_telegram_proxy_dropdown_shows_hint_when_no_servers() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1138,6 +1177,7 @@ async fn settings_telegram_save_persists_proxy_via_server_id() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1165,6 +1205,7 @@ async fn settings_telegram_test_send_button_appears_only_when_enabled() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1189,6 +1230,7 @@ async fn settings_telegram_test_send_button_appears_only_when_enabled() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1325,6 +1367,7 @@ async fn settings_telegram_partial_config_renders_red_warning() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1379,6 +1422,7 @@ async fn settings_telegram_clear_both_disables_transport() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/notifications")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1499,6 +1543,7 @@ async fn admin_backup_handlers_share_configured_directory() {
         .oneshot(
             Request::builder()
                 .uri(format!("/admin/backup/download/{}", snapshot.file_name))
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1587,7 +1632,13 @@ async fn admin_backup_download_rejects_path_traversal() {
         let uri = format!("/admin/backup/download/{encoded}");
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert!(
@@ -1654,6 +1705,7 @@ async fn admin_backup_download_404_on_missing_snapshot() {
         .oneshot(
             Request::builder()
                 .uri("/admin/backup/download/inv.db.2026-01-01T00-00-00.000Z.bak")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1760,7 +1812,13 @@ async fn phase3c_geoip_update_now_sse_endpoint_returns_text_event_stream() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/settings/geoip/update-now").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -1785,7 +1843,13 @@ async fn phase3c_geoip_update_now_fire_writes_audit_row() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/settings/geoip/update-now").await;
     let _ = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -1808,6 +1872,7 @@ async fn phase3c_geoip_update_now_rejects_request_without_ticket() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/geoip/update-now")
+                .header("host", "localhost")
                 .header("sec-fetch-site", "cross-site")
                 .body(Body::empty())
                 .unwrap(),
@@ -1846,7 +1911,13 @@ async fn phase3c_geoip_update_now_accepts_ticketed_request() {
     let app = router(s);
     let sse_uri = ticketed_sse_uri(&app, "/admin/settings/geoip/update-now").await;
     let resp = app
-        .oneshot(Request::builder().uri(sse_uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(sse_uri)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -1883,6 +1954,7 @@ async fn settings_notification_language_method_and_csrf_gates() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/settings/notification-language")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1900,6 +1972,7 @@ async fn settings_notification_language_method_and_csrf_gates() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/settings/notification-language")
+                .header("host", "localhost")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from("language=ru"))
                 .unwrap(),
@@ -2104,6 +2177,7 @@ async fn settings_digest_now_method_and_csrf_gates() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/settings/digest-now")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2121,6 +2195,7 @@ async fn settings_digest_now_method_and_csrf_gates() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/settings/digest-now")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2353,6 +2428,7 @@ async fn backup_self_test_method_and_csrf_gates() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/backup/self-test")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2370,6 +2446,7 @@ async fn backup_self_test_method_and_csrf_gates() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/backup/self-test")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

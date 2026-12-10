@@ -12,8 +12,9 @@ use vstack::{Profile, Task, TaskState};
 use super::api::Vps;
 use super::{
     Api, Job, POLL_LIMIT, Phase, RetireRetry, SshKeyId, active_candidate, check_binding,
-    check_credential, confirm_automatic_start, order_expired, original_source, persist,
-    record_candidate, request_parallel_delete, save, source_matches_vps, stage, verify_candidate,
+    check_credential, confirm_automatic_start, ensure_candidate_discard_safe, order_expired,
+    original_source, persist, record_candidate, request_parallel_delete, save, source_matches_vps,
+    stage, verify_candidate,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -549,16 +550,6 @@ pub(super) async fn remove_vps(
             candidate_matches(job, &vm) && job.candidate_ip.is_none_or(|ip| vm.ipv4 == Some(ip)),
             "The Serverspace candidate identity changed."
         );
-        if let Some(ip) = vm.ipv4 {
-            ensure!(
-                state
-                    .inv
-                    .server_id_for_address(&ip.to_string())
-                    .await?
-                    .is_none(),
-                "The candidate IPv4 belongs to a node in the inventory."
-            );
-        }
     } else {
         ensure!(
             source_matches_vps(job, &vm),
@@ -567,6 +558,9 @@ pub(super) async fn remove_vps(
     }
     verify_unique_vps(api, &vm).await?;
     api.serverspace()?.verify_no_recovery_data(&id).await?;
+    if discard {
+        ensure_candidate_discard_safe(state, job, &vm).await?;
+    }
     request_parallel_delete(state, row, api, job, &id, observing).await
 }
 

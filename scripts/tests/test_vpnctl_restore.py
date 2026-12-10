@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -70,6 +71,22 @@ class RestoreTest(unittest.TestCase):
         self.make_archive()
         result = self.run_restore(self.archive.name, self.key.name, cwd=self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_manual_cutover_targets_service_db_while_daemon_is_stopped(self):
+        self.make_archive()
+        scratch_root = self.root / "path with 'quotes'"
+        scratch_root.mkdir()
+        self.env["TMPDIR"] = str(scratch_root)
+        result = self.run_restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        scratch = next(line.split(":", 1)[1].strip() for line in lines if line.startswith("scratch:"))
+        restore = next(line for line in lines if line.startswith("sudo vpnctl "))
+        self.assertEqual(shlex.split(restore), ["sudo", "vpnctl", "--db", "/var/lib/vpnctl/inv.db",
+                                               "restore", str(Path(scratch) / "vpnctl-snap/inv.db")])
+        self.assertLess(lines.index("sudo systemctl stop vpnctld"), lines.index(restore))
+        self.assertLess(lines.index(restore), lines.index("sudo systemctl start vpnctld"))
+        self.assertNotIn("sudo cp -i", result.stdout)
 
     def test_restore_rejects_inventory_at_an_unexpected_path(self):
         self.make_archive("decoy/inv.db")

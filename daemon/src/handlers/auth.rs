@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 const SESSION_COOKIE: &str = "vpnctl_admin_session";
 
 const DEFAULT_SESSION_TTL_DAYS: u64 = 30;
+const MAX_REVOKED_SESSIONS: usize = 4096;
 
 fn session_ttl_secs() -> u64 {
     let days = std::env::var("VPNCTLD_SESSION_TTL_DAYS")
@@ -157,7 +158,41 @@ pub(crate) struct BasicAuth {
     pub user: Arc<String>,
     secret: PasswordSecret,
     session_key: Arc<[u8; 32]>,
+    sessions: Arc<Mutex<SessionRevocations>>,
     login_throttle: Arc<LoginThrottle>,
+}
+
+#[derive(Default)]
+struct SessionRevocations {
+    revoked: HashMap<String, u64>,
+}
+
+impl SessionRevocations {
+    fn prune(&mut self, now: u64) {
+        self.revoked.retain(|_, exp| *exp > now);
+    }
+
+    fn revoke(&mut self, sid: &str, exp: u64) {
+        if self.revoked.contains_key(sid) {
+            return;
+        }
+        if self.revoked.len() >= MAX_REVOKED_SESSIONS
+            && let Some(oldest) = self
+                .revoked
+                .iter()
+                .min_by_key(|(_, entry_exp)| **entry_exp)
+                .map(|(k, _)| k.clone())
+        {
+            self.revoked.remove(&oldest);
+        }
+        self.revoked.insert(sid.to_owned(), exp);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OperatorAuth {
+    Session,
+    Password,
 }
 
 fn derive_session_key(secret: &PasswordSecret, install_secret: &str) -> [u8; 32] {
@@ -209,31 +244,35 @@ impl BasicAuth {
             user: Arc::new(user),
             secret,
             session_key,
+            sessions: Arc::default(),
             login_throttle: Arc::default(),
         }))
     }
 
-    pub(crate) async fn authenticate_operator(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn share_sessions_with(&mut self, other: &Self) {
+        self.sessions = Arc::clone(&other.sessions);
+    }
+
+    pub(crate) async fn authenticate_operator(&self, headers: &HeaderMap) -> Option<OperatorAuth> {
         if extract_cookie(headers, SESSION_COOKIE)
             .is_some_and(|value| self.verify_session(value, now_unix()))
         {
-            return true;
+            return Some(OperatorAuth::Session);
         }
-        let Some(header) = headers.get(header::AUTHORIZATION).cloned() else {
-            return false;
-        };
+        let header = headers.get(header::AUTHORIZATION)?.clone();
         if !self.login_throttle.try_acquire(None, Instant::now()) {
-            return false;
+            return None;
         }
         let valid = verify_basic(header, self.clone(), &VERIFY_PERMITS).await;
         if valid {
             self.login_throttle.clear(None);
         }
-        valid
+        valid.then_some(OperatorAuth::Password)
     }
 
-    pub(crate) fn operator_session_cookie(&self) -> String {
-        build_session_cookie(&self.sign_session(now_unix()), Some("https"))
+    pub(crate) fn operator_session_cookie(&self) -> Option<String> {
+        let session = self.sign_session(now_unix())?;
+        Some(build_session_cookie(&session, Some("https")))
     }
 
     fn operator_csrf_mac(&self, origin: &str, issued: &str, nonce: &str) -> Option<Vec<u8>> {
@@ -299,41 +338,58 @@ impl BasicAuth {
             .is_some_and(|expected| bool::from(mac.ct_eq(&expected)))
     }
 
-    fn sign_session(&self, now: u64) -> String {
+    fn session_mac(&self, exp: u64, sid: &str) -> Option<Hmac<Sha256>> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.session_key.as_ref()).ok()?;
+        mac.update(format!("v2|{exp}|{sid}|{}", self.user).as_bytes());
+        Some(mac)
+    }
+
+    fn sign_session(&self, now: u64) -> Option<String> {
         let exp = now.saturating_add(session_ttl_secs());
-        let payload = format!("v1|{exp}|{user}", user = self.user.as_str());
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.session_key.as_ref()) else {
-            return format!("{exp}.");
-        };
-        mac.update(payload.as_bytes());
+        let mut sid = [0u8; 16];
+        getrandom::fill(&mut sid).ok()?;
+        let sid = URL_SAFE_NO_PAD.encode(sid);
+        let mac = self.session_mac(exp, &sid)?;
         let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        format!("{exp}.{sig}")
+        Some(format!("v2.{exp}.{sid}.{sig}"))
+    }
+
+    fn session_claims<'a>(&self, value: &'a str, now: u64) -> Option<(&'a str, u64)> {
+        let (exp_str, rest) = value.strip_prefix("v2.")?.split_once('.')?;
+        let (sid, sig) = rest.split_once('.')?;
+        let exp = exp_str.parse::<u64>().ok()?;
+        if exp <= now || exp.to_string() != exp_str || sid.len() != 22 || sig.len() != 43 {
+            return None;
+        }
+        let sig = URL_SAFE_NO_PAD.decode(sig).ok()?;
+        self.session_mac(exp, sid)?.verify_slice(&sig).ok()?;
+        Some((sid, exp))
     }
 
     fn verify_session(&self, value: &str, now: u64) -> bool {
-        let Some((exp_str, sig_b64)) = value.split_once('.') else {
+        let Some((sid, _)) = self.session_claims(value, now) else {
             return false;
         };
-        let Ok(exp) = exp_str.parse::<u64>() else {
+        let Ok(mut sessions) = self.sessions.lock() else {
             return false;
         };
-        if exp <= now {
-            return false;
-        }
-        let Ok(provided_sig) = URL_SAFE_NO_PAD.decode(sig_b64) else {
-            return false;
+        sessions.prune(now);
+        !sessions.revoked.contains_key(sid)
+    }
+
+    pub(crate) fn revoke_session(&self, headers: &HeaderMap) {
+        let Some(value) = extract_cookie(headers, SESSION_COOKIE) else {
+            return;
         };
-        let payload = format!("v1|{exp}|{user}", user = self.user.as_str());
-        let mut mac = match Hmac::<Sha256>::new_from_slice(self.session_key.as_ref()) {
-            Ok(m) => m,
-            Err(_) => return false,
+        let now = now_unix();
+        let Some((sid, exp)) = self.session_claims(value, now) else {
+            return;
         };
-        mac.update(payload.as_bytes());
-        let expected = mac.finalize().into_bytes();
-        if provided_sig.len() != expected.len() {
-            return false;
-        }
-        bool::from(provided_sig.ct_eq(&expected))
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return;
+        };
+        sessions.prune(now);
+        sessions.revoke(sid, exp);
     }
 }
 
@@ -366,7 +422,7 @@ pub(crate) fn build_logout_cookie() -> String {
 
 pub(crate) async fn require_basic_auth(
     axum::extract::State(auth): axum::extract::State<BasicAuth>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let now = now_unix();
@@ -374,6 +430,7 @@ pub(crate) async fn require_basic_auth(
     if let Some(value) = extract_cookie(req.headers(), SESSION_COOKIE)
         && auth.verify_session(value, now)
     {
+        req.extensions_mut().insert(auth);
         return next.run(req).await;
     }
 
@@ -391,8 +448,10 @@ pub(crate) async fn require_basic_auth(
         }
         if verify_basic(header, auth.clone(), &VERIFY_PERMITS).await {
             auth.login_throttle.clear(ip);
-            let logout =
-                req.method() == axum::http::Method::POST && req.uri().path() == "/admin/logout";
+            if req.method() == axum::http::Method::POST && req.uri().path() == "/admin/logout" {
+                req.extensions_mut().insert(auth);
+                return next.run(req).await;
+            }
             let forwarded_proto =
                 req.extensions()
                     .get::<ConnectInfo<SocketAddr>>()
@@ -404,12 +463,13 @@ pub(crate) async fn require_basic_auth(
                         )
                     });
             let mut resp = next.run(req).await;
-            if !logout {
-                let cookie =
-                    build_session_cookie(&auth.sign_session(now), forwarded_proto.as_deref());
-                if let Ok(hv) = HeaderValue::from_str(&cookie) {
-                    resp.headers_mut().append(header::SET_COOKIE, hv);
-                }
+            if let Some(session) = auth.sign_session(now_unix())
+                && let Ok(hv) = HeaderValue::from_str(&build_session_cookie(
+                    &session,
+                    forwarded_proto.as_deref(),
+                ))
+            {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
             }
             return resp;
         }
@@ -544,6 +604,7 @@ mod tests {
             user: Arc::new(user.to_string()),
             secret,
             session_key,
+            sessions: Arc::default(),
             login_throttle: Arc::default(),
         }
     }
@@ -555,6 +616,7 @@ mod tests {
             user: Arc::new(user.to_string()),
             secret,
             session_key,
+            sessions: Arc::default(),
             login_throttle: Arc::default(),
         }
     }
@@ -646,10 +708,11 @@ mod tests {
     #[tokio::test]
     async fn operator_and_normal_admin_accept_the_same_session_without_basic_reentry() {
         use axum::body::Body;
-        let operator = auth_plain("owner", "synthetic-shared-session-password");
+        let mut operator = auth_plain("owner", "synthetic-shared-session-password");
         let admin = auth_plain("owner", "synthetic-shared-session-password");
+        operator.share_sessions_with(&admin);
         let router = protected_router(admin);
-        let cookie = operator.operator_session_cookie();
+        let cookie = operator.operator_session_cookie().unwrap();
         let cookie = cookie.split(';').next().unwrap();
         let request = Request::builder()
             .uri("/")
@@ -665,10 +728,11 @@ mod tests {
             router.oneshot(request).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
-        let changed_operator = auth_plain("owner", "synthetic-changed-password");
+        let mut changed_operator = auth_plain("owner", "synthetic-changed-password");
+        changed_operator.share_sessions_with(&operator);
         let headers =
             HeaderMap::from_iter([(header::COOKIE, HeaderValue::from_str(cookie).unwrap())]);
-        assert!(!changed_operator.authenticate_operator(&headers).await);
+        assert_eq!(changed_operator.authenticate_operator(&headers).await, None);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -810,7 +874,7 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_str(&format!(
                 "{SESSION_COOKIE}={}",
-                auth.sign_session(now_unix())
+                auth.sign_session(now_unix()).unwrap()
             ))
             .unwrap(),
         );
@@ -859,7 +923,7 @@ mod tests {
                     header::COOKIE,
                     HeaderValue::from_str(&format!(
                         "{SESSION_COOKIE}={}",
-                        auth.sign_session(now_unix())
+                        auth.sign_session(now_unix()).unwrap()
                     ))
                     .unwrap(),
                 );
@@ -1034,28 +1098,65 @@ mod tests {
     fn session_cookie_signed_now_verifies_now() {
         let auth = auth_plain("slovn", "hunter2");
         let now = 1_700_000_000_u64;
-        let cookie = auth.sign_session(now);
+        let cookie = auth.sign_session(now).unwrap();
+        assert_ne!(cookie, auth.sign_session(now).unwrap());
         assert!(
             auth.verify_session(&cookie, now),
             "freshly minted cookie must verify at the same instant"
         );
     }
 
+    #[test]
+    fn session_revocations_prune_expired_entries_and_never_evict_a_live_revocation() {
+        let auth = auth_plain("admin", "password");
+        let now = now_unix();
+        let cookie = auth.sign_session(now).unwrap();
+        let headers = HeaderMap::from_iter([(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={cookie}")).unwrap(),
+        )]);
+        {
+            let mut sessions = auth.sessions.lock().unwrap();
+            sessions.revoked.insert("expired".into(), now);
+            for n in 1..MAX_REVOKED_SESSIONS {
+                sessions.revoked.insert(n.to_string(), now + 60);
+            }
+        }
+        auth.revoke_session(&headers);
+        assert!(!auth.verify_session(&cookie, now));
+        assert_eq!(
+            auth.sessions.lock().unwrap().revoked.len(),
+            MAX_REVOKED_SESSIONS
+        );
+
+        let other = auth.sign_session(now).unwrap();
+        let headers = HeaderMap::from_iter([(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={other}")).unwrap(),
+        )]);
+        auth.revoke_session(&headers);
+        let fresh = auth.sign_session(now).unwrap();
+        assert!(!auth.verify_session(&cookie, now));
+        assert!(!auth.verify_session(&other, now));
+        assert!(auth.verify_session(&fresh, now));
+    }
+
     #[tokio::test]
     async fn session_cookie_forged_from_phc_alone_is_rejected() {
         let phc = make_phc("password");
         let auth = auth_argon2("admin", &phc);
-        let exp = now_unix() + 86_400;
-        let mut hash = Sha256::new();
-        hash.update(b"vpnctl-session-v1\0");
-        hash.update(phc.as_bytes());
-        let mut mac = Hmac::<Sha256>::new_from_slice(&hash.finalize()).unwrap();
-        mac.update(format!("v1|{exp}|admin").as_bytes());
+        let now = now_unix();
+        let valid = auth.sign_session(now).unwrap();
+        let (prefix, _) = valid.rsplit_once('.').unwrap();
+        let (exp, sid) = prefix.strip_prefix("v2.").unwrap().split_once('.').unwrap();
+        let key = derive_session_key(&auth.secret, "");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+        mac.update(format!("v2|{exp}|{sid}|admin").as_bytes());
         let forged = format!(
-            "{exp}.{}",
+            "{prefix}.{}",
             URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
         );
-        assert!(!auth.verify_session(&forged, now_unix()));
+        assert!(!auth.verify_session(&forged, now));
         let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
         req.headers_mut().insert(
             header::COOKIE,
@@ -1080,7 +1181,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let now = 1_700_000_000;
-        let cookie = auth.sign_session(now);
+        let cookie = auth.sign_session(now).unwrap();
         inv.close().await;
         let reopened = vpnctl_inventory::SqliteInventory::open(&path)
             .await
@@ -1089,6 +1190,7 @@ mod tests {
         let restarted = BasicAuth::from_parts(Some("admin".into()), Some(phc.clone()), &persisted)
             .unwrap()
             .unwrap();
+        assert_eq!(persisted, install_secret);
         assert!(restarted.verify_session(&cookie, now));
         let changed_password = BasicAuth::from_parts(
             Some("admin".into()),
@@ -1113,7 +1215,7 @@ mod tests {
     #[test]
     fn session_cookie_rejected_after_expiry() {
         let auth = auth_plain("slovn", "hunter2");
-        let cookie = auth.sign_session(1_700_000_000);
+        let cookie = auth.sign_session(1_700_000_000).unwrap();
         let way_later = 1_700_000_000 + 100 * 365 * 86_400;
         assert!(
             !auth.verify_session(&cookie, way_later),
@@ -1125,11 +1227,10 @@ mod tests {
     fn session_cookie_with_tampered_signature_rejected() {
         let auth = auth_plain("slovn", "hunter2");
         let now = 1_700_000_000;
-        let cookie = auth.sign_session(now);
-        let (exp, sig) = cookie.split_once('.').unwrap();
-        let mut bad_sig: String = sig.to_string();
-        bad_sig.push('A');
-        let tampered = format!("{exp}.{bad_sig}");
+        let cookie = auth.sign_session(now).unwrap();
+        let (prefix, sig) = cookie.rsplit_once('.').unwrap();
+        let replacement = if sig.starts_with('A') { 'B' } else { 'A' };
+        let tampered = format!("{prefix}.{replacement}{}", &sig[1..]);
         assert!(
             !auth.verify_session(&tampered, now),
             "tampered signature must be rejected"
@@ -1139,9 +1240,10 @@ mod tests {
     #[test]
     fn session_cookie_with_tampered_expiry_rejected() {
         let auth = auth_plain("slovn", "hunter2");
-        let cookie = auth.sign_session(1_700_000_000);
-        let (_orig_exp, sig) = cookie.split_once('.').unwrap();
-        let forged = format!("9999999999.{sig}");
+        let cookie = auth.sign_session(1_700_000_000).unwrap();
+        let (_, rest) = cookie.split_once('.').unwrap();
+        let (_, sid_and_sig) = rest.split_once('.').unwrap();
+        let forged = format!("v2.9999999999.{sid_and_sig}");
         assert!(
             !auth.verify_session(&forged, 1_700_000_000),
             "forged-exp cookie must be rejected"
@@ -1151,8 +1253,9 @@ mod tests {
     #[test]
     fn session_cookie_rejected_after_password_rotation() {
         let auth1 = auth_plain("slovn", "old-password");
-        let auth2 = auth_plain("slovn", "new-password");
-        let cookie = auth1.sign_session(1_700_000_000);
+        let mut auth2 = auth_plain("slovn", "new-password");
+        auth2.share_sessions_with(&auth1);
+        let cookie = auth1.sign_session(1_700_000_000).unwrap();
         assert!(
             !auth2.verify_session(&cookie, 1_700_000_000),
             "cookie from old password must not verify under new password"
@@ -1162,8 +1265,9 @@ mod tests {
     #[test]
     fn session_cookie_rejected_when_user_changes() {
         let auth_old = auth_plain("slovn", "hunter2");
-        let auth_new = auth_plain("admin", "hunter2");
-        let cookie = auth_old.sign_session(1_700_000_000);
+        let mut auth_new = auth_plain("admin", "hunter2");
+        auth_new.share_sessions_with(&auth_old);
+        let cookie = auth_old.sign_session(1_700_000_000).unwrap();
         assert!(
             !auth_new.verify_session(&cookie, 1_700_000_000),
             "cookie signed for a different user must be rejected"

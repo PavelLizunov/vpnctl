@@ -68,6 +68,7 @@ async fn admin_server_detail_unknown_id_returns_404() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/no-such")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -241,6 +242,7 @@ async fn server_detail_uptime_section_omitted_when_no_probes() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/nuevo")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -306,6 +308,7 @@ async fn server_detail_uptime_section_renders_with_probe_data() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/with-data")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -366,6 +369,7 @@ async fn server_detail_resource_trend_omitted_when_no_probe_data() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/freshly")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

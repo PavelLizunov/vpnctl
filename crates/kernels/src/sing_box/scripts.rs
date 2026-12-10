@@ -1,3 +1,6 @@
+use vpnctl_core::shell::single_quote;
+use vpnctl_core::{CoreError, Result};
+
 pub const SING_BOX_MIN_VERSION: &str = "1.14.0";
 pub const SING_BOX_VPNCTL_VERSION: &str = "1.14.7-vpnctl.1";
 pub const SING_BOX_AMD64_SHA256: &str =
@@ -10,42 +13,55 @@ pub const SING_BOX_ARMV7_SHA256: &str =
 pub(super) const DEFAULT_SING_BOX_ARTIFACT: &str = "/opt/vpnctl/node-artifacts/sing-box";
 pub(super) const DEFAULT_STATS_HELPER_ARTIFACT: &str =
     "/opt/vpnctl/node-artifacts/singbox-stats-helper";
-pub(super) const REMOTE_SING_BOX_ARTIFACT_PREFIX: &str = "/tmp/vpnctl-sing-box";
-pub(super) const REMOTE_STATS_HELPER_ARTIFACT_PREFIX: &str = "/tmp/vpnctl-singbox-stats-helper";
-pub(super) static REMOTE_ARTIFACT_SEQUENCE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub(super) const CREATE_REMOTE_ARTIFACT_STAGE: &str =
+    "umask 077\nmktemp -d /var/tmp/vpnctl-singbox-stage.XXXXXX";
 
-pub(super) fn remote_artifact_paths() -> (String, String) {
-    let sequence = REMOTE_ARTIFACT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let suffix = format!("{}.{}", std::process::id(), sequence);
-    (
-        format!("{REMOTE_SING_BOX_ARTIFACT_PREFIX}.{suffix}"),
-        format!("{REMOTE_STATS_HELPER_ARTIFACT_PREFIX}.{suffix}"),
-    )
+pub(super) fn remote_artifact_stage(output: &str) -> Result<&str> {
+    let path = output.trim();
+    if path
+        .strip_prefix("/var/tmp/vpnctl-singbox-stage.")
+        .is_some_and(|suffix| {
+            suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    {
+        return Ok(path);
+    }
+    Err(CoreError::Transport(
+        "could not identify the remote sing-box artifact staging directory".into(),
+    ))
 }
 
-pub(super) fn cleanup_remote_artifacts_script(sing_box: &str, helper: &str) -> String {
-    format!("rm -f {sing_box} {helper}")
+pub(super) fn cleanup_remote_artifacts_script(directory: &str) -> String {
+    format!("rm -rf -- {}", single_quote(directory))
 }
 
-pub(super) fn install_managed_artifacts_script(sing_box: &str, helper: &str) -> String {
+pub(super) fn install_managed_artifacts_script(
+    directory: &str,
+    sb_digest: &str,
+    sh_digest: &str,
+) -> String {
     format!(
-        "set -eu\nUPLOADED_SB={sing_box}\nUPLOADED_HELPER={helper}\n\
-         {INSTALL_MANAGED_ARTIFACTS_SCRIPT_BODY}"
+        "set -eu\nUPLOAD_STAGE={}\nSB_DIGEST={}\nSH_DIGEST={}\n{INSTALL_MANAGED_ARTIFACTS_SCRIPT_BODY}",
+        single_quote(directory),
+        single_quote(sb_digest),
+        single_quote(sh_digest),
     )
 }
 
 pub(super) const INSTALL_MANAGED_ARTIFACTS_SCRIPT_BODY: &str = r#"STAGE_DIR=/usr/local/libexec/vpnctl
-MANAGED_SB="$STAGE_DIR/.sing-box-stage.$$"
-STATS_HELPER="$STAGE_DIR/.singbox-stats-helper-stage.$$"
+EXEC_STAGE=
 LIVE_HELPER="$STAGE_DIR/singbox-stats-helper"
 PREV_SB=/usr/bin/sing-box.vpnctl-prev
 PREV_HELPER="$STAGE_DIR/singbox-stats-helper.prev"
 
-# Hardened nodes mount /tmp noexec. Copy uploads onto an executable filesystem
+# Hardened nodes may mount temporary storage noexec. Copy to an executable filesystem
 # before invoking either artifact, and clean every staging path on early exit.
 cleanup_stages() {
-    rm -f "$MANAGED_SB" "$STATS_HELPER" "$UPLOADED_SB" "$UPLOADED_HELPER"
+    if [ -n "$EXEC_STAGE" ]; then
+        rm -rf -- "$EXEC_STAGE" "$UPLOAD_STAGE"
+    else
+        rm -rf -- "$UPLOAD_STAGE"
+    fi
 }
 cleanup_on_signal() {
     trap - EXIT HUP INT TERM
@@ -56,9 +72,18 @@ trap cleanup_stages EXIT
 trap cleanup_on_signal HUP INT TERM
 exec 9>/run/lock/vpnctl-singbox-install.lock
 flock -w 300 9
-install -d -m 0755 "$STAGE_DIR"
-install -m 0755 "$UPLOADED_SB" "$MANAGED_SB"
-install -m 0755 "$UPLOADED_HELPER" "$STATS_HELPER"
+test ! -L "$STAGE_DIR"
+install -d -o root -g root -m 0755 "$STAGE_DIR"
+EXEC_STAGE=$(mktemp -d "$STAGE_DIR/.artifact-stage.XXXXXX")
+MANAGED_SB="$EXEC_STAGE/sing-box"
+STATS_HELPER="$EXEC_STAGE/singbox-stats-helper"
+install -m 0600 "$UPLOAD_STAGE/sing-box" "$MANAGED_SB"
+install -m 0600 "$UPLOAD_STAGE/singbox-stats-helper" "$STATS_HELPER"
+if ! printf '%s  %s\n' "$SB_DIGEST" "$MANAGED_SB" "$SH_DIGEST" "$STATS_HELPER" | sha256sum -c --status -; then
+    echo "sing-box artifact SHA-256 verification failed" >&2
+    exit 1
+fi
+chmod 0755 "$MANAGED_SB"
 
 "$MANAGED_SB" version | grep -q 'with_v2ray_api'
 "$MANAGED_SB" check -D /var/lib/sing-box -C /etc/sing-box
@@ -149,6 +174,10 @@ pub(super) static SING_BOX_SETUP_SCRIPT: std::sync::LazyLock<String> = std::sync
             r#"
     set -eu
     export DEBIAN_FRONTEND=noninteractive
+    if [ -L /etc/sing-box ]; then
+        echo "refusing symlink at /etc/sing-box" >&2
+        exit 1
+    fi
     NEED=0
     REINSTALL=0
     if [ "$(dpkg-query -W -f='${{Status}}' sing-box 2>/dev/null || true)" != "install ok installed" ]; then
@@ -194,9 +223,56 @@ pub(super) static SING_BOX_SETUP_SCRIPT: std::sync::LazyLock<String> = std::sync
 "#,
             min = SING_BOX_MIN_VERSION,
         );
-        format!("{head}{SING_BOX_SETUP_SCRIPT_TAIL}")
+        format!("{head}{SING_BOX_TLS_PROVISION_SCRIPT}{SING_BOX_SETUP_SCRIPT_TAIL}")
     },
 );
+
+pub(super) const SING_BOX_TLS_PROVISION_SCRIPT: &str = r#"    # The service only needs to read its configuration and TLS files.
+    install -d -o root -g sing-box -m 0750 /etc/sing-box
+    (
+        # Serialize TLS provisioning by locking the directory itself.
+        exec 9</etc/sing-box
+        flock -w 300 9
+        for tls_path in /etc/sing-box/cert.pem /etc/sing-box/key.pem; do
+            if [ -L "$tls_path" ] || { [ -e "$tls_path" ] && [ ! -f "$tls_path" ]; }; then
+                echo "refusing non-regular TLS file at $tls_path" >&2
+                exit 1
+            fi
+            if [ -e "$tls_path" ] && [ "$(stat -c %h "$tls_path")" != 1 ]; then
+                echo "refusing multiply-linked TLS file at $tls_path" >&2
+                exit 1
+            fi
+        done
+
+        # TLS-bearing inbounds share this pair. Clients pin its public key.
+        umask 077
+        tls_stage=$(mktemp -d /etc/sing-box/.tls-stage.XXXXXX)
+        trap 'rm -rf -- "$tls_stage"' EXIT
+        trap 'exit 1' HUP INT TERM
+        if [ ! -f /etc/sing-box/cert.pem ] || [ ! -f /etc/sing-box/key.pem ]; then
+            apt-get install -y --no-install-recommends openssl
+            openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+                -keyout "$tls_stage/key.pem" -out "$tls_stage/cert.pem" \
+                -subj '/CN=localhost'
+            chown root:sing-box "$tls_stage/cert.pem" "$tls_stage/key.pem"
+            chmod 0640 "$tls_stage/key.pem"
+            chmod 0644 "$tls_stage/cert.pem"
+            # Clear any orphan before publishing so an interrupted update is
+            # still incomplete on retry, rather than pairing old and new files.
+            rm -f -- /etc/sing-box/cert.pem /etc/sing-box/key.pem
+            mv -fT -- "$tls_stage/key.pem" /etc/sing-box/key.pem
+            mv -fT -- "$tls_stage/cert.pem" /etc/sing-box/cert.pem
+        else
+            # Copy existing valid TLS bytes into fresh root-owned inodes so no
+            # pre-existing hard link in the formerly service-writable directory
+            # can have its ownership or permissions mutated.
+            install -o root -g sing-box -m 0640 /etc/sing-box/key.pem "$tls_stage/key.pem"
+            install -o root -g sing-box -m 0644 /etc/sing-box/cert.pem "$tls_stage/cert.pem"
+            mv -fT -- "$tls_stage/key.pem" /etc/sing-box/key.pem
+            mv -fT -- "$tls_stage/cert.pem" /etc/sing-box/cert.pem
+        fi
+    )
+"#;
 
 pub(super) const SING_BOX_SETUP_SCRIPT_TAIL: &str = r#"    # Pre-create log file with sing-box ownership ONLY IF ABSENT.
     # Otherwise the service crash-loops with "open /var/log/sing-box.log:
@@ -208,28 +284,7 @@ pub(super) const SING_BOX_SETUP_SCRIPT_TAIL: &str = r#"    # Pre-create log file
     # every deploy AND every `update-kernels` (which does NOT restart
     # sing-box), so an unconditional re-create = fleet-wide attribution loss.
     [ -f /var/log/sing-box.log ] || install -o sing-box -g sing-box -m 0640 /dev/null /var/log/sing-box.log
-    chown -R sing-box:sing-box /etc/sing-box
     systemctl enable sing-box >/dev/null
-    # Self-signed TLS cert/key shared by EVERY TLS-bearing inbound
-    # (tuic-v5, hysteria2, trojan, anytls — all render
-    # tls.certificate_path = /etc/sing-box/cert.pem + key.pem).
-    # Provisioned HERE in the kernel so BOTH the CLI deploy and the
-    # web/SSE deploy paths get it idempotently. Previously only the CLI
-    # generated it, and only when tuic-v5 was enabled — so a
-    # hy2/trojan/anytls-only node (or ANY web/SSE-deployed node)
-    # crash-looped sing-box on the missing cert files. Newly generated
-    # self-signed certs use a neutral `/CN=localhost` subject instead of
-    # naming the proxy software; clients pin the leaf SPKI, and the `test -f`
-    # guard never rotates an existing cert out from under live clients.
-    if [ ! -f /etc/sing-box/cert.pem ] || [ ! -f /etc/sing-box/key.pem ]; then
-        apt-get install -y --no-install-recommends openssl
-        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-            -keyout /etc/sing-box/key.pem -out /etc/sing-box/cert.pem \
-            -subj '/CN=localhost'
-    fi
-    chown sing-box:sing-box /etc/sing-box/cert.pem /etc/sing-box/key.pem
-    chmod 600 /etc/sing-box/key.pem
-    chmod 644 /etc/sing-box/cert.pem
     # logrotate fragment for sing-box's main log file. `daily` check
     # with size-based trigger at 100 MB. `copytruncate` alone
     # (truncate-in-place) so sing-box's open file descriptor stays

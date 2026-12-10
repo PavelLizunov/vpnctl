@@ -31,6 +31,8 @@ const OVERRIDES_KEY: &str = "sing-box.user_bandwidth_overrides_mbps";
 const APPLY_AUDIT: &str = "server.user_bandwidth.set";
 const BLOG: &str = "fixture";
 const FORM: &str = "mbps=40&boosty_blog=fixture&tier_11=80&tier_22=160";
+const ADMIN_HOST: &str = "localhost";
+const ADMIN_ORIGIN: &str = "http://localhost";
 
 #[derive(Clone, Debug)]
 struct RosterMock {
@@ -460,8 +462,8 @@ async fn post_form(state: &AppState, path: &str, body: &str) -> Response {
     let request = Request::builder()
         .method("POST")
         .uri(path)
-        .header("host", "test.example")
-        .header("origin", "http://test.example")
+        .header(header::HOST, ADMIN_HOST)
+        .header(header::ORIGIN, ADMIN_ORIGIN)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(body.to_owned()))
         .unwrap();
@@ -479,16 +481,16 @@ async fn post(state: &AppState, body: &str) -> (StatusCode, String) {
 }
 
 async fn get_html(state: &AppState, path: &str) -> String {
-    let response = get_page(state, path, "test.example").await;
+    let response = get_page(state, path).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-async fn get_page(state: &AppState, path: &str, host: &str) -> Response {
+async fn get_page(state: &AppState, path: &str) -> Response {
     let request = Request::builder()
         .uri(path)
-        .header(header::HOST, host)
+        .header(header::HOST, ADMIN_HOST)
         .body(Body::empty())
         .unwrap();
     crate::app::router(state.clone())
@@ -509,7 +511,7 @@ async fn boosty_admin_renders_native_data_and_keeps_the_legacy_view() {
 
     let url = "https://test.example:9443/";
     f.state.boosty_dashboard_url = Some(url.parse().unwrap());
-    let response = get_page(&f.state, "/admin/boosty", "test.example").await;
+    let response = get_page(&f.state, "/admin/boosty").await;
     assert_eq!(response.status(), StatusCode::OK);
     let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
         .to_str()
@@ -556,7 +558,7 @@ async fn author_refresh_requires_the_admin_origin_and_uses_the_loopback_service(
     let request = Request::builder()
         .method("POST")
         .uri(path)
-        .header(header::HOST, "test.example")
+        .header(header::HOST, ADMIN_HOST)
         .header(header::ORIGIN, "https://foreign.example")
         .body(Body::empty())
         .unwrap();
@@ -649,7 +651,7 @@ async fn native_inbox_renders_the_composer_and_streams_only_explicit_same_origin
         Request::builder()
             .method("POST")
             .uri(endpoint)
-            .header(header::HOST, "test.example")
+            .header(header::HOST, ADMIN_HOST)
             .header(header::ORIGIN, origin)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, "other-fixture-cookie=present")
@@ -665,7 +667,7 @@ async fn native_inbox_renders_the_composer_and_streams_only_explicit_same_origin
     let auto = json!({"operation":"send","blog":"fixture","dialogId":"13","requestId":"auto-fixture-1","text":"Fixture answer"});
     let rejected = app
         .clone()
-        .oneshot(request(&auto, "https://test.example"))
+        .oneshot(request(&auto, ADMIN_ORIGIN))
         .await
         .unwrap();
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
@@ -700,7 +702,7 @@ async fn native_inbox_renders_the_composer_and_streams_only_explicit_same_origin
     ] {
         let response = app
             .clone()
-            .oneshot(request(action, "https://test.example"))
+            .oneshot(request(action, ADMIN_ORIGIN))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

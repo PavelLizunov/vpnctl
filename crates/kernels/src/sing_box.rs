@@ -15,12 +15,13 @@ pub use scripts::{
 };
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use async_trait::async_trait;
 use guards::user_uuid_diff;
 use scripts::{
-    DEFAULT_STATS_HELPER_ARTIFACT, cleanup_remote_artifacts_script,
-    install_managed_artifacts_script, remote_artifact_paths, sing_box_apply_script,
+    CREATE_REMOTE_ARTIFACT_STAGE, DEFAULT_STATS_HELPER_ARTIFACT, cleanup_remote_artifacts_script,
+    install_managed_artifacts_script, remote_artifact_stage, sing_box_apply_script,
     sing_box_setup_script,
 };
 use serde_json::json;
@@ -120,22 +121,8 @@ impl Kernel for SingBox {
             return Ok(());
         }
 
-        let (remote_sing_box, remote_stats_helper) = remote_artifact_paths();
-        let cleanup_script =
-            cleanup_remote_artifacts_script(&remote_sing_box, &remote_stats_helper);
-        let install_script =
-            install_managed_artifacts_script(&remote_sing_box, &remote_stats_helper);
-        let install_result: Result<()> = async {
-            ssh.upload(&remote_sing_box, &sing_box).await?;
-            ssh.upload(&remote_stats_helper, &stats_helper).await?;
-            ssh.exec(&install_script).await?;
-            Ok(())
-        }
-        .await;
-        if install_result.is_err() {
-            let _ = ssh.exec(&cleanup_script).await;
-        }
-        install_result
+        stage_and_install_managed_artifacts(ssh, &sing_box, &stats_helper, &sb_digest, &sh_digest)
+            .await
     }
 
     fn render_config(
@@ -194,13 +181,7 @@ impl Kernel for SingBox {
             .collect::<Result<_>>()?;
         let mut cfg = json!({
             "log": { "level": "info", "output": "/var/log/sing-box.log", "timestamp": true },
-            "dns": {
-                "servers": [
-                    { "tag": "dns-cf", "type": "udp", "server": "1.1.1.1" }
-                ],
-                "final": "dns-cf",
-                "strategy": "prefer_ipv4"
-            },
+            "dns": user_traffic_dns_config(),
             "inbounds": inbounds,
             "outbounds": [
                 { "type": "direct", "tag": "direct" },
@@ -221,7 +202,7 @@ impl Kernel for SingBox {
             }
         });
         if !stats_inbounds.is_empty() || !endpoints.is_empty() {
-            let mut user_tags: Vec<&str> = stats_inbounds.iter().map(String::as_str).collect();
+            let proxy_tags: Vec<&str> = stats_inbounds.iter().map(String::as_str).collect();
             let endpoint_tags: Vec<&str> = endpoints
                 .iter()
                 .map(|endpoint| {
@@ -234,43 +215,15 @@ impl Kernel for SingBox {
                         })
                 })
                 .collect::<Result<_>>()?;
-            user_tags.extend(endpoint_tags);
-            let address = ctx.server.address.parse::<std::net::IpAddr>().ok();
+            let address = ctx.server.address.parse().ok();
             if address.is_none() && !endpoints.is_empty() {
                 return Err(CoreError::Render(
                     "AWG server isolation requires a literal server IP; set the server address in the admin UI before deploying".into(),
                 ));
             }
-            let mut rules = Vec::new();
-            if !stats_inbounds.is_empty() {
-                // Resolve before IP matching; direct uses these same resolved addresses.
-                rules.push(json!({
-                    "inbound": stats_inbounds, "action": "resolve"
-                }));
-            }
-            rules.push(json!({
-                "inbound": user_tags, "ip_is_private": true, "action": "reject"
-            }));
-            let mut denied: Vec<String> = crate::USER_TRAFFIC_DENIED_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_owned())
-                .collect();
-            if let Some(address) = address {
-                let prefix = if address.is_ipv4() { 32 } else { 128 };
-                denied.push(format!("{address}/{prefix}"));
-            }
-            rules.push(json!({
-                "inbound": user_tags,
-                "ip_cidr": denied,
-                "action": "reject"
-            }));
-            cfg["route"] = json!({
-                "rules": rules,
-                "final": "direct",
-                "default_domain_resolver": "dns-cf"
-            });
+            cfg["route"] = user_traffic_route(&proxy_tags, &endpoint_tags, address);
         } else {
-            cfg["route"] = json!({ "default_domain_resolver": "dns-cf" });
+            cfg["route"] = user_traffic_route(&[], &[], None);
         }
         if let Some(bandwidth) = bandwidth::render_user_bandwidth(ctx.secrets, &endpoints, users)? {
             cfg["route"]["vpnctl_user_bandwidth"] = bandwidth;
@@ -395,6 +348,67 @@ impl Kernel for SingBox {
             uptime_seconds: None,
         })
     }
+}
+
+pub(super) async fn stage_and_install_managed_artifacts(
+    ssh: &dyn SshTransport,
+    sing_box: &[u8],
+    stats_helper: &[u8],
+    sb_digest: &str,
+    sh_digest: &str,
+) -> Result<()> {
+    let stage_output = ssh.exec(CREATE_REMOTE_ARTIFACT_STAGE).await?;
+    let stage = remote_artifact_stage(&stage_output)?;
+    let result = async {
+        ssh.upload(&format!("{stage}/sing-box"), sing_box).await?;
+        ssh.upload(&format!("{stage}/singbox-stats-helper"), stats_helper)
+            .await?;
+        ssh.exec(&install_managed_artifacts_script(
+            stage, sb_digest, sh_digest,
+        ))
+        .await?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = ssh.exec(&cleanup_remote_artifacts_script(stage)).await;
+    }
+    result
+}
+
+pub(super) fn user_traffic_dns_config() -> serde_json::Value {
+    json!({
+        "servers": [{ "tag": "dns-cf", "type": "udp", "server": "1.1.1.1" }],
+        "final": "dns-cf",
+        "strategy": "prefer_ipv4"
+    })
+}
+
+pub(super) fn user_traffic_route(
+    proxy_tags: &[&str],
+    endpoint_tags: &[&str],
+    address: Option<IpAddr>,
+) -> serde_json::Value {
+    if proxy_tags.is_empty() && endpoint_tags.is_empty() {
+        return json!({ "default_domain_resolver": "dns-cf" });
+    }
+    let user_tags: Vec<&str> = proxy_tags.iter().chain(endpoint_tags).copied().collect();
+    let mut rules = Vec::new();
+    if !proxy_tags.is_empty() {
+        // Resolve before IP matching; direct uses these same resolved addresses.
+        rules.push(json!({ "inbound": proxy_tags, "action": "resolve" }));
+    }
+    rules.push(json!({ "inbound": user_tags, "ip_is_private": true, "action": "reject" }));
+    let mut denied: Vec<String> = crate::USER_TRAFFIC_DENIED_CIDRS
+        .iter()
+        .map(|cidr| (*cidr).to_owned())
+        .collect();
+    if let Some(address) = address {
+        let prefix = if address.is_ipv4() { 32 } else { 128 };
+        denied.push(format!("{address}/{prefix}"));
+    }
+    rules.push(json!({ "inbound": user_tags, "ip_cidr": denied, "action": "reject" }));
+    json!({ "rules": rules, "final": "direct", "default_domain_resolver": "dns-cf" })
 }
 
 fn certificate_observation_command(path: &str) -> String {

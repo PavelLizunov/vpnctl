@@ -79,6 +79,7 @@ async fn wizard_accepts_free_callsign_and_provider_without_password_but_rejects_
                 .clone()
                 .oneshot(
                     Request::get("/admin/servers/new/step-2")
+                        .header("host", "localhost")
                         .header("cookie", cookie)
                         .body(Body::empty())
                         .unwrap(),
@@ -386,6 +387,7 @@ async fn admin_wizard_step2_renders_address_with_valid_session() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2")
+                .header("host", "localhost")
                 .header("cookie", format!("vpnctl_wizard={session_id}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -440,6 +442,7 @@ async fn admin_wizard_step2_rejects_missing_session_400() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -467,6 +470,7 @@ async fn admin_wizard_step2_rejects_bogus_cookie_400() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2")
+                .header("host", "localhost")
                 .header("cookie", "vpnctl_wizard=not-a-real-session-id")
                 .body(Body::empty())
                 .unwrap(),
@@ -564,6 +568,7 @@ async fn admin_wizard_sse_rejects_missing_session_400() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2/sse")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -591,6 +596,7 @@ async fn admin_wizard_sse_rejects_bogus_cookie_400() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2/sse")
+                .header("host", "localhost")
                 .header("cookie", "vpnctl_wizard=bogus")
                 .body(Body::empty())
                 .unwrap(),
@@ -619,6 +625,7 @@ async fn admin_wizard_sse_consumes_session_on_first_attach() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2/sse")
+                .header("host", "localhost")
                 .header("cookie", format!("vpnctl_wizard={session_id}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -652,6 +659,7 @@ async fn admin_wizard_sse_advertises_event_stream_content_type() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2/sse")
+                .header("host", "localhost")
                 .header("cookie", format!("vpnctl_wizard={session_id}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -813,6 +821,7 @@ async fn admin_wizard_sse_collision_appends_numeric_suffix() {
             Request::builder()
                 .method("GET")
                 .uri("/admin/servers/new/step-2/sse")
+                .header("host", "localhost")
                 .header("cookie", format!("vpnctl_wizard={session_id}"))
                 .body(Body::empty())
                 .unwrap(),

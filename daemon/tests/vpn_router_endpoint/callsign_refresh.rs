@@ -55,8 +55,8 @@ async fn rename(app: &Router, form: &'static str) {
             Request::builder()
                 .method("POST")
                 .uri("/admin/servers/de/display-name")
-                .header("host", "test.example")
-                .header("origin", "http://test.example")
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(form))
                 .unwrap(),

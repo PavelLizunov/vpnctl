@@ -108,7 +108,8 @@ pub(crate) fn assert_auth_safe_for_addr_inner(
             target = "vpnctld::startup",
             %addr,
             "VPNCTLD_ALLOW_INSECURE_NONLOCAL=1 set — skipping auth-on-bind safety check. \
-             You're responsible for upstream authentication (mTLS proxy, etc)."
+             Without admin credentials, the upstream proxy must enforce authentication \
+             and forward a loopback Host."
         );
         return Ok(());
     }
@@ -119,7 +120,8 @@ pub(crate) fn assert_auth_safe_for_addr_inner(
         "vpnctld refuses to bind {addr} without admin auth. \
          Set BOTH VPNCTLD_ADMIN_USER and VPNCTLD_ADMIN_PASSWORD (non-empty), \
          OR bind to a loopback address (127.0.0.1 / ::1) for local-only use, \
-         OR set VPNCTLD_ALLOW_INSECURE_NONLOCAL=1 if upstream auth handles it."
+         OR set VPNCTLD_ALLOW_INSECURE_NONLOCAL=1 if an upstream proxy enforces auth \
+         and forwards a loopback Host."
     ))
 }
 

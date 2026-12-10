@@ -92,6 +92,7 @@ async fn security_report_for_unknown_server_is_not_found() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/unknown-server/security")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

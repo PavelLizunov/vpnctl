@@ -70,7 +70,7 @@ fn mutate_test_database(dir: &TempDir, sql: &str) {
 }
 
 async fn request(app: axum::Router, path: &str, authenticated: bool) -> Response {
-    let mut request = Request::builder().uri(path);
+    let mut request = Request::builder().uri(path).header("host", "localhost");
     if authenticated {
         request = request.header(
             "authorization",

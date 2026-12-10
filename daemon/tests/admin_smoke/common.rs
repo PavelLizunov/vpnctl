@@ -137,7 +137,13 @@ pub(crate) async fn mark_ssh_available(inv: &SqliteInventory, sid: &ServerId) {
 
 pub(crate) async fn fetch_html(app: axum::Router, path: &str) -> String {
     let resp = app
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -155,6 +161,7 @@ pub(crate) async fn fetch_html_with_cookie(app: axum::Router, path: &str, cookie
         .oneshot(
             Request::builder()
                 .uri(path)
+                .header("host", "localhost")
                 .header("cookie", cookie)
                 .body(Body::empty())
                 .unwrap(),
@@ -194,7 +201,7 @@ pub(crate) fn mk_user(id: &str, disabled: bool) -> User {
     }
 }
 
-pub(crate) const SAME_ORIGIN_HOST: &str = "test.example";
+pub(crate) const SAME_ORIGIN_HOST: &str = "localhost";
 
 pub(crate) fn add_same_origin(req: axum::http::request::Builder) -> axum::http::request::Builder {
     req.header("host", SAME_ORIGIN_HOST)

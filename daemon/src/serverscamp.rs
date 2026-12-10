@@ -740,15 +740,8 @@ async fn remove_clouding_vps(
         discard || source_matches_vps(job, &vm),
         "Provider source identity changed; deletion was stopped."
     );
-    if discard && let Some(ip) = vm.ipv4 {
-        ensure!(
-            state
-                .inv
-                .server_id_for_address(&ip.to_string())
-                .await?
-                .is_none(),
-            "The candidate IPv4 belongs to a node in the inventory."
-        );
+    if discard {
+        ensure_candidate_discard_safe(state, job, &vm).await?;
     }
     if !discard && job.source_jump.is_some() {
         let ip = job
@@ -934,7 +927,11 @@ async fn tick(state: &AppState) -> anyhow::Result<()> {
     if (job.error.is_some() && !retrying_restore) || job.withdraw_candidate_dns_pending {
         return resume_cleanup(state, &current, &mut job).await;
     }
-    let result = advance(state, &mut current, &mut job).await;
+    let result = async {
+        let api = client(&job.source).await?;
+        advance(state, &mut current, &mut job, &api).await
+    }
+    .await;
     if let Err(error) = result {
         // Error contexts in the provider/runner/deploy adapters are intentionally
         // independent of arbitrary response bodies and config values.
@@ -1065,6 +1062,7 @@ async fn confirm_automatic_start(
 ) -> anyhow::Result<bool> {
     if let Err(error) = automatic::require_outage(state, job).await {
         tracing::info!(%error, "Automatic VPS replacement stopped before provider mutation");
+        job.error = Some(error.to_string());
         cancel_before_provider_mutation(state, row, job).await?;
         return Ok(false);
     }
@@ -1156,9 +1154,13 @@ async fn prepare_inventory_recovery(
     .context("The verified replacement snapshot could not be saved.")
 }
 
-async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> anyhow::Result<()> {
-    let api = client(&job.source).await?;
-    check_credential(job, &api)?;
+async fn advance(
+    state: &AppState,
+    row: &mut ServersCampJob,
+    job: &mut Job,
+    api: &Api,
+) -> anyhow::Result<()> {
+    check_credential(job, api)?;
     ensure!(
         api.provider != Provider::Serverspace || (!job.delete_first && !job.source_delete_intent),
         "Serverspace uses parallel replacement."
@@ -1201,9 +1203,9 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
             }
             job.source_confirmed = true;
             if api.provider == Provider::Serverspace {
-                serverspace::verify_source(&api, job).await?;
+                serverspace::verify_source(api, job).await?;
             }
-            verify_quote(&api, job).await?;
+            verify_quote(api, job).await?;
             ensure!(
                 stage::validate_source(state, &source).await? == job.ws_domain,
                 "The source protocol hostname changed."
@@ -1260,15 +1262,15 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
             );
             check_binding(state, &job.source, &job.source_vps).await?;
             let source = original_source(state, job).await?;
+            if !job.source_delete_intent && !confirm_automatic_start(state, row, job).await? {
+                return Ok(());
+            }
             ensure!(
                 stage::validate_source(state, &source).await? == job.ws_domain,
                 "The source protocol hostname changed."
             );
             if !job.source_delete_intent {
-                if !confirm_automatic_start(state, row, job).await? {
-                    return Ok(());
-                }
-                if !source_ready_to_delete(&api, job).await? {
+                if !source_ready_to_delete(api, job).await? {
                     return cancel_before_provider_mutation(state, row, job).await;
                 }
                 let revision = state.inv.deploy_input_revision(&source.id).await?;
@@ -1283,7 +1285,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                         probe::suspend_dns(name, record).await?;
                         if job.automatic_route.is_some() {
                             ensure_source_dns_absent(job).await?;
-                            source_ready_to_delete(&api, job).await
+                            source_ready_to_delete(api, job).await
                         } else {
                             Ok(true)
                         }
@@ -1316,7 +1318,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                 return Ok(());
             }
             ensure_source_dns_absent(job).await?;
-            if !delete_source(state, row, &api, job).await? {
+            if !delete_source(state, row, api, job).await? {
                 return Ok(());
             }
             job.phase = Phase::Create;
@@ -1351,8 +1353,8 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
             job.phase = Phase::Cancelled;
             save(state, row, job, false).await
         }
-        Phase::Create => create(state, row, job, &api).await,
-        Phase::Wait => wait_for_candidate(state, row, job, &api).await,
+        Phase::Create => create(state, row, job, api).await,
+        Phase::Wait => wait_for_candidate(state, row, job, api).await,
         Phase::Stage => {
             if job.source_jump.is_some() {
                 original_source(state, job).await?;
@@ -1360,7 +1362,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
             let ip = job
                 .candidate_ip
                 .context("Replacement IPv4 was not recorded.")?;
-            verify_candidate(&api, job, ip).await?;
+            verify_candidate(api, job, ip).await?;
             if job.candidate_pin.is_none() {
                 job.candidate_pin = Some(stage::pin(ip).await?);
                 return save(state, row, job, row.held).await;
@@ -1382,8 +1384,8 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
             job.phase = Phase::Publish;
             save(state, row, job, row.held).await
         }
-        Phase::Discard => discard_candidate(state, row, &api, job).await,
-        Phase::Publish => publish(state, row, job, &api).await,
+        Phase::Discard => discard_candidate(state, row, api, job).await,
+        Phase::Publish => publish(state, row, job, api).await,
         Phase::Retire => {
             let ip = job
                 .candidate_ip
@@ -1423,7 +1425,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                     stage::finalize_websocket(state, job, ip).await?;
                 }
                 stage::prepare(state, job, ip, pin, true).await?;
-                verify_candidate(&api, job, ip).await?;
+                verify_candidate(api, job, ip).await?;
                 if let Some(name) = job.ws_domain.as_deref() {
                     ensure!(
                         probe::dns_address(name).await? == Some(ip),
@@ -1439,7 +1441,7 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
                     "The WebSocket hostname no longer points to the active replacement."
                 );
             }
-            if !delete_source(state, row, &api, job).await? {
+            if !delete_source(state, row, api, job).await? {
                 return Ok(());
             }
             stage::remove_staged_certificate(job, ip).await?;
@@ -1448,6 +1450,40 @@ async fn advance(state: &AppState, row: &mut ServersCampJob, job: &mut Job) -> a
         }
         Phase::Complete | Phase::Cancelled => Ok(()),
     }
+}
+
+async fn ensure_unowned_candidate_ip(state: &AppState, ip: Option<Ipv4Addr>) -> anyhow::Result<()> {
+    if let Some(ip) = ip {
+        ensure!(
+            state
+                .inv
+                .server_id_for_address(&ip.to_string())
+                .await?
+                .is_none(),
+            "The candidate IPv4 belongs to a node in the inventory. Deletion was stopped."
+        );
+    }
+    Ok(())
+}
+
+async fn ensure_candidate_discard_safe(
+    state: &AppState,
+    job: &Job,
+    vm: &api::Vps,
+) -> anyhow::Result<()> {
+    ensure_unowned_candidate_ip(state, job.candidate_ip).await?;
+    if vm.ipv4 != job.candidate_ip {
+        ensure_unowned_candidate_ip(state, vm.ipv4).await?;
+    }
+    ensure!(
+        vm.ipv4.is_some()
+            || matches!(
+                vm.status.as_str(),
+                "deleting" | "error" | "unpaid" | "stopped"
+            ),
+        "The provider did not confirm the candidate IPv4. Deletion was stopped."
+    );
+    Ok(())
 }
 
 async fn discard_candidate(
@@ -1493,8 +1529,9 @@ async fn discard_candidate(
         job.phase = Phase::Cancelled;
         return save(state, row, job, false).await;
     }
-    if api.get(id).await?.is_some() {
-        if candidate(api, job).await?.status != "deleting" {
+    if let Some(vm) = candidate_if_present(api, job).await? {
+        ensure_candidate_discard_safe(state, job, &vm).await?;
+        if vm.status != "deleting" {
             let _ = api.delete(id).await?;
         }
         if api.get(id).await?.is_some() {
@@ -1923,22 +1960,29 @@ async fn publish(
         active: true,
         held: false,
     };
-    let committed = state
-        .inv
-        .commit_serverscamp_cutover(
-            &update,
-            &row.data,
-            ServersCampCutover {
-                original: &job.source,
-                candidate_ipv4: ip,
-                fingerprint: pin,
-                deploy_revision: &revision,
-                provider_vps_id: id,
-                clear_jump_via: job.source_jump.is_some(),
-                forwarding_verified,
-            },
-        )
-        .await;
+    let committed = {
+        let _cutover = crate::clash_poller::ENDPOINT_CUTOVER.write().await;
+        let result = state
+            .inv
+            .commit_serverscamp_cutover(
+                &update,
+                &row.data,
+                ServersCampCutover {
+                    original: &job.source,
+                    candidate_ipv4: ip,
+                    fingerprint: pin,
+                    deploy_revision: &revision,
+                    provider_vps_id: id,
+                    clear_jump_via: job.source_jump.is_some(),
+                    forwarding_verified,
+                },
+            )
+            .await;
+        if matches!(result, Ok(true)) {
+            state.snapshot_cache.forget(&row.server_id);
+        }
+        result
+    };
     if !matches!(committed, Ok(true)) {
         let endpoint = state
             .inv
@@ -1960,6 +2004,8 @@ async fn publish(
                 && persisted.data == update.data,
             "Cutover state is inconsistent. Review the provider and inventory before resuming."
         );
+        let _cutover = crate::clash_poller::ENDPOINT_CUTOVER.write().await;
+        state.snapshot_cache.forget(&row.server_id);
     }
     crate::ssh_access::start_check(
         state.inv.clone(),

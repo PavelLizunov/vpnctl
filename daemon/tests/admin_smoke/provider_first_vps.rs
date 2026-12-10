@@ -24,6 +24,7 @@ async fn get_html(app: &Router, path: &str, auth: &str) -> String {
         .clone()
         .oneshot(
             Request::get(path)
+                .header("host", "localhost")
                 .header(header::AUTHORIZATION, auth)
                 .body(Body::empty())
                 .unwrap(),
@@ -103,6 +104,7 @@ async fn admin_vps_order_contract() {
     let response = app
         .oneshot(
             Request::get(UNKNOWN_ORDER)
+                .header("host", "localhost")
                 .header(header::AUTHORIZATION, &auth)
                 .body(Body::empty())
                 .unwrap(),

@@ -155,6 +155,81 @@ async fn staging_rejects_symlinked_directory_before_touching_target() {
     assert_eq!(std::fs::read(victim).unwrap(), b"PRESERVE");
 }
 
+#[tokio::test]
+async fn managed_artifacts_upload_inside_the_remote_stage_and_clean_up_on_upload_failure() {
+    use vpnctl_ssh::MockTransport;
+
+    const CREATE_STAGE: &str = "umask 077\nmktemp -d /var/tmp/vpnctl-singbox-stage.XXXXXX";
+    const STAGE: &str = "/var/tmp/vpnctl-singbox-stage.Ab123x";
+
+    #[derive(Debug)]
+    struct ArtifactUpload {
+        mock: MockTransport,
+        fail_on_helper: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl SshTransport for ArtifactUpload {
+        async fn exec(&self, cmd: &str) -> Result<String> {
+            self.mock.exec(cmd).await
+        }
+
+        async fn exec_unprivileged(&self, cmd: &str) -> Result<String> {
+            self.mock.exec_unprivileged(cmd).await
+        }
+
+        async fn upload(&self, path: &str, content: &[u8]) -> Result<()> {
+            assert_eq!(self.mock.executed_commands()?, [CREATE_STAGE]);
+            if self.fail_on_helper && path.ends_with("/singbox-stats-helper") {
+                return Err(CoreError::Transport("fixture upload failure".into()));
+            }
+            self.mock.upload(path, content).await
+        }
+
+        async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+            self.mock.read_file(path).await
+        }
+    }
+
+    for fail_on_helper in [false, true] {
+        let ssh = ArtifactUpload {
+            mock: MockTransport::new(),
+            fail_on_helper,
+        };
+        ssh.mock.expect(CREATE_STAGE, &format!("{STAGE}\n"));
+        let result = super::sing_box::stage_and_install_managed_artifacts(
+            &ssh,
+            b"fixture binary",
+            b"fixture helper",
+            "sb-digest",
+            "sh-digest",
+        )
+        .await;
+        assert_eq!(
+            ssh.mock.uploaded(&format!("{STAGE}/sing-box")).unwrap(),
+            b"fixture binary"
+        );
+        let commands = ssh.mock.executed_commands().unwrap();
+        assert_eq!(commands.len(), 2);
+        let helper = ssh.mock.uploaded(&format!("{STAGE}/singbox-stats-helper"));
+        if fail_on_helper {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture upload failure")
+            );
+            assert!(helper.is_none());
+            assert_eq!(commands[1], format!("rm -rf -- '{STAGE}'"));
+        } else {
+            result.unwrap();
+            assert_eq!(helper.unwrap(), b"fixture helper");
+            assert!(commands[1].contains(&format!("UPLOAD_STAGE='{STAGE}'")));
+            assert!(commands[1].contains("SB_DIGEST='sb-digest'\nSH_DIGEST='sh-digest'"));
+        }
+    }
+}
+
 pub(super) fn assert_validation_failure_removes_staging(
     script: &str,
     staging_path: &str,
