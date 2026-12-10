@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -136,16 +136,28 @@ async fn traffic(state: &AppState, id: &ServerId) -> anyhow::Result<Option<bool>
         .await?)
 }
 
+async fn require_zero_traffic(state: &AppState, id: &ServerId) -> anyhow::Result<()> {
+    match traffic(state, id).await? {
+        Some(false) => Ok(()),
+        Some(true) => {
+            bail!("Automatic replacement paused because recent VPN traffic was observed.")
+        }
+        None => bail!(
+            "Automatic replacement paused because recent VPN traffic telemetry is unavailable."
+        ),
+    }
+}
+
 pub(super) async fn require_outage(state: &AppState, job: &Job) -> anyhow::Result<()> {
     if let Some(approved_route) = job.automatic_route {
         let source = original_source(state, job).await?;
+        require_zero_traffic(state, &source.id).await?;
         let route = observe_route(state, &source).await?;
         ensure!(
-            route.route_ipv4 == approved_route
-                && route.all_timed_out
-                && traffic(state, &job.source.id).await? != Some(true),
+            route.route_ipv4 == approved_route && route.all_timed_out,
             "Automatic replacement paused because the outage is no longer confirmed."
         );
+        require_zero_traffic(state, &source.id).await?;
     }
     Ok(())
 }
@@ -236,23 +248,22 @@ async fn consider(
         );
     }
     let observed_traffic = traffic(state, &source.id).await?;
-    let timeout = if observed_traffic == Some(true) {
-        false
-    } else {
-        let route = observe_route(state, &source).await?;
-        ensure!(
-            route.route_ipv4 == policy.route_ipv4,
-            "The approved client route changed."
-        );
-        route.all_timed_out
-    };
+    if observed_traffic != Some(false) {
+        *evidence = Evidence::default();
+        return Ok(());
+    }
+    let route = observe_route(state, &source).await?;
+    ensure!(
+        route.route_ipv4 == policy.route_ipv4,
+        "The approved client route changed."
+    );
     let endpoint = format!(
         "{}:{}:{}",
         policy.revision,
         source.address,
         bound.as_deref().unwrap_or(&policy.initial_vps)
     );
-    if !evidence.record(&endpoint, Instant::now(), timeout) {
+    if !evidence.record(&endpoint, Instant::now(), route.all_timed_out) {
         return Ok(());
     }
     if row
@@ -298,23 +309,15 @@ async fn consider(
     job.source_confirmed = true;
     job.automatic_route = Some(policy.route_ipv4);
     original_source(state, &job).await?;
-    let traffic_label = match observed_traffic {
-        Some(false) => "zero",
-        None => "missing",
-        Some(true) => return Ok(()),
-    };
-    let traffic_reason = match observed_traffic {
-        Some(false) => "Recent traffic samples show zero.",
-        _ => "Recent traffic measurements are missing.",
-    };
+    require_zero_traffic(state, &job.source.id).await?;
     let summary = format!(
-        "Automatic {} replacement started after repeated SSH and VPN timeouts. {traffic_reason}",
+        "Automatic {} replacement started after repeated SSH and VPN timeouts. Recent traffic samples show zero.",
         provider.name()
     );
     let payload = serde_json::json!({
         "provider": provider.name(),
         "rounds": REQUIRED,
-        "traffic": traffic_label,
+        "traffic": "zero",
         "delete_first": job.delete_first,
     });
     let queued = ServersCampJob {
@@ -386,6 +389,7 @@ pub(super) fn spawn(state: AppState) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -402,5 +406,59 @@ mod tests {
         assert!(!evidence.record("second", start + INTERVAL * 5, true));
         assert!(evidence.record("second", start + INTERVAL * 6, true));
         assert!(!evidence.record("second", start + INTERVAL * 10, true));
+    }
+
+    #[tokio::test]
+    async fn missing_traffic_clears_the_timeout_window_without_queuing_replacement() {
+        let job = super::super::tests::queued_job();
+        let dir = tempfile::tempdir().unwrap();
+        let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inventory.db"))
+            .await
+            .unwrap();
+        inv.add_server(&job.source).await.unwrap();
+        let policy = Policy {
+            revision: "fixture-policy".into(),
+            initial_source: job.source.clone(),
+            initial_vps: job.source_vps.clone(),
+            plan: job.plan,
+            image: job.image,
+            monthly: job.monthly_eur,
+            hourly: job.hourly_eur,
+            clouding: None,
+            serverspace_profile: None,
+            serverspace_monthly: None,
+            bootstrap_key_fingerprint: None,
+            credential: job.credential_id,
+            route_ipv4: Ipv4Addr::new(198, 51, 100, 2),
+            delete_first: true,
+        };
+        inv.set_serverscamp_auto_policy(
+            &job.source.id,
+            Some(&serde_json::to_string(&policy).unwrap()),
+        )
+        .await
+        .unwrap();
+        let [row] = inv
+            .serverscamp_auto_policies()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut evidence = Evidence {
+            revision: format!(
+                "{}:{}:{}",
+                policy.revision, job.source.address, job.source_vps
+            ),
+            previous: Some(Instant::now() - INTERVAL),
+            count: REQUIRED - 1,
+        };
+        let (state, writer) =
+            crate::make_app_state_for_tests(inv, std::sync::Arc::new(vpnctl_core::Registry::new()));
+        assert_eq!(traffic(&state, &job.source.id).await.unwrap(), None);
+        consider(&state, &row, &mut evidence).await.unwrap();
+        assert_eq!(evidence.count, 0);
+        assert!(evidence.previous.is_none());
+        assert!(state.inv.active_serverscamp_job().await.unwrap().is_none());
+        writer.abort();
     }
 }

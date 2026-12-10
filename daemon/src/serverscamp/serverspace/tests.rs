@@ -312,6 +312,20 @@ async fn task_only_order_and_accepted_discard_require_bound_read_back() {
 
     job.phase = Phase::Discard;
     row = persist(&state, &row, &job, false).await.unwrap();
+    let mut other = job.source.clone();
+    other.id = vpnctl_core::ServerId("other-node".into());
+    other.address = "93.184.216.35".into();
+    state.inv.add_server(&other).await.unwrap();
+    let error = remove_vps(&state, &mut row, &api, &mut job)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("belongs to a node in the inventory")
+    );
+    assert_eq!(provider.delete_count.load(Ordering::SeqCst), 0);
+    state.inv.remove_server(&other.id).await.unwrap();
     assert!(!remove_vps(&state, &mut row, &api, &mut job).await.unwrap());
     assert_eq!(job.retire_action_id.as_deref(), Some("t-delete"));
     *provider.removal.lock().unwrap() = Removal::ConflictingTask;

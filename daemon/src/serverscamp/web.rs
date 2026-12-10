@@ -15,8 +15,9 @@ use crate::i18n::{Locale, tr};
 use crate::wizard_bootstrap::DeployGuard;
 
 use super::{
-    Job, Phase, Provider, RetireRetry, automatic, client, decode, order_expired, plan,
-    reconcile_order, reset_order, save, serverspace_order_may_be_abandoned, source_for,
+    Job, Phase, Provider, RetireRetry, automatic, client, decode, ensure_unowned_candidate_ip,
+    order_expired, plan, reconcile_order, reset_order, save, serverspace_order_may_be_abandoned,
+    source_for,
 };
 
 pub(crate) fn path(id: &ServerId) -> String {
@@ -217,7 +218,7 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
         }
         @if let Some(error) = &job.error {
             p.ed-alert.ed-alert--warn role="status" { (error) }
-            @if !unresolved {
+            @if row.active && !unresolved {
                 form method="post" action=(&destination) {
                     input type="hidden" name="action" value="resume";
                     input type="hidden" name="attempt" value=(&job.create_key);
@@ -758,6 +759,9 @@ async fn recover(
         && reconcile_order(job, &client(&job.source).await?).await?
     {
         return save(state, row, job, row.held).await;
+    }
+    if action == "discard" {
+        ensure_unowned_candidate_ip(state, job.candidate_ip).await?;
     }
     if parallel
         && matches!(
