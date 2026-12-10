@@ -141,6 +141,7 @@ async fn admin_users_renders_search_form_before_add_user_form() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

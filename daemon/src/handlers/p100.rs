@@ -23,19 +23,25 @@ mod tests;
 pub(crate) use upstream::{Admission, P100};
 use upstream::{CapacityState, ChatOutcome};
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 const URL_ENV: &str = "VPNCTLD_P100_LLAMA_URL";
 const MODEL_ENV: &str = "VPNCTLD_P100_MODEL";
 const KEY_FILE_ENV: &str = "VPNCTLD_P100_LLAMA_KEY_FILE";
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_stream::wrappers::ReceiverStream;
@@ -59,6 +65,7 @@ const TELEGRAM_SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 const STREAM_TIMEOUT_EVENT: &[u8] = b"data: {\"error\":{\"message\":\"P100 upstream stream idle timeout\",\"type\":\"upstream_timeout\",\"code\":\"upstream_timeout\"}}\n\n";
 
 const MAX_CHAT_BODY: usize = 256 * 1024;
+const CHAT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const META_BODY_LIMIT: usize = 4 * 1024;
 const META_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_ACCOUNT_LIMIT: u32 = 120;
@@ -80,6 +87,7 @@ pub(crate) enum P100Error {
     Invalid,
     ModelNotAvailable,
     TooLarge,
+    BodyTimeout,
     Timeout,
     Quota(Option<u64>),
     Upstream,
@@ -99,6 +107,7 @@ impl IntoResponse for P100Error {
             Self::Invalid => (StatusCode::BAD_REQUEST, "invalid_request", None),
             Self::ModelNotAvailable => (StatusCode::BAD_REQUEST, "model_not_available", None),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", None),
+            Self::BodyTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout", None),
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", None),
             Self::Quota(retry) => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded", retry),
             Self::Upstream => (StatusCode::BAD_GATEWAY, "upstream_error", None),
@@ -166,7 +175,7 @@ pub(crate) fn router(state: AppState) -> Router {
     // Production selector: the bot loads its runtime from inventory per request.
     // Tests use p100_telegram::router_with_runtime instead.
     let telegram = super::p100_telegram::router()
-        .route_layer(axum::middleware::from_fn(require_webhook_secret_header));
+        .route_layer(axum::middleware::from_fn(guard_telegram_upload));
     meta.merge(inference)
         .merge(telegram)
         .with_state(state)
@@ -296,10 +305,12 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
     {
         return openai_error(&error);
     }
-    let body: Value = match read_report(request, &state).await {
-        Ok(body) => body,
-        Err(error) => return openai_error(&map_read_error(&error)),
-    };
+    let body: Value =
+        match tokio::time::timeout(CHAT_BODY_READ_TIMEOUT, read_report(request, &state)).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(error)) => return openai_error(&map_read_error(&error)),
+            Err(_) => return openai_error(&P100Error::BodyTimeout),
+        };
     match state.p100.chat(body).await {
         Ok(ChatOutcome::Json { body }) => json_response(body),
         Ok(ChatOutcome::Stream {
@@ -402,13 +413,40 @@ async fn read_empty(request: Request, state: &AppState) -> Result<Empty, P100Err
         .map_err(|error| map_read_error(&error))
 }
 
-async fn require_webhook_secret_header(request: Request, next: axum::middleware::Next) -> Response {
+async fn guard_telegram_upload(request: Request, next: axum::middleware::Next) -> Response {
     if request.uri().path() == TELEGRAM_WEBHOOK_PATH
         && !request.headers().contains_key(TELEGRAM_SECRET_HEADER)
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let request = request.map(|body| {
+        Body::from_stream(TimedTelegramUpload {
+            body: body.into_data_stream(),
+            deadline: Some(Box::pin(tokio::time::sleep(CHAT_BODY_READ_TIMEOUT))),
+        })
+    });
     next.run(request).await
+}
+
+struct TimedTelegramUpload {
+    body: BodyDataStream,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Stream for TimedTelegramUpload {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(deadline) = &mut self.deadline else {
+            return Poll::Ready(None);
+        };
+        if deadline.as_mut().poll(cx).is_ready() {
+            self.deadline = None;
+            let error = std::io::Error::new(std::io::ErrorKind::TimedOut, "request body timed out");
+            return Poll::Ready(Some(Err(axum::Error::new(error))));
+        }
+        Pin::new(&mut self.body).poll_next(cx)
+    }
 }
 
 fn map_read_error(error: &ApiError) -> P100Error {
@@ -436,40 +474,63 @@ fn json_response(body: Value) -> Response {
     response
 }
 
+struct GuardedStream {
+    inner: ReceiverStream<Result<Bytes, std::io::Error>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl Stream for GuardedStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(None) if self.timed_out.swap(false, Ordering::AcqRel) => {
+                Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "P100 stream timed out",
+                ))))
+            }
+            other => other,
+        }
+    }
+}
+
 fn stream_response(upstream: reqwest::Response, admission: Admission, idle: Duration) -> Response {
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let task_timed_out = Arc::clone(&timed_out);
     tokio::spawn(async move {
         let _admission = admission;
         let mut upstream = upstream;
         loop {
-            tokio::select! {
+            let (frame, terminal) = tokio::select! {
                 _ = sender.closed() => break,
                 result = tokio::time::timeout(idle, upstream.chunk()) => match result {
-                    Err(_) => {
-                        let _ = sender
-                            .send(Ok(Bytes::from_static(STREAM_TIMEOUT_EVENT)))
-                            .await;
-                        break;
-                    }
-                    Ok(Ok(Some(chunk))) => {
-                        if sender.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
+                    Err(_) => (Ok(Bytes::from_static(STREAM_TIMEOUT_EVENT)), true),
+                    Ok(Ok(Some(chunk))) => (Ok(chunk), false),
                     Ok(Ok(None)) => break,
-                    Ok(Err(_)) => {
-                        let _ = sender
-                            .send(Err(std::io::Error::other(
-                                "P100 upstream stream interrupted",
-                            )))
-                            .await;
+                    Ok(Err(_)) => (Err(std::io::Error::other("P100 upstream stream interrupted")), true),
+                },
+            };
+            match tokio::time::timeout(idle, sender.send(frame)).await {
+                Ok(Ok(())) => {
+                    if terminal {
                         break;
                     }
-                },
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    task_timed_out.store(true, Ordering::Release);
+                    break;
+                }
             }
         }
     });
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
+    let body = Body::from_stream(GuardedStream {
+        inner: ReceiverStream::new(receiver),
+        timed_out,
+    });
+    let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -546,6 +607,12 @@ fn openai_error(error: &P100Error) -> Response {
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request is too large",
             "request_too_large",
+            None,
+        ),
+        P100Error::BodyTimeout => (
+            StatusCode::REQUEST_TIMEOUT,
+            "Request body timed out",
+            "request_timeout",
             None,
         ),
         P100Error::Timeout => (

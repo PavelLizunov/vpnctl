@@ -13,7 +13,7 @@ use tower_http::trace::TraceLayer;
 use tracing::info_span;
 
 use crate::handlers;
-use crate::handlers::auth::BasicAuth;
+use crate::handlers::auth::{AuthConfigError, BasicAuth};
 
 use super::state::AppState;
 
@@ -31,19 +31,31 @@ const ADMIN_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
 const ADMIN_NOTE_FORM_BYTES: usize = 32 * 1024;
 
 pub fn router(state: AppState) -> Router {
-    let config = crate::corp_operator::OperatorConfig::from_parts(
-        std::env::var("VPNCTLD_ADMIN_USER").ok(),
-        std::env::var("VPNCTLD_ADMIN_PASSWORD").ok(),
+    let auth = BasicAuth::from_env(&state.admin_session_secret);
+    let config = crate::corp_operator::OperatorConfig::from_auth(
+        auth.as_ref().ok().cloned().flatten(),
         std::env::var("VPNCTLD_CORP_OPERATOR_ORIGIN").ok(),
-        &state.admin_session_secret,
     );
-    router_with_corp_operator(state, config)
+    router_with_admin_auth(state, config, auth)
 }
 
 pub fn router_with_corp_operator(
     state: AppState,
     config: crate::corp_operator::OperatorConfig,
 ) -> Router {
+    let auth = BasicAuth::from_env(&state.admin_session_secret);
+    router_with_admin_auth(state, config, auth)
+}
+
+fn router_with_admin_auth(
+    state: AppState,
+    mut config: crate::corp_operator::OperatorConfig,
+    auth: Result<Option<BasicAuth>, AuthConfigError>,
+) -> Router {
+    if let Ok(Some(admin)) = &auth {
+        config.share_admin_sessions(admin);
+    }
+    let credential_free = matches!(auth, Ok(None));
     let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
         let matched = req
             .extensions()
@@ -52,7 +64,7 @@ pub fn router_with_corp_operator(
         info_span!("http", method = %req.method(), path = matched)
     });
 
-    let admin_router = admin_router(state.clone());
+    let admin_router = admin_router(state.clone(), auth);
     let p100_router = handlers::p100::router(state.clone());
 
     let public_router = Router::new()
@@ -143,7 +155,16 @@ pub fn router_with_corp_operator(
 
     let legacy = legacy.merge(p100_router);
     let operator = crate::corp_operator::isolate(legacy, state.clone(), config);
-    crate::corp_portal::isolate(operator, state).layer(trace_layer)
+    let app = crate::corp_portal::isolate(operator, state);
+    let app = if credential_free {
+        // Check the Host before the alternate host routers can handle the request.
+        app.layer(axum::middleware::from_fn(
+            crate::handlers::csrf::require_loopback_host,
+        ))
+    } else {
+        app
+    };
+    app.layer(trace_layer)
 }
 
 pub(crate) fn admin_assets_dir() -> PathBuf {
@@ -175,11 +196,10 @@ pub(super) fn validate_admin_assets(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn admin_router(state: AppState) -> Router {
+fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError>) -> Router {
     use crate::handlers::admin;
 
     let assets_dir = admin_assets_dir();
-    let auth = BasicAuth::from_env(&state.admin_session_secret);
 
     let with_admin = Router::new()
         .route(
@@ -718,6 +738,149 @@ pub(crate) fn admin_router(state: AppState) -> Router {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn logout_revokes_the_corp_session_across_both_admin_surfaces() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let (state, _handle) = crate::app::make_app_state_for_tests(
+            inv,
+            std::sync::Arc::new(crate::app::build_registry().unwrap()),
+        );
+        let user = "owner";
+        let password = "fixture-password";
+        let origin = "https://operator.example.test";
+        let host = "operator.example.test";
+        let corp = "/admin/corp/assets/operator.css";
+        let config = crate::corp_operator::OperatorConfig::from_parts(
+            Some(user.into()),
+            Some(password.into()),
+            Some(origin.into()),
+            &state.admin_session_secret,
+        );
+        let auth = BasicAuth::from_parts(
+            Some(user.into()),
+            Some(password.into()),
+            &state.admin_session_secret,
+        );
+        let app = router_with_admin_auth(state, config, auth);
+        let basic = format!("Basic {}", STANDARD.encode(format!("{user}:{password}")));
+        let request = Request::builder()
+            .uri(corp)
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, basic)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+
+        let get = |path| {
+            Request::builder()
+                .uri(path)
+                .header(header::HOST, host)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        for path in ["/admin/assets/icons.svg", corp] {
+            let response = app.clone().oneshot(get(path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+
+        let logout = Request::builder()
+            .method("POST")
+            .uri("/admin/logout")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(logout).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            response.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        for path in ["/admin/assets/icons.svg", corp] {
+            let response = app.clone().oneshot(get(path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_free_admin_requires_a_loopback_host_for_get_and_post() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let (state, _handle) = crate::app::make_app_state_for_tests(
+            inv,
+            std::sync::Arc::new(crate::app::build_registry().unwrap()),
+        );
+        let config = crate::corp_operator::OperatorConfig::from_auth(None, None);
+        let app = router_with_admin_auth(state, config, Ok(None));
+        for (method, path, success) in [
+            ("GET", "/admin/", StatusCode::OK),
+            ("POST", "/admin/tweak/theme", StatusCode::SEE_OTHER),
+        ] {
+            for (hosts, expected) in [
+                (&["127.0.0.1:18402"][..], success),
+                (&["localhost:18402"][..], success),
+                (&["LOCALHOST"][..], success),
+                (&["[::1]:18402"][..], success),
+                (&["attacker.example:18402"][..], StatusCode::FORBIDDEN),
+                (&["localhost:bad"][..], StatusCode::FORBIDDEN),
+                (&["localhost:65536"][..], StatusCode::FORBIDDEN),
+                (&["localhost:"][..], StatusCode::FORBIDDEN),
+                (&["localhost@127.0.0.1"][..], StatusCode::FORBIDDEN),
+                (&["localhost", "localhost"][..], StatusCode::FORBIDDEN),
+                (&[][..], StatusCode::FORBIDDEN),
+            ] {
+                let mut request = Request::builder().method(method).uri(path);
+                for &host in hosts {
+                    request = request.header(header::HOST, host);
+                }
+                if let Some(host) = hosts.first() {
+                    request = request.header(header::ORIGIN, format!("http://{host}"));
+                }
+                let request = request
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("value=foxed"))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), expected, "{method} {hosts:?}");
+            }
+        }
+        let ambiguous = Request::builder()
+            .uri("http://attacker.example:18402/admin/")
+            .header(header::HOST, "localhost:18402")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(ambiguous).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
 
     #[test]
     fn validate_admin_assets_accepts_complete_directory_and_rejects_directory_as_file() {

@@ -63,7 +63,13 @@ async fn direct_ssh_failure_and_jump_success_remain_separate_in_list_and_detail(
     for path in ["/admin/servers", "/admin/servers/s0/status"] {
         let response = app
             .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -116,6 +122,7 @@ async fn ssh_empty_states_and_recheck_are_web_driven_in_both_languages() {
             .oneshot(
                 Request::builder()
                     .uri("/admin/servers/s0/status")
+                    .header("host", "localhost")
                     .header("cookie", cookie)
                     .body(Body::empty())
                     .unwrap(),

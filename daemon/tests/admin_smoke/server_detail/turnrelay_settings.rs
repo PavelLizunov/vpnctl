@@ -419,7 +419,7 @@ async fn turnrelay_config_requires_admin_auth_and_same_origin() {
         state.inv.recent_audit(100).await.unwrap().len(),
         baseline + 1
     );
-    assert_eq!(SAME_ORIGIN_HOST, "test.example");
+    assert_eq!(SAME_ORIGIN_HOST, "localhost");
 }
 
 async fn post_form(state: &AppState, uri: &str, form: &str) -> Response {

@@ -73,6 +73,7 @@ async fn admin_unmatched_paths_do_not_leak_admin_fingerprint() {
 
     let req = Request::builder()
         .uri("/admin")
+        .header("host", "localhost")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
@@ -91,6 +92,7 @@ async fn admin_responses_carry_security_headers() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -178,6 +180,7 @@ async fn no_operator_facing_output_asks_for_manual_ssh_edit() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings/system")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -193,6 +196,7 @@ async fn no_operator_facing_output_asks_for_manual_ssh_edit() {
         .oneshot(
             Request::builder()
                 .uri("/admin/alerts")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -216,6 +220,7 @@ async fn admin_csrf_post_without_origin_is_403() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/tweak/theme")
+                .header("host", "localhost")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from("value=foxed"))
                 .unwrap(),
@@ -255,7 +260,7 @@ async fn admin_csrf_post_with_mismatched_origin_is_403() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/users/u0/sub-token/regenerate")
-                .header("host", "test.example")
+                .header("host", "localhost")
                 .header("origin", "http://evil.example")
                 .body(Body::empty())
                 .unwrap(),
@@ -290,6 +295,7 @@ async fn admin_csrf_get_passes_through_without_origin() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -312,8 +318,8 @@ async fn admin_csrf_referer_fallback_when_origin_absent() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/tweak/theme")
-                .header("host", "test.example")
-                .header("referer", "http://test.example/admin/")
+                .header("host", "localhost")
+                .header("referer", "http://localhost/admin/")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from("value=foxed"))
                 .unwrap(),
@@ -337,9 +343,9 @@ async fn admin_csrf_referer_fallback_when_origin_is_literal_null() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/tweak/theme")
-                .header("host", "test.example")
+                .header("host", "localhost")
                 .header("origin", "null")
-                .header("referer", "http://test.example/admin/users")
+                .header("referer", "http://localhost/admin/users")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from("value=foxed"))
                 .unwrap(),
@@ -364,7 +370,7 @@ async fn admin_csrf_403_body_shows_host_origin_referer_and_cause() {
             Request::builder()
                 .method("POST")
                 .uri("/admin/tweak/theme")
-                .header("host", "real.example")
+                .header("host", "localhost")
                 .header("origin", "null")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from("value=foxed"))
@@ -377,7 +383,7 @@ async fn admin_csrf_403_body_shows_host_origin_referer_and_cause() {
     let text = std::str::from_utf8(&body).unwrap();
 
     assert!(
-        text.contains("Host:    real.example"),
+        text.contains("Host:    localhost"),
         "Host missing from body: {text}"
     );
     assert!(
@@ -402,6 +408,7 @@ async fn admin_referrer_policy_header_is_same_origin_not_no_referrer() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

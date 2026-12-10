@@ -217,6 +217,7 @@ async fn missing_node_fragment_is_a_404() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/missing-node?deploy_status=1")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

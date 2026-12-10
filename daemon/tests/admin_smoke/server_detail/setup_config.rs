@@ -346,6 +346,7 @@ async fn server_detail_renders_push_deploy_key_section() {
         .oneshot(
             Request::builder()
                 .uri("/admin/servers/vps-de1/setup")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

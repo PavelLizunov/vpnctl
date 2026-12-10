@@ -1,3 +1,4 @@
+use axum::Extension;
 use axum::extract::Path;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -5,6 +6,7 @@ use maud::{DOCTYPE, Markup, html};
 
 use super::ui::{foot, root_class, topbar};
 use crate::AppState;
+use crate::handlers::auth::BasicAuth;
 
 pub(crate) const COOKIE_THEME: &str = "vpnctl_theme";
 pub(crate) const COOKIE_ACCENT: &str = "vpnctl_accent";
@@ -397,7 +399,10 @@ pub(crate) async fn set_tweak(
     }
 }
 
-pub(crate) async fn logout() -> Response {
+pub(crate) async fn logout(auth: Option<Extension<BasicAuth>>, headers: HeaderMap) -> Response {
+    if let Some(Extension(auth)) = auth {
+        auth.revoke_session(&headers);
+    }
     let mut resp = (
         StatusCode::UNAUTHORIZED,
         "vpnctl admin: logged out. Cancel the login prompt to stay logged out.\n",

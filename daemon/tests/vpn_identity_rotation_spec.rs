@@ -17,7 +17,7 @@ const REPLACEMENT: &str = "22222222-bbbb-4222-8222-222222222222";
 
 async fn rotate(app: &Router, user: &str, body: String, origin: &str) -> StatusCode {
     let request = Request::post(format!("/admin/users/{user}/uuid/rotate"))
-        .header("host", "example.test")
+        .header("host", "localhost")
         .header("origin", origin)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(body))
@@ -63,7 +63,7 @@ async fn operator_rotation_validates_form_and_queues_only_granted_servers() {
     inv.grant(&user, &ServerId("granted".into())).await.unwrap();
     let (state, writer) = vpnctld::make_app_state_for_tests(inv.clone(), Arc::new(Registry::new()));
     let app = vpnctld::router(state);
-    let trusted = "http://example.test";
+    let trusted = "http://localhost";
     let expected = format!("{:x}", Sha256::digest(OLD));
     let form = format!("expected_sha256={expected}&replacement={REPLACEMENT}");
 

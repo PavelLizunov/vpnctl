@@ -15,6 +15,7 @@ async fn missing_admin_page_renders_the_navigation_shell_for_browsers() {
         .oneshot(
             Request::builder()
                 .uri("/admin/missing-operator-page")
+                .header("host", "localhost")
                 .header("accept", "text/html")
                 .body(Body::empty())
                 .unwrap(),
@@ -141,6 +142,7 @@ async fn admin_icon_sprite_served_with_svg_mime_and_no_active_content() {
         .oneshot(
             Request::builder()
                 .uri("/admin/assets/icons.svg")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -263,6 +265,7 @@ async fn admin_root_renders_editorial_shell() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -359,6 +362,7 @@ async fn admin_assets_admin_css_served() {
         .oneshot(
             Request::builder()
                 .uri("/admin/assets/admin.css")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -401,7 +405,13 @@ async fn admin_assets_are_versioned_preloaded_and_cacheable() {
         let app = app.clone();
         async move {
             let resp = app
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             let cc = resp
@@ -442,6 +452,7 @@ async fn admin_nav_anchors_have_hrefs() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -476,7 +487,13 @@ async fn admin_section_routes_accept_trailing_slash() {
     ] {
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -497,6 +514,7 @@ async fn admin_inactive_nav_anchors_have_no_empty_class() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -610,6 +628,7 @@ async fn admin_pages_link_favicon_and_asset_is_served() {
         .oneshot(
             Request::builder()
                 .uri("/admin/assets/favicon.svg")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -815,6 +834,7 @@ async fn admin_audit_csv_export_returns_well_formed_csv() {
         .oneshot(
             Request::builder()
                 .uri("/admin/audit.csv")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -896,6 +916,7 @@ async fn admin_audit_csv_export_redacts_sensitive_payload_fields() {
         .oneshot(
             Request::builder()
                 .uri("/admin/audit.csv")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -955,7 +976,13 @@ async fn admin_audit_html_and_csv_redact_legacy_credential_payloads() {
     for uri in ["/admin/audit", "/admin/audit.csv"] {
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);

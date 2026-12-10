@@ -127,7 +127,7 @@ async fn delivery_flow_a_uses_public_base() {
             .oneshot(
                 Request::builder()
                     .uri("/admin/users/u0/delivery")
-                    .header("host", "vpnctld:18402")
+                    .header("host", "localhost:18402")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -143,7 +143,7 @@ async fn delivery_flow_a_uses_public_base() {
             .split_once("Flow B — official WireGuard app / Hiddify")
             .unwrap()
             .0;
-        let base = configured.map_or("http://vpnctld:18402", |url| url.trim_end_matches('/'));
+        let base = configured.map_or("http://localhost:18402", |url| url.trim_end_matches('/'));
         let expected = format!("{base}/sub/{token}");
         let textarea = flow_a
             .split_once("<textarea ")
@@ -159,7 +159,7 @@ async fn delivery_flow_a_uses_public_base() {
         assert!(flow_a.contains("vpnctl-qr-frame"));
         assert!(flow_a.contains("Recommended default — one URL for the visible client config."));
         if configured.is_some() {
-            assert!(!flow_a.contains("http://vpnctld"));
+            assert!(!flow_a.contains("http://localhost"));
             assert!(!flow_a.contains("http://vpn.example.com"));
         }
     }

@@ -856,6 +856,7 @@ async fn native_sing_box_protocols_enable_with_defaults_and_can_be_disabled() {
         .oneshot(
             Request::builder()
                 .uri(VMESS_PROTOCOLS_PATH)
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1020,6 +1021,7 @@ async fn trusttunnel_custom_tls_can_be_saved_rotated_and_cleared_without_display
         .oneshot(
             Request::builder()
                 .uri(VMESS_PROTOCOLS_PATH)
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

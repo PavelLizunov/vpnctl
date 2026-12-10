@@ -197,7 +197,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
-                    .header(header::HOST, "test.example")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -211,7 +211,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/admin/sse-ticket")
-                    .header(header::HOST, "test.example")
+                    .header(header::HOST, "localhost")
                     .header(header::ORIGIN, origin)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!("path={CHECK}")))
@@ -250,7 +250,7 @@ mod tests {
                 .is_empty()
         );
 
-        let start = ticket(&app, "https://test.example").await;
+        let start = ticket(&app, "https://localhost").await;
         assert_eq!(start.status(), StatusCode::OK);
         let url = format!("{CHECK}?ticket={}", body(start).await);
         let response = get(&app, &url).await;

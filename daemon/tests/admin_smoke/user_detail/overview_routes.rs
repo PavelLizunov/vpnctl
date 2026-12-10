@@ -17,6 +17,7 @@ async fn admin_user_detail_unknown_id_returns_404() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/does-not-exist")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -214,6 +215,7 @@ async fn user_detail_mint_tuic_button_shows_when_absent_and_mints_on_post() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/notuic")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -280,6 +282,7 @@ async fn user_detail_mint_tuic_button_shows_when_absent_and_mints_on_post() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/hastuic")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -349,6 +352,7 @@ async fn user_detail_page_shows_amber_banner_when_disabled() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/paused")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -468,6 +472,7 @@ async fn user_detail_loads_other_users_credentials_only_for_delivery() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/u0/delivery")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

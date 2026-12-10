@@ -167,6 +167,7 @@ async fn admin_respects_theme_and_accent_cookies() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .header("cookie", "vpnctl_theme=foxed; vpnctl_accent=plum")
                 .body(Body::empty())
                 .unwrap(),
@@ -196,6 +197,7 @@ async fn admin_renders_accent_variable_inline() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -212,6 +214,7 @@ async fn admin_renders_accent_variable_inline() {
         .oneshot(
             Request::builder()
                 .uri("/admin/settings")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -325,6 +328,7 @@ async fn admin_ed_tweaks_open_class_and_css_rule_are_gone() {
         .oneshot(
             Request::builder()
                 .uri("/admin/assets/admin.css")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -404,6 +408,7 @@ async fn i18n_ru_cookie_renders_russian_nav_and_subtitle() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .header("cookie", "vpnctl_lang=ru")
                 .body(Body::empty())
                 .unwrap(),
@@ -466,6 +471,7 @@ async fn i18n_ru_renders_translated_body_copy_on_each_page() {
                 .oneshot(
                     Request::builder()
                         .uri(path)
+                        .header("host", "localhost")
                         .header("cookie", "vpnctl_lang=ru")
                         .body(Body::empty())
                         .unwrap(),
@@ -591,6 +597,7 @@ async fn i18n_accept_language_ru_picks_russian_when_no_cookie() {
         .oneshot(
             Request::builder()
                 .uri("/admin/")
+                .header("host", "localhost")
                 .header("accept-language", "ru-RU,ru;q=0.9,en;q=0.8")
                 .body(Body::empty())
                 .unwrap(),

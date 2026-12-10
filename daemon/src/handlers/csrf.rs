@@ -1,7 +1,60 @@
 use axum::extract::Request;
-use axum::http::{Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header, uri::Authority};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+
+pub(crate) async fn require_loopback_host(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let credential_free_admin = matches!(path, "/admin" | "/api/v1/stats/sub-access")
+        || (path.starts_with("/admin/") && !crate::corp_operator::is_operator_path(path));
+    if !credential_free_admin
+        || loopback_host(req.headers()).is_some_and(|host| {
+            req.uri()
+                .authority()
+                .is_none_or(|authority| authority.as_str().eq_ignore_ascii_case(host))
+        })
+    {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            "vpnctl admin: open the dashboard using a loopback address\n",
+        )
+            .into_response()
+    }
+}
+
+fn loopback_host(headers: &HeaderMap) -> Option<&str> {
+    let values = headers.get_all(header::HOST);
+    let mut values = values.iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() || raw.contains('@') {
+        return None;
+    }
+    let authority = raw.parse::<Authority>().ok()?;
+    let host = authority.host();
+    let suffix = raw.strip_prefix(host)?;
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return None;
+        }
+    }
+    let is_loopback = if host.eq_ignore_ascii_case("localhost") {
+        true
+    } else if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    } else {
+        host.parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    };
+    is_loopback.then_some(raw)
+}
 
 pub(crate) async fn require_same_origin(req: Request, next: Next) -> Response {
     if !is_state_mutating(req.method()) {

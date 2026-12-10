@@ -1121,6 +1121,7 @@ async fn v2_user_activity_log_pagination_and_csv() {
         .oneshot(
             Request::builder()
                 .uri("/admin/users/u0/access.csv")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )

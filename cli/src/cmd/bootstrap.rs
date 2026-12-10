@@ -3,8 +3,8 @@
 //!
 //! Steps:
 //!
-//! 1. Connect via SSH using the **root password** as fallback (pubkey is
-//!    tried first; on a fresh box it fails; we then submit the password).
+//! 1. Connect via SSH with a trusted host fingerprint or explicit first-use
+//!    acceptance. Try the public key first, then use the root password as fallback.
 //! 2. Append our public key (default `~/.ssh/id_ed25519.pub`) to the
 //!    target user's `~/.ssh/authorized_keys` if it isn't already there.
 //! 3. Capture the host's SHA256 fingerprint observed during connect.
@@ -41,6 +41,12 @@ pub(crate) struct BootstrapArgs {
     /// Opaque value: allow a leading `-` instead of mis-parsing it as a flag.
     #[arg(long, env = "VPNCTL_ROOT_PW", allow_hyphen_values = true)]
     pub root_password: String,
+    /// SHA256 host key fingerprint from the hoster's console.
+    #[arg(long, value_name = "SHA256:...")]
+    pub trusted_fingerprint: Option<String>,
+    /// Explicitly trust the first host key presented by the server.
+    #[arg(long)]
+    pub accept_new_host_key: bool,
     #[arg(long, default_value_t = 22)]
     pub ssh_port: u16,
     #[arg(long, default_value = "root")]
@@ -62,7 +68,28 @@ pub(crate) struct BootstrapArgs {
     pub usage_coefficient: f64,
 }
 
+impl BootstrapArgs {
+    fn host_key_pin(&self) -> anyhow::Result<Option<String>> {
+        match self.trusted_fingerprint.as_deref() {
+            Some(pin) => vpnctl_host_fingerprint::canonicalize_sha256(pin)
+                .map(Some)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--trusted-fingerprint must be a valid SHA256 host key fingerprint"
+                    )
+                }),
+            None if self.accept_new_host_key => Ok(None),
+            None => anyhow::bail!(
+                "Check the SSH host key fingerprint in your hoster's console and pass \
+                 --trusted-fingerprint <SHA256:...>. To explicitly trust the first key, \
+                 pass --accept-new-host-key."
+            ),
+        }
+    }
+}
+
 pub(crate) async fn run(args: BootstrapArgs, db_flag: Option<PathBuf>) -> anyhow::Result<()> {
+    let host_key_pin = args.host_key_pin()?;
     let db_path = ui::resolve_db_path(db_flag)?;
     let inv = SqliteInventory::open(&db_path).await?;
 
@@ -137,12 +164,13 @@ pub(crate) async fn run(args: BootstrapArgs, db_flag: Option<PathBuf>) -> anyhow
         "→ connecting (password fallback) {}@{}:{}",
         args.ssh_user, args.address, args.ssh_port
     );
-    let ssh =
+    let mut transport =
         RusshTransportBuilder::new(args.address.clone(), args.ssh_user.clone(), &priv_key_path)
-            .port(args.ssh_port)
-            .password(args.root_password.clone())
-            .connect()
-            .await?;
+            .port(args.ssh_port);
+    if let Some(pin) = host_key_pin {
+        transport = transport.trusted_fingerprint(pin);
+    }
+    let ssh = transport.password(args.root_password).connect().await?;
 
     println!(
         "→ installing pubkey into ~{}/.ssh/authorized_keys",
@@ -227,6 +255,42 @@ fn authorized_key_push_cmd(pubkey: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::authorized_key_push_cmd;
+    use clap::Parser;
+
+    #[test]
+    fn bootstrap_requires_a_valid_pin_or_explicit_first_use_acceptance() {
+        let parse = |extra: &[&str]| {
+            let cli = crate::Cli::try_parse_from(
+                [
+                    "vpnctl",
+                    "bootstrap",
+                    "fixture",
+                    "--address",
+                    "192.0.2.1",
+                    "--root-password",
+                    "fixture-password",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+            .unwrap();
+            match cli.cmd {
+                crate::Cmd::Bootstrap(args) => args.host_key_pin(),
+                _ => unreachable!("parsed bootstrap command"),
+            }
+        };
+        let missing = parse(&[]).unwrap_err().to_string();
+        assert!(missing.contains("hoster's console") && missing.contains("--trusted-fingerprint"));
+        assert_eq!(parse(&["--accept-new-host-key"]).unwrap(), None);
+
+        let pin = format!("SHA256:_{}=", "A".repeat(42));
+        let canonical = format!("SHA256:/{}", "A".repeat(42));
+        assert_eq!(
+            parse(&["--trusted-fingerprint", &pin]).unwrap(),
+            Some(canonical)
+        );
+        assert!(parse(&["--trusted-fingerprint", "invalid", "--accept-new-host-key"]).is_err());
+    }
 
     #[test]
     fn key_push_preserves_unterminated_keys_and_is_idempotent() {
