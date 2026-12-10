@@ -86,6 +86,7 @@ if [ "${#MISSING[@]}" -gt 0 ]; then
     exit 69
 fi
 
+printf -v RESTORE_SOURCE '%q' "$INV"
 cat <<DONE
 ✔ restore verified (structure + required tables present).
 
@@ -102,8 +103,8 @@ cat <<DONE
 
 manual cut-over (read carefully — overwrites production inventory):
   sudo systemctl stop vpnctld
-  sudo cp -i $INV /var/lib/vpnctl/inv.db
-  sudo chown user:user /var/lib/vpnctl/inv.db
+  sudo vpnctl --db /var/lib/vpnctl/inv.db restore $RESTORE_SOURCE
+  # After restore succeeds, restore the other bundle files and check DB ownership against the service.
   sudo systemctl start vpnctld
   curl -sSf http://127.0.0.1:18402/api/v1/health
 DONE

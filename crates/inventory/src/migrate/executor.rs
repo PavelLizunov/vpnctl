@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+use sqlx::{Sqlite, Transaction};
+
 use crate::sqlite::{SqliteInventory, SqliteInventoryError};
 
 use super::types::{MigrationOutcome, MigrationPlan};
@@ -9,6 +13,7 @@ pub async fn apply_migration_plan(
 ) -> Result<MigrationOutcome, SqliteInventoryError> {
     let mut outcome = MigrationOutcome::default();
     let mut grant_uuid_changed = false;
+    let mut handled_grants = HashSet::new();
 
     match inv.add_server(&plan.server).await {
         Ok(()) => {
@@ -76,10 +81,14 @@ pub async fn apply_migration_plan(
         match inv.get_user(&user.id).await? {
             Some(_existing) => {
                 if overwrite_existing {
-                    outcome
-                        .other_server_grants_preserved
-                        .extend(replace_user(inv, user, &plan.server.id).await?);
-                    outcome.users_overwritten.push(user.id.0.clone());
+                    let grant_planned = plan
+                        .grants
+                        .iter()
+                        .any(|(uid, sid)| uid == &user.id && sid == &plan.server.id);
+                    replace_user(inv, user, &plan.server.id, grant_planned, &mut outcome).await?;
+                    if grant_planned {
+                        handled_grants.insert(user.id.0.as_str());
+                    }
                 } else {
                     outcome.users_skipped_existing.push(user.id.0.clone());
                 }
@@ -107,13 +116,18 @@ pub async fn apply_migration_plan(
     }
 
     for (uid, sid) in &plan.grants {
+        if sid == &plan.server.id && handled_grants.contains(uid.0.as_str()) {
+            continue;
+        }
         let imported_uuid = plan
             .users_to_import
             .iter()
             .find(|u| &u.id == uid)
             .map(|u| u.uuid.as_str());
+        let mut tx = inv.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (created, changed) =
-            import_grant(inv, uid, sid, imported_uuid, overwrite_existing).await?;
+            import_grant(&mut tx, uid, sid, imported_uuid, overwrite_existing).await?;
+        tx.commit().await?;
         if created {
             outcome.grants_made += 1;
         }
@@ -159,20 +173,19 @@ pub async fn apply_migration_plan(
 // Insert a grant with its imported identity atomically; never expose the global
 // UUID as a temporary identity on a second server.
 async fn import_grant(
-    inv: &SqliteInventory,
+    tx: &mut Transaction<'_, Sqlite>,
     user: &vpnctl_core::UserId,
     server: &vpnctl_core::ServerId,
     imported_uuid: Option<&str>,
     overwrite_existing: bool,
 ) -> Result<(bool, bool), SqliteInventoryError> {
-    let mut tx = inv.pool.begin_with("BEGIN IMMEDIATE").await?;
     let identity: Option<(String, String)> = sqlx::query_as(
         "SELECT u.uuid, s.role FROM users u CROSS JOIN servers s
          WHERE u.id = ?1 AND s.id = ?2",
     )
     .bind(&user.0)
     .bind(&server.0)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some((global_uuid, role)) = identity else {
         return Err(SqliteInventoryError::Invalid(
@@ -189,20 +202,23 @@ async fn import_grant(
         sqlx::query_as("SELECT client_uuid FROM grants WHERE user_id = ?1 AND server_id = ?2")
             .bind(&user.0)
             .bind(&server.0)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
     let client_uuid = imported_uuid.filter(|uuid| *uuid != global_uuid.as_str());
     // Without --overwrite-existing a grant that already pins its own UUID
     // keeps it: the live node accepts that UUID, not the imported one.
-    if let Some((old_uuid,)) = &existing
-        && (client_uuid.is_none()
-            || old_uuid.as_deref() == client_uuid
-            || (old_uuid.is_some() && !overwrite_existing))
-    {
-        tx.commit().await?;
-        return Ok((false, false));
+    if let Some((old_uuid,)) = &existing {
+        let effective_old = old_uuid.as_deref().unwrap_or(global_uuid.as_str());
+        let effective_new = imported_uuid.unwrap_or(effective_old);
+        if imported_uuid.is_none()
+            || effective_old == effective_new
+            || (old_uuid.is_some() && !overwrite_existing)
+        {
+            return Ok((false, false));
+        }
     }
     if let Some(uuid) = client_uuid
+        && uuid != global_uuid.as_str()
         && !vpnctl_crypto::is_valid_uuid(uuid)
     {
         return Err(SqliteInventoryError::Invalid(
@@ -217,7 +233,7 @@ async fn import_grant(
     .bind(&server.0)
     .bind(&user.0)
     .bind(client_uuid.unwrap_or(&global_uuid))
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     if collision.0 > 0 {
         return Err(SqliteInventoryError::AlreadyExists(
@@ -225,7 +241,7 @@ async fn import_grant(
         ));
     }
     let octet = if existing.is_none() {
-        SqliteInventory::next_wg_octet(&mut tx, server)
+        SqliteInventory::next_wg_octet(tx, server)
             .await?
             .map(i64::from)
     } else {
@@ -240,7 +256,7 @@ async fn import_grant(
     .bind(&server.0)
     .bind(client_uuid)
     .bind(octet)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let (action, payload) = match &existing {
         Some((old_uuid,)) => (
@@ -262,99 +278,79 @@ async fn import_grant(
     .bind(action)
     .bind(&user.0)
     .bind(payload.to_string())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok((existing.is_none(), existing.is_some()))
 }
 
-// Replace the user and restore other-server grants in one transaction. Pin each
-// preserved grant's effective UUID before changing the global identity.
+// Overwrite only the imported server's identity. Users and their global
+// credentials are shared by all servers.
 async fn replace_user(
     inv: &SqliteInventory,
     user: &vpnctl_core::User,
     importing_server: &vpnctl_core::ServerId,
-) -> Result<Vec<String>, SqliteInventoryError> {
-    let token = match user.sub_token.as_deref() {
-        Some(token) if !token.is_empty() => token.to_string(),
-        _ => vpnctl_crypto::gen_sub_token().map_err(SqliteInventoryError::CryptoIo)?,
-    };
+    grant_planned: bool,
+    outcome: &mut MigrationOutcome,
+) -> Result<(), SqliteInventoryError> {
     let mut tx = inv.pool.begin_with("BEGIN IMMEDIATE").await?;
-    type PreservedGrant = (String, String, String, Option<String>, Option<i64>);
-    let grants: Vec<PreservedGrant> = sqlx::query_as(
-        "SELECT g.server_id, COALESCE(g.client_uuid, u.uuid), g.created_at, g.granted_at, g.wg_octet
-         FROM grants g JOIN users u ON u.id = g.user_id
-         WHERE g.user_id = ?1 ORDER BY g.server_id",
+    if let Some(imported_pw) = user.tuic_password.as_deref() {
+        let existing_pw: Option<Option<String>> =
+            sqlx::query_scalar("SELECT tuic_password FROM users WHERE id = ?1")
+                .bind(&user.id.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(Some(current_pw)) = existing_pw
+            && current_pw != imported_pw
+        {
+            return Err(SqliteInventoryError::Invalid(format!(
+                "user '{}' already has a different TUIC password in inventory; \
+                 resolve the credential conflict before overwriting",
+                user.id.0
+            )));
+        }
+    }
+    let (created, changed) = if grant_planned {
+        import_grant(&mut tx, &user.id, importing_server, Some(&user.uuid), true).await?
+    } else {
+        (false, false)
+    };
+    let password_filled = sqlx::query(
+        "UPDATE users SET tuic_password = ?2
+         WHERE id = ?1 AND tuic_password IS NULL AND ?2 IS NOT NULL",
     )
     .bind(&user.id.0)
+    .bind(&user.tuic_password)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    let preserved: Vec<String> = sqlx::query_scalar(
+        "SELECT server_id FROM grants WHERE user_id = ?1 AND server_id <> ?2 ORDER BY server_id",
+    )
+    .bind(&user.id.0)
+    .bind(&importing_server.0)
     .fetch_all(&mut *tx)
     .await?;
-    if grants
-        .iter()
-        .any(|(server, _, _, _, _)| server == &importing_server.0)
-    {
-        let collision: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM grants g JOIN users u ON u.id = g.user_id
-             WHERE g.server_id = ?1 AND g.user_id <> ?2
-               AND COALESCE(g.client_uuid, u.uuid) = ?3",
-        )
-        .bind(&importing_server.0)
-        .bind(&user.id.0)
-        .bind(&user.uuid)
-        .fetch_one(&mut *tx)
-        .await?;
-        if collision.0 > 0 {
-            return Err(SqliteInventoryError::AlreadyExists(
-                "imported UUID conflicts with another user on the importing server".into(),
-            ));
-        }
-    }
-    sqlx::query("DELETE FROM users WHERE id = ?1")
-        .bind(&user.id.0)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO users (id, uuid, tuic_password, wireguard_pubkey, wireguard_private,
-                            sub_token, vpn_router_device_id, disabled)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )
-    .bind(&user.id.0)
-    .bind(&user.uuid)
-    .bind(&user.tuic_password)
-    .bind(&user.wireguard_pubkey)
-    .bind(&user.wireguard_private)
-    .bind(&token)
-    .bind(&user.vpn_router_device_id)
-    .bind(user.disabled)
-    .execute(&mut *tx)
-    .await?;
-    let mut preserved = Vec::with_capacity(grants.len());
-    for (server, uuid, created_at, granted_at, wg_octet) in grants {
-        let importing = server == importing_server.0;
-        let uuid = if importing { user.uuid.clone() } else { uuid };
+    let mutated = created || changed || password_filled;
+    if mutated {
         sqlx::query(
-            "INSERT INTO grants (user_id, server_id, client_uuid, created_at, granted_at, wg_octet)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO audit_log (actor, action, target)
+             VALUES ('migrate', 'user.replace', ?1)",
         )
         .bind(&user.id.0)
-        .bind(&server)
-        .bind(uuid)
-        .bind(created_at)
-        .bind(granted_at)
-        .bind(wg_octet)
         .execute(&mut *tx)
         .await?;
-        if !importing {
-            preserved.push(format!("{}|{server}", user.id.0));
-        }
     }
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, target)
-         VALUES ('migrate', 'user.replace', ?1)",
-    )
-    .bind(&user.id.0)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
-    Ok(preserved)
+
+    outcome.grants_made += usize::from(created);
+    if mutated {
+        outcome.users_overwritten.push(user.id.0.clone());
+    }
+    outcome.other_server_grants_preserved.extend(
+        preserved
+            .into_iter()
+            .map(|server| format!("{}|{server}", user.id.0)),
+    );
+    Ok(())
 }

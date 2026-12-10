@@ -1,4 +1,8 @@
+use std::fs::{File, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+use sqlx::SqlitePool;
 
 use crate::sqlite::{SqliteInventory, SqliteInventoryError};
 
@@ -8,24 +12,62 @@ pub async fn snapshot_to(
     inv: &SqliteInventory,
     snapshot_path: &Path,
 ) -> Result<(), SqliteInventoryError> {
-    let path_str = snapshot_path.to_string_lossy();
-    if path_str.contains('\0') {
-        return Err(SqliteInventoryError::Invalid(format!(
-            "snapshot path contains NUL byte: {path_str:?}"
-        )));
-    }
-    let escaped = path_str.replace('\'', "''");
-    let sql = format!("VACUUM INTO '{escaped}'");
-    sqlx::query(&sql).execute(inv.pool()).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(snapshot_path) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o600);
-            let _ = std::fs::set_permissions(snapshot_path, perms);
-        }
-    }
+    let staging = private_staging_dir(snapshot_path)?;
+    let staged_path = staging.path().join("inv.db");
+    vacuum_into(inv.pool(), &staged_path).await?;
+
+    let destination = snapshot_path.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let parent = File::open(database_parent(&destination))?;
+        let file = File::open(&staged_path)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        tempfile::TempPath::try_from_path(staged_path)?
+            .persist_noclobber(&destination)
+            .map_err(|error| error.error)?;
+        staging.close()?;
+        parent.sync_all()
+    })
+    .await
+    .map_err(|e| SqliteInventoryError::Invalid(format!("spawn_blocking failed: {e}")))?
+    .map_err(|e| {
+        SqliteInventoryError::Invalid(format!("publish snapshot {}: {e}", snapshot_path.display()))
+    })?;
+    Ok(())
+}
+
+pub(super) fn database_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(super) fn private_staging_dir(path: &Path) -> Result<tempfile::TempDir, SqliteInventoryError> {
+    let parent = database_parent(path);
+    tempfile::Builder::new()
+        .prefix(".vpnctl-stage-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map_err(|e| {
+            SqliteInventoryError::Invalid(format!(
+                "create staging directory in {}: {e}",
+                parent.display()
+            ))
+        })
+}
+
+pub(super) async fn vacuum_into(
+    pool: &SqlitePool,
+    path: &Path,
+) -> Result<(), SqliteInventoryError> {
+    let filename = path
+        .to_str()
+        .filter(|filename| !filename.contains('\0'))
+        .ok_or_else(|| SqliteInventoryError::Invalid(format!("invalid SQLite path: {path:?}")))?;
+    sqlx::query("VACUUM INTO ?1")
+        .bind(filename)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

@@ -57,9 +57,25 @@ for setting in "${PROVIDER_SETTINGS[@]}"; do
     PROVIDER_PATHS+=("${path#"${path%%[!/]*}"}")
 done
 
+[ ! -L "$DB_PATH" ] && [ -f "$DB_PATH" ] && [ -r "$DB_PATH" ] && [ -s "$DB_PATH" ] \
+    || fail "inventory DB missing, empty, unreadable or symlinked: $DB_PATH" 10
+[[ "$DB_PATH" = /* ]] || DB_PATH="$PWD/$DB_PATH"
+
 log "snapshotting $DB_PATH"
-sqlite3 "$DB_PATH" ".backup '${WORK}/inv.db'" \
+(cd "$WORK" && sqlite3 -batch -bail -readonly "$DB_PATH" '.backup inv.db') \
     || fail "sqlite3 .backup failed" 10
+
+INTEGRITY=$(sqlite3 -batch -bail "$WORK/inv.db" 'PRAGMA integrity_check') \
+    && [ "$INTEGRITY" = ok ] \
+    || fail "staged inventory DB failed integrity_check" 10
+FK_ISSUES=$(sqlite3 -batch -bail -readonly "$WORK/inv.db" 'PRAGMA foreign_key_check') \
+    && [ -z "$FK_ISSUES" ] \
+    || fail "staged inventory DB failed foreign_key_check" 10
+TABLE_COUNT=$(sqlite3 -batch -bail -readonly "$WORK/inv.db" \
+    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+     AND name IN ('users', 'servers', 'grants', 'sub_access_log', '_sqlx_migrations')") \
+    && [ "$TABLE_COUNT" = 5 ] \
+    || fail "staged inventory DB is missing required vpnctl tables" 10
 
 log "collecting files to archive"
 
