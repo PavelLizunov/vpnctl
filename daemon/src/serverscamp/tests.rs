@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::HashMap;
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
 
@@ -48,8 +49,25 @@ async fn replacement_recovery_keeps_one_verified_snapshot_in_the_configured_dire
 #[derive(Default)]
 struct ServersCampFixture {
     orders: Mutex<Vec<(String, Value)>>,
+    details: Mutex<HashMap<String, Value>>,
+    deletions: Mutex<Vec<String>>,
     visible_after_order: bool,
     create_status: Option<StatusCode>,
+}
+
+async fn provider_detail(
+    State(provider): State<Arc<ServersCampFixture>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    fixture_resource(provider.details.lock().unwrap().get(&id))
+}
+
+async fn provider_delete(
+    State(provider): State<Arc<ServersCampFixture>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    provider.deletions.lock().unwrap().push(id);
+    StatusCode::NO_CONTENT
 }
 
 async fn provider_list(State(provider): State<Arc<ServersCampFixture>>) -> Json<Value> {
@@ -108,6 +126,7 @@ async fn fixture_provider_with(
     });
     let router = Router::new()
         .route("/vps", get(provider_list).post(provider_create))
+        .route("/vps/{id}", get(provider_detail).delete(provider_delete))
         .with_state(Arc::clone(&provider));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = Api::fixture(listener.local_addr().unwrap()).unwrap();
@@ -348,6 +367,52 @@ async fn automatic_one_slot_order_uses_confirmed_removal_instead_of_rechecking_t
 }
 
 #[tokio::test]
+async fn automatic_one_slot_stops_at_preflight_and_before_deletion_without_traffic_samples() {
+    let (api, provider) = fixture_provider(false).await;
+    for phase in [Phase::Preflight, Phase::DeleteSource] {
+        let dir = tempdir().unwrap();
+        let mut job = queued_job();
+        job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+        job.delete_first = true;
+        job.first_request = None;
+        job.phase = phase;
+        provider.details.lock().unwrap().insert(
+            SOURCE.into(),
+            json!({
+                "vps_uuid": SOURCE,
+                "name": "fixture-source",
+                "plan_id": job.plan,
+                "image": job.image,
+                "status": "running",
+                "ipv4": job.source.address,
+            }),
+        );
+        let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+        if phase == Phase::DeleteSource {
+            row = persist(&state, &row, &job, true).await.unwrap();
+        }
+        advance(&state, &mut row, &mut job, &api).await.unwrap();
+        let stored = state
+            .inv
+            .serverscamp_job(&job.source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = decode(&stored).unwrap();
+        assert!(!stored.active && !stored.held);
+        assert!(saved.phase == Phase::Cancelled && !saved.source_delete_intent);
+        assert!(
+            saved
+                .error
+                .unwrap()
+                .contains("traffic telemetry is unavailable")
+        );
+        assert!(provider.deletions.lock().unwrap().is_empty());
+        writer.abort();
+    }
+}
+
+#[tokio::test]
 async fn expired_order_requires_reconciliation_before_a_new_paid_request() {
     let (api, provider) = fixture_provider(false).await;
     let dir = tempdir().unwrap();
@@ -463,6 +528,80 @@ const CLOUDING_SOURCE: &str = "fixtureSource";
 const CLOUDING_CANDIDATE: &str = "fixtureCandidate";
 const CLOUDING_CREATE_ACTION: &str = "fixtureCreateAction";
 const CLOUDING_DELETE_ACTION: &str = "fixtureDeleteAction";
+
+#[tokio::test]
+async fn serverscamp_discard_checks_live_and_recorded_ipv4_ownership_and_requires_an_active_ip() {
+    let dir = tempdir().unwrap();
+    let (api, provider) = fixture_provider(false).await;
+    let mut job = queued_job();
+    record_candidate(&mut job, CANDIDATE.into());
+    let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    let owned_ip = Ipv4Addr::new(192, 0, 2, 11);
+    let free_ip = Ipv4Addr::new(192, 0, 2, 12);
+    let mut other = job.source.clone();
+    other.id = ServerId("other-node".into());
+    other.address = owned_ip.to_string();
+    state.inv.add_server(&other).await.unwrap();
+
+    let mut vm = json!({
+        "vps_uuid": CANDIDATE,
+        "name": job.name,
+        "plan_id": job.plan,
+        "image": job.image,
+        "status": "running",
+        "ipv4": owned_ip,
+    });
+    provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(CANDIDATE.into(), vm.clone());
+    let error = wait_for_candidate(&state, &row, &mut job, &api)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("already belongs to a node in the inventory")
+    );
+    assert!(job.candidate_ip.is_none());
+
+    job.phase = Phase::Discard;
+    for (recorded, reported, message) in [
+        (None, Some(owned_ip), "belongs to a node in the inventory"),
+        (
+            Some(owned_ip),
+            Some(free_ip),
+            "belongs to a node in the inventory",
+        ),
+        (None, None, "did not confirm the candidate IPv4"),
+    ] {
+        job.candidate_ip = recorded;
+        vm["ipv4"] = json!(reported);
+        provider
+            .details
+            .lock()
+            .unwrap()
+            .insert(CANDIDATE.into(), vm.clone());
+        let error = discard_candidate(&state, &mut row, &api, &mut job)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(provider.deletions.lock().unwrap().is_empty());
+    }
+
+    vm["status"] = json!("stopped");
+    provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(CANDIDATE.into(), vm);
+    discard_candidate(&state, &mut row, &api, &mut job)
+        .await
+        .unwrap();
+    assert_eq!(*provider.deletions.lock().unwrap(), [CANDIDATE]);
+    writer.abort();
+}
 
 fn clouding_job() -> Job {
     let mut job = queued_job();
@@ -1316,6 +1455,20 @@ async fn clouding_discard_deletes_only_the_unpublished_candidate_and_closes_the_
     assert!(job.phase == Phase::Discard);
     vm["name"] = json!(job.name);
     provider.lock().unwrap().candidate = Some(vm);
+    let mut other = job.source.clone();
+    other.id = ServerId("other-node".into());
+    other.address = "192.0.2.11".into();
+    state.inv.add_server(&other).await.unwrap();
+    let error = discard_candidate(&state, &mut row, &api, &mut job)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("belongs to a node in the inventory")
+    );
+    assert!(provider.lock().unwrap().deletions.is_empty());
+    state.inv.remove_server(&other.id).await.unwrap();
     discard_candidate(&state, &mut row, &api, &mut job)
         .await
         .unwrap();
@@ -1351,6 +1504,19 @@ async fn clouding_automatic_start_cancels_if_the_outage_cannot_be_confirmed() {
     job.automatic_route = Some(Ipv4Addr::new(192, 0, 2, 10));
     let (api, provider) = clouding_fixture(CloudingFixture::default()).await;
     let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    state
+        .inv
+        .record_vpn_stats(
+            &job.source.id,
+            &[vpnctl_inventory::VpnStatsDelta {
+                user_id: None,
+                upload_bytes: 0,
+                download_bytes: 0,
+                active_connections: 0,
+            }],
+        )
+        .await
+        .unwrap();
     create(&state, &mut row, &mut job, &api).await.unwrap();
     let stored = state
         .inv
@@ -1360,6 +1526,10 @@ async fn clouding_automatic_start_cancels_if_the_outage_cannot_be_confirmed() {
         .unwrap();
     let persisted = decode(&stored).unwrap();
     assert!(persisted.phase == Phase::Cancelled && persisted.first_request.is_none());
+    assert_eq!(
+        persisted.error.as_deref(),
+        Some("No VPN ports could be verified.")
+    );
     assert!(!stored.active && !stored.held);
     assert!(provider.lock().unwrap().orders.is_empty());
     writer.abort();
