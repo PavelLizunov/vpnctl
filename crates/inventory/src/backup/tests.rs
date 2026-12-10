@@ -191,7 +191,7 @@ async fn restore_includes_committed_wal_frames_and_removes_destination_sidecars(
         .unwrap();
     let main_file = std::fs::read(&snapshot).unwrap();
     let wal_only_uuid = "00000000-0000-0000-0000-000000000002";
-    let mut tx = writer.begin().await.unwrap();
+    let mut tx = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
     sqlx::query("INSERT INTO users (id, uuid, sub_token) VALUES ('wal-user', ?1, 'fixture-token')")
         .bind(wal_only_uuid)
         .execute(&mut *tx)
