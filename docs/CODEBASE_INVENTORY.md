@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 645 (411 prod / 234 test)
-- **Total Rust LOC:** 267,128 (144,817 prod / 122,311 test)
+- **Total Rust LOC:** 267,528 (145,217 prod / 122,311 test)
 - **Database Migrations:** 87
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 172
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,244 (20) | 2,460 (9) | **10,704** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,495 (244) | 73,528 (117) | **168,023** |
-| **Total** | | | | **144,817 (411)** | **122,311 (234)** | **267,128** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 94,895 (244) | 73,528 (117) | **168,423** |
+| **Total** | | | | **145,217 (411)** | **122,311 (234)** | **267,528** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -36,7 +36,7 @@
 | `crates/inventory/src/sqlite/tests.rs` | 2,236 | `crates/inventory` | Prod |
 | `daemon/src/handlers/p100_spec_tests.rs` | 2,197 | `daemon` | Test |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
-| `daemon/src/serverscamp.rs` | 2,009 | `daemon` | Prod |
+| `daemon/src/serverscamp.rs` | 2,055 | `daemon` | Prod |
 | `crates/kernels/src/sing_box/tests.rs` | 1,890 | `crates/kernels` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
 | `crates/ssh/src/subprocess.rs` | 1,865 | `crates/ssh` | Prod |
@@ -44,6 +44,7 @@
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,772 | `crates/kernels` | Prod |
 | `daemon/tests/admin_smoke/users.rs` | 1,742 | `daemon` | Test |
+| `daemon/src/serverscamp/tests.rs` | 1,675 | `daemon` | Prod |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,614 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,588 | `daemon` | Prod |
@@ -52,7 +53,6 @@
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 | `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,553 | `daemon` | Prod |
 | `daemon/tests/spec_corp_egress.rs` | 1,531 | `daemon` | Test |
-| `daemon/src/serverscamp/tests.rs` | 1,505 | `daemon` | Prod |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,482 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,452 | `daemon` | Test |
 
