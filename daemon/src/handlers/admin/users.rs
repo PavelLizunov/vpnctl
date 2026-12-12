@@ -318,9 +318,12 @@ pub(crate) async fn users(
             @if !user_rows.is_empty() {
                 form method="get" action="/admin/users" data-users-filter
                      style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;" {
-                    label.ed-inbar__label for="users-search" { (crate::i18n::tr(lang, "Search by account ID", "Поиск по ID пользователя")) }
+                    div.ed-form-row {
+                        label.ed-inbar__label for="users-search" { (crate::i18n::tr(lang, "Search by account ID", "Поиск по ID пользователя")) }
+                        span.ed-form-hint id="users-search-help" { (crate::i18n::tr(lang, "Full or partial ID", "Весь ID или его часть")) }
+                    }
                     input id="users-search" type="search" name="q" value=(search)
-                          placeholder=(crate::i18n::tr(lang, "Full or partial ID", "Весь ID или его часть"));
+                          aria-describedby="users-search-help";
                     label style="display: inline-flex; align-items: center; gap: 6px; max-width: 100%;" {
                         span.ed-inbar__label { (crate::i18n::tr(lang, "server", "сервер")) }
                         select name="server" disabled[fleet_servers.is_empty() && server_filter.is_none()]

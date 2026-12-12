@@ -6,7 +6,7 @@ use tower::ServiceExt;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
 use vpnctld::router;
 
-use crate::common::{add_same_origin, fetch_html, state};
+use crate::common::{add_same_origin, fetch_html, fetch_html_with_cookie, seed, state};
 
 #[tokio::test]
 async fn nm10_server_detail_visible_protocol_shows_hide_button() {
@@ -226,9 +226,15 @@ async fn nm10_user_detail_per_protocol_grid_renders_for_granted_server() {
             .next()
             .unwrap();
         assert!(
-            row.contains(r#"icons.svg#check"></use></svg>delivered</span>"#),
-            "{protocol}: default delivery state must have the check icon and delivered label"
+            row.contains(r#"icons.svg#check"></use></svg>Allowed for this user</span>"#),
+            "{protocol}: default state must pair a check icon with permission for this user"
         );
+        let name = format!(
+            r#"aria-label="block {} for alice on gridsrv""#,
+            protocol.replace("%2B", "+")
+        );
+        assert!(row.contains(&name));
+        assert_eq!(html.matches(&name).count(), 1);
     }
     assert!(
         html.contains(r#"/admin/users/alice/grants/gridsrv/protocols/vless%2Breality/disable"#),
@@ -238,6 +244,127 @@ async fn nm10_user_detail_per_protocol_grid_renders_for_granted_server() {
         html.contains(r#"/admin/users/alice/grants/gridsrv/protocols/tuic-v5/disable"#),
         "tuic-v5 must have a disable (block) form"
     );
+}
+
+#[tokio::test]
+async fn grant_protocol_rows_wrap_long_ids_and_keep_only_the_applicable_action() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 1, &[(0, 0)]).await;
+    let uid = UserId("u0".into());
+    let sid = ServerId("s0".into());
+    let suffix = "a".repeat(60);
+    let pid = ProtocolId(format!("legacy+{suffix}"));
+    s.inv
+        .remove_server_protocol(&sid, &ProtocolId("vless+reality".into()))
+        .await
+        .unwrap();
+    let app = router(s.clone());
+    let path = "/admin/users/u0/access";
+    for (lang, empty) in [
+        ("en", "No protocols are enabled yet."),
+        ("ru", "На сервере пока нет включённых протоколов."),
+    ] {
+        let page = fetch_html_with_cookie(app.clone(), path, &format!("vpnctl_lang={lang}")).await;
+        let grid = page.split_once(r#"<div class="ed-protocols""#).unwrap().1;
+        assert!(grid.contains(empty));
+        assert!(grid.contains(r#"href="/admin/servers/s0" target="_blank" rel="noopener""#));
+    }
+    s.inv.add_server_protocol(&sid, &pid).await.unwrap();
+    let css = include_str!("../../../assets/css/components.css");
+    let row_style = css
+        .split_once(".ed-protocol {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    assert!(row_style.contains("flex-wrap: wrap"));
+    for (hidden, blocked, en, ru) in [
+        (
+            false,
+            false,
+            "Allowed for this user",
+            "Разрешён для пользователя",
+        ),
+        (
+            false,
+            true,
+            "Blocked for this user",
+            "Заблокирован для пользователя",
+        ),
+        (
+            true,
+            false,
+            "Hidden for everyone. Change this on the server’s Protocols tab.",
+            "Скрыт для всех. Изменить это можно на вкладке «Протоколы» сервера.",
+        ),
+        (
+            true,
+            true,
+            "Hidden for everyone and blocked for this user. Unblocking here leaves the protocol hidden.",
+            "Скрыт для всех и заблокирован для пользователя. После разблокировки протокол останется скрытым.",
+        ),
+    ] {
+        s.inv
+            .set_server_protocol_hidden(&sid, &pid, hidden)
+            .await
+            .unwrap();
+        s.inv
+            .set_grant_protocol_override(&uid, &sid, &pid, blocked)
+            .await
+            .unwrap();
+        for (lang, status, block, unblock) in [
+            ("en", en, "block", "unblock"),
+            ("ru", ru, "заблокировать", "разблокировать"),
+        ] {
+            let page =
+                fetch_html_with_cookie(app.clone(), path, &format!("vpnctl_lang={lang}")).await;
+            let row = page
+                .split_once(r#"id="server-access""#)
+                .unwrap()
+                .1
+                .split_once(r#"<li class="ed-protocol">"#)
+                .unwrap()
+                .1
+                .split_once("</li>")
+                .unwrap()
+                .0;
+            assert!(row.contains("min-inline-size: 0; overflow-wrap: anywhere"));
+            assert!(row.contains(&format!(">{}</strong>", pid.0)));
+            assert!(row.contains(&format!("{status}</span>")));
+            if hidden && !blocked {
+                assert!(!row.contains("<form") && !row.contains("<button"));
+                continue;
+            }
+            let (action, label) = if blocked {
+                ("enable", unblock)
+            } else {
+                ("disable", block)
+            };
+            assert_eq!(row.matches("<form ").count(), 1);
+            assert!(row.contains(&format!(
+                r#"method="post" action="/admin/users/u0/grants/s0/protocols/legacy%2B{suffix}/{action}""#
+            )));
+            assert!(row.contains("max-inline-size: 100%"));
+            assert!(row.contains(r#"<button type="submit""#));
+            let button = row
+                .split_once("<button ")
+                .unwrap()
+                .1
+                .split_once('>')
+                .unwrap()
+                .0;
+            let name = if lang == "en" {
+                format!("{label} {} for u0 on s0", pid.0)
+            } else {
+                format!("{label} {} для u0 на сервере s0", pid.0)
+            };
+            assert!(button.contains(&format!(r#"aria-label="{name}""#)));
+            assert!(button.contains(&format!(r#"title="{name}""#)));
+            assert!(row.contains(&format!("</svg>{label}</button>")));
+        }
+    }
 }
 
 #[tokio::test]
@@ -325,8 +452,8 @@ async fn nm10_user_detail_grid_marks_server_hidden_readonly() {
         .unwrap();
     let html = fetch_html(router(s), "/admin/users/carol/access").await;
     assert!(
-        html.contains("server-hidden (read-only here)"),
-        "server-hidden protocol must surface read-only marker in the grid"
+        html.contains("Hidden for everyone. Change this on the server’s Protocols tab."),
+        "a server-wide restriction must explain where to change it"
     );
     assert!(
         !html.contains(r#"/admin/users/carol/grants/hidsrv/protocols/tuic-v5/disable"#),
@@ -393,8 +520,8 @@ async fn nm10_user_detail_grid_shows_user_blocked_marker_and_unblock_form() {
         .next()
         .unwrap();
     assert!(
-        row.contains(r#"icons.svg#x"></use></svg>user-blocked</span>"#),
-        "user-blocked override must surface the x icon and exact user-blocked label"
+        row.contains(r#"icons.svg#x"></use></svg>Blocked for this user</span>"#),
+        "a personal block must pair the x icon with the user-specific status"
     );
     assert!(
         html.contains(r#"/admin/users/dave/grants/dsrv/protocols/vless%2Breality/enable"#),
@@ -542,8 +669,8 @@ async fn nm10_user_detail_grid_renders_both_axes_branch() {
         .unwrap();
     let html = fetch_html(router(s), "/admin/users/frank/access").await;
     assert!(
-        html.contains("server-hidden + user-blocked"),
-        "both-axes-deny branch must render the compound label"
+        html.contains("Hidden for everyone and blocked for this user. Unblocking here leaves the protocol hidden."),
+        "both restrictions and the effect of unblocking must be visible"
     );
     assert!(
         html.contains(r#"/admin/users/frank/grants/fsrv/protocols/vless%2Breality/enable"#),
@@ -815,7 +942,7 @@ async fn nm12_unknown_protocol_in_server_renders_no_chip_defensively() {
 }
 
 #[tokio::test]
-async fn nm12_user_detail_grid_renders_dpi_chip_and_weak_shrinks_to_10px() {
+async fn nm12_user_detail_grid_renders_dpi_chip_and_marks_weak_protocols() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     s.inv
@@ -860,8 +987,9 @@ async fn nm12_user_detail_grid_renders_dpi_chip_and_weak_shrinks_to_10px() {
         "grid must render risk chips matching the protocol tiers"
     );
     assert!(
-        html.contains("font-size: 10px"),
-        "Weak protocol row in user-detail grid must shrink to 10px"
+        html.contains(r#"<strong class="ed-protocol__weak">wireguard</strong>"#)
+            && !html.contains(r#"<strong class="ed-protocol__weak">vless+reality</strong>"#),
+        "only weak protocol names get the shared smaller type treatment"
     );
 }
 

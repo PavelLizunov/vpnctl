@@ -370,6 +370,9 @@ html, body { margin:0; padding:0; height:100%; background:#f0eee9; }
 .ed-tb__host { max-width: 12rem; overflow-wrap: anywhere; }
 .ed-tb__menu { display: none; }
 @media (max-width: 1280px) { .ed-tb__host { display: none; } }
+@media (900px < width < 1331px) {
+  .ed-tb:lang(ru):has(> .ed-tb__menu) > .ed-tb__nav a { padding-inline: 4px; }
+}
 @media (max-width: 900px) {
   .ed-tb:has(> .ed-tb__menu) { flex-wrap: wrap; gap: 6px 12px; }
   .ed-tb:has(> .ed-tb__menu) > .ed-tb__nav { display: none; }

@@ -1,5 +1,40 @@
 use super::*;
 
+const UPDATE_TELEGRAM: &str = "UPDATE notification_settings
+    SET telegram_bot_token = ?1, telegram_chat_id = ?2, proxy_via_server_id = ?3,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE id = 1";
+
+async fn commit_notification_change(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    updated: u64,
+    action: &str,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    // RAISE(IGNORE) can silently skip either write without failing the statement.
+    if updated != 1 {
+        tx.rollback().await?;
+        return Err(SqliteInventoryError::Invalid(
+            "notification settings update was not applied".into(),
+        ));
+    }
+    let audit = sqlx::query(
+        "INSERT INTO audit_log (actor, action, target, payload) VALUES ('admin', ?1, NULL, ?2)",
+    )
+    .bind(action)
+    .bind(serde_json::to_string(payload)?)
+    .execute(&mut *tx)
+    .await?;
+    if audit.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Err(SqliteInventoryError::Invalid(
+            "notification settings audit was not recorded".into(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 impl SqliteInventory {
     pub async fn get_new_server_bandwidth_default(&self) -> Result<Option<(u32, String)>> {
         sqlx::query_as("SELECT mbps, boosty_policy FROM new_server_bandwidth_default WHERE id = 1")
@@ -79,10 +114,39 @@ impl SqliteInventory {
     }
 
     pub async fn set_display_timezone(&self, tz: &str) -> Result<()> {
-        sqlx::query("UPDATE display_settings SET timezone = ?1 WHERE id = 1")
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: String =
+            sqlx::query_scalar("SELECT timezone FROM display_settings WHERE id = 1")
+                .fetch_one(&mut *tx)
+                .await?;
+        if current == tz {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let updated = sqlx::query("UPDATE display_settings SET timezone = ?1 WHERE id = 1")
             .bind(tz)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if updated.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(SqliteInventoryError::Invalid(
+                "display timezone update was not applied".into(),
+            ));
+        }
+        let audit = sqlx::query(
+            "INSERT INTO audit_log (actor, action, target, payload)
+             VALUES ('admin', 'settings.timezone.set', 'display', ?1)",
+        )
+        .bind(serde_json::json!({ "timezone": tz }).to_string())
+        .execute(&mut *tx)
+        .await?;
+        if audit.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(SqliteInventoryError::Invalid(
+                "display timezone audit was not recorded".into(),
+            ));
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -109,14 +173,15 @@ impl SqliteInventory {
         url: Option<&str>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current = sqlx::query_as::<_, (Option<String>,)>(
+        let current = sqlx::query_scalar::<_, Option<String>>(
             "SELECT public_base_url FROM display_settings WHERE id = 1",
         )
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?
-        .and_then(|(url,)| url)
         .filter(|url| !url.is_empty());
+        let url = url.filter(|url| !url.is_empty());
         if current.as_deref() == url {
+            tx.commit().await?;
             return Ok(false);
         }
         let res = sqlx::query("UPDATE display_settings SET public_base_url = ?1 WHERE id = 1")
@@ -124,12 +189,13 @@ impl SqliteInventory {
             .execute(&mut *tx)
             .await?;
         if res.rows_affected() != 1 {
+            tx.rollback().await?;
             return Err(SqliteInventoryError::Invalid(
-                "display_settings row id=1 is missing".into(),
+                "public base URL update was not applied".into(),
             ));
         }
         let payload = serde_json::json!({ "from": current, "to": url });
-        sqlx::query(
+        let audit = sqlx::query(
             "INSERT INTO audit_log (actor, action, target, payload) VALUES (?1, ?2, ?3, ?4)",
         )
         .bind(actor)
@@ -138,6 +204,12 @@ impl SqliteInventory {
         .bind(serde_json::to_string(&payload)?)
         .execute(&mut *tx)
         .await?;
+        if audit.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(SqliteInventoryError::Invalid(
+                "public base URL audit was not recorded".into(),
+            ));
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -173,33 +245,92 @@ impl SqliteInventory {
         chat_id: Option<&str>,
         proxy_via_server_id: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE notification_settings
-             SET telegram_bot_token  = ?1,
-                 telegram_chat_id    = ?2,
-                 proxy_via_server_id = ?3,
-                 updated_at          = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = 1",
-        )
-        .bind(token)
-        .bind(chat_id)
-        .bind(proxy_via_server_id)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query(UPDATE_TELEGRAM)
+            .bind(token)
+            .bind(chat_id)
+            .bind(proxy_via_server_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
+    /// Save the web form's validated values. A changed delivery configuration
+    /// or a missing destination server returns false. Language is independent.
+    pub async fn set_admin_telegram_config(
+        &self,
+        expected: &TelegramConfig,
+        token: Option<&str>,
+        chat_id: Option<&str>,
+        proxy_via_server_id: Option<&str>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // IS compares nullable fields exactly. Check the route even for a no-op.
+        let accepted: bool = sqlx::query_scalar(
+            "SELECT telegram_bot_token IS ?1 AND telegram_chat_id IS ?2
+                AND proxy_via_server_id IS ?3
+                AND (?4 IS NULL OR EXISTS (SELECT 1 FROM servers WHERE id = ?4))
+             FROM notification_settings WHERE id = 1",
+        )
+        .bind(expected.token.as_deref())
+        .bind(expected.chat_id.as_deref())
+        .bind(expected.proxy_via_server_id.as_deref())
+        .bind(proxy_via_server_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let unchanged = expected.token.as_deref() == token
+            && expected.chat_id.as_deref() == chat_id
+            && expected.proxy_via_server_id.as_deref() == proxy_via_server_id;
+        if !accepted || unchanged {
+            tx.commit().await?;
+            return Ok(accepted);
+        }
+        let updated = sqlx::query(UPDATE_TELEGRAM)
+            .bind(token)
+            .bind(chat_id)
+            .bind(proxy_via_server_id)
+            .execute(&mut *tx)
+            .await?;
+        commit_notification_change(
+            tx,
+            updated.rows_affected(),
+            "settings.telegram.set",
+            &serde_json::json!({
+                "token_set": token.is_some(),
+                "chat_id_set": chat_id.is_some(),
+                "proxy_via_server_id": proxy_via_server_id.unwrap_or(""),
+            }),
+        )
+        .await?;
+        Ok(true)
+    }
+
     pub async fn set_notification_language(&self, lang: Option<&str>) -> Result<()> {
-        sqlx::query(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let unchanged: bool =
+            sqlx::query_scalar("SELECT language IS ?1 FROM notification_settings WHERE id = 1")
+                .bind(lang)
+                .fetch_one(&mut *tx)
+                .await?;
+        if unchanged {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let updated = sqlx::query(
             "UPDATE notification_settings
              SET language    = ?1,
                  updated_at  = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = 1",
         )
         .bind(lang)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        commit_notification_change(
+            tx,
+            updated.rows_affected(),
+            "settings.notification.language",
+            &serde_json::json!({ "language": lang }),
+        )
+        .await
     }
 }
 

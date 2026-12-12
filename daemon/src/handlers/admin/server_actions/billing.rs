@@ -1,9 +1,11 @@
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use vpnctl_core::ServerId;
 use vpnctl_inventory::{
-    BillingCycle, ServerBillingInput, ServerMeteredBillingInput, SqliteInventoryError,
+    BillingCycle, CurrencySettingsInput, ServerBillingInput, ServerMeteredBillingInput,
+    SqliteInventoryError,
 };
 
 use super::super::helpers::{bad_request, error_resp, internal_error, not_found};
@@ -200,37 +202,91 @@ pub(crate) async fn server_advance_billing(
 
 pub(crate) async fn billing_update_settings(
     State(state): State<AppState>,
-    body: String,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
-    let display_currency = form_field(&body, "display_currency")
-        .map(|s| s.trim().to_uppercase())
-        .filter(|s| !s.is_empty() && s.len() <= 8);
+    let lang = Locale::from_request(&headers);
+    let (input, return_to) = match parse_currency_settings(&body, lang) {
+        Ok(patch) => patch,
+        Err(message) => return bad_request(message),
+    };
+    if state.inv.set_currency_settings(&input).await.is_err() {
+        tracing::error!(
+            target = "vpnctld::currency",
+            "could not save currency settings"
+        );
+        return error_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            tr(
+                lang,
+                "Could not save currency settings. Reload the billing page and try again.",
+                "Не удалось сохранить настройки валют. Обновите страницу оплаты и повторите попытку.",
+            ),
+        );
+    }
+    Redirect::to(&return_to).into_response()
+}
 
-    let default_markup_bps = form_field(&body, "markup_coeff").and_then(|s| {
-        let clean = s.trim().replace(',', ".");
-        clean
-            .parse::<f64>()
-            .ok()
-            .map(|f| (f * 10_000.0).round() as i64)
-    });
-
-    let auto_refresh =
-        form_field(&body, "auto_refresh").map(|v| matches!(v.as_str(), "1" | "true" | "on"));
-
-    let input = vpnctl_inventory::CurrencySettingsInput {
-        display_currency,
-        default_markup_bps,
+fn parse_currency_settings(
+    body: &[u8],
+    lang: Locale,
+) -> Result<(CurrencySettingsInput, String), &'static str> {
+    let mut input = CurrencySettingsInput {
+        display_currency: None,
+        default_markup_bps: None,
         markup_overrides: None,
         rate_overrides: None,
-        auto_refresh,
+        auto_refresh: None,
     };
-
-    if let Err(e) = state.inv.set_currency_settings(&input).await {
-        return internal_error(anyhow::Error::new(e));
+    let mut return_to = None;
+    // Decode keys before checking uniqueness, including percent-encoded names.
+    for (key, value) in url::form_urlencoded::parse(body) {
+        match key.as_ref() {
+            "display_currency" if input.display_currency.is_none() => {
+                let code = value.trim();
+                if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    return Err(tr(
+                        lang,
+                        "Enter a three-letter currency code such as EUR.",
+                        "Укажите код валюты из трёх латинских букв, например EUR.",
+                    ));
+                }
+                input.display_currency = Some(code.to_ascii_uppercase());
+            }
+            "markup_coeff" if input.default_markup_bps.is_none() => {
+                let Some(bps) = parse_fixed_decimal(&value, 4).ok().filter(|&v| v > 0) else {
+                    return Err(tr(
+                        lang,
+                        "Enter a markup coefficient from 0.0001 to 922337203685477.5807 with at most four decimal places, for example 1.07.",
+                        "Укажите коэффициент наценки от 0,0001 до 922337203685477,5807, не более четырёх знаков после запятой или точки. Например, 1,07.",
+                    ));
+                };
+                input.default_markup_bps = Some(bps);
+            }
+            "auto_refresh" if input.auto_refresh.is_none() => {
+                input.auto_refresh = Some(match value.trim() {
+                    "1" | "true" | "on" => true,
+                    "0" | "false" | "off" => false,
+                    _ => {
+                        return Err(tr(
+                            lang,
+                            "Choose On or Off for automatic rate updates.",
+                            "Выберите, включить или выключить автообновление курсов.",
+                        ));
+                    }
+                });
+            }
+            "return_to" if return_to.is_none() => return_to = Some(value.into_owned()),
+            _ => {
+                return Err(tr(
+                    lang,
+                    "The currency form contains a repeated or unknown field. Reload the page and try again.",
+                    "В настройках валют есть повторяющееся или неизвестное поле. Обновите страницу и повторите попытку.",
+                ));
+            }
+        }
     }
-
-    let return_to = safe_return_to(form_field(&body, "return_to"));
-    Redirect::to(&return_to).into_response()
+    Ok((input, safe_return_to(return_to)))
 }
 
 pub(crate) async fn billing_refresh_rates(
@@ -316,22 +372,26 @@ impl AmountError {
 }
 
 fn parse_amount_to_cents(value: &str) -> Result<i64, AmountError> {
-    let amount = value.trim();
-    if amount.is_empty() {
+    if value.trim().is_empty() {
         return Ok(0);
     }
+    parse_fixed_decimal(value, 2)
+}
+
+fn parse_fixed_decimal(value: &str, decimal_places: usize) -> Result<i64, AmountError> {
+    let amount = value.trim();
     let (whole, fraction) = amount.split_once(['.', ',']).unwrap_or((amount, ""));
     let digits = whole.bytes().chain(fraction.bytes());
     if (whole.is_empty() && fraction.is_empty()) || !digits.clone().all(|b| b.is_ascii_digit()) {
         return Err(AmountError::Invalid);
     }
-    if fraction.len() > 2 {
+    if fraction.len() > decimal_places {
         return Err(AmountError::ExcessPrecision);
     }
 
-    // Append any missing hundredths and accumulate the exact integer value.
+    // Pad the fraction to the stored scale and accumulate the integer exactly.
     digits
-        .chain(std::iter::repeat_n(b'0', 2 - fraction.len()))
+        .chain(std::iter::repeat_n(b'0', decimal_places - fraction.len()))
         .try_fold(0_i64, |value, digit| {
             value.checked_mul(10)?.checked_add(i64::from(digit - b'0'))
         })
@@ -343,6 +403,61 @@ fn parse_amount_to_cents(value: &str) -> Result<i64, AmountError> {
 mod tests {
     use super::*;
     use axum::http::header;
+
+    #[test]
+    fn markup_patch_is_exact_across_the_positive_basis_point_range() {
+        for (value, expected) in [
+            ("0.0001", 1),
+            (".5", 5_000),
+            ("0001.", 10_000),
+            ("1.07", 10_700),
+            ("+1%2C0715+", 10_715),
+            ("2.0001", 20_001),
+            ("922337203685477.5806", i64::MAX - 1),
+            ("922337203685477.5807", i64::MAX),
+        ] {
+            let body = format!("markup_coeff={value}");
+            let (patch, _) = parse_currency_settings(body.as_bytes(), Locale::En).unwrap();
+            assert_eq!(patch.default_markup_bps, Some(expected), "{value}");
+            assert!(patch.display_currency.is_none());
+            assert!(patch.auto_refresh.is_none());
+            assert!(patch.markup_overrides.is_none() && patch.rate_overrides.is_none());
+        }
+        for value in [
+            "",
+            ".",
+            ",",
+            "1.23450",
+            "1.00001",
+            "1..0",
+            "1,2.0",
+            "%2B1",
+            "1e0",
+            "0",
+            "0.0000",
+            "１２",
+            "922337203685477.5808",
+            "922337203685478",
+        ] {
+            let body = format!("markup_coeff={value}");
+            assert!(
+                parse_currency_settings(body.as_bytes(), Locale::En).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_refresh_patch_accepts_explicit_choices_without_changing_other_fields() {
+        for (expected, choices) in [(true, ["1", "true", "on"]), (false, ["0", "false", "off"])] {
+            for choice in choices {
+                let body = format!("auto_refresh={choice}");
+                let (patch, _) = parse_currency_settings(body.as_bytes(), Locale::En).unwrap();
+                assert_eq!(patch.auto_refresh, Some(expected));
+                assert!(patch.display_currency.is_none() && patch.default_markup_bps.is_none());
+            }
+        }
+    }
 
     #[test]
     fn calendar_amounts_preserve_free_billing_and_exact_hundredths() {

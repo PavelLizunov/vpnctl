@@ -38,13 +38,18 @@ pub(crate) fn render_access_tab(
                 )
         })
         .count();
+    let revoke_confirmation = crate::i18n::tr(
+        lang,
+        "Revoke this user's access to the server? Access ends after the next deploy.",
+        "Отозвать доступ пользователя к серверу? Доступ прекратится после применения настроек на сервере.",
+    );
     html! {
         div.ed-art-eyebrow style="margin-top: 12px;" {
-            (crate::i18n::tr(lang, "Grants · per-server key state", "Гранты · состояние ключей по серверам")) " "
+            (crate::i18n::tr(lang, "Grants · per-server key state", "Доступ и ключи по серверам")) " "
             span.ed-tip title=(crate::i18n::tr(
                 lang,
-                "Application is derived from the deployment audit, not a live node inspection or VPN connection test.",
-                "Применение определяется по журналу деплоя, а не по проверке живой ноды или VPN-подключения.",
+                "The status comes from the deployment log. The panel does not check the server or test the VPN connection here.",
+                "Панель показывает статус по журналу применения настроек. Здесь она не проверяет сервер и подключение к VPN.",
             )) { (icon("info")) }
         }
         @let keys_str = html! {
@@ -53,13 +58,13 @@ pub(crate) fn render_access_tab(
             @if user.wireguard_pubkey.is_some() { " · wg " (status("check", lang, "Key minted", "Ключ создан")) }
         };
         @if blocked_ungranted > 0 {
-            div style="border: 1px solid var(--warm); border-left-width: 3px; background: color-mix(in oklab, var(--warm) 8%, var(--paper)); padding: 8px 11px; margin: 10px 0; font-family: var(--serif); font-size: 12px; line-height: 1.55; color: var(--ink);" {
+            div.ed-alert.ed-alert--warn {
                 (icon("triangle-alert"))
                 " "
                 (crate::i18n::tr(
                     lang,
-                    "New grants are limited to servers with a verified SSH deploy-key path. A row without it shows the failed or missing check and a link to run it again.",
-                    "Новые гранты доступны только на серверах с проверенным SSH deploy-key путём. В строке без него показана причина и ссылка, чтобы запустить проверку снова.",
+                    "Select “check” next to “SSH unverified”. You can grant access once the panel confirms it can connect with its SSH key.",
+                    "Рядом с пометкой «SSH не проверен» нажмите «проверить». Доступ можно выдать, когда панель подтвердит подключение со своим SSH-ключом.",
                 ))
             }
         }
@@ -110,9 +115,9 @@ pub(crate) fn render_access_tab(
                             @else if !pending_deploy_known {
                                 span.ed-grid__mut { (crate::i18n::tr(lang, "application unknown", "применение неизвестно")) }
                             } @else if is_pending {
-                                span.ed-grid__flag { (icon("triangle-alert")) " " (crate::i18n::tr(lang, "pending deploy", "ждёт деплоя")) }
+                                span.ed-grid__flag { (icon("triangle-alert")) " " (crate::i18n::tr(lang, "pending deploy", "ожидает применения")) }
                             } @else {
-                                span style="color: var(--green);" { (status("check", lang, "Deployed", "Развёрнут")) }
+                                span style="color: var(--green);" { (status("check", lang, "Deployed", "Применён по журналу")) }
                             }
                         }
                         td.ed-grid__mut.ed-grid__sm {
@@ -125,7 +130,7 @@ pub(crate) fn render_access_tab(
                             @if is_granted {
                                 form method="post"
                                      action=(format!("/admin/users/{uid_enc}/grants/{sid_enc}/revoke"))
-                                     data-confirm=(crate::i18n::tr(lang, "Revoke this user's access to the server? Access ends after the next deploy.", "Отозвать доступ пользователя к серверу? Доступ пропадёт после следующего деплоя."))
+                                     data-confirm=(revoke_confirmation)
                                      style="margin: 0; padding: 0; display: inline;" {
                                     button type="submit" class="ed-abtn ed-abtn--warning ed-abtn--sm" {
                                         (icon("minus")) (crate::i18n::tr(lang, "revoke", "отозвать"))
@@ -240,7 +245,7 @@ pub(crate) fn render_access_tab(
                                          action=(format!("/admin/users/{}/grants/{}/revoke",
                                                          path_segment_encode(&user.id.0),
                                                          path_segment_encode(&s.id.0)))
-                                         data-confirm=(crate::i18n::tr(lang, "Revoke this user's access to the server? Access ends after the next deploy.", "Отозвать доступ пользователя к серверу? Доступ пропадёт после следующего деплоя."))
+                                         data-confirm=(revoke_confirmation)
                                          style="margin: 0;" {
                                         @let title_str = match lang {
                                             crate::i18n::Locale::En => format!("Revoke {}'s access to {}", user.id.0, s.id.0),

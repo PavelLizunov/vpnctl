@@ -42,6 +42,8 @@ async fn admin_wizard_new_renders_form_with_required_fields() {
     assert!(password_input.contains(r#"aria-describedby="wizard-ssh-auth-help""#));
     assert!(html.contains(r#"href="/admin/settings/system#deploy-ssh-key""#));
     assert!(!html.contains(r#"href="/admin/settings#deploy-ssh-key""#));
+    let ru = fetch_html_with_cookie(app.clone(), "/admin/servers/new", "vpnctl_lang=ru").await;
+    assert!(ru.contains("Если SSH занимает TCP 443, VLESS останется выключенным. Сначала выберите для него другой порт на этой вкладке."));
     let system = fetch_html(app, "/admin/settings/system").await;
     assert!(system.contains(r#"id="deploy-ssh-key""#));
     assert!(html.contains("Leave the password blank if the server accepts"));

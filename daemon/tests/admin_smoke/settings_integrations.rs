@@ -1350,33 +1350,183 @@ async fn admin_reserved_ports_post_validates() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+async fn post_display_setting_form(
+    app: &axum::Router,
+    path: &str,
+    lang: &str,
+    body: &str,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            add_same_origin(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("cookie", format!("vpnctl_lang={lang}"))
+                    .header("content-type", "application/x-www-form-urlencoded"),
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn assert_display_setting_error(
+    response: axum::response::Response,
+    status: StatusCode,
+    hint: &str,
+) {
+    assert_eq!(response.status(), status);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.starts_with("vpnctl admin: ") && text.ends_with('\n'));
+    assert!(text.contains(hint));
+    for sensitive in [
+        "private-sentinel",
+        "display_settings",
+        "audit_log",
+        "sqlx",
+        "os error",
+    ] {
+        assert!(!text.contains(sensitive));
+    }
+}
+
 #[tokio::test]
 async fn admin_timezone_post_validates() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
+    let inv = s.inv.clone();
     let app = router(s);
-    let post = |body: &str| {
-        add_same_origin(
-            Request::builder()
-                .method("POST")
-                .uri("/admin/settings/timezone")
-                .header("content-type", "application/x-www-form-urlencoded"),
-        )
-        .body(Body::from(body.to_string()))
-        .unwrap()
+    let path = "/admin/settings/timezone";
+    for (lang, hint) in [
+        ("en", "Choose one timezone"),
+        ("ru", "Выберите один часовой пояс"),
+    ] {
+        let response = post_display_setting_form(&app, path, lang, "tz=Europe%2FMoscow").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()["location"],
+            "/admin/settings/appearance#timezone-section"
+        );
+        for body in [
+            "",
+            "tz",
+            "tz=",
+            "tz=Not%2FAZone",
+            "tz=private-sentinel",
+            "unknown=private-sentinel",
+            "tz=UTC&unknown=private-sentinel",
+            "tz=UTC&tz=UTC",
+            "tz=UTC&t%7A=Asia%2FTokyo",
+            "%74z=UTC&tz=UTC",
+            "tz=UTC&extra",
+            "tz=UTC%0A",
+            "tz=%FF",
+        ] {
+            let response = post_display_setting_form(&app, path, lang, body).await;
+            assert_display_setting_error(response, StatusCode::BAD_REQUEST, hint).await;
+        }
+    }
+    assert_eq!(inv.get_display_timezone().await.unwrap(), "Europe/Moscow");
+    assert!(inv.recent_audit(10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn admin_timezone_custom_selection_and_cache_follow_committed_changes() {
+    // Other admin tests expect Moscow time. Exercise this process-wide cache in isolation.
+    const CHILD: &str = "VPNCTL_ADMIN_TIMEZONE_TEST_MARKER";
+    let Some(marker) = std::env::var_os(CHILD) else {
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("complete");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "settings_integrations::admin_timezone_custom_selection_and_cache_follow_committed_changes",
+            ])
+            .env(CHILD, &marker)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "verified");
+        return;
     };
-    let resp = app
-        .clone()
-        .oneshot(post("tz=Europe%2FMoscow"))
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    seed(&inv, 0, 1, &[]).await;
+    let app = router(s);
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET created_at = '2026-05-21T12:00:00.000Z' WHERE id = 'u0'")
+        .execute(&db)
         .await
         .unwrap();
-    assert!(
-        resp.status().is_redirection() || resp.status().is_success(),
-        "valid IANA tz must be accepted, got {}",
-        resp.status()
+    let path = "/admin/settings/timezone";
+    for (lang, field, group) in [
+        ("en", "t%7A=Asia%2FKathmandu", "Other timezones"),
+        ("ru", "tz=Asia%2FKathmandu", "Другие часовые пояса"),
+    ] {
+        let response = post_display_setting_form(&app, path, lang, field).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let html = fetch_html_with_cookie(
+            app.clone(),
+            "/admin/settings/appearance",
+            &format!("vpnctl_lang={lang}"),
+        )
+        .await;
+        let form = html
+            .split_once(r#"action="/admin/settings/timezone""#)
+            .unwrap()
+            .1
+            .split_once("</form>")
+            .unwrap()
+            .0;
+        assert!(form.contains(r#"name="tz" aria-describedby="timezone-help""#));
+        assert_eq!(form.matches(r#"selected="selected""#).count(), 1);
+        assert_eq!(form.matches(r#"value="Asia/Kathmandu""#).count(), 1);
+        let other = form
+            .split_once(&format!(r#"<optgroup label="{group}">"#))
+            .unwrap()
+            .1;
+        assert!(other.contains(
+            r#"<option value="Asia/Kathmandu" selected="selected">Asia/Kathmandu</option>"#
+        ));
+    }
+    let audits = inv.recent_audit(10).await.unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].actor, "admin");
+    assert_eq!(audits[0].action, "settings.timezone.set");
+    assert_eq!(audits[0].target.as_deref(), Some("display"));
+    assert_eq!(
+        audits[0].payload,
+        Some(serde_json::json!({"timezone": "Asia/Kathmandu"}))
     );
-    let resp = app.oneshot(post("tz=Not%2FAZone")).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let before = fetch_html(app.clone(), "/admin/users").await;
+    assert!(before.contains("2026-05-21 17:45"));
+    sqlx::query(
+        "CREATE TRIGGER skip_timezone_audit BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'settings.timezone.set' BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let response = post_display_setting_form(&app, path, "en", "tz=UTC").await;
+    assert_display_setting_error(
+        response,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not save",
+    )
+    .await;
+    assert_eq!(inv.get_display_timezone().await.unwrap(), "Asia/Kathmandu");
+    assert_eq!(inv.recent_audit(10).await.unwrap().len(), 1);
+    let after = fetch_html(app, "/admin/users").await;
+    assert!(after.contains("2026-05-21 17:45"));
+    std::fs::write(marker, "verified").unwrap();
 }
 
 #[tokio::test]
@@ -1421,6 +1571,750 @@ async fn admin_auto_suppress_and_display_name_post_roundtrip() {
         html.contains("Frankfurt Box"),
         "display name must round-trip to the detail page"
     );
+}
+
+async fn post_notification_form(
+    app: &axum::Router,
+    path: &str,
+    lang: &str,
+    body: &str,
+) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            add_same_origin(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("cookie", format!("vpnctl_lang={lang}"))
+                    .header("content-type", "application/x-www-form-urlencoded"),
+            )
+            .body(Body::from(body.to_owned()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    if status == StatusCode::SEE_OTHER {
+        let target = if path == "/admin/settings/telegram" {
+            "/admin/settings/notifications#telegram-notifications"
+        } else {
+            "/admin/settings/notifications"
+        };
+        assert_eq!(response.headers()["location"], target);
+    }
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn telegram_form_revision(app: &axum::Router, lang: &str, can_disable: bool) -> String {
+    fn revision(form: &str) -> &str {
+        assert_eq!(form.matches(r#"name="revision""#).count(), 1);
+        assert_eq!(form.matches(r#"name="intent""#).count(), 1);
+        assert_eq!(form.matches(r#"type="submit""#).count(), 1);
+        form.split_once(r#"type="hidden" name="revision" value=""#)
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+    }
+    let html = fetch_html_with_cookie(
+        app.clone(),
+        "/admin/settings/notifications",
+        &format!("vpnctl_lang={lang}"),
+    )
+    .await;
+    let section = html
+        .split_once(r#"id="telegram-notifications""#)
+        .unwrap()
+        .1
+        .split_once("</section>")
+        .unwrap()
+        .0;
+    let mut forms = section
+        .split("<form ")
+        .skip(1)
+        .map(|part| part.split_once("</form>").unwrap().0)
+        .filter(|form| form.contains(r#"action="/admin/settings/telegram""#));
+    let save = forms.next().unwrap();
+    assert!(save.contains(r#"type="hidden" name="intent" value="save""#));
+    assert_eq!(section.matches(r#"type="password""#).count(), 1);
+    let password = save
+        .split_once(r#"type="password""#)
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0;
+    assert!(!password.contains("value="));
+    for field in [
+        "telegram_bot_token",
+        "telegram_chat_id",
+        "proxy_via_server_id",
+    ] {
+        assert_eq!(save.matches(&format!(r#"name="{field}""#)).count(), 1);
+    }
+    let tag = revision(save);
+    assert_eq!(tag.len(), 43);
+    assert!(
+        tag.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    );
+    if can_disable {
+        let disable = forms.next().unwrap();
+        assert!(disable.contains(r#"type="hidden" name="intent" value="disable""#));
+        assert_eq!(disable.matches("name=").count(), 2);
+        assert_eq!(revision(disable), tag);
+        let label = if lang == "ru" {
+            "Отключить Telegram"
+        } else {
+            "Disable Telegram"
+        };
+        assert!(disable.contains(label));
+        assert!(!save.contains(label));
+    }
+    assert!(forms.next().is_none());
+    tag.to_owned()
+}
+
+#[tokio::test]
+async fn settings_telegram_rejects_stale_save_and_disable_after_token_rotation() {
+    let path = "/admin/settings/telegram";
+    let token = "1234567890:ABCDEFghijklmn";
+    let replacement = "1234567890:UVWXYZghijklmn";
+    for (lang, hint) in [
+        ("en", "since you opened this page. Nothing was saved"),
+        ("ru", "как вы открыли страницу. Изменения не сохранены"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let s = state(&dir).await;
+        let inv = s.inv.clone();
+        seed(&inv, 1, 0, &[]).await;
+        inv.set_telegram_config(Some(token), Some("987654321"), Some("s0"))
+            .await
+            .unwrap();
+        let app = router(s);
+        let first = telegram_form_revision(&app, lang, true).await;
+        let second = telegram_form_revision(&app, lang, true).await;
+        // Independent HMAC vector for the test app's session key and this exact triple.
+        assert_eq!(first, "j_LYLRh4eZlhUOao1iW6WpbpLhpwLCHKR5l2dQfg51I");
+        assert_eq!(first, second);
+        let language = format!("language={lang}");
+        assert_eq!(
+            post_notification_form(
+                &app,
+                "/admin/settings/notification-language",
+                lang,
+                &language
+            )
+            .await
+            .0,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(telegram_form_revision(&app, lang, true).await, first);
+
+        // The last four characters, chat and route stay unchanged.
+        let rotate = format!(
+            "intent=save&revision={first}&telegram_bot_token={replacement}&telegram_chat_id=987654321&proxy_via_server_id=s0"
+        );
+        assert_eq!(
+            post_notification_form(&app, path, lang, &rotate).await.0,
+            StatusCode::SEE_OTHER
+        );
+        let saved = inv.get_telegram_config().await.unwrap().unwrap();
+        assert_eq!(saved.token.as_deref(), Some(replacement));
+        assert_eq!(saved.chat_id.as_deref(), Some("987654321"));
+        assert_eq!(saved.proxy_via_server_id.as_deref(), Some("s0"));
+        assert_eq!(saved.language.as_deref(), Some(lang));
+        let latest = telegram_form_revision(&app, lang, true).await;
+        assert_ne!(latest, second);
+        for stale in [
+            format!("intent=save&revision={second}&telegram_bot_token=&telegram_chat_id=987654321"),
+            format!("intent=save&revision={second}&telegram_bot_token=&telegram_chat_id=987654322"),
+            format!("intent=disable&revision={second}"),
+        ] {
+            let (status, error) = post_notification_form(&app, path, lang, &stale).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(error.contains(hint));
+            for private in [
+                token,
+                replacement,
+                "987654321",
+                "987654322",
+                &second,
+                &latest,
+            ] {
+                assert!(!error.contains(private));
+            }
+            assert_eq!(
+                inv.get_telegram_config().await.unwrap().as_ref(),
+                Some(&saved)
+            );
+        }
+        let audits = inv.recent_audit(10).await.unwrap();
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0].action, "settings.telegram.set");
+        assert_eq!(audits[1].action, "settings.notification.language");
+    }
+}
+
+#[tokio::test]
+async fn settings_telegram_save_keeps_token_only_settings_until_explicit_disable() {
+    let path = "/admin/settings/telegram";
+    let token = "1234567890:ABCDEFghijklmn";
+    for lang in ["en", "ru"] {
+        let dir = TempDir::new().unwrap();
+        let s = state(&dir).await;
+        let inv = s.inv.clone();
+        seed(&inv, 2, 0, &[]).await;
+        inv.set_telegram_config(Some(token), None, Some("s0"))
+            .await
+            .unwrap();
+        let app = router(s);
+        let initial = telegram_form_revision(&app, lang, true).await;
+        assert_eq!(initial, "SDWDpAnIAJSrmoH4jVPYtvRSQHPEBmi9k1ICXKJudhI");
+        for (route, writes) in [("s0", 0), ("s1", 1)] {
+            let save = format!(
+                "intent=save&revision={initial}&telegram_bot_token=&telegram_chat_id=&proxy_via_server_id={route}"
+            );
+            assert_eq!(
+                post_notification_form(&app, path, lang, &save).await.0,
+                StatusCode::SEE_OTHER
+            );
+            let cfg = inv.get_telegram_config().await.unwrap().unwrap();
+            assert_eq!(cfg.token.as_deref(), Some(token));
+            assert!(cfg.chat_id.is_none());
+            assert_eq!(cfg.proxy_via_server_id.as_deref(), Some(route));
+            assert_eq!(inv.recent_audit(10).await.unwrap().len(), writes);
+        }
+        let moved = telegram_form_revision(&app, lang, true).await;
+        assert_ne!(moved, initial);
+        let add_chat =
+            format!("intent=save&revision={moved}&telegram_bot_token=&telegram_chat_id=987654321");
+        assert_eq!(
+            post_notification_form(&app, path, lang, &add_chat).await.0,
+            StatusCode::SEE_OTHER
+        );
+        let configured = telegram_form_revision(&app, lang, true).await;
+        assert_ne!(configured, moved);
+        inv.remove_server(&vpnctl_core::ServerId("s1".into()))
+            .await
+            .unwrap();
+        let missing = telegram_form_revision(&app, lang, true).await;
+        assert_eq!(missing, configured);
+        let save = format!(
+            "intent=save&revision={missing}&telegram_bot_token=&telegram_chat_id=987654321"
+        );
+        assert_eq!(
+            post_notification_form(&app, path, lang, &save).await.0,
+            StatusCode::CONFLICT
+        );
+        let language = format!("language={lang}");
+        assert_eq!(
+            post_notification_form(
+                &app,
+                "/admin/settings/notification-language",
+                lang,
+                &language
+            )
+            .await
+            .0,
+            StatusCode::SEE_OTHER
+        );
+
+        let disable = format!("intent=disable&revision={missing}");
+        assert_eq!(
+            post_notification_form(&app, path, lang, &disable).await.0,
+            StatusCode::SEE_OTHER
+        );
+        let cfg = inv.get_telegram_config().await.unwrap().unwrap();
+        assert!(cfg.token.is_none() && cfg.chat_id.is_none() && cfg.proxy_via_server_id.is_none());
+        assert_eq!(cfg.language.as_deref(), Some(lang));
+        let empty = telegram_form_revision(&app, lang, false).await;
+        assert_eq!(empty, "FHmy5zmBK4b8aAHXOa65mQC3EcoCuuKjQfmyUbNzou0");
+        assert_eq!(
+            post_notification_form(&app, path, lang, &disable).await.0,
+            StatusCode::CONFLICT
+        );
+        let audits = inv.recent_audit(10).await.unwrap();
+        assert_eq!(audits.len(), 4);
+        assert_eq!(audits[0].action, "settings.telegram.set");
+        assert_eq!(
+            audits[0].payload,
+            Some(serde_json::json!({
+                "token_set": false, "chat_id_set": false, "proxy_via_server_id": ""
+            }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_telegram_rejects_incomplete_or_ambiguous_revision_forms() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let token = "1234567890:ABCDEFghijklmn";
+    inv.set_telegram_config(Some(token), Some("987654321"), None)
+        .await
+        .unwrap();
+    let before = inv.get_telegram_config().await.unwrap();
+    let app = router(s);
+    let path = "/admin/settings/telegram";
+    let credentials = "telegram_bot_token=&telegram_chat_id=";
+    for (lang, hint) in [("en", "Telegram form"), ("ru", "форме Telegram")] {
+        let tag = telegram_form_revision(&app, lang, true).await;
+        let save = format!("intent=save&revision={tag}");
+        let disable = format!("intent=disable&revision={tag}");
+        for body in [
+            format!("intent=save&{credentials}"),
+            format!("revision={tag}&{credentials}"),
+            format!("intent=+save&revision={tag}&{credentials}"),
+            format!("intent=unknown&revision={tag}&{credentials}"),
+            format!("{save}&telegram_bot_token="),
+            format!("{save}&telegram_chat_id="),
+            format!("{save}&{credentials}&%69ntent=save"),
+            format!("{save}&{credentials}&rev%69sion={tag}"),
+            format!("{disable}&intent=disable"),
+            format!("{disable}&%72evision={tag}"),
+            format!("{disable}&{credentials}"),
+            format!("{disable}&proxy_via_server_id="),
+            format!("{disable}&extra=private-sentinel"),
+            "intent=disable".to_owned(),
+            "intent=disable&revision=".to_owned(),
+            "intent=disable&revision=short".to_owned(),
+            format!("{disable}%3D"),
+            format!("intent=disable&revision={}B", "A".repeat(42)),
+        ] {
+            let (status, error) = post_notification_form(&app, path, lang, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(error.contains(hint));
+            for private in [token, "987654321", "private-sentinel", &tag] {
+                assert!(!error.contains(private));
+            }
+        }
+        let forged = format!("intent=disable&revision={}", "A".repeat(43));
+        assert_eq!(
+            post_notification_form(&app, path, lang, &forged).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(inv.get_telegram_config().await.unwrap(), before);
+        assert!(inv.recent_audit(10).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn settings_telegram_rejects_ambiguous_forms_without_clearing_settings() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let token = "1234567890:ABCDEFghijklmn";
+    inv.set_telegram_config(Some(token), Some("987654321"), None)
+        .await
+        .unwrap();
+    let before = inv.get_telegram_config().await.unwrap();
+    let app = router(s);
+    for (lang, hint) in [("en", "Telegram form"), ("ru", "форме Telegram")] {
+        for body in [
+            "",
+            "telegram_bot_token=",
+            "telegram_chat_id=",
+            "telegram_bot_token&telegram_chat_id",
+            "telegram_bot_token=&telegram_chat_id=&telegram_chat_id=123",
+            "telegram_bot_token=&telegram_chat_id=123&telegram_%63hat_id=123",
+            "telegram_bot_token=&%74elegram_bot_token=&telegram_chat_id=",
+            "telegram_bot_token=&telegram_chat_id=&proxy_via_server_id=&%70roxy_via_server_id=",
+            "telegram_bot_token=&telegram_chat_id=&extra=private-sentinel",
+        ] {
+            let (status, error) =
+                post_notification_form(&app, "/admin/settings/telegram", lang, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(error.contains(hint));
+            for private in [token, "987654321", "private-sentinel"] {
+                assert!(!error.contains(private));
+            }
+        }
+    }
+    for (body, hint) in [
+        ("telegram_bot_token=bad&telegram_chat_id=123", "токен бота"),
+        ("telegram_bot_token=&telegram_chat_id=bad", "ID чата"),
+        (
+            "telegram_bot_token=&telegram_chat_id=123&proxy_via_server_id=bad%2Fid",
+            "«выход»",
+        ),
+    ] {
+        let (status, error) =
+            post_notification_form(&app, "/admin/settings/telegram", "ru", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.contains(hint));
+    }
+    assert_eq!(inv.get_telegram_config().await.unwrap(), before);
+    assert!(inv.recent_audit(20).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn settings_telegram_retains_omitted_route_and_audits_only_real_changes() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    seed(&inv, 1, 0, &[]).await;
+    let token = "1234567890:ABCDEFghijklmn";
+    inv.set_telegram_config(Some(token), Some("987654321"), Some("s0"))
+        .await
+        .unwrap();
+    let app = router(s);
+    let path = "/admin/settings/telegram";
+    for body in [
+        "telegram_bot_token=&telegram_chat_id=987654321",
+        "telegram_bot_token=&telegram_%63hat_id=%40alerts",
+        "telegram_bot_token=&telegram_chat_id=%40alerts&proxy_via_server_id=s0",
+    ] {
+        assert_eq!(
+            post_notification_form(&app, path, "en", body).await.0,
+            StatusCode::SEE_OTHER
+        );
+    }
+    let cfg = inv.get_telegram_config().await.unwrap().unwrap();
+    assert_eq!(cfg.token.as_deref(), Some(token));
+    assert_eq!(cfg.chat_id.as_deref(), Some("@alerts"));
+    assert_eq!(cfg.proxy_via_server_id.as_deref(), Some("s0"));
+    let audits = inv.recent_audit(20).await.unwrap();
+    let mut saves = audits
+        .iter()
+        .filter(|a| a.action == "settings.telegram.set");
+    let saved = saves.next().unwrap();
+    assert!(saves.next().is_none());
+    assert_eq!(saved.actor, "admin");
+    assert!(saved.target.is_none());
+    assert_eq!(
+        saved.payload,
+        Some(serde_json::json!({
+            "token_set": true, "chat_id_set": true, "proxy_via_server_id": "s0"
+        }))
+    );
+
+    for (body, token_set, chat_id) in [
+        (
+            "telegram_bot_token=&telegram_chat_id=%40alerts&proxy_via_server_id=",
+            true,
+            Some("@alerts"),
+        ),
+        (
+            "telegram_bot_token=&telegram_chat_id=&proxy_via_server_id=s0",
+            false,
+            None,
+        ),
+        (
+            "telegram_bot_token=&telegram_chat_id=-123",
+            false,
+            Some("-123"),
+        ),
+        (
+            "telegram_bot_token=1234567890%3AABCDEFghijklmn&telegram_chat_id=",
+            true,
+            None,
+        ),
+    ] {
+        assert_eq!(
+            post_notification_form(&app, path, "ru", body).await.0,
+            StatusCode::SEE_OTHER
+        );
+        let cfg = inv.get_telegram_config().await.unwrap().unwrap();
+        assert_eq!(cfg.token.as_deref(), token_set.then_some(token));
+        assert_eq!(cfg.chat_id.as_deref(), chat_id);
+        assert!(cfg.proxy_via_server_id.is_none());
+        let audit = inv.recent_audit(1).await.unwrap().pop().unwrap();
+        assert_eq!(audit.action, "settings.telegram.set");
+        assert_eq!(
+            audit.payload,
+            Some(serde_json::json!({
+                "token_set": token_set, "chat_id_set": chat_id.is_some(), "proxy_via_server_id": ""
+            }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_system_and_notifications_agree_on_telegram_configuration() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    seed(&inv, 1, 0, &[]).await;
+    let app = router(s);
+    let token = "1234567890:ABCDEFghijklmn";
+    let chat = "@test_alerts";
+    let missing = (
+        "Selected server unavailable",
+        "Выбранный сервер недоступен",
+        false,
+    );
+    let invalid = (
+        "Check bot and chat settings",
+        "Проверьте настройки бота и чата",
+        false,
+    );
+    let configured = ("Configured", "Настроено", true);
+    for (bot, destination, route, (en, ru, ready)) in [
+        (token, chat, Some("retired"), missing),
+        ("invalid-saved-bot", chat, None, invalid),
+        (token, "invalid-saved-chat", None, invalid),
+        (token, chat, Some("s0"), configured),
+        (token, chat, None, configured),
+    ] {
+        inv.set_telegram_config(Some(bot), Some(destination), route)
+            .await
+            .unwrap();
+        for (lang, expected, expected_status) in [
+            ("en", en, if ready { "enabled" } else { "disabled" }),
+            (
+                "ru",
+                ru,
+                if ready {
+                    "включено"
+                } else {
+                    "выключено"
+                },
+            ),
+        ] {
+            let cookie = format!("vpnctl_lang={lang}");
+            let system =
+                fetch_html_with_cookie(app.clone(), "/admin/settings/system", &cookie).await;
+            let label = if lang == "ru" {
+                "Настройки системы"
+            } else {
+                "System settings"
+            };
+            let table = system
+                .split_once(&format!(r#"aria-label="{label}""#))
+                .unwrap()
+                .1
+                .split_once("</table>")
+                .unwrap()
+                .0;
+            assert_eq!(table.matches("<tr").count(), 4);
+            for row in table.split("<tr").skip(1) {
+                let cells = row.split_once('>').unwrap().1.trim_start();
+                let first_cell = cells.split_once('>').unwrap().0;
+                assert!(first_cell.starts_with("<th ") && first_cell.contains(r#"scope="row""#));
+            }
+            let row = table
+                .split_once(r#"id="system-telegram""#)
+                .unwrap()
+                .1
+                .split_once("</tr>")
+                .unwrap()
+                .0;
+            assert!(row.contains(&format!(">{expected}</b>")));
+            assert_eq!(row.contains("var(--green)"), ready);
+            assert!(row.contains(r#"href="/admin/settings/notifications""#));
+            assert!(
+                !system.contains(bot)
+                    && !system.contains(destination)
+                    && !system.contains("••••klmn")
+            );
+            let notifications =
+                fetch_html_with_cookie(app.clone(), "/admin/settings/notifications", &cookie).await;
+            let status = notifications
+                .split_once(r#"id="telegram-notifications""#)
+                .unwrap()
+                .1
+                .split_once(r#"role="status""#)
+                .unwrap()
+                .1
+                .split_once("</p>")
+                .unwrap()
+                .0;
+            assert!(status.contains(&format!(">{expected_status}</b>")));
+            assert_eq!(
+                notifications.contains(r#"action="/admin/settings/telegram/test""#),
+                ready
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn settings_telegram_missing_proxy_stays_selected_until_an_explicit_change() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let token = "1234567890:ABCDEFghijklmn";
+    inv.set_telegram_config(Some(token), Some("987654321"), Some("retired"))
+        .await
+        .unwrap();
+    let before = inv.get_telegram_config().await.unwrap();
+    let app = router(s);
+    let path = "/admin/settings/telegram";
+    for (lang, unavailable, conflict, reset, keep) in [
+        (
+            "en",
+            "retired (unavailable)",
+            "Nothing was saved",
+            "To disable Telegram",
+            "leave this field blank",
+        ),
+        (
+            "ru",
+            "retired (недоступен)",
+            "Изменения не сохранены",
+            "Чтобы отключить Telegram",
+            "оставьте это поле пустым",
+        ),
+    ] {
+        let html = fetch_html_with_cookie(
+            app.clone(),
+            "/admin/settings/notifications",
+            &format!("vpnctl_lang={lang}"),
+        )
+        .await;
+        let section = html
+            .split_once(r#"id="telegram-notifications""#)
+            .unwrap()
+            .1
+            .split_once("</section>")
+            .unwrap()
+            .0;
+        for expected in [
+            unavailable,
+            reset,
+            keep,
+            "••••klmn",
+            "ed-form-grid",
+            r#"aria-describedby="telegram-route-help""#,
+        ] {
+            assert!(section.contains(expected), "missing {expected}");
+        }
+        assert!(section.contains(r#"<option value="retired" selected disabled"#));
+        for forbidden in [
+            token,
+            r#"<option value="" selected"#,
+            r#"action="/admin/settings/telegram/test""#,
+            r#"action="/admin/settings/digest-now""#,
+            "POST-ит",
+            "транспорт",
+            "authorized_keys",
+            "deploy SSH",
+            "api.telegram.org",
+            "inv.db",
+        ] {
+            assert!(!section.contains(forbidden), "unexpected {forbidden}");
+        }
+        for body in [
+            "telegram_bot_token=&telegram_chat_id=987654321",
+            "telegram_bot_token=&telegram_chat_id=123&proxy_via_server_id=absent",
+        ] {
+            let (status, error) = post_notification_form(&app, path, lang, body).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(error.contains(conflict));
+            assert!(!error.contains(token) && !error.contains("987654321"));
+        }
+    }
+    assert_eq!(inv.get_telegram_config().await.unwrap(), before);
+    assert!(inv.recent_audit(20).await.unwrap().is_empty());
+    for body in ["language=ru", "lang%75age=ru"] {
+        assert_eq!(
+            post_notification_form(&app, "/admin/settings/notification-language", "ru", body)
+                .await
+                .0,
+            StatusCode::SEE_OTHER
+        );
+    }
+    let mut expected = before.unwrap();
+    expected.language = Some("ru".into());
+    assert_eq!(inv.get_telegram_config().await.unwrap(), Some(expected));
+    assert_eq!(inv.recent_audit(20).await.unwrap().len(), 1);
+    assert_eq!(
+        post_notification_form(&app, path, "ru", "telegram_bot_token=&telegram_chat_id=")
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    let cfg = inv.get_telegram_config().await.unwrap().unwrap();
+    assert!(cfg.token.is_none() && cfg.chat_id.is_none() && cfg.proxy_via_server_id.is_none());
+    assert_eq!(cfg.language.as_deref(), Some("ru"));
+}
+
+#[tokio::test]
+async fn settings_telegram_and_language_rollback_ignored_or_aborted_writes() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+    )
+    .await
+    .unwrap();
+    let telegram = "/admin/settings/telegram";
+    let language = "/admin/settings/notification-language";
+    let change = "telegram_bot_token=1234567890%3AABCDEFghijklmn&telegram_chat_id=987654321";
+    let before = inv.get_telegram_config().await.unwrap();
+    for event in ["UPDATE ON notification_settings", "INSERT ON audit_log"] {
+        for failure in ["IGNORE", "ABORT, 'private database sentinel'"] {
+            let trigger = format!(
+                "CREATE TRIGGER reject_notification_write BEFORE {event} BEGIN SELECT RAISE({failure}); END"
+            );
+            sqlx::query(&trigger).execute(&db).await.unwrap();
+            let noop = post_notification_form(
+                &app,
+                telegram,
+                "en",
+                "telegram_bot_token=&telegram_chat_id=",
+            )
+            .await;
+            assert_eq!(noop.0, StatusCode::SEE_OTHER);
+            for (path, body) in [(telegram, change), (language, "language=ru")] {
+                for (lang, hint) in [
+                    ("ru", "Настройки уведомлений недоступны"),
+                    ("en", "Notification settings are unavailable"),
+                ] {
+                    let (status, error) = post_notification_form(&app, path, lang, body).await;
+                    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                    assert!(error.contains(hint));
+                    for private in [
+                        "private database sentinel",
+                        "sqlx",
+                        "notification_settings",
+                        "ABCDEFghijklmn",
+                        "987654321",
+                    ] {
+                        assert!(!error.contains(private));
+                    }
+                }
+                assert_eq!(inv.get_telegram_config().await.unwrap(), before);
+                assert!(inv.recent_audit(20).await.unwrap().is_empty());
+            }
+            sqlx::query("DROP TRIGGER reject_notification_write")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query("DELETE FROM notification_settings WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    for (path, body) in [(telegram, change), (language, "language=ru")] {
+        assert_eq!(
+            post_notification_form(&app, path, "en", body).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+    let system =
+        fetch_html_with_cookie(app.clone(), "/admin/settings/system", "vpnctl_lang=ru").await;
+    let row = system
+        .split_once(r#"id="system-telegram""#)
+        .unwrap()
+        .1
+        .split_once("</tr>")
+        .unwrap()
+        .0;
+    assert!(row.contains("Не удалось прочитать настройки"));
+    assert!(!row.contains("var(--green)"));
+    let html = fetch_html_with_cookie(app, "/admin/settings/notifications", "vpnctl_lang=ru").await;
+    assert!(html.contains("Не удалось загрузить настройки уведомлений"));
+    assert!(!html.contains(r#"action="/admin/settings/telegram""#));
+    assert!(inv.recent_audit(20).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1863,7 +2757,7 @@ async fn settings_telegram_test_error_uses_localized_field_labels() {
                 "settings_integrations::settings_telegram_test_error_uses_localized_field_labels",
                 "--nocapture",
             ])
-            .env(CHILD, "1")
+            .env(CHILD, bin.path().join("telegram-errors-checked"))
             .env(
                 "PATH",
                 format!(
@@ -1874,7 +2768,7 @@ async fn settings_telegram_test_error_uses_localized_field_labels() {
             )
             .status()
             .unwrap();
-        assert!(status.success());
+        assert!(status.success() && bin.path().join("telegram-errors-checked").is_file());
         return;
     }
     let dir = TempDir::new().unwrap();
@@ -1884,21 +2778,37 @@ async fn settings_telegram_test_error_uses_localized_field_labels() {
         .await
         .unwrap();
     let app = router(s);
-    for (language, label, prefix) in [
-        ("en", "egress", "test-send failed"),
-        ("ru", "выход", "не удалось отправить тестовое сообщение"),
+    for (language, label, prefix, reason) in [
+        ("en", "egress", "test-send failed", "could not connect"),
+        (
+            "ru",
+            "выход",
+            "не удалось отправить тестовое сообщение",
+            "Не удалось подключиться",
+        ),
     ] {
         let cookie = format!("vpnctl_lang={language}");
         let settings =
             fetch_html_with_cookie(app.clone(), "/admin/settings/notifications", &cookie).await;
-        let field = settings
-            .split_once(r#"<label for="proxy_via_server_id""#)
-            .unwrap()
-            .1
-            .split_once("</label>")
-            .unwrap()
-            .0;
-        assert!(field.ends_with(&format!(">{label}")));
+        let token_label = if language == "ru" {
+            "bot-токен"
+        } else {
+            "bot token"
+        };
+        for (id, name) in [
+            ("telegram_bot_token", token_label),
+            ("telegram_chat_id", "chat-id"),
+            ("proxy_via_server_id", label),
+        ] {
+            let field = settings
+                .split_once(&format!(r#"<label for="{id}""#))
+                .unwrap()
+                .1
+                .split_once("</label>")
+                .unwrap()
+                .0;
+            assert!(field.ends_with(&format!(">{name}")));
+        }
         let response = app
             .clone()
             .oneshot(
@@ -1917,14 +2827,16 @@ async fn settings_telegram_test_error_uses_localized_field_labels() {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let error = std::str::from_utf8(&bytes).unwrap();
         assert!(error.contains(prefix));
-        assert!(error.contains("could not connect"));
+        assert!(error.contains(reason));
         assert!(!error.contains("curl test failure"));
+        assert!(!error.contains("alert-sink") && !error.contains("ssh-then-curl"));
         assert!(error.contains(&format!("«{label}»")));
         assert!(error.contains("/admin/settings/notifications"));
         if language == "ru" {
             assert!(!error.contains("«egress»"));
         }
     }
+    std::fs::write(std::env::var_os(CHILD).unwrap(), []).unwrap();
 }
 
 #[tokio::test]
@@ -2054,18 +2966,278 @@ async fn admin_recovery_instructions_restore_decrypted_inventory_after_unpacking
         let restore = html
             .find("vpnctl --db /var/lib/vpnctl/inv.db restore /path/to/inv.db")
             .expect("restore must take the extracted SQLite snapshot");
-        assert!(unpack < restore);
+        let restart = html.find("systemctl restart vpnctld").unwrap();
+        let recovery = html.find(r#"id="disaster-recovery""#).unwrap();
+        assert!(recovery < unpack && unpack < restore && restore < restart);
+        assert!(html[unpack..restore].contains("vpnctl-snap/inv.db"));
+        assert!(html[restart..].contains(r#"href="/admin/servers""#));
+        assert!(html[restart..].contains(if lang == "en" {
+            "Check key and save"
+        } else {
+            "Проверить ключ и сохранить"
+        }));
+        assert!(html[restart..].contains(if lang == "en" {
+            "If access works, leave the key in place."
+        } else {
+            "Если доступ работает, оставьте ключ без изменений."
+        }));
         assert!(!html.contains("vpnctl restore /path/to/inv.db"));
         assert!(!html.contains("vpnctl restore /path/to/archive.tar.zst.age"));
         assert!(html.contains(if lang == "en" {
             "keep the daemon stopped"
         } else {
-            "оставь демон остановленным"
+            "оставьте демон остановленным"
         }));
         for path in ["known_hosts", "GeoIP", "systemd"] {
             assert!(html.contains(path));
         }
     }
+}
+
+fn backup_settings_sections(html: &str) -> (&str, &str) {
+    html.split_once(r#"id="backups-section""#)
+        .unwrap()
+        .1
+        .split_once("</main>")
+        .unwrap()
+        .0
+        .split_once(r#"id="disaster-recovery""#)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admin_backups_distinguishes_local_snapshot_checks_from_archive_delivery() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let app = router(s.clone());
+    let actions = include_str!("../../assets/css/components.css")
+        .split_once(".ed-form-actions {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    assert!(actions.contains("flex-wrap: wrap"));
+    for (status, en, ru) in [
+        ("ok", "Passed", "Проверка пройдена"),
+        (
+            "warn",
+            "Passed with warnings",
+            "Проверка пройдена с предупреждениями",
+        ),
+        ("fail", "Failed", "Снимок не прошёл проверку"),
+        (
+            "error",
+            "Check could not finish",
+            "Не удалось завершить проверку",
+        ),
+        (
+            "unexpected-state",
+            "Result unavailable",
+            "Результат недоступен",
+        ),
+    ] {
+        s.inv
+            .audit(
+                "admin",
+                "backup.self_test",
+                None,
+                Some(&serde_json::json!({
+                    "overall": status, "duration_ms": 1234, "error": "private-test-diagnostic"
+                })),
+            )
+            .await
+            .unwrap();
+        for (lang, label) in [("en", en), ("ru", ru)] {
+            let html = fetch_html_with_cookie(
+                app.clone(),
+                "/admin/settings/backups",
+                &format!("vpnctl_lang={lang}"),
+            )
+            .await;
+            let (local, recovery) = backup_settings_sections(&html);
+            assert!(
+                !local.contains("private-test-diagnostic") && !local.contains("unexpected-state")
+            );
+            let result = local
+                .split_once(r#"class="ed-form-actions" id="snapshot-check-result""#)
+                .unwrap()
+                .1
+                .split_once("</div>")
+                .unwrap()
+                .0;
+            assert!(result.contains(&format!(">{label}</strong>")));
+            assert!(result.contains(if lang == "en" { "1234 ms" } else { "1234 мс" }));
+            if status != "warn" {
+                continue;
+            }
+            assert!(result.contains("overflow-wrap: anywhere"));
+            let buttons = local
+                .split_once(r#"class="ed-form-actions" id="snapshot-check-actions""#)
+                .unwrap()
+                .1
+                .split_once("</div>")
+                .unwrap()
+                .0;
+            assert!(buttons.contains(r#"href="/admin/audit?action=backup.""#));
+            assert!(buttons.contains("min-inline-size: 0; max-inline-size: 100%"));
+            assert!(local.contains(r#"id="snapshot-check-scope""#));
+            for (section, count) in [(local, 2), (recovery, 1)] {
+                assert_eq!(
+                    section
+                        .matches(r#"method="post" action="/admin/backup/self-test""#)
+                        .count(),
+                    count
+                );
+                assert_eq!(
+                    section
+                        .matches(r#"aria-describedby="snapshot-check-scope""#)
+                        .count(),
+                    count
+                );
+            }
+            for expected in if lang == "en" {
+                [
+                    "Downloaded snapshots are not encrypted",
+                    "A separate service creates encrypted archives",
+                    "temporary copy of the latest local snapshot",
+                ]
+            } else {
+                [
+                    "Скачанный снимок не зашифрован",
+                    "Зашифрованные архивы создаёт и отправляет отдельная служба",
+                    "временной копии последнего локального снимка",
+                ]
+            } {
+                assert!(local.contains(expected), "missing {expected}");
+            }
+            for expected in [
+                if lang == "en" {
+                    "file 0600, directory 0700"
+                } else {
+                    "файл 0600, каталог 0700"
+                },
+                "00:00 UTC",
+                if lang == "en" {
+                    "up to 300 seconds"
+                } else {
+                    "до 300 секунд"
+                },
+                r#"href="/admin/settings/system#geoip""#,
+            ] {
+                assert!(recovery.contains(expected), "missing {expected}");
+            }
+            assert!(recovery.contains(if lang == "en" {
+                "does not verify delivery or the age of remote copies"
+            } else {
+                "не проверяет доставку и давность удалённых копий"
+            }));
+            for obsolete in [
+                "0640)",
+                "03:04 UTC",
+                "&lt;1",
+                "TARGET_HOST not set",
+                "LAN archive",
+                "push deploy key",
+            ] {
+                assert!(
+                    !local.contains(obsolete) && !recovery.contains(obsolete),
+                    "stale backup guidance: {obsolete}"
+                );
+            }
+            if lang == "ru" {
+                for section in [local, recovery] {
+                    assert!(!section.contains("self-test</") && !section.contains("Off-site"));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_backup_destinations_distinguish_unset_empty_and_configured_hosts() {
+    const CHILD: &str = "VPNCTL_BACKUP_DESTINATION_TEST";
+    const MARKER: &str = "VPNCTL_BACKUP_DESTINATION_TEST_MARKER";
+    let Ok(case) = std::env::var(CHILD) else {
+        // Isolate service settings from other tests and force a directory listing error.
+        let markers = TempDir::new().unwrap();
+        let invalid_dir = tempfile::NamedTempFile::new().unwrap();
+        for case in ["default", "disabled", "configured"] {
+            let marker = markers.path().join(case);
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "settings_integrations::admin_backup_destinations_distinguish_unset_empty_and_configured_hosts",
+                ])
+                .env(CHILD, case)
+                .env(MARKER, &marker)
+                .env("VPNCTLD_BACKUP_DIR", invalid_dir.path())
+                .env("TARGET_HOST", "primary.invalid")
+                .env("TARGET_DIR", "/archives")
+                .env("RETENTION_DAYS", "17")
+                .env_remove("OFFSITE_HOST")
+                .env_remove("OFFSITE_DIR")
+                .env_remove("OFFSITE_RETENTION_DAYS");
+            if case == "disabled" {
+                command.env("OFFSITE_HOST", "");
+            } else if case == "configured" {
+                command
+                    .env("OFFSITE_HOST", "remote.invalid")
+                    .env("OFFSITE_DIR", "/copies")
+                    .env("OFFSITE_RETENTION_DAYS", "33");
+            }
+            assert!(command.status().unwrap().success(), "{case}");
+            assert_eq!(
+                std::fs::read_to_string(marker).as_deref().ok(),
+                Some(case),
+                "child did not finish both locale checks for {case}"
+            );
+        }
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let app = router(state(&dir).await);
+    for (lang, default, disabled, retry) in [
+        (
+            "en",
+            "Service default",
+            "Disabled (OFFSITE_HOST is empty)",
+            "refresh the list",
+        ),
+        (
+            "ru",
+            "По умолчанию для службы",
+            "Отправка отключена (OFFSITE_HOST пуст)",
+            "обновите список",
+        ),
+    ] {
+        let html = fetch_html_with_cookie(
+            app.clone(),
+            "/admin/settings/backups",
+            &format!("vpnctl_lang={lang}"),
+        )
+        .await;
+        let (local, recovery) = backup_settings_sections(&html);
+        assert!(
+            local.contains(retry)
+                && local.contains(r#"href="/admin/settings/backups#backups-section""#)
+        );
+        assert!(!local.contains("read backup dir") && !local.contains("os error"));
+        assert!(recovery.contains("primary.invalid:/archives/"));
+        assert!(recovery.contains(if lang == "en" { "17 days" } else { "17 дн." }));
+        assert_eq!(recovery.contains(default), case == "default");
+        assert_eq!(recovery.contains(disabled), case == "disabled");
+        assert_eq!(
+            recovery.contains("remote.invalid:/copies/"),
+            case == "configured"
+        );
+        assert_eq!(
+            recovery.contains(if lang == "en" { "33 days" } else { "33 дн." }),
+            case == "configured"
+        );
+    }
+    std::fs::write(std::env::var_os(MARKER).unwrap(), case).unwrap();
 }
 
 #[tokio::test]
@@ -2111,6 +3283,8 @@ async fn admin_backup_handlers_share_configured_directory() {
     let html = fetch_html(app.clone(), "/admin/settings/backups").await;
     assert!(html.contains(&backup_dir.display().to_string()));
     assert!(html.contains(&snapshot.file_name));
+    assert!(html.contains(r#"id="snapshot-download-warning""#));
+    assert!(html.contains(r#"aria-describedby="snapshot-download-warning""#));
 
     let response = app
         .clone()
@@ -2695,6 +3869,12 @@ async fn settings_notification_language_invalid_values_return_400_and_leave_stat
         "language=",
         "other_field=ru",
         "language=RU",
+        "language=%0Aru%0D",
+        "language=+en",
+        "",
+        "language=ru&language=en",
+        "language=ru&lang%75age=ru",
+        "language=ru&unknown=en",
     ];
 
     for body in invalid_bodies {
@@ -2725,6 +3905,15 @@ async fn settings_notification_language_invalid_values_return_400_and_leave_stat
         );
     }
 
+    let (status, message) = post_notification_form(
+        &app,
+        "/admin/settings/notification-language",
+        "ru",
+        "language=en&%6canguage=ru",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.contains("Выберите один язык уведомлений"));
     let cfg = inv.get_telegram_config().await.unwrap().unwrap();
     assert_eq!(
         cfg.language, None,
@@ -3099,6 +4288,10 @@ async fn admin_public_url_post_sets_audits_once_and_validates() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(
+        resp.headers()["location"],
+        "/admin/settings/system#public-address"
+    );
+    assert_eq!(
         inv.get_public_base_url().await.unwrap().as_deref(),
         Some("https://vpn.example.com")
     );
@@ -3129,10 +4322,207 @@ async fn admin_public_url_post_sets_audits_once_and_validates() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(inv.get_public_base_url().await.unwrap(), None);
     assert_eq!(audit_rows().await, 2);
+    let changes = inv.recent_audit(10).await.unwrap();
+    assert_eq!(changes.len(), 2);
+    for row in &changes {
+        assert_eq!(row.actor, "admin");
+        assert_eq!(row.action, "settings.public_url.set");
+        assert_eq!(row.target.as_deref(), Some("display"));
+    }
+    assert_eq!(
+        changes[1].payload,
+        Some(serde_json::json!({"from": null, "to": "https://vpn.example.com"}))
+    );
+    assert_eq!(
+        changes[0].payload,
+        Some(serde_json::json!({"from": "https://vpn.example.com", "to": null}))
+    );
 
     let html = fetch_html(app, "/admin/settings/system").await;
     assert!(html.contains("id=\"public-address\""));
     assert!(html.contains("action=\"/admin/settings/public-url\""));
+}
+
+#[tokio::test]
+async fn admin_public_url_rejects_ambiguous_or_sensitive_input_without_clearing() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    let path = "/admin/settings/public-url";
+    let valid = "%70ublic_base_url=+HTTPS%3A%2F%2FVPN.example.org%3A8443%2Fbase%2F%2F+";
+    let response = post_display_setting_form(&app, path, "en", valid).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let saved = "https://vpn.example.org:8443/base";
+    assert_eq!(
+        inv.get_public_base_url().await.unwrap().as_deref(),
+        Some(saved)
+    );
+    for (lang, field_hint, url_hint, fallback) in [
+        (
+            "en",
+            "Submit one public address field",
+            "Enter an HTTP or HTTPS address",
+            "New links will then use HTTP",
+        ),
+        (
+            "ru",
+            "Отправьте одно поле публичного адреса",
+            "Укажите адрес",
+            "Новые ссылки будут использовать HTTP",
+        ),
+    ] {
+        for body in [
+            "",
+            "public_base_url",
+            "other=private-sentinel",
+            "public_base_url=&public_base_url=",
+            "public_base_url=&%70ublic_base_url=",
+            "public_base_%75rl=&public_base_url=",
+            "public_base_url=&extra=private-sentinel",
+            "public_base_url=&extra",
+            "public_base_url=%FF",
+            "public_base_url=%",
+        ] {
+            let response = post_display_setting_form(&app, path, lang, body).await;
+            assert_display_setting_error(response, StatusCode::BAD_REQUEST, field_hint).await;
+        }
+        for address in [
+            "http:unspecified",
+            "https:///example.org",
+            "https://@example.org",
+            "https://private-sentinel%40example.org",
+            "https://example.org%3Ftoken%3Dprivate-sentinel",
+            "https://example.org%23private-sentinel",
+            "https://exa%0Ample.org",
+            "https://example.org/a%09private-sentinel",
+        ] {
+            let body = format!("public_base_url={address}");
+            let response = post_display_setting_form(&app, path, lang, &body).await;
+            assert_display_setting_error(response, StatusCode::BAD_REQUEST, url_hint).await;
+        }
+        assert_eq!(
+            inv.get_public_base_url().await.unwrap().as_deref(),
+            Some(saved)
+        );
+        assert_eq!(inv.recent_audit(10).await.unwrap().len(), 1);
+        let html = fetch_html_with_cookie(
+            app.clone(),
+            "/admin/settings/system",
+            &format!("vpnctl_lang={lang}"),
+        )
+        .await;
+        let address = html
+            .split_once(r#"id="public-address""#)
+            .unwrap()
+            .1
+            .split_once(r#"id="geoip""#)
+            .unwrap()
+            .0;
+        assert!(address.contains(&format!(r#"value="{saved}""#)));
+        assert!(address.contains(r#"aria-describedby="public-address-help public-address-clear""#));
+        assert!(address.contains(fallback));
+    }
+}
+
+#[tokio::test]
+async fn admin_timezone_and_public_url_rollback_ignored_or_aborted_writes() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+    )
+    .await
+    .unwrap();
+    let cases = [
+        (
+            "/admin/settings/public-url",
+            "public_base_url=",
+            "public_base_url=https://private-sentinel.example",
+        ),
+        ("/admin/settings/timezone", "tz=Europe%2FMoscow", "tz=UTC"),
+    ];
+    for event in ["UPDATE ON display_settings", "INSERT ON audit_log"] {
+        for failure in ["IGNORE", "ABORT, 'private-sentinel'"] {
+            let trigger = format!(
+                "CREATE TRIGGER reject_display_write BEFORE {event} BEGIN SELECT RAISE({failure}); END"
+            );
+            sqlx::query(&trigger).execute(&db).await.unwrap();
+            for (path, unchanged, change) in cases {
+                let response = post_display_setting_form(&app, path, "en", unchanged).await;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                for (lang, hint) in [
+                    ("en", "Could not save the setting"),
+                    ("ru", "Не удалось сохранить настройку"),
+                ] {
+                    let response = post_display_setting_form(&app, path, lang, change).await;
+                    assert_display_setting_error(response, StatusCode::INTERNAL_SERVER_ERROR, hint)
+                        .await;
+                    assert_eq!(inv.get_public_base_url().await.unwrap(), None);
+                    assert_eq!(inv.get_display_timezone().await.unwrap(), "Europe/Moscow");
+                    assert!(inv.recent_audit(10).await.unwrap().is_empty());
+                }
+            }
+            sqlx::query("DROP TRIGGER reject_display_write")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query("DELETE FROM display_settings WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    for (path, unchanged, change) in cases {
+        for body in [unchanged, change] {
+            let response = post_display_setting_form(&app, path, "en", body).await;
+            assert_display_setting_error(
+                response,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save the setting",
+            )
+            .await;
+        }
+    }
+    assert!(inv.recent_audit(10).await.unwrap().is_empty());
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM display_settings")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    sqlx::query("DROP TABLE display_settings")
+        .execute(&db)
+        .await
+        .unwrap();
+    for (tab, path, en, ru) in [
+        (
+            "appearance",
+            "/admin/settings/timezone",
+            "Could not read the timezone",
+            "Не удалось прочитать часовой пояс",
+        ),
+        (
+            "system",
+            "/admin/settings/public-url",
+            "Could not read the public address",
+            "Не удалось прочитать публичный адрес",
+        ),
+    ] {
+        for (lang, hint) in [("en", en), ("ru", ru)] {
+            let html = fetch_html_with_cookie(
+                app.clone(),
+                &format!("/admin/settings/{tab}"),
+                &format!("vpnctl_lang={lang}"),
+            )
+            .await;
+            assert!(html.contains(hint));
+            assert!(!html.contains(&format!(r#"action="{path}""#)));
+            assert!(!html.contains("display_settings") && !html.contains("no such table"));
+        }
+    }
 }
 
 #[tokio::test]

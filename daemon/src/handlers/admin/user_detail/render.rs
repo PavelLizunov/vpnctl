@@ -18,6 +18,10 @@ use crate::handlers::admin::legacy::{
 };
 use crate::http_util::path_segment_encode;
 
+pub(super) const DEPLOY_SERVER_LIST_STYLE: &str = "display: grid; \
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); \
+    gap: 6px 12px; list-style: none; margin: 6px 0 0; padding: 0;";
+
 async fn activity_log(
     inv: &vpnctl_inventory::SqliteInventory,
     uid: &vpnctl_core::UserId,
@@ -504,50 +508,59 @@ pub(crate) async fn user_detail_render(
             div.ed-detail-meta { "uuid " (user.uuid) }
 
             @if !pending_deploy_servers.is_empty() {
-                div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; border: 1px solid var(--warm); border-left-width: 3px; background: color-mix(in oklab, var(--warm) 9%, var(--paper)); padding: 9px 12px; margin: 12px 0 16px;" {
-                    div style="font-family: var(--serif); font-weight: 500; color: var(--warm); font-size: 13px;" {
-                        (icon("triangle-alert"))
-                        (crate::i18n::tr(
-                            lang,
-                            "Config not yet deployed to:",
-                            "Конфиг ещё не задеплоен на:",
-                        ))
-                        " "
-                        @for (i, sid) in pending_deploy_servers.iter().enumerate() {
-                            @if i > 0 { ", " }
-                            a href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0)))
-                              style="color: var(--acc); font-family: var(--mono); font-weight: 600;" {
-                                (crate::handlers::admin::helpers::named_server(sid, &names))
+                section.ed-alert.ed-alert--warn aria-labelledby="user-deploy-heading"
+                        style="display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; font-size: 13px;" {
+                    div style="flex: 10 1 26rem; min-width: 0;" {
+                        strong #user-deploy-heading style="display: flex; align-items: center; gap: 6px; color: var(--warm);" {
+                            (icon("triangle-alert"))
+                            (crate::i18n::tr(lang, "Config not yet deployed to:", "Настройки доступа ещё не применены"))
+                        }
+                        ul #user-deploy-servers style=(DEPLOY_SERVER_LIST_STYLE) {
+                            @for sid in &pending_deploy_servers {
+                                li style="min-width: 0;" {
+                                    a href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0)))
+                                      style="display: flex; overflow-wrap: anywhere; color: var(--acc); font-family: var(--mono); font-weight: 600;" {
+                                        (crate::handlers::admin::helpers::named_server(sid, &names))
+                                    }
+                                }
                             }
                         }
+                        p #user-deploy-risk title=(crate::i18n::tr(
+                            lang,
+                            "For example, the REALITY handshake can succeed while sing-box rejects the user’s VLESS credentials.",
+                            "Например, соединение REALITY может установиться, даже если sing-box отклонит данные пользователя при проверке VLESS.",
+                        )) {
+                            (crate::i18n::tr(
+                                lang,
+                                "The VPN app may say “Connected” even when no traffic gets through. Apply settings to the listed servers.",
+                                "Приложение может показывать «Подключено», хотя трафик не проходит. Примените настройки на этих серверах.",
+                            ))
+                        }
                     }
-                    span.ed-tip title=(crate::i18n::tr(
-                        lang,
-                        "Until deploy, the user's sing-box entry is absent: REALITY handshake succeeds but VLESS auth silently drops, so the client can show connected with no traffic.",
-                        "До деплоя записи пользователя нет в sing-box: REALITY-рукопожатие проходит, но VLESS-auth молча отказывает, поэтому клиент может показывать подключение без трафика.",
-                    )) { (icon("info")) }
-                    div style="margin-left: auto;" {
-                        button type="button"
-                               data-sse-url=(format!("/admin/users/{}/deploy-pending/sse", path_segment_encode(&user.id.0)))
-                               data-log="user-deploy-log"
-                               data-reload-self="true"
-                               data-busy-label=(crate::i18n::tr(lang, "deploying… (watch the log)", "деплою… (смотри лог)"))
-                               data-retry-label=(crate::i18n::tr(lang, "retry deploy", "повторить деплой"))
-                               title=(crate::i18n::tr(
-                                   lang,
-                                   "Deploy the listed servers now — pushes this user's config onto each pending node. Servers that are already up to date are left untouched. Reloads this page when done.",
-                                   "Задеплоить перечисленные серверы — пушит конфиг юзера на каждую отставшую ноду. Уже актуальные серверы не трогаются. По завершении страница перезагрузится.",
-                               ))
-                               class="ed-abtn ed-abtn--warning ed-abtn--sm" {
-                            (icon("upload"))
-                            span data-icon-label {
-                                (crate::i18n::tr(lang, "deploy pending ", "задеплоить недостающие "))
-                                "(" (pending_deploy_servers.len()) ")"
-                            }
+                    button type="button"
+                           data-sse-url=(format!("/admin/users/{}/deploy-pending/sse", path_segment_encode(&user.id.0)))
+                           data-log="user-deploy-log"
+                           data-reload-self="true"
+                           data-busy-label=(crate::i18n::tr(lang, "Applying settings…", "Применение настроек…"))
+                           data-retry-label=(crate::i18n::tr(lang, "retry deploy", "Повторить применение настроек"))
+                           aria-describedby="user-deploy-servers user-deploy-risk"
+                           aria-controls="user-deploy-log"
+                           title=(crate::i18n::tr(
+                               lang,
+                               "Apply saved settings only on servers with pending changes for this user. Follow progress in the log. The page reloads on success.",
+                               "Панель применит настройки только на серверах с изменениями для этого пользователя. Ход работы появится в журнале. После успешного применения страница обновится.",
+                           ))
+                           class="ed-abtn ed-abtn--warning ed-abtn--sm"
+                           style="flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;" {
+                        (icon("upload"))
+                        span data-icon-label {
+                            (crate::i18n::tr(lang, "deploy pending ", "Применить настройки "))
+                            "(" (pending_deploy_servers.len()) ")"
                         }
                     }
                 }
-                pre id="user-deploy-log" hidden
+                pre id="user-deploy-log" hidden role="log"
+                    aria-label=(crate::i18n::tr(lang, "Deployment log", "Журнал применения настроек"))
                     style="margin: -8px 0 16px; padding: 10px 12px; background: var(--paper-tint); border: 1px solid var(--rule); font-family: var(--mono); font-size: 11px; line-height: 1.5; max-height: 320px; overflow-y: auto; white-space: pre-wrap;" {}
             }
 

@@ -1,20 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::{NaiveDate, Utc};
 use maud::{Markup, html};
 
 use super::helpers::{
-    format_msk_iso, internal_error, operator_server_identity, render_page, theme_accent_lang,
+    error_resp, format_msk_iso, internal_error, operator_server_identity, render_page,
+    theme_accent_lang,
 };
 use crate::AppState;
 use crate::handlers::admin::icons::icon;
 use crate::http_util::path_segment_encode;
 use crate::i18n::{Locale, tr};
 use vpnctl_boosty_bridge::{BoostyIncomeSummary, SyncReport};
-use vpnctl_inventory::{BillingCycle, ServerBillingItem};
+use vpnctl_inventory::{BillingCycle, CurrencySettings, ServerBillingItem};
 
 mod metered;
 mod provider_balances;
@@ -32,7 +33,17 @@ pub(crate) async fn servers_billing(
         state.inv.get_currency_settings(),
         state.inv.list_currency_rates(),
     )
-    .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+    .map_err(|_| {
+        tracing::error!(target = "vpnctld::currency", "could not load billing data");
+        error_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            tr(
+                lang,
+                "Could not load billing data. Reload the page and try again.",
+                "Не удалось загрузить данные об оплате. Обновите страницу и повторите попытку.",
+            ),
+        )
+    })?;
 
     let (boosty_report, provider_balances) = tokio::join!(
         state.inv.boosty_last_report(),
@@ -48,7 +59,6 @@ pub(crate) async fn servers_billing(
         .get(display_cur)
         .copied()
         .unwrap_or(settings.default_markup_bps);
-    let markup_coeff_f64 = markup_bps as f64 / 10_000.0;
 
     // Individual prices and stored payment snapshots are i64 hundredths.
     // Widen each one before summing, including before annualizing the fleet.
@@ -270,38 +280,7 @@ pub(crate) async fn servers_billing(
         (provider_balances.render(lang))
 
         div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 0 16px; padding: 10px 14px; background: var(--paper-2); border: 1px solid var(--rule); font-family: var(--mono); font-size: 11px;" {
-            form method="post" action="/admin/servers/billing/settings" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0;" {
-                input type="hidden" name="return_to" value="/admin/servers/billing" {}
-
-                label for="billing-display-currency" style="color: var(--mute); text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;" {
-                    (crate::i18n::tr(lang, "Display currency:", "Валюта сводки:"))
-                }
-                select id="billing-display-currency" name="display_currency" style="padding: 3px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 11px;" {
-                    @for code in ["RUB", "EUR", "USD", "CHF", "SEK", "GBP", "TRY", "KGS", "KZT"] {
-                        option value=(code) selected[code == display_cur] {
-                            (code) " (" (currency_symbol(code)) ")"
-                        }
-                    }
-                }
-
-                span style="color: var(--mute);" { "·" }
-
-                label for="billing-fee-coefficient" style="color: var(--mute); text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;" {
-                    (crate::i18n::tr(lang, "Fee coefficient:", "Коэффициент наценки:"))
-                }
-                input id="billing-fee-coefficient" type="number" step="0.01" min="1.00" max="2.00" name="markup_coeff" value=(format!("{:.2}", markup_coeff_f64))
-                       style="width: 58px; padding: 3px 6px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 11px; text-align: right;" {}
-
-                @if markup_bps > 10000 {
-                    span style="color: var(--warm); font-size: 10px;" title=(crate::i18n::tr(lang, "Accounts for intermediary bank/card fee", "Учитывает комиссию банка/посредника")) {
-                        "(+" (format!("{:.1}", (markup_coeff_f64 - 1.0) * 100.0)) "%)"
-                    }
-                }
-
-                button type="submit" class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
-                    (crate::i18n::tr(lang, "Apply", "Применить"))
-                }
-            }
+            (currency_settings_form(&settings, lang))
 
             div style="display: flex; align-items: center; gap: 8px;" {
                 form method="post" action="/admin/servers/billing/refresh-rates" style="margin: 0;" {
@@ -549,8 +528,8 @@ pub(crate) async fn servers_billing(
             div.ed-fact {
                 div style="font-family: var(--mono); font-size: 10px; color: var(--mute); letter-spacing: 0.08em; text-transform: uppercase;" {
                     (crate::i18n::tr(lang, "Budget (Month / Year)", "Бюджет (месяц / год)"))
-                    @if markup_bps > 10000 {
-                        " · " (format!("×{:.2}", markup_coeff_f64))
+                    @if markup_bps != 10_000 {
+                        " · ×" (format_markup_coefficient(markup_bps))
                     }
                 }
                 div style="margin-top: 6px; font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--ink);" {
@@ -1061,6 +1040,90 @@ fn boosty_estimate(
         }
     };
     (income, note)
+}
+
+fn format_markup_coefficient(bps: i64) -> String {
+    if bps % 100 == 0 {
+        return format_hundredths(bps / 100);
+    }
+    let sign = if bps < 0 { "-" } else { "" };
+    let magnitude = bps.unsigned_abs();
+    format!("{sign}{}.{:04}", magnitude / 10_000, magnitude % 10_000)
+}
+
+fn currency_settings_form(settings: &CurrencySettings, lang: Locale) -> Markup {
+    const CODES: [&str; 9] = [
+        "RUB", "EUR", "USD", "CHF", "SEK", "GBP", "TRY", "KGS", "KZT",
+    ];
+    let display = settings.display_currency.as_str();
+    let coefficient = format_markup_coefficient(settings.default_markup_bps);
+    let fee = i128::from(settings.default_markup_bps) - 10_000;
+    html! {
+        form method="post" action="/admin/servers/billing/settings" style="flex: 1 1 42rem; min-width: 0; margin: 0;" {
+            input type="hidden" name="return_to" value="/admin/servers/billing";
+            div.ed-form-row--inline style="align-items: end; margin-bottom: 6px;" {
+                div.ed-form-row style="flex: 1 1 9rem;" {
+                    label.ed-form-label for="billing-display-currency" {
+                        (tr(lang, "Display currency", "Валюта сводки"))
+                    }
+                    select.ed-field id="billing-display-currency" name="display_currency" {
+                        @if !CODES.contains(&display) {
+                            option value=(display) selected { (display) }
+                        }
+                        @for code in CODES {
+                            option value=(code) selected[code == display] {
+                                (code)
+                                @if !currency_symbol(code).is_empty() {
+                                    " (" (currency_symbol(code)) ")"
+                                }
+                            }
+                        }
+                    }
+                }
+                div.ed-form-row style="flex: 1 1 15rem;" {
+                    label.ed-form-label for="billing-fee-coefficient" {
+                        (tr(lang, "Default markup coefficient", "Общий коэффициент наценки"))
+                        " (" @if fee > 0 { "+" } (format_hundredths(fee)) "%)"
+                    }
+                    // A text field keeps all four places even at the i64 limit
+                    // and allows either decimal separator in both locales.
+                    input.ed-field id="billing-fee-coefficient" type="text" inputmode="decimal"
+                        name="markup_coeff" value=(coefficient) required aria-describedby="billing-markup-hint";
+                }
+                div.ed-form-row style="flex: 1 1 12rem;" {
+                    label.ed-form-label for="billing-auto-refresh" {
+                        (tr(lang, "Automatic rate updates", "Автообновление курсов"))
+                    }
+                    select.ed-field id="billing-auto-refresh" name="auto_refresh" aria-describedby="billing-refresh-hint" {
+                        option value="0" selected[!settings.auto_refresh] { (tr(lang, "Off", "Выключено")) }
+                        option value="1" selected[settings.auto_refresh] { (tr(lang, "On", "Включено")) }
+                    }
+                }
+                button.ed-abtn.ed-abtn--secondary type="submit" { (tr(lang, "Apply", "Применить")) }
+            }
+            p.ed-form-hint #billing-markup-hint {
+                (tr(lang,
+                    "Use up to four decimal places. Enter 1.00 for a zero default markup.",
+                    "Укажите до четырёх знаков после запятой или точки. Чтобы убрать общую наценку, введите 1,00.",
+                ))
+                @if let Some(&bps) = settings.markup_overrides.get(display) {
+                    @let active = format_markup_coefficient(bps);
+                    " " strong {
+                        (match lang {
+                            Locale::En => format!("For conversions to {display}, the individual coefficient {active} takes priority over the default."),
+                            Locale::Ru => format!("При пересчёте в {display} действует индивидуальный коэффициент {active}. Он имеет приоритет над общим."),
+                        })
+                    }
+                }
+            }
+            p.ed-form-hint #billing-refresh-hint {
+                (tr(lang,
+                    "When enabled, rates update every 12 hours. To update now, click “Refresh rates”.",
+                    "Если включить автообновление, курсы будут обновляться каждые 12 часов. Чтобы обновить их сейчас, нажмите «Обновить курсы».",
+                ))
+            }
+        }
+    }
 }
 
 fn currency_symbol(code: &str) -> &'static str {

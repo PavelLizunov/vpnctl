@@ -275,10 +275,13 @@ fn filters(query: &Query, lang: Locale) -> Markup {
     html! {
         form.ed-boosty-inbox__filters method="get" action=(DASHBOARD_PATH) {
             input type="hidden" name="view" value="messages";
-            label {
-                (tr(lang, "Search conversations", "Найти переписку"))
-                input type="search" name="search" maxlength="200" value=(query.search)
-                    placeholder=(tr(lang, "Name, ID, or latest message", "Имя, ID или последнее сообщение"));
+            div.ed-form-row style="width: 100%;" {
+                label for="inbox-search" { (tr(lang, "Search conversations", "Найти переписку")) }
+                input id="inbox-search" type="search" name="search" maxlength="200" value=(query.search)
+                      aria-describedby="inbox-search-help";
+                span.ed-form-hint id="inbox-search-help" {
+                    (tr(lang, "Name, ID, or latest message", "Имя, ID или последнее сообщение"))
+                }
             }
             label.ed-boosty-inbox__check {
                 input type="checkbox" name="unread" value="1" checked[query.unread == "1"];
@@ -410,6 +413,20 @@ mod tests {
             "support": {"enabled": true}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn inbox_search_hint_stays_visible_with_a_query_in_both_languages() {
+        let query = Query::from_uri(&"/admin/boosty?view=messages&search=alice".parse().unwrap());
+        for (lang, help) in [
+            (Locale::En, "Name, ID, or latest message"),
+            (Locale::Ru, "Имя, ID или последнее сообщение"),
+        ] {
+            let html = filters(&query, lang).into_string();
+            assert!(html.contains(r#"for="inbox-search""#));
+            assert!(html.contains(r#"name="search" maxlength="200" value="alice" aria-describedby="inbox-search-help""#));
+            assert!(html.contains(&format!(r#"id="inbox-search-help">{help}</span>"#)));
+        }
     }
 
     #[test]

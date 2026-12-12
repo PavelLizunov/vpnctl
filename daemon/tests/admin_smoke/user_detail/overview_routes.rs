@@ -4,7 +4,7 @@ use http_body_util::BodyExt;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use vpnctl_core::{User, UserId};
+use vpnctl_core::{ServerId, User, UserId};
 use vpnctld::router;
 
 use crate::common::*;
@@ -32,6 +32,19 @@ async fn admin_user_detail_unknown_id_returns_404() {
     );
 }
 
+fn assert_user_deploy_log(page: &str, name: &str) {
+    let attrs = page
+        .split_once(r#"<pre id="user-deploy-log""#)
+        .expect("in-view deploy needs its own log pane")
+        .1
+        .split_once('>')
+        .unwrap()
+        .0;
+    assert!(attrs.contains(" hidden"));
+    assert!(attrs.contains(r#"role="log""#));
+    assert!(attrs.contains(&format!(r#"aria-label="{name}""#)));
+}
+
 #[tokio::test]
 async fn admin_user_detail_pending_banner_has_inline_deploy_all_button() {
     let dir = TempDir::new().unwrap();
@@ -43,7 +56,7 @@ async fn admin_user_detail_pending_banner_has_inline_deploy_all_button() {
         .unwrap();
     let html = fetch_html(router(s), "/admin/users/u0").await;
     assert!(
-        html.contains("Config not yet deployed to") || html.contains("ещё не задеплоен"),
+        html.contains("Config not yet deployed to:"),
         "pending-deploy banner must render when grants aren't deployed"
     );
     assert!(
@@ -55,17 +68,177 @@ async fn admin_user_detail_pending_banner_has_inline_deploy_all_button() {
         "user page must NOT wire the fleet-wide deploy-all any more"
     );
     assert!(
-        html.contains("deploy pending "),
+        html.contains("deploy pending (2)"),
         "button label must say 'deploy pending (N)'"
     );
     assert!(
         html.contains(r#"data-reload-self="true""#),
         "user-page deploy must reload this page (not bounce to /admin/servers)"
     );
+    assert_user_deploy_log(&html, "Deployment log");
+    assert!(html.contains(">The VPN app may say “Connected” even when no traffic gets through."));
+}
+
+#[tokio::test]
+async fn user_pending_settings_ru_keeps_the_risk_and_named_server_actions_visible() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 3, 1, &[(0, 0), (0, 1)]).await;
+    for id in ["s0", "s1"] {
+        s.inv
+            .set_server_display_name(&ServerId(id.into()), Some("Сервер <&>"))
+            .await
+            .unwrap();
+    }
+    let app = router(s.clone());
+    let ru = "vpnctl_lang=ru";
+    let unconfirmed = fetch_html_with_cookie(app.clone(), "/admin/users/u0/delivery", ru).await;
+    assert!(!unconfirmed.contains("/deploy-pending/sse"));
+    let guidance = unconfirmed
+        .split_once("В журнале нет подтверждения применения настроек на серверах:")
+        .unwrap()
+        .1
+        .split_once("</section>")
+        .unwrap()
+        .0;
+    assert!(guidance.contains("Откройте сервер и нажмите «Применить настройки»."));
+    assert_eq!(guidance.matches("#deploy-button").count(), 2);
+    assert!(!guidance.contains("</a>,"));
+    s.inv
+        .audit("admin", "user.grant", Some("u0"), None)
+        .await
+        .unwrap();
+    let overview = fetch_html_with_cookie(app.clone(), "/admin/users/u0/overview", ru).await;
+    let delivery = fetch_html_with_cookie(app.clone(), "/admin/users/u0/delivery", ru).await;
+    let access = fetch_html_with_cookie(app, "/admin/users/u0/access", ru).await;
+    for page in [&overview, &delivery, &access] {
+        let notice = page
+            .split_once(r#"aria-labelledby="user-deploy-heading""#)
+            .unwrap()
+            .1
+            .split_once("</section>")
+            .unwrap()
+            .0;
+        assert!(notice.contains("Настройки доступа ещё не применены"));
+        assert!(
+            notice.contains(">Приложение может показывать «Подключено», хотя трафик не проходит.")
+        );
+        assert!(notice.contains(">Применить настройки (2)</span>"));
+        assert!(notice.contains(r#"aria-describedby="user-deploy-servers user-deploy-risk""#));
+        assert!(notice.contains(r#"aria-controls="user-deploy-log""#));
+        assert!(notice.contains("После успешного применения страница обновится."));
+        assert!(notice.contains(r#"data-busy-label="Применение настроек…""#));
+        assert!(notice.contains(r#"data-retry-label="Повторить применение настроек""#));
+        assert!(notice.contains(r#"data-log="user-deploy-log""#));
+        assert!(notice.contains(r#"data-reload-self="true""#));
+        assert!(notice.contains("data-icon-label"));
+        let endpoint = r#"data-sse-url="/admin/users/u0/deploy-pending/sse""#;
+        assert_eq!(page.matches(endpoint).count(), 1);
+        assert_eq!(page.matches(r#"id="user-deploy-log""#).count(), 1);
+        assert_user_deploy_log(page, "Журнал применения настроек");
+        for old in [
+            "задепло",
+            "деплою",
+            "пушит",
+            "ed-tip",
+            "border-left-width",
+            "</a>,",
+        ] {
+            assert!(
+                !notice.contains(old),
+                "unexpected banner text or markup: {old}"
+            );
+        }
+        let servers = notice.split_once(endpoint).unwrap().0;
+        assert!(servers.contains("grid-template-columns: repeat(auto-fit,"));
+        assert_eq!(servers.matches("</li>").count(), 2);
+        for id in ["s0", "s1"] {
+            let link = servers
+                .split_once(&format!(r#"href="/admin/servers/{id}#deploy-button""#))
+                .unwrap()
+                .1
+                .split_once("</a>")
+                .unwrap()
+                .0;
+            assert!(link.contains(&format!(r#"data-server-id="{id}""#)));
+            assert!(link.contains(r#"data-server-name="Сервер &lt;&amp;&gt;""#));
+            assert!(link.contains(">Сервер &lt;&amp;&gt;</span>"));
+            assert!(link.contains(&format!(">ID: {id}</small>")));
+        }
+    }
+    let recommendation = delivery
+        .split_once(r#"id="recommended-delivery""#)
+        .unwrap()
+        .1
+        .split_once("</section>")
+        .unwrap()
+        .0;
+    assert!(recommendation.contains("2 сервера ожидают применения настроек."));
     assert!(
-        html.contains(r#"id="user-deploy-log""#),
-        "in-view deploy needs its own log pane"
+        recommendation
+            .contains("Перед отправкой подписки нажмите «Применить настройки» вверху страницы")
     );
+    assert_eq!(recommendation.matches("#deploy-button").count(), 2);
+    assert!(!recommendation.contains("</a>,"));
+    assert!(!recommendation.contains("data-copy-recommended"));
+    assert_eq!(access.matches("ожидает применения").count(), 2);
+    let revoke = r#"data-confirm="Отозвать доступ пользователя к серверу? Доступ прекратится после применения настроек на сервере.""#;
+    let (table, list) = access.split_once(r#"id="server-access""#).unwrap();
+    for section in [table, list] {
+        assert_eq!(section.matches(revoke).count(), 2);
+        assert!(section.contains(r#"href="/admin/servers/s2/status#ssh-access""#));
+    }
+}
+
+#[tokio::test]
+async fn user_delivery_ru_only_lists_servers_still_waiting_for_settings() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 1, &[]).await;
+    for id in ["s0", "s1"] {
+        assert!(
+            s.inv
+                .grant_audited(&UserId("u0".into()), &ServerId(id.into()), "admin", "test")
+                .await
+                .unwrap()
+        );
+    }
+    for (key, value) in [
+        ("vless.public_key", "fixture-public"),
+        ("vless.short_id", "12345678"),
+    ] {
+        s.inv
+            .set_server_secret(&ServerId("s0".into()), key, value)
+            .await
+            .unwrap();
+    }
+    s.inv
+        .set_public_base_url(Some("https://vpn.example.com"))
+        .await
+        .unwrap();
+    s.inv
+        .audit("admin", "server.deploy", Some("s0"), None)
+        .await
+        .unwrap();
+    let app = router(s.clone());
+    let path = "/admin/users/u0/delivery";
+    let mixed = fetch_html_with_cookie(app.clone(), path, "vpnctl_lang=ru").await;
+    assert!(mixed.contains("Применить настройки (1)"));
+    assert!(mixed.contains("1 сервер ожидает применения настроек."));
+    assert!(mixed.contains("Нажмите «Применить настройки» вверху страницы."));
+    assert!(mixed.contains(r#"data-copy-recommended="recommended-share-url""#));
+    assert_eq!(mixed.matches("/admin/servers/s1#deploy-button").count(), 2);
+    assert!(!mixed.contains("/admin/servers/s0#deploy-button"));
+
+    s.inv
+        .audit("admin", "server.deploy", Some("s1"), None)
+        .await
+        .unwrap();
+    let ready = fetch_html_with_cookie(app, path, "vpnctl_lang=ru").await;
+    assert!(!ready.contains("user-deploy-heading"));
+    assert!(!ready.contains("/deploy-pending/sse"));
+    assert!(!ready.contains("user-deploy-log"));
+    assert!(ready.contains(r#"data-copy-recommended="recommended-share-url""#));
 }
 
 #[tokio::test]

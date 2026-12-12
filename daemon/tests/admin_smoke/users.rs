@@ -42,6 +42,8 @@ async fn admin_users_populated_renders_rows_and_masks_secrets() {
 
     let html = fetch_html(router(s), "/admin/users").await;
 
+    assert!(html.contains(r#"aria-describedby="users-search-help""#));
+    assert!(html.contains(r#"id="users-search-help">Full or partial ID</span>"#));
     assert_eq!(
         html.matches(r#"class="ed-grid__id""#).count(),
         3,
@@ -1800,6 +1802,8 @@ async fn users_russian_search_and_create_copy_does_not_focus_the_search_field() 
     seed(&s.inv, 1, 1, &[(0, 0)]).await;
     let html = fetch_html_with_cookie(router(s), "/admin/users?q=U0", "vpnctl_lang=ru").await;
     assert!(html.contains(r#"for="users-search">Поиск по ID пользователя"#));
+    assert!(html.contains(r#"aria-describedby="users-search-help""#));
+    assert!(html.contains(r#"id="users-search-help">Весь ID или его часть</span>"#));
     assert!(html.contains(r#"name="q" value="U0""#));
     assert!(html.contains("ID нового пользователя"));
     assert!(html.contains("Создать пользователя"));

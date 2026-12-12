@@ -36,7 +36,7 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
         p.ed-muted {
             (tr(lang,
                 "Only VLESS+REALITY is enabled by default. Enable other protocols on the server's Protocols page. If SSH uses TCP 443, VLESS stays off until you choose a different listen port there.",
-                "По умолчанию включается только VLESS+REALITY. Остальные протоколы включаются на вкладке «Протоколы» сервера. Если SSH занимает TCP 443, VLESS останется выключенным: сначала выбери для него другой порт на этой вкладке."))
+                "По умолчанию включается только VLESS+REALITY. Остальные протоколы включаются на вкладке «Протоколы» сервера. Если SSH занимает TCP 443, VLESS останется выключенным. Сначала выберите для него другой порт на этой вкладке."))
         }
 
         form method="post" action="/admin/servers/new"
@@ -46,7 +46,7 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
                 @for name in &callsigns { option value=(name) { (name) } }
             }
             @if callsigns.is_empty() {
-                p role="alert" { (tr(lang, "No free callsigns remain. Free a name in server setup before continuing.", "Свободных позывных нет. Освободи имя в настройках сервера, чтобы продолжить.")) }
+                p role="alert" { (tr(lang, "No free callsigns remain. Free a name in server setup before continuing.", "Свободных позывных нет. Освободите имя в настройках сервера, чтобы продолжить.")) }
             } @else {
                 div data-callsign-picker hidden {
                     span data-callsign-options {}
@@ -129,7 +129,7 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
                       placeholder="22"
                       autocomplete="off" autocapitalize="none" spellcheck="false"
                       pattern="[0-9]*"
-                      title=(tr(lang, "leave blank for 22; Cloudzy ships 2222", "оставь пусто для 22; у Cloudzy — 2222"))
+                      title=(tr(lang, "leave blank for 22; Cloudzy ships 2222", "Для порта 22 оставьте поле пустым. У Cloudzy обычно порт 2222."))
                       style="padding: 6px 10px; border: 1px solid var(--rule-s); background: var(--paper); font-family: var(--mono); font-size: 13px; color: var(--ink); max-width: 140px;";
                 p style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
                     (tr(lang, "Leave blank for 22 (the common case). Cloudzy is ", "Для порта 22 оставьте поле пустым. Cloudzy обычно использует порт "))

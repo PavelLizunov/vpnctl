@@ -1,159 +1,342 @@
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use vpnctl_inventory::TelegramConfig;
 
 use crate::AppState;
+use crate::alert_sink::{AlertSinkError, valid_telegram_bot_token, valid_telegram_chat_id};
 use crate::handlers::admin::helpers::{
-    bad_request, error_resp, format_local_with_pattern, internal_error,
+    bad_request, error_resp, format_local_with_pattern, valid_server_id,
 };
-use crate::http_util::form_field;
+use crate::i18n::{Locale, tr};
 
-pub(crate) async fn settings_digest_now(State(state): State<AppState>) -> Response {
-    match crate::node_probe_poller::send_digest(&state.inv).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return bad_request(
-                "Telegram transport unavailable — check the notification settings before sending a digest",
-            );
-        }
-        Err(e) => {
-            return error_resp(
-                StatusCode::BAD_GATEWAY,
-                &format!("digest delivery failed: {e}"),
-            );
+fn revision_mac(secret: &str, cfg: &TelegramConfig) -> Option<Hmac<Sha256>> {
+    if secret.is_empty() {
+        return None;
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(b"vpnctl.admin.telegram.settings.v1\0");
+    // Sign the same nullable fields as the inventory comparison, excluding language.
+    for field in [&cfg.token, &cfg.chat_id, &cfg.proxy_via_server_id] {
+        if let Some(value) = field {
+            mac.update(&[1]);
+            mac.update(&u64::try_from(value.len()).ok()?.to_be_bytes());
+            mac.update(value.as_bytes());
+        } else {
+            mac.update(&[0]);
         }
     }
-    if let Err(e) = state
-        .inv
-        .audit("admin", "settings.digest.send", None, None)
-        .await
+    Some(mac)
+}
+
+pub(super) fn telegram_revision(secret: &str, cfg: &TelegramConfig) -> Option<String> {
+    Some(URL_SAFE_NO_PAD.encode(revision_mac(secret, cfg)?.finalize().into_bytes()))
+}
+
+// A missing field and an explicitly empty value have different effects.
+// Reject bare names, then compare decoded names (including encoded duplicates).
+fn notification_fields<const N: usize>(
+    body: &[u8],
+    names: [&str; N],
+) -> Option<[Option<String>; N]> {
+    if body
+        .split(|&b| b == b'&')
+        .any(|field| !field.is_empty() && !field.contains(&b'='))
     {
-        tracing::warn!(
-            target = "vpnctld::admin::settings_digest_now",
-            error = %e,
-            "audit row for digest-now failed; digest was sent"
-        );
+        return None;
     }
-    Redirect::to("/admin/settings/notifications#telegram-notifications").into_response()
+    let mut fields = [const { None }; N];
+    for (key, value) in url::form_urlencoded::parse(body) {
+        let index = names.iter().position(|name| *name == key.as_ref())?;
+        if fields[index].is_some() {
+            return None;
+        }
+        fields[index] = Some(value.into_owned());
+    }
+    Some(fields)
+}
+
+fn settings_error(lang: Locale) -> Response {
+    error_resp(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        tr(
+            lang,
+            "Notification settings are unavailable. Reload the page and try again.",
+            "Настройки уведомлений недоступны. Обновите страницу и повторите попытку.",
+        ),
+    )
 }
 
 pub(crate) async fn settings_notification_language(
     State(state): State<AppState>,
-    body: String,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
-    let lang_in = form_field(&body, "language").unwrap_or_default();
-    let lang = lang_in.trim();
-    if lang != "ru" && lang != "en" {
-        return bad_request("notification language must be 'ru' or 'en'");
-    }
-    if let Err(e) = state.inv.set_notification_language(Some(lang)).await {
-        return internal_error(anyhow::Error::new(e));
-    }
-    if let Err(e) = state
+    let lang = Locale::from_request(&headers);
+    let Some(language) = notification_fields(&body, ["language"])
+        .and_then(|[value]| value)
+        .filter(|value| matches!(value.as_str(), "ru" | "en"))
+    else {
+        return bad_request(tr(
+            lang,
+            "The notification language must be 'ru' or 'en'. Choose one language.",
+            "Выберите один язык уведомлений — русский или английский.",
+        ));
+    };
+    if state
         .inv
-        .audit(
-            "admin",
-            "settings.notification.language",
-            None,
-            Some(&serde_json::json!({ "language": lang })),
-        )
+        .set_notification_language(Some(&language))
         .await
+        .is_err()
     {
-        tracing::warn!(
-            target = "vpnctld::admin::settings_notification_language",
-            error = %e,
-            "audit row for notification-language change failed; setting was applied"
-        );
+        return settings_error(lang);
     }
     Redirect::to("/admin/settings/notifications").into_response()
 }
 
-pub(crate) async fn settings_telegram(State(state): State<AppState>, body: String) -> Response {
-    let token_in = form_field(&body, "telegram_bot_token").unwrap_or_default();
-    let chat_id_in = form_field(&body, "telegram_chat_id").unwrap_or_default();
-    let token = token_in.trim();
-    let chat_id = chat_id_in.trim();
+enum TelegramAction {
+    Save { token: String, chat: String },
+    Disable,
+}
 
-    let token_arg: Option<String> = if token.is_empty() {
-        if chat_id.is_empty() {
-            None
-        } else {
-            match state.inv.get_telegram_config().await {
-                Ok(Some(cfg)) => cfg.token,
-                Ok(None) => {
-                    return error_resp(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "notification_settings singleton row missing (migration 0014 not applied?) — restart vpnctld to re-run migrations, then re-save with token + chat-id both filled in",
-                    );
-                }
-                Err(e) => return internal_error(anyhow::Error::new(e)),
+struct TelegramForm {
+    revision: Option<[u8; 32]>,
+    action: TelegramAction,
+    proxy: Option<String>,
+}
+
+fn telegram_form(body: &[u8]) -> Option<TelegramForm> {
+    let [intent, revision, token, chat, proxy] = notification_fields(
+        body,
+        [
+            "intent",
+            "revision",
+            "telegram_bot_token",
+            "telegram_chat_id",
+            "proxy_via_server_id",
+        ],
+    )?;
+    let revision = match (intent.as_deref(), revision) {
+        (None, None) => None,
+        (Some("save" | "disable"), Some(value)) if value.len() == 43 => {
+            let tag: [u8; 32] = URL_SAFE_NO_PAD.decode(&value).ok()?.try_into().ok()?;
+            if URL_SAFE_NO_PAD.encode(tag) != value {
+                return None;
             }
+            Some(tag)
         }
-    } else {
-        Some(token.to_string())
+        _ => return None,
     };
+    let action = match (intent.as_deref(), token, chat) {
+        (Some("disable"), None, None) if proxy.is_none() => TelegramAction::Disable,
+        // Only legacy direct POSTs use two empty fields to request a reset.
+        (None, Some(token), Some(chat)) if token.trim().is_empty() && chat.trim().is_empty() => {
+            TelegramAction::Disable
+        }
+        (None | Some("save"), Some(token), Some(chat)) => TelegramAction::Save { token, chat },
+        _ => return None,
+    };
+    Some(TelegramForm {
+        revision,
+        action,
+        proxy,
+    })
+}
 
-    if token_arg
-        .as_deref()
-        .is_some_and(|value| !crate::alert_sink::valid_telegram_bot_token(value))
-    {
-        return bad_request(
-            "bot token looks malformed (expected '<bot_id>:<auth_token>' from @BotFather)",
-        );
-    }
-
-    let chat_id_arg: Option<String> = if chat_id.is_empty() {
-        None
-    } else {
-        if !crate::alert_sink::valid_telegram_chat_id(chat_id) {
-            return bad_request(
-                "chat-id must be numeric (e.g. 123456789, or -100123... for supergroups) or '@channel_name'",
+pub(crate) async fn settings_telegram(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let lang = Locale::from_request(&headers);
+    let Some(form) = telegram_form(&body) else {
+        return bad_request(tr(
+            lang,
+            "The Telegram form is incomplete or invalid. Reload the page and try again.",
+            "В форме Telegram пропущены поля или есть неверные данные. Обновите страницу и повторите попытку.",
+        ));
+    };
+    let Ok(Some(expected)) = state.inv.get_telegram_config().await else {
+        return settings_error(lang);
+    };
+    if let Some(revision) = form.revision {
+        let Some(mac) = revision_mac(&state.admin_session_secret, &expected) else {
+            return settings_error(lang);
+        };
+        if mac.verify_slice(&revision).is_err() {
+            return error_resp(
+                StatusCode::CONFLICT,
+                tr(
+                    lang,
+                    "Telegram settings have changed since you opened this page. Nothing was saved. Reload the page and review the current settings.",
+                    "Настройки Telegram изменились с тех пор, как вы открыли страницу. Изменения не сохранены. Обновите страницу и проверьте текущие настройки.",
+                ),
             );
         }
-        Some(chat_id.to_string())
+    }
+    let proxy = form.proxy.as_deref().map(str::trim);
+    if proxy.is_some_and(|id| !id.is_empty() && !valid_server_id(id)) {
+        return bad_request(tr(
+            lang,
+            "Choose a server from the «egress» list or select direct delivery.",
+            "Выберите сервер в поле «выход» или отправку напрямую.",
+        ));
+    }
+    let (token, chat_id, route) = match &form.action {
+        TelegramAction::Disable => (None, None, None),
+        TelegramAction::Save { token, chat } => {
+            let token = match token.trim() {
+                "" => expected.token.as_deref(),
+                value => Some(value),
+            };
+            let chat = chat.trim();
+            let route = match proxy {
+                None => expected.proxy_via_server_id.as_deref(),
+                Some("") => None,
+                Some(id) => Some(id),
+            };
+            (token, (!chat.is_empty()).then_some(chat), route)
+        }
     };
-
-    let proxy_via_raw = form_field(&body, "proxy_via_server_id").unwrap_or_default();
-    let proxy_arg: Option<String> = if proxy_via_raw.trim().is_empty() {
-        None
-    } else {
-        Some(proxy_via_raw.trim().to_string())
-    };
-
-    if let Err(e) = state
+    if token.is_some_and(|value| !valid_telegram_bot_token(value)) {
+        return bad_request(tr(
+            lang,
+            "Enter a valid bot token from @BotFather.",
+            "Введите действующий токен бота, полученный у @BotFather.",
+        ));
+    }
+    if chat_id.is_some_and(|value| !valid_telegram_chat_id(value)) {
+        return bad_request(tr(
+            lang,
+            "Enter a numeric chat ID or the public channel name starting with @.",
+            "Укажите числовой ID чата или имя публичного канала, которое начинается с @.",
+        ));
+    }
+    match state
         .inv
-        .set_telegram_config(
-            token_arg.as_deref(),
-            chat_id_arg.as_deref(),
-            proxy_arg.as_deref(),
-        )
+        .set_admin_telegram_config(&expected, token, chat_id, route)
         .await
     {
-        return internal_error(anyhow::Error::new(e));
+        Ok(true) => {
+            Redirect::to("/admin/settings/notifications#telegram-notifications").into_response()
+        }
+        Ok(false) => error_resp(
+            StatusCode::CONFLICT,
+            tr(
+                lang,
+                "Telegram settings changed or the selected server is no longer available. Nothing was saved. Reload the page and check «egress».",
+                "Настройки Telegram изменились или выбранный сервер больше недоступен. Изменения не сохранены. Обновите страницу и проверьте поле «выход».",
+            ),
+        ),
+        Err(_) => settings_error(lang),
     }
+}
 
-    if let Err(e) = state
+fn telegram_unavailable(lang: Locale) -> Response {
+    bad_request(tr(
+        lang,
+        "Telegram is not configured or the selected server is unavailable. In Notifications, fill in both fields, check «egress» and save.",
+        "Telegram не настроен или выбранный сервер недоступен. В разделе «Уведомления» заполните оба поля, проверьте «выход» и сохраните настройки.",
+    ))
+}
+
+// Show only known categories and bounded codes. Tool diagnostics can contain private data.
+fn delivery_problem(lang: Locale, error: &AlertSinkError) -> String {
+    match error {
+        AlertSinkError::NonZeroExit {
+            tool: "telegram-api",
+            code,
+            stderr,
+        } => {
+            if let Some(api_code) = stderr
+                .strip_prefix("Telegram rejected the request (API code ")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|n| (100..=599).contains(n))
+            {
+                return format!(
+                    "{} {api_code}.",
+                    tr(
+                        lang,
+                        "Telegram rejected the message. API code",
+                        "Telegram отклонил сообщение. Код ошибки"
+                    )
+                );
+            }
+            if let Some(status @ 400..=599) = code {
+                return format!(
+                    "{} {status}.",
+                    tr(lang, "Telegram returned error", "Telegram вернул ошибку")
+                );
+            }
+            tr(
+                lang,
+                "Telegram did not confirm delivery.",
+                "Telegram не подтвердил доставку.",
+            )
+        }
+        AlertSinkError::NonZeroExit {
+            code: Some(5..=7), ..
+        } => tr(
+            lang,
+            "The server could not connect to Telegram.",
+            "Не удалось подключиться к Telegram.",
+        ),
+        AlertSinkError::NonZeroExit { code: Some(28), .. } => tr(
+            lang,
+            "Telegram did not respond in time.",
+            "Telegram не ответил вовремя.",
+        ),
+        _ => tr(
+            lang,
+            "Check the selected server and try again.",
+            "Проверьте выбранный сервер и повторите попытку.",
+        ),
+    }
+    .to_owned()
+}
+
+pub(crate) async fn settings_digest_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let lang = Locale::from_request(&headers);
+    match crate::node_probe_poller::send_digest(&state.inv).await {
+        Ok(true) => {}
+        Ok(false) => return telegram_unavailable(lang),
+        Err(error) => {
+            let Some(problem) = error.downcast_ref::<AlertSinkError>() else {
+                return settings_error(lang);
+            };
+            return error_resp(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "{} {}",
+                    tr(
+                        lang,
+                        "Telegram digest delivery failed.",
+                        "Не удалось отправить сводку в Telegram."
+                    ),
+                    delivery_problem(lang, problem)
+                ),
+            );
+        }
+    }
+    if state
         .inv
-        .audit(
-            "admin",
-            "settings.telegram.set",
-            None,
-            Some(&serde_json::json!({
-                "token_set": token_arg.is_some(),
-                "chat_id_set": chat_id_arg.is_some(),
-                "chat_id": chat_id_arg.as_deref().unwrap_or(""),
-                "proxy_via_server_id": proxy_arg.as_deref().unwrap_or(""),
-            })),
-        )
+        .audit("admin", "settings.digest.send", None, None)
         .await
+        .is_err()
     {
         tracing::warn!(
-            target = "vpnctld::admin::settings_telegram",
-            error = %e,
-            "audit row for settings.telegram.set failed; config saved"
+            target = "vpnctld::admin::settings_digest_now",
+            "could not record the sent digest in the audit log"
         );
     }
-
     Redirect::to("/admin/settings/notifications#telegram-notifications").into_response()
 }
 
@@ -161,43 +344,38 @@ pub(crate) async fn settings_telegram_test(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    use crate::i18n::{Locale, tr};
     let lang = Locale::from_request(&headers);
     let sink = match crate::node_probe_poller::build_alert_sink(&state.inv).await {
         Ok(Some(s)) => s,
-        Ok(None) => {
-            return bad_request(
-                "Telegram transport not configured — fill in both fields on /admin/settings first",
-            );
-        }
-        Err(e) => return internal_error(anyhow::Error::new(e)),
+        Ok(None) => return telegram_unavailable(lang),
+        Err(_) => return settings_error(lang),
     };
-
-    let loc = match state.inv.get_telegram_config().await {
-        Ok(Some(cfg)) => crate::i18n::Locale::from_lang_code(cfg.language.as_deref()),
-        _ => crate::i18n::Locale::En,
+    let Ok(Some(cfg)) = state.inv.get_telegram_config().await else {
+        return settings_error(lang);
     };
+    let loc = Locale::from_lang_code(cfg.language.as_deref());
     let time_local = format_local_with_pattern(chrono::Utc::now(), "%d.%m %H:%M");
     let sample = crate::alert_text::RenderedAlert {
         icon: "🟢",
-        title: crate::i18n::tr(loc, "Telegram connected — vpnctl", "Telegram подключён — vpnctl")
-            .to_string(),
-        body: crate::i18n::tr(
+        title: tr(loc, "Telegram connected — vpnctl", "Telegram подключён — vpnctl").to_string(),
+        body: tr(
             loc,
-            "This is a test message. Real alerts arrive in this format: a severity icon, what happened, and what to do.",
-            "Это тестовое сообщение. Реальные алерты приходят в этом формате: иконка важности, что случилось и что делать.",
-        )
-        .to_string(),
+            "This is a test message. Alerts will tell you what happened and what you can do.",
+            "Это тестовое сообщение. В уведомлениях мы расскажем, что произошло и что вы можете сделать.",
+        ).to_string(),
         action: None,
     };
     let text = crate::alert_text::to_telegram_html(&sample, loc, &time_local, false);
-    let send_result = sink.send_text("test", "info", &text, true).await;
+    let send_result = sink
+        .send_text("test", "info", &text, true)
+        .await
+        .map_err(|error| delivery_problem(lang, &error));
 
     let audit_payload = match &send_result {
         Ok(_) => serde_json::json!({"success": true}),
-        Err(e) => serde_json::json!({"success": false, "error": e.to_string()}),
+        Err(problem) => serde_json::json!({"success": false, "error": problem}),
     };
-    if let Err(audit_err) = state
+    if state
         .inv
         .audit(
             "admin",
@@ -206,47 +384,33 @@ pub(crate) async fn settings_telegram_test(
             Some(&audit_payload),
         )
         .await
+        .is_err()
     {
         tracing::warn!(
             target = "vpnctld::admin::settings_telegram_test",
-            error = %audit_err,
-            "audit row for test_send failed; result was {:?}",
-            send_result.is_ok()
+            success = send_result.is_ok(),
+            "could not record the Telegram test in the audit log"
         );
     }
-
     match send_result {
         Ok(_) => {
             Redirect::to("/admin/settings/notifications#telegram-notifications").into_response()
         }
-        Err(e) => {
-            let raw = e.to_string();
+        Err(problem) => {
             let prefix = tr(
                 lang,
-                "test-send failed",
-                "не удалось отправить тестовое сообщение",
+                "Telegram test-send failed.",
+                "В Telegram не удалось отправить тестовое сообщение.",
             );
-            let msg = if raw.contains("ssh-then-curl") {
-                format!("{prefix}: {e}")
-            } else {
-                format!(
-                    "{prefix}: {e} — {}",
-                    tr(
-                        lang,
-                        "common causes: chat-id wrong (Telegram returns 'chat not found'), \
-                         token revoked, bot never started conversation with you \
-                         (open the bot in Telegram + tap Start), api.telegram.org blocked \
-                         (use the «egress» dropdown on /admin/settings/notifications to route \
-                         via an inventory server, or set VPNCTLD_HTTPS_PROXY env)",
-                        "частые причины: неверный chat-id (Telegram возвращает 'chat not found'), \
-                         токен отозван, диалог с ботом не начат (открой бота в Telegram и нажми Start), \
-                         api.telegram.org заблокирован (выбери сервер в поле «выход» \
-                         на /admin/settings/notifications для отправки через него \
-                         или задай переменную окружения VPNCTLD_HTTPS_PROXY)",
-                    ),
-                )
-            };
-            error_resp(StatusCode::BAD_GATEWAY, &msg)
+            let hint = tr(
+                lang,
+                "Open the bot in Telegram and press Start. Check the chat ID and «egress» on /admin/settings/notifications.",
+                "Откройте бота в Telegram и нажмите «Старт». Проверьте ID чата и поле «выход» на странице /admin/settings/notifications.",
+            );
+            error_resp(
+                StatusCode::BAD_GATEWAY,
+                &format!("{prefix} {problem} {hint}"),
+            )
         }
     }
 }

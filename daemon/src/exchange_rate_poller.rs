@@ -646,6 +646,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignored_inserts_and_updates_only_count_pairs_actually_saved() {
+        use sqlx::Connection;
+
+        let (dir, inv) = inventory().await;
+        let cached = CurrencyRate {
+            base_currency: "EUR".into(),
+            target_currency: "RUB".into(),
+            rate_micros: 88_000_000,
+            source: "open-er-api".into(),
+            fetched_at: "2000-01-01T00:00:00Z".into(),
+        };
+        inv.upsert_currency_rate(&cached).await.unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db"));
+        let mut db = sqlx::sqlite::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER ignore_usd BEFORE INSERT ON currency_rates
+             WHEN NEW.target_currency = 'USD' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER ignore_rub BEFORE UPDATE ON currency_rates
+             WHEN NEW.target_currency = 'RUB' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let mock = mock_providers(
+            (StatusCode::OK, FRANKFURTER_OK),
+            (StatusCode::OK, OPEN_ER_OK),
+        )
+        .await;
+        let error = mock
+            .refresh(&inv)
+            .await
+            .expect_err("both writes were ignored");
+        assert_eq!(
+            format!("{error:#}"),
+            "no exchange rates were stored from frankfurter"
+        );
+        assert_eq!(
+            inv.list_currency_rates().await.unwrap().as_slice(),
+            std::slice::from_ref(&cached)
+        );
+
+        // The failed RUB update comes first. The USD insert must still run.
+        sqlx::query("DROP TRIGGER ignore_usd")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(mock.refresh(&inv).await.unwrap(), 1);
+        let rows = inv.list_currency_rates().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0], cached,
+            "preserve the old quote, source and timestamp"
+        );
+        assert_eq!(rows[1].target_currency, "USD");
+        assert_eq!(rows[1].rate_micros, 1_085_500);
+        assert_eq!(rows[1].source, "frankfurter");
+
+        sqlx::query("DROP TRIGGER ignore_rub")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(mock.refresh(&inv).await.unwrap(), 2);
+        let rows = inv.list_currency_rates().await.unwrap();
+        assert_eq!(rows[0].rate_micros, 89_500_000);
+        assert_ne!(rows[0].fetched_at, cached.fetched_at);
+    }
+
+    #[tokio::test]
     async fn all_storage_failures_report_a_sanitized_error() {
         let (_dir, inv) = inventory().await;
         inv.clone().close().await;

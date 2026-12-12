@@ -1416,6 +1416,380 @@ async fn admin_servers_billing_page_and_actions() {
     );
 }
 
+async fn post_currency_settings(
+    app: &axum::Router,
+    lang: &str,
+    body: impl Into<Body>,
+) -> axum::response::Response {
+    let body: Body = body.into();
+    app.clone()
+        .oneshot(
+            add_same_origin(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/servers/billing/settings")
+                    .header("cookie", format!("vpnctl_lang={lang}"))
+                    .header("content-type", "application/x-www-form-urlencoded"),
+            )
+            .body(body)
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn currency_audit_count(inv: &vpnctl_inventory::SqliteInventory) -> usize {
+    inv.recent_audit(100)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.action == "currency.settings.set")
+        .count()
+}
+
+async fn currency_error(response: axum::response::Response, status: StatusCode) -> String {
+    assert_eq!(response.status(), status);
+    assert!(response.headers().get("location").is_none());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn billing_settings_reject_bad_fields_and_duplicates_before_any_patch() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    for (lang, markup, currency, auto, duplicate) in [
+        (
+            "en",
+            "markup coefficient",
+            "three-letter currency",
+            "On or Off",
+            "repeated or unknown",
+        ),
+        (
+            "ru",
+            "коэффициент наценки",
+            "трёх латинских букв",
+            "автообновление",
+            "повторяющееся или неизвестное",
+        ),
+    ] {
+        for value in [
+            "inf",
+            "NaN",
+            "-1",
+            "abc",
+            "",
+            "0",
+            "1.00005",
+            "1e3",
+            "922337203685477.5808",
+        ] {
+            let body = format!("display_currency=JPY&auto_refresh=1&markup_coeff={value}");
+            let response = post_currency_settings(&app, lang, body).await;
+            let error = currency_error(response, StatusCode::BAD_REQUEST).await;
+            assert!(error.contains(markup), "{lang} {value}");
+        }
+        for (body, hint) in [
+            ("markup_coeff=1.25&display_currency=", currency),
+            ("display_currency=US", currency),
+            ("display_currency=US1", currency),
+            ("display_currency=EURO", currency),
+            ("display_currency=%C3%9FA", currency),
+            ("display_currency=USD&auto_refresh=", auto),
+            ("auto_refresh=2", auto),
+            ("display_currency=USD&display_currency=JPY", duplicate),
+            ("markup_coeff=1.25&%6Darkup_coeff=1.25", duplicate),
+            ("auto_refresh=0&auto_refresh=1", duplicate),
+            ("display_currency=USD&return_to=a&return_to=b", duplicate),
+            ("markup_coeff=1.25&unknown=1", duplicate),
+        ] {
+            let response = post_currency_settings(&app, lang, body).await;
+            let error = currency_error(response, StatusCode::BAD_REQUEST).await;
+            assert!(error.contains(hint), "{lang} {body}");
+        }
+    }
+    let saved = inv.get_currency_settings().await.unwrap();
+    assert_eq!(saved.display_currency, "EUR");
+    assert_eq!(saved.default_markup_bps, 10_700);
+    assert!(!saved.auto_refresh);
+    assert_eq!(currency_audit_count(&inv).await, 0);
+}
+
+#[tokio::test]
+async fn billing_settings_roll_back_ignored_and_failed_writes_with_opaque_errors() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db"));
+    let mut db = sqlx::sqlite::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    for event in [
+        "UPDATE ON currency_settings",
+        "INSERT ON audit_log WHEN NEW.action = 'currency.settings.set'",
+    ] {
+        for failure in ["IGNORE", "ABORT, 'private database detail'"] {
+            let trigger = format!(
+                "CREATE TRIGGER reject_settings BEFORE {event} BEGIN SELECT RAISE({failure}); END"
+            );
+            sqlx::query(&trigger).execute(&mut db).await.unwrap();
+            // A no-op must bypass both writes even with an aborting trigger.
+            let noop = post_currency_settings(
+                &app,
+                "en",
+                "display_currency=EUR&markup_coeff=1.0700&auto_refresh=0",
+            )
+            .await;
+            assert_eq!(noop.status(), StatusCode::SEE_OTHER);
+            for (lang, hint) in [
+                ("en", "Could not save currency settings"),
+                ("ru", "Не удалось сохранить настройки валют"),
+            ] {
+                let response = post_currency_settings(
+                    &app,
+                    lang,
+                    "display_currency=JPY&markup_coeff=1.2345&auto_refresh=1",
+                )
+                .await;
+                let error = currency_error(response, StatusCode::INTERNAL_SERVER_ERROR).await;
+                assert!(error.contains(hint));
+                for private in [
+                    "private database detail",
+                    "sqlx",
+                    "audit_log",
+                    "currency_settings",
+                ] {
+                    assert!(!error.contains(private));
+                }
+                let saved = inv.get_currency_settings().await.unwrap();
+                assert_eq!(saved.display_currency, "EUR");
+                assert_eq!(saved.default_markup_bps, 10_700);
+                assert!(!saved.auto_refresh);
+                assert_eq!(currency_audit_count(&inv).await, 0);
+            }
+            sqlx::query("DROP TRIGGER reject_settings")
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+    }
+    let response = post_currency_settings(&app, "en", "display_currency=JPY").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        inv.get_currency_settings().await.unwrap().display_currency,
+        "JPY"
+    );
+    assert_eq!(currency_audit_count(&inv).await, 1);
+
+    // A failed settings read must not expose the failing query or table either.
+    sqlx::query("ALTER TABLE currency_settings RENAME TO unavailable_settings")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin/servers/billing")
+                .header("host", "localhost")
+                .header("cookie", "vpnctl_lang=ru")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let error = currency_error(response, StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert!(error.contains("Не удалось загрузить данные об оплате"));
+    assert!(!error.contains("currency_settings") && !error.contains("sqlx"));
+}
+
+fn currency_form(page: &str) -> &str {
+    page.split_once(r#"action="/admin/servers/billing/settings""#)
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0
+}
+
+fn currency_form_values(form: &str) -> (&str, &str, &str) {
+    fn value(tag: &str) -> &str {
+        tag.split_once(r#"value=""#)
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+    }
+    let selected = |name: &str| {
+        let options = form
+            .split_once(&format!(r#"name="{name}""#))
+            .unwrap()
+            .1
+            .split_once("</select>")
+            .unwrap()
+            .0;
+        let mut selected = options
+            .split("<option")
+            .skip(1)
+            .map(|option| option.split_once('>').unwrap().0)
+            .filter(|tag| tag.contains(" selected"));
+        let code = value(selected.next().expect("a saved selection"));
+        assert!(selected.next().is_none(), "multiple selections for {name}");
+        code
+    };
+    let coefficient = form
+        .split("<input")
+        .skip(1)
+        .map(|input| input.split_once('>').unwrap().0)
+        .find(|tag| tag.contains(r#"name="markup_coeff""#))
+        .unwrap();
+    assert!(coefficient.contains(r#"inputmode="decimal""#));
+    (
+        selected("display_currency"),
+        value(coefficient),
+        selected("auto_refresh"),
+    )
+}
+
+#[tokio::test]
+async fn billing_settings_round_trip_nonlisted_currency_and_exact_markup_without_duplicate_audit() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    for _ in 0..2 {
+        let response = post_currency_settings(&app, "en", "markup_coeff=1.07").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    assert_eq!(currency_audit_count(&inv).await, 0);
+
+    let response = post_currency_settings(
+        &app,
+        "en",
+        "display_currency=+jpy+&markup_coeff=1%2C2345&auto_refresh=1&return_to=%2Fadmin%2Fservers",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()["location"], "/admin/servers");
+    let saved = inv.get_currency_settings().await.unwrap();
+    assert_eq!(saved.display_currency, "JPY");
+    assert_eq!(saved.default_markup_bps, 12_345);
+    assert!(saved.auto_refresh);
+    assert_eq!(currency_audit_count(&inv).await, 1);
+
+    let page = fetch_html(app.clone(), "/admin/servers/billing").await;
+    let (currency, coefficient, refresh) = currency_form_values(currency_form(&page));
+    assert_eq!((currency, coefficient, refresh), ("JPY", "1.2345", "1"));
+    let body =
+        format!("display_currency={currency}&markup_coeff={coefficient}&auto_refresh={refresh}");
+    let response = post_currency_settings(&app, "en", body).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(currency_audit_count(&inv).await, 1);
+    let response = post_currency_settings(&app, "ru", "auto_refresh=0").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let page =
+        fetch_html_with_cookie(app.clone(), "/admin/servers/billing", "vpnctl_lang=ru").await;
+    assert_eq!(
+        currency_form_values(currency_form(&page)),
+        ("JPY", "1.2345", "0")
+    );
+    assert_eq!(currency_audit_count(&inv).await, 2);
+    assert!(inv.list_currency_rates().await.unwrap().is_empty());
+
+    for (coefficient, bps) in [("0.0001", 1), ("922337203685477.5807", i64::MAX)] {
+        let response =
+            post_currency_settings(&app, "en", format!("markup_coeff={coefficient}")).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            inv.get_currency_settings()
+                .await
+                .unwrap()
+                .default_markup_bps,
+            bps
+        );
+        let page = fetch_html(app.clone(), "/admin/servers/billing").await;
+        assert_eq!(
+            currency_form_values(currency_form(&page)),
+            ("JPY", coefficient, "0")
+        );
+    }
+}
+
+#[tokio::test]
+async fn billing_settings_keep_the_global_markup_separate_from_the_active_override() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let before = inv
+        .set_currency_settings(&vpnctl_inventory::CurrencySettingsInput {
+            display_currency: Some("USD".into()),
+            default_markup_bps: Some(10_715),
+            markup_overrides: Some([("USD".into(), 11_285)].into()),
+            rate_overrides: Some([("EUR/USD".into(), 1_250_000)].into()),
+            auto_refresh: Some(true),
+        })
+        .await
+        .unwrap();
+    let app = router(s);
+    for (lang, label, priority, interval, on, off) in [
+        (
+            "en",
+            "Default markup coefficient",
+            "takes priority over the default",
+            "every 12 hours",
+            "On",
+            "Off",
+        ),
+        (
+            "ru",
+            "Общий коэффициент наценки",
+            "имеет приоритет над общим",
+            "каждые 12 часов",
+            "Включено",
+            "Выключено",
+        ),
+    ] {
+        let page = fetch_html_with_cookie(
+            app.clone(),
+            "/admin/servers/billing",
+            &format!("vpnctl_lang={lang}"),
+        )
+        .await;
+        let form = currency_form(&page);
+        assert_eq!(currency_form_values(form), ("USD", "1.0715", "1"));
+        for copy in [label, "+7.15%", "1.1285", priority, interval] {
+            assert!(form.contains(copy), "{lang} missing {copy}");
+        }
+        assert!(form.contains(&format!(r#"<option value="1" selected>{on}</option>"#)));
+        assert!(form.contains(&format!(r#"<option value="0">{off}</option>"#)));
+        assert!(page.contains("×1.1285"));
+    }
+    let response = post_currency_settings(
+        &app,
+        "en",
+        "display_currency=RUB&markup_coeff=1.0715&auto_refresh=1",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let after = inv.get_currency_settings().await.unwrap();
+    assert_eq!(after.display_currency, "RUB");
+    assert_eq!(after.default_markup_bps, before.default_markup_bps);
+    assert_eq!(after.markup_overrides, before.markup_overrides);
+    assert_eq!(after.rate_overrides, before.rate_overrides);
+    assert!(after.auto_refresh);
+    assert_eq!(currency_audit_count(&inv).await, 2);
+    let page = fetch_html(app, "/admin/servers/billing").await;
+    assert_eq!(
+        currency_form_values(currency_form(&page)),
+        ("RUB", "1.0715", "1")
+    );
+    assert!(!currency_form(&page).contains("1.1285"));
+}
+
 #[tokio::test]
 async fn admin_metered_billing_shows_exact_terms_without_calendar_controls() {
     let dir = TempDir::new().unwrap();

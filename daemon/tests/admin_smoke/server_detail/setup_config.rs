@@ -10,6 +10,105 @@ use vpnctld::router;
 use crate::common::*;
 
 #[tokio::test]
+async fn server_setup_wraps_the_complete_host_fingerprint_and_keeps_both_save_modes() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 0, &[]).await;
+    let fingerprint = format!("SHA256:{}+/A", "A".repeat(40));
+    s.inv
+        .update_trusted_fingerprint(&ServerId("s0".into()), &fingerprint)
+        .await
+        .unwrap();
+    let app = router(s);
+    let mono = include_str!("../../../assets/css/components.css")
+        .split_once(".ed-mono {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    assert!(mono.contains("overflow-wrap: anywhere"));
+    for (lang, mismatch, first_connection, verify, scan, warning, manual, empty) in [
+        (
+            "en",
+            "When applying settings or checking SSH access, the panel compares the server’s SSH key with the saved fingerprint. If they do not match, the panel refuses the connection.",
+            "The SSH access check requires a saved fingerprint. Without one, the first direct connection may trust the key it receives, even if another server answers.",
+            "Verify the fingerprint in your hosting provider’s console before saving or replacing it.",
+            "Fetch and save",
+            "without verifying the server’s identity.",
+            "pin manually",
+            "No fingerprint saved yet.",
+        ),
+        (
+            "ru",
+            "При применении настроек и проверке доступа по SSH панель сверяет ключ сервера с сохранённым отпечатком. Если они не совпадают, панель отклоняет подключение.",
+            "Для проверки доступа по SSH нужен сохранённый отпечаток. Без него при первом прямом подключении панель может принять полученный ключ, даже если ответил другой сервер.",
+            "Перед сохранением или заменой сверьте отпечаток в консоли хостера.",
+            "Получить и сохранить",
+            "без проверки подлинности сервера.",
+            "закрепить вручную",
+            "Отпечаток пока не сохранён.",
+        ),
+    ] {
+        for sid in ["s0", "s1"] {
+            let html = fetch_html_with_cookie(
+                app.clone(),
+                &format!("/admin/servers/{sid}/setup"),
+                &format!("vpnctl_lang={lang}"),
+            )
+            .await;
+            let section = html
+                .split_once(r#"<section id="host-fingerprint""#)
+                .unwrap()
+                .1
+                .split_once("</section>")
+                .unwrap()
+                .0;
+            assert!(section.contains(mismatch));
+            assert!(section.contains(first_connection));
+            assert!(section.contains(verify));
+            assert!(!section.contains("CLI"));
+            assert!(section.contains(r#"id="fingerprint-trust-help""#));
+            assert_eq!(section.contains(empty), sid == "s1");
+            if sid == "s0" {
+                let (attrs, value) = section
+                    .split_once(r#"<code class="ed-mono""#)
+                    .unwrap()
+                    .1
+                    .split_once('>')
+                    .unwrap();
+                assert!(attrs.contains("user-select: all"));
+                assert_eq!(value.split_once("</code>").unwrap().0, fingerprint);
+            }
+            let forms: Vec<_> = section
+                .split("<form ")
+                .skip(1)
+                .map(|form| form.split_once("</form>").unwrap().0)
+                .collect();
+            assert_eq!(forms.len(), 2);
+            for form in &forms {
+                assert!(form.contains(&format!(
+                    r#"method="post" action="/admin/servers/{sid}/set-fingerprint""#
+                )));
+            }
+            assert!(forms[0].contains(r#"name="mode" value="keyscan""#));
+            assert!(forms[0].contains(&format!("</svg>{scan}</button>")));
+            assert!(forms[0].contains(r#"aria-describedby="fingerprint-scan-help""#));
+            assert!(forms[0].contains(r#"id="fingerprint-scan-help""#));
+            assert!(forms[0].contains(warning));
+            assert!(forms[1].contains(r#"name="mode" value="manual""#));
+            assert!(forms[1].contains(r#"for="trusted-host-fingerprint""#));
+            assert!(forms[1].contains(r#"aria-describedby="fingerprint-trust-help""#));
+            assert!(
+                forms[1]
+                    .contains(r#"id="trusted-host-fingerprint" type="text" name="fingerprint""#)
+            );
+            assert!(forms[1].contains(&format!("</svg>{manual}</button>")));
+        }
+    }
+}
+
+#[tokio::test]
 async fn server_setup_distinguishes_inactive_services_and_missing_observations() {
     let dir = TempDir::new().unwrap();
     let state = state(&dir).await;

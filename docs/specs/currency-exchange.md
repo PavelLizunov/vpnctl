@@ -18,7 +18,8 @@
   - Historical "Total Spend" is immutable — payment snapshots record the
     converted value at payment time, never re-converted when rates change.
   - Same-currency conversions never apply markup (identity conversion).
-  - Every settings mutation writes an `audit_log` row.
+  - Each settings change writes exactly one `audit_log` row in the same
+    transaction. An unchanged submission writes nothing.
   - Zero impact on VPN node operation (pure management-plane, Class A).
 
 ## 2. Interface / Data Contract
@@ -204,12 +205,43 @@ ServerBillingSummaryItem  // Per-server line in summary
 - `convert_minor(source_minor, rate_micros, markup_bps) → Option<i64>`
 - `monthly_equivalent(amount_minor, cycle: BillingCycle) → i64`
 
-### 2.6 UI Controls Contract (for web admin implementation)
+### 2.6 Billing settings and controls
 
-- **Currency dropdown:** select display currency → calls `set_currency_settings`.
+`POST /admin/servers/billing/settings` applies a partial update. Each submitted
+field, including the optional `return_to`, may occur once after URL decoding.
+Reject unknown fields, duplicates and invalid settings with a localized 400
+before writing anything. Omitted settings keep their stored values. A valid
+submission, including a no-op, redirects to the safe return target with 303.
+
+- `display_currency` accepts three ASCII letters, trimmed and uppercased.
+  The dropdown must select the saved code even outside the suggested list.
+- `markup_coeff` edits the global default. Trim surrounding whitespace and
+  accept ASCII digits with one optional dot or comma and at most four
+  fractional digits. At least one digit is required. Reject signs, exponents,
+  non-finite numbers, excess precision and values outside `0.0001` through
+  `922337203685477.5807`. Parse and render integer basis points exactly,
+  including values below 1 or above 2. An override for the display currency
+  takes precedence for conversion into it. Show that coefficient separately
+  without substituting it into the global input.
+- `auto_refresh` accepts `1`, `true`, `on` or `0`, `false`, `off`. Show the
+  saved choice explicitly in English and Russian. Explain the 12-hour schedule.
+  Saving does not trigger a fetch. The manual refresh button remains separate.
+
+Inside the write transaction, compare the merged settings, including both
+override maps by content. A no-op preserves `updated_at` and adds no audit
+row. A change must update the singleton once and insert one
+`currency.settings.set` audit row. On failure, including an ignored write,
+roll back and return a localized 500 without exposing database details.
+Use the same decoder for both override columns on reads and writes. SQL
+`NULL` means no map. Each non-null value must decode as a JSON object with
+integer values in the `i64` range. An empty object `{}` is valid. Empty text,
+JSON `null` and malformed maps are errors. Fail settings reads, dependent
+conversions and settings updates without substituting defaults or changing
+the stored values, timestamp or audit history. Keep stored content and raw
+database and parser errors out of diagnostics.
+
+**Other billing controls**
 - **Inline rate override:** per-pair text input → populates `rate_overrides_json`.
-- **Markup coefficient:** global default + per-currency overrides visible as
-  `"100 ₽ base + 7% fee = 107 ₽"` transparent breakdown.
 - **One-click refresh:** button calls `exchange_rate_poller::refresh_exchange_rates`,
   which stores each fetched pair with `upsert_currency_rate`.
 - **Fee breakdown:** every converted amount shows source amount, rate, markup,
@@ -251,6 +283,10 @@ same ingestion rules.
   leave usable sibling quotes intact. Keep cached rows for missing or skipped pairs.
   If neither provider supplies a usable document, leave all cached rows and
   timestamps unchanged. Manual rate overrides retain precedence.
+- Count a pair as saved only when its insert or update affects exactly one
+  row. An ignored write counts as a failure and leaves any previous quote
+  and timestamp intact. Continue with the other pairs. Return the number
+  saved on partial success and an error if none were saved.
 - `POST /admin/servers/billing/refresh-rates` redirects to the validated return
   target (303) only after at least one pair was saved. Otherwise return 503
   with localized guidance about saved rates and how to retry. Diagnostics
@@ -275,7 +311,12 @@ The superseded pre-implementation proposal is in git history
       snapshots) from forward-looking Monthly/Annual Burn (live conversion).
 - [x] `cargo check -p vpnctl-inventory` passes clean.
 - [x] `cargo test -p vpnctl-inventory --lib "servers::currency"` — 10/10 pass.
-- [ ] Web admin UI controls (future implementation per UI controls contract).
+- [ ] Verify exact settings round trips, override precedence, both refresh
+      choices and locales, invalid and duplicate fields, no-op submissions
+      and rollback on ignored or failed settings and audit writes.
+- [ ] Check both override columns with SQL `NULL`, `{}`, empty text and
+      damaged JSON. Check ignored rate inserts and updates with zero and
+      partial success and unchanged timestamps for failed pairs.
 - [x] Daemon periodic rate fetch (when `auto_refresh = 1`, as specified in §2.7).
 - [ ] Loopback tests cover fallback, invalid and oversized documents, rate
       bounds, cache preservation and sanitized failures. Handler tests verify

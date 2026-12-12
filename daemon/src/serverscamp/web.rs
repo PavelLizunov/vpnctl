@@ -529,6 +529,219 @@ fn held_order_form(job: &Job, lang: Locale, secret: &str) -> Markup {
     }
 }
 
+// Only reviewed, static text can reach the page. In particular, never forward
+// a provider response, credential path or inventory diagnostic to the browser.
+fn plan_unavailable(error: &anyhow::Error, lang: Locale) -> &'static str {
+    use crate::provider_first_vps::serverspace::Error as ServerspaceError;
+    use vpnctl_inventory::SqliteInventoryError;
+
+    let access = tr(
+        lang,
+        "Could not verify provider API access. Check the API key and its account permissions, then reload this page.",
+        "Не удалось подтвердить доступ к API провайдера. Проверьте ключ API и его права в учётной записи, затем обновите страницу.",
+    );
+    let unreadable_token = tr(
+        lang,
+        "Could not read the provider API token. Check the token file and whether vpnctl can read it.",
+        "Не удалось прочитать токен API провайдера. Проверьте файл с токеном и права vpnctl на чтение.",
+    );
+    let provider_unavailable = tr(
+        lang,
+        "Could not get a valid response from the provider. Check the provider's service status and try again.",
+        "Не удалось получить корректный ответ от провайдера. Проверьте состояние его сервисов и повторите попытку.",
+    );
+    let missing = tr(
+        lang,
+        "Server not found. Open the server list and select the current node.",
+        "Сервер не найден. Откройте список серверов и выберите нужный узел.",
+    );
+    let fallback = tr(
+        lang,
+        "Could not verify the replacement plan. Check the server settings and reload this page.",
+        "Не удалось проверить план замены. Проверьте настройки сервера и обновите страницу.",
+    );
+    if let Some(reason) = error.downcast_ref::<ServerspaceError>() {
+        return match reason {
+            ServerspaceError::NotConfigured => tr(
+                lang,
+                "Configure the Serverspace token file and project ID.",
+                "Для доступа к API Serverspace укажите файл с токеном и идентификатор проекта.",
+            ),
+            ServerspaceError::CredentialFile => unreadable_token,
+            ServerspaceError::InvalidCredential | ServerspaceError::ProjectMismatch => tr(
+                lang,
+                "Could not verify Serverspace API access. Check the token file and project ID.",
+                "Не удалось подтвердить доступ к API Serverspace. Проверьте файл с токеном и идентификатор проекта.",
+            ),
+            ServerspaceError::Http(code) if matches!(code.as_u16(), 401 | 403) => access,
+            ServerspaceError::Http(_)
+            | ServerspaceError::Transport
+            | ServerspaceError::BodyLimit
+            | ServerspaceError::Response => provider_unavailable,
+            ServerspaceError::ProjectBlocked => tr(
+                lang,
+                "The Serverspace project is blocked. Check the project status in the Serverspace console.",
+                "Проект Serverspace заблокирован. Проверьте статус проекта в панели Serverspace.",
+            ),
+            ServerspaceError::InsufficientFunds => tr(
+                lang,
+                "The Serverspace project has no positive balance for the paid quote. Check the project balance.",
+                "Для платной замены нужен положительный баланс проекта Serverspace. Проверьте баланс в панели провайдера.",
+            ),
+            ServerspaceError::ProfileUnavailable => tr(
+                lang,
+                "The selected Serverspace location, image, or configuration is unavailable. Check availability in the Serverspace console.",
+                "Регион, образ или конфигурация VPS недоступны. Проверьте их доступность в панели Serverspace.",
+            ),
+            ServerspaceError::RecoveryData => tr(
+                lang,
+                "Serverspace reports backup service or recovery data for this server. Review the recovery settings in the Serverspace console.",
+                "Для этого VPS включено резервное копирование или есть данные восстановления. Проверьте настройки восстановления в панели Serverspace.",
+            ),
+            _ => fallback,
+        };
+    }
+    if error.downcast_ref::<super::CreateError>() == Some(&super::CreateError::Quota) {
+        return tr(
+            lang,
+            "The provider reports that the account has no available VPS slot. Check the account limit in the provider console.",
+            "Для нового VPS нет свободного слота. Проверьте лимит серверов в панели провайдера.",
+        );
+    }
+    // Match the exact public-facing context before a nested inventory error.
+    match error.to_string().as_str() {
+        "This VPS provider does not support managed replacement."
+        | "The VPS provider is unsupported." => tr(
+            lang,
+            "This VPS provider does not support managed replacement. Check the Hosting provider field in server setup.",
+            "Для этого провайдера замена VPS через vpnctl недоступна. Проверьте поле «Хостер» в настройках сервера.",
+        ),
+        "Server not found." => missing,
+        "Replacement requires IPv4, root and SSH port 22." => tr(
+            lang,
+            "Replacement requires IPv4, root and SSH port 22. Check the server connection settings.",
+            "Для замены нужны IPv4, пользователь root и порт SSH 22. Проверьте настройки подключения к серверу.",
+        ),
+        "Serverspace replacement requires a public IPv4 and pinned SSH identity." => tr(
+            lang,
+            "Serverspace replacement requires a public IPv4 and pinned SSH identity. Check the address and host fingerprint in server setup.",
+            "Для замены в Serverspace нужны публичный IPv4 и сохранённый отпечаток SSH. Проверьте их в настройках сервера.",
+        ),
+        "This replacement requires direct SSH access." => tr(
+            lang,
+            "This replacement requires direct SSH access. Check the SSH route in server setup.",
+            "Для замены нужен прямой доступ по SSH. Проверьте маршрут SSH в настройках сервера.",
+        ),
+        "A source with an SSH gateway requires a public IPv4." => tr(
+            lang,
+            "A source with an SSH gateway requires a public IPv4. Check the address in server setup.",
+            "Для замены через SSH-шлюз нужен публичный IPv4 исходного VPS. Проверьте адрес в настройках сервера.",
+        ),
+        "The original SSH route requires a single inventory gateway with verified host pins." => {
+            tr(
+                lang,
+                "The original SSH route requires a single inventory gateway with verified host pins. Check the gateway and both host fingerprints in server setup.",
+                "В маршруте SSH допустим только один шлюз из списка серверов. Проверьте шлюз и сохранённые отпечатки обоих серверов в настройках.",
+            )
+        }
+        "Replacement requires a VPN exit node." => tr(
+            lang,
+            "Replacement requires a VPN exit node. Check the server role in setup.",
+            "Заменить можно только выходной узел VPN. Проверьте роль сервера в настройках.",
+        ),
+        "The source must use a direct client route." => tr(
+            lang,
+            "The source must use a direct client route. Check the client route in server setup.",
+            "Клиенты должны подключаться к исходному VPS напрямую. Проверьте маршрут клиентов в настройках сервера.",
+        ),
+        "Clouding API access is not configured." => tr(
+            lang,
+            "Clouding API access is not configured. Configure the Clouding API key for vpnctl and reload this page.",
+            "Доступ к API Clouding не настроен. Укажите ключ API Clouding для vpnctl и обновите страницу.",
+        ),
+        "ServersCamp API access is not configured." => tr(
+            lang,
+            "ServersCamp API access is not configured. Configure the ServersCamp token for vpnctl and reload this page.",
+            "Доступ к API ServersCamp не настроен. Укажите токен ServersCamp для vpnctl и обновите страницу.",
+        ),
+        "Clouding API token could not be read." | "ServersCamp API token could not be read." => {
+            unreadable_token
+        }
+        "ServersCamp API token is invalid."
+        | "Clouding API key is empty."
+        | "Provider credential is invalid."
+        | "ServersCamp API read returned HTTP 401."
+        | "ServersCamp API read returned HTTP 403."
+        | "Clouding API read returned HTTP 401."
+        | "Clouding API read returned HTTP 403." => access,
+        "ServersCamp API connection failed."
+        | "Clouding API connection failed."
+        | "ServersCamp API response was interrupted."
+        | "Clouding API response was interrupted."
+        | "ServersCamp returned an unexpected response."
+        | "Clouding returned an unexpected response." => provider_unavailable,
+        "The account does not contain the current VPS IPv4." => tr(
+            lang,
+            "The account does not contain the current VPS IPv4. Check the address and account in the provider console.",
+            "В этой учётной записи нет VPS с текущим IPv4. Сверьте адрес и учётную запись в панели провайдера.",
+        ),
+        "The original Clouding VPS is absent." | "The original Serverspace VPS is absent." => tr(
+            lang,
+            "The original VPS was not found. Check its ID and address in the provider console.",
+            "Исходный VPS не найден. Проверьте его идентификатор и адрес в панели провайдера.",
+        ),
+        "More than one VPS matches the current IPv4."
+        | "The current IPv4 does not belong to the recorded provider VPS."
+        | "The Clouding VPS address changed during planning."
+        | "Serverspace did not confirm a unique VPS with the recorded name and IPv4." => tr(
+            lang,
+            "Could not uniquely identify the original VPS. Compare its ID and IPv4 with the provider console.",
+            "Не удалось однозначно определить исходный VPS. Сверьте его идентификатор и IPv4 с данными в панели провайдера.",
+        ),
+        "The provider must report the source VPS running or stopped." => tr(
+            lang,
+            "The provider must report the source VPS running or stopped. Check its status in the provider console.",
+            "Для замены исходный VPS должен быть запущен или остановлен. Проверьте его статус в панели провайдера.",
+        ),
+        "Serverspace did not confirm the original running VPS and root login." => tr(
+            lang,
+            "Serverspace did not confirm the original running VPS and root login. Check its name, IPv4, state and login in the Serverspace console.",
+            "Serverspace не подтвердил данные исходного VPS. Проверьте в панели имя, IPv4, состояние сервера и пользователя root.",
+        ),
+        "The existing ServersCamp VPS plan could not be quoted."
+        | "The VPS price is invalid."
+        | "Clouding did not return a valid hourly and monthly price." => tr(
+            lang,
+            "Could not verify the price of the current VPS plan. Check the rate in the provider console and try again.",
+            "Не удалось проверить стоимость текущего тарифа VPS. Сверьте цену в панели провайдера и повторите попытку.",
+        ),
+        "The existing VPS image is unavailable." => tr(
+            lang,
+            "The existing VPS image is unavailable. Check the image catalog in the provider console.",
+            "Текущий образ VPS недоступен. Проверьте каталог образов в панели провайдера.",
+        ),
+        "The VPS plan is out of stock." => tr(
+            lang,
+            "The VPS plan is out of stock. Check availability in the provider console and try again later.",
+            "Сейчас нет свободных VPS на этом тарифе. Проверьте наличие в панели провайдера и повторите попытку позже.",
+        ),
+        "ServersCamp requires enough balance for a full month of the plan." => tr(
+            lang,
+            "ServersCamp requires enough balance for a full month of the plan. Check the account balance.",
+            "Для заказа в ServersCamp на счёте должна быть сумма за полный месяц по тарифу. Проверьте баланс.",
+        ),
+        _ => match error.downcast_ref::<SqliteInventoryError>() {
+            Some(SqliteInventoryError::ServerNotFound) => missing,
+            Some(_) => tr(
+                lang,
+                "Could not read the server configuration from inventory. Reopen the server from the server list.",
+                "Не удалось прочитать настройки узла. Откройте его заново из списка серверов.",
+            ),
+            None => fallback,
+        },
+    }
+}
+
 pub(crate) async fn view(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -538,15 +751,33 @@ pub(crate) async fn view(
     let (theme, accent, lang) = theme_accent_lang(&headers);
     let automatic_enabled = match state.inv.serverscamp_auto_policy(&id).await {
         Ok(policy) => policy.is_some(),
-        Err(_) => return bad_request("Could not read automatic replacement settings."),
+        Err(_) => {
+            return bad_request(tr(
+                lang,
+                "Could not read automatic replacement settings. Reload this page.",
+                "Не удалось прочитать настройки автозамены. Обновите страницу.",
+            ));
+        }
     };
     let existing = match state.inv.serverscamp_job(&id).await {
         Ok(Some(row)) => match decode(&row) {
             Ok(job) => Some((job, row)),
-            Err(error) => return bad_request(&error.to_string()),
+            Err(_) => {
+                return bad_request(tr(
+                    lang,
+                    "Could not read the saved replacement record. Reopen the server from the server list.",
+                    "Не удалось прочитать сохранённые данные о замене. Откройте сервер заново из списка серверов.",
+                ));
+            }
         },
         Ok(None) => None,
-        Err(_) => return bad_request("Could not read replacement status."),
+        Err(_) => {
+            return bad_request(tr(
+                lang,
+                "Could not read replacement status. Reload this page.",
+                "Не удалось прочитать статус замены. Обновите страницу.",
+            ));
+        }
     };
     let pending = existing.as_ref().is_some_and(|(_, row)| row.active);
     let (provider, quoted) = if pending {
@@ -674,7 +905,7 @@ pub(crate) async fn view(
             }
         }
         @if let Some(Err(error)) = quoted.as_ref() {
-            p.ed-alert.ed-alert--warn { (error.to_string()) }
+            p.ed-alert.ed-alert--warn role="status" { (plan_unavailable(error, lang)) }
         }
         p {
             a.ed-abtn.ed-abtn--secondary href=(format!("/admin/servers/{}/setup", path_segment_encode(&id.0))) {
@@ -1039,6 +1270,53 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn replacement_plan_messages_hide_unreviewed_details_in_both_locales() {
+        let unknown = anyhow::anyhow!("unrecognized provider response: <fixture-private>");
+        let near_match = anyhow::anyhow!("Clouding API access is not configured. /fixture-private");
+        let inventory = anyhow::Error::new(vpnctl_inventory::SqliteInventoryError::Invalid(
+            "fixture-private".into(),
+        ));
+        for (lang, fallback, inventory_reason) in [
+            (
+                Locale::En,
+                "Could not verify the replacement plan.",
+                "Could not read the server configuration from inventory.",
+            ),
+            (
+                Locale::Ru,
+                "Не удалось проверить план замены.",
+                "Не удалось прочитать настройки узла.",
+            ),
+        ] {
+            for error in [&unknown, &near_match] {
+                let message = plan_unavailable(error, lang);
+                assert!(message.starts_with(fallback));
+                assert!(!message.contains("fixture-private"));
+            }
+            let message = plan_unavailable(&inventory, lang);
+            assert!(message.starts_with(inventory_reason));
+            assert!(!message.contains("fixture-private"));
+        }
+        let route = inventory.context(
+            "The original SSH route requires a single inventory gateway with verified host pins.",
+        );
+        assert!(plan_unavailable(&route, Locale::En).contains("Check the gateway"));
+        let ru = plan_unavailable(&route, Locale::Ru);
+        assert!(ru.contains("Проверьте шлюз"));
+        assert!(!ru.contains("fixture-private"));
+    }
+
+    #[test]
+    fn replacement_plan_messages_distinguish_missing_source_from_unverified_price() {
+        let source = anyhow::anyhow!("The account does not contain the current VPS IPv4.");
+        let price = anyhow::anyhow!("The existing ServersCamp VPS plan could not be quoted.");
+        assert!(plan_unavailable(&source, Locale::En).contains("Check the address and account"));
+        assert!(plan_unavailable(&source, Locale::Ru).contains("Сверьте адрес и учётную запись"));
+        assert!(plan_unavailable(&price, Locale::En).contains("Check the rate"));
+        assert!(plan_unavailable(&price, Locale::Ru).contains("Сверьте цену"));
+    }
 
     fn clouding_fixture() -> (Job, ServersCampJob) {
         let row = ServersCampJob {

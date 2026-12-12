@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use vpnctl_core::{ProtocolId, Server, ServerId, User};
 
 use super::super::delivery_readiness::{primary_artifact, recipient_scope};
+use super::super::render::DEPLOY_SERVER_LIST_STYLE;
 use crate::AppState;
 use crate::handlers::admin::legacy::{qr_svg, share_link_card};
 use crate::handlers::admin::users::mask_secret;
@@ -46,6 +47,18 @@ pub(crate) fn render_delivery_tab(
         .map(|server| &server.id)
         .filter(|sid| !deploy_evidence.contains(*sid) && !pending_deploy_servers.contains(*sid))
         .collect();
+    let pending_links = html! {
+        ul.ed-mono style=(DEPLOY_SERVER_LIST_STYLE) {
+            @for sid in pending_deploy_servers {
+                li style="min-width: 0;" {
+                    a href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0)))
+                      style="display: flex; overflow-wrap: anywhere;" {
+                        (crate::handlers::admin::helpers::named_server(sid, names))
+                    }
+                }
+            }
+        }
+    };
     html! {
         section #recommended-delivery style="margin: 0 0 18px; padding: 14px 16px; border: 1px solid var(--rule); background: var(--paper-2);" {
             div.ed-art-eyebrow {
@@ -108,34 +121,28 @@ pub(crate) fn render_delivery_tab(
             } @else if pending_deploy_servers.len() >= servers.len() {
                 div style="margin-top: 8px; font-family: var(--serif); font-size: 13px; line-height: 1.6; color: var(--ink);" {
                     b {
+                        (crate::i18n::tr(lang, "Access on ", ""))
                         (pending_deploy_servers.len()) " "
                         (crate::i18n::noun_for(
                             lang,
                             pending_deploy_servers.len() as u64,
                             "server is not applied yet.",
-                            "servers are not applied yet.",
-                            "сервер ожидает обновления.",
-                            "сервера ожидают обновления.",
-                            "серверов ожидают обновления.",
+                            "servers is not applied yet.",
+                            "сервер ожидает применения настроек.",
+                            "сервера ожидают применения настроек.",
+                            "серверов ожидают применения настроек.",
                         ))
                     }
                     " "
                     (crate::i18n::tr(
                         lang,
-                        "The user’s access is saved in the panel. Use the deploy-pending action above or open a server below to apply it before sharing the subscription.",
-                        "Доступ сохранён в панели. Примените настройки кнопкой выше или откройте нужный сервер ниже. После обновления проверьте готовность подписки.",
+                        "The panel has saved this user’s access. Before sharing the subscription, use the deploy-pending action above or apply settings on an individual server below.",
+                        "Доступ сохранён в панели. Перед отправкой подписки нажмите «Применить настройки» вверху страницы или на странице нужного сервера.",
                     ))
-                    div style="margin-top: 6px; font-family: var(--mono); font-size: 10px; color: var(--warm);" {
-                        @for (index, sid) in pending_deploy_servers.iter().enumerate() {
-                            @if index > 0 { ", " }
-                            a href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0))) {
-                                (crate::handlers::admin::helpers::named_server(sid, names))
-                            }
-                        }
-                    }
+                    (pending_links)
                 }
             } @else if !has_applied {
-                b { (crate::i18n::tr(lang, "Deployment is not confirmed.", "Применение настроек не подтверждено.")) }
+                b { (crate::i18n::tr(lang, "Deployment is not confirmed.", "Готовность подписки не подтверждена.")) }
             } @else if !has_renderable_applied_grants {
                 div style="margin-top: 8px; font-family: var(--serif); font-size: 13px; line-height: 1.6; color: var(--ink);" {
                     b { (crate::i18n::tr(lang, "No renderable protocol is delivered on an applied node yet.", "Подписка пока пуста.")) }
@@ -238,46 +245,39 @@ pub(crate) fn render_delivery_tab(
                                 pending_deploy_servers.len() as u64,
                                 "server is still pending.",
                                 "servers are still pending.",
-                                "сервер ожидает обновления.",
-                                "сервера ожидают обновления.",
-                                "серверов ожидают обновления.",
+                                "сервер ожидает применения настроек.",
+                                "сервера ожидают применения настроек.",
+                                "серверов ожидают применения настроек.",
                             ))
                         }
                         " "
                         (crate::i18n::tr(
                             lang,
-                            "Access for this user is still pending on these servers:",
-                            "На этих серверах ещё нужно применить доступ:",
+                            "Use the deploy-pending action above. Access for this user is still pending on these servers:",
+                            "Нажмите «Применить настройки» вверху страницы.",
                         ))
-                        " "
-                        @for (index, sid) in pending_deploy_servers.iter().enumerate() {
-                            @if index > 0 { ", " }
-                            a.ed-mono href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0))) {
-                                (crate::handlers::admin::helpers::named_server(sid, names))
-                            }
-                        }
-                        (crate::i18n::tr(
-                            lang,
-                            ". Use the deploy-pending action above, then reload for the complete artifact.",
-                            ". Чтобы включить эти серверы в подписку, примените настройки.",
-                        ))
+                        (pending_links)
                     }
                 }
             }
             @if !user.disabled && delivery_history_known && !unconfirmed.is_empty() {
                 div style="margin-top: 10px;" {
                     (icon("triangle-alert")) " "
-                    (crate::i18n::tr(lang, "Deployment is not confirmed on:", "Применение доступа пользователя не подтверждено на серверах:")) " "
-                    @for (index, sid) in unconfirmed.iter().enumerate() {
-                        @if index > 0 { ", " }
-                        a href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0))) {
-                            (crate::handlers::admin::helpers::named_server(sid, names))
+                    (crate::i18n::tr(lang, "Deployment is not confirmed on:", "В журнале нет подтверждения применения настроек на серверах:"))
+                    ul.ed-mono style=(DEPLOY_SERVER_LIST_STYLE) {
+                        @for sid in unconfirmed {
+                            li style="min-width: 0;" {
+                                a href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0)))
+                                  style="display: flex; overflow-wrap: anywhere;" {
+                                    (crate::handlers::admin::helpers::named_server(sid, names))
+                                }
+                            }
                         }
                     }
                     (crate::i18n::tr(
                         lang,
-                        ". Open the server and deploy the configuration to apply this user’s access.",
-                        ". Откройте сервер и нажмите «Применить настройки».",
+                        "Open a server and deploy its settings to apply this user’s access.",
+                        "Откройте сервер и нажмите «Применить настройки».",
                     ))
                 }
             }

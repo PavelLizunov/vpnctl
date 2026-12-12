@@ -4,7 +4,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId};
 
-use crate::common::{add_same_origin, fetch_html, state};
+use crate::common::{add_same_origin, fetch_html, fetch_html_with_cookie, state};
 
 async fn add_server(state: &vpnctld::AppState, id: &str, address: &str, hoster: &str) {
     state
@@ -37,12 +37,17 @@ async fn preserves_serverscamp_replacement_for_serverscamp_and_rejects_generic_s
     assert!(setup.contains("href=\"/admin/servers/scamp/serverscamp-replacement\""));
     let generic_setup = fetch_html(router.clone(), "/admin/servers/generic/setup").await;
     assert!(!generic_setup.contains("Replace ServersCamp VPS"));
-    let generic = fetch_html(
-        router.clone(),
-        "/admin/servers/generic/serverscamp-replacement",
-    )
-    .await;
+    let page = "/admin/servers/generic/serverscamp-replacement";
+    let generic = fetch_html(router.clone(), page).await;
     assert!(generic.contains("This VPS provider does not support managed replacement."));
+    assert!(generic.contains("Check the Hosting provider field in server setup."));
+    let ru = fetch_html_with_cookie(router.clone(), page, "vpnctl_lang=ru").await;
+    assert!(ru.contains("Для этого провайдера замена VPS через vpnctl недоступна."));
+    assert!(ru.contains("Проверьте поле «Хостер» в настройках сервера."));
+    assert!(!ru.contains("This VPS provider does not support managed replacement."));
+    for body in [&generic, &ru] {
+        assert!(!body.contains(r#"name="action" value="start""#));
+    }
     let request = Request::post("/admin/servers/scamp/serverscamp-replacement");
     let stale = router
         .oneshot(
@@ -84,6 +89,14 @@ async fn serverspace_setup_links_to_parallel_replacement_and_rejects_delete_firs
     assert!(setup.contains(&format!("href=\"{page}\"")));
     let replacement = fetch_html(router.clone(), page).await;
     assert!(replacement.contains("Serverspace requires room for a second VPS"));
+    assert!(replacement.contains("Configure the Serverspace token file and project ID."));
+    let ru = fetch_html_with_cookie(router.clone(), page, "vpnctl_lang=ru").await;
+    assert!(
+        ru.contains(
+            "Для доступа к API Serverspace укажите файл с токеном и идентификатор проекта."
+        )
+    );
+    assert!(!ru.contains("Configure the Serverspace token file and project ID."));
     assert!(!replacement.contains("name=\"delete_first\""));
 
     let request = add_same_origin(Request::post(page))
@@ -150,9 +163,13 @@ async fn clouding_setup_links_to_clouding_replacement_without_a_token() {
         .await
         .unwrap();
     assert_eq!(alias.status(), StatusCode::NOT_FOUND);
+    let ru = fetch_html_with_cookie(router.clone(), CLOUDING_REPLACEMENT, "vpnctl_lang=ru").await;
+    assert!(ru.contains("Доступ к API Clouding не настроен."));
+    assert!(ru.contains("Укажите ключ API Clouding для vpnctl и обновите страницу."));
+    assert!(!ru.contains("Clouding API access is not configured."));
     let page = fetch_html(router, CLOUDING_REPLACEMENT).await;
     assert!(page.contains("Replace Clouding VPS"));
-    assert_clouding_credential_required(&page);
+    assert!(page.contains("Clouding API access is not configured."));
 }
 
 #[tokio::test]
