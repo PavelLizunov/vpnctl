@@ -931,7 +931,7 @@ pub(crate) async fn live_vpn_stats_section(
             }
         } @else {
             div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0 18px;" {
-                @let display_bytes = |bytes| (sample_count > 0).then(|| humanize_bytes(bytes)).unwrap_or_else(|| "—".into());
+                @let display_bytes = |bytes| if sample_count > 0 { humanize_bytes(bytes) } else { "—".into() };
                 (status_tile(tr(lang, "uploaded (measured)", "Отправлено"), &display_bytes(total_bytes.upload), "var(--ink)"))
                 (status_tile(tr(lang, "downloaded (measured)", "Получено"), &display_bytes(total_bytes.download), "var(--ink)"))
                 (status_tile(tr(lang, "total (measured)", "Измеренный трафик"), &display_bytes(total_bytes.total()), "var(--ink)"))

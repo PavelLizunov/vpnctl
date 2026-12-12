@@ -94,7 +94,7 @@ fn sharing_rows<'a>(
     }
 }
 
-fn sharing_unavailable(retry: Markup, lang: crate::i18n::Locale) -> Markup {
+fn sharing_unavailable(retry: &Markup, lang: crate::i18n::Locale) -> Markup {
     use crate::i18n::tr;
     html! {
         div.ed-empty {
@@ -113,7 +113,7 @@ pub(super) fn dashboard_abuse_summary(
     use crate::i18n::tr;
     let Some(rows) = likely_shared else {
         return sharing_unavailable(
-            html! {
+            &html! {
                 a.ed-abtn.ed-abtn--secondary.ed-abtn--sm href="/admin/overview" {
                     (tr(lang, "Retry loading sharing signals", "Повторить загрузку данных о подписках"))
                 }
@@ -222,7 +222,7 @@ pub(super) fn sharing_review(
             }
         }
         @if all.is_none() {
-            (sharing_unavailable(html! {
+            (sharing_unavailable(&html! {
                 button.ed-abtn.ed-abtn--secondary.ed-abtn--sm type="submit" form="sharing-filters" {
                     (tr(lang, "Retry loading sharing signals", "Повторить загрузку данных о подписках"))
                 }

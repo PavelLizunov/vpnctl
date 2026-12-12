@@ -205,6 +205,7 @@ async fn admin_nav_icons_keep_visible_localized_labels_in_every_theme() {
             assert!(switch.contains(&format!(r#"aria-label="{code} — {action}""#)));
             for nav in navs {
                 assert!(nav.starts_with(&format!(r#"aria-label="{landmark}">"#)));
+                assert_eq!(nav.matches(r#"class="on""#).count(), 1);
                 let anchors: Vec<_> = nav
                     .split("<a ")
                     .skip(1)
@@ -229,6 +230,7 @@ async fn admin_nav_icons_keep_visible_localized_labels_in_every_theme() {
                     assert!(anchor.contains(&format!("/admin/assets/icons.svg#{icon}")));
                     assert!(anchor.contains(r#"aria-hidden="true""#));
                     assert!(anchor.contains(r#"focusable="false""#));
+                    assert_eq!(anchor.contains(r#"class="on""#), path == "/admin/");
                     assert_eq!(
                         anchor.contains(r#"aria-current="location""#),
                         path == "/admin/",
@@ -646,11 +648,6 @@ async fn admin_inactive_nav_anchors_have_no_empty_class() {
     assert!(
         !html.contains("class=\"\""),
         "inactive nav anchors leaked an empty class attribute"
-    );
-    assert_eq!(
-        html.matches("class=\"on\"").count(),
-        1,
-        "expected exactly one active nav item on /admin/"
     );
 }
 

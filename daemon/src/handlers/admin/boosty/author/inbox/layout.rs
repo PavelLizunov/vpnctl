@@ -403,21 +403,21 @@ fn name(dialog: &Dialog) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use serde_json::json;
 
-    fn directory() -> Directory {
+    fn directory() -> serde_json::Result<Directory> {
         serde_json::from_value(json!({
             "blog": "current",
             "items": [{"id": "12", "needsOwner": true}],
             "total": 1,
             "support": {"enabled": true}
         }))
-        .unwrap()
     }
 
     #[test]
-    fn inbox_search_hint_stays_visible_with_a_query_in_both_languages() {
-        let query = Query::from_uri(&"/admin/boosty?view=messages&search=alice".parse().unwrap());
+    fn inbox_search_hint_stays_visible_with_a_query_in_both_languages() -> anyhow::Result<()> {
+        let query = Query::from_uri(&"/admin/boosty?view=messages&search=alice".parse()?);
         for (lang, help) in [
             (Locale::En, "Name, ID, or latest message"),
             (Locale::Ru, "Имя, ID или последнее сообщение"),
@@ -427,11 +427,12 @@ mod tests {
             assert!(html.contains(r#"name="search" maxlength="200" value="alice" aria-describedby="inbox-search-help""#));
             assert!(html.contains(&format!(r#"id="inbox-search-help">{help}</span>"#)));
         }
+        Ok(())
     }
 
     #[test]
-    fn inbox_counts_agree_with_their_nouns_in_both_languages() {
-        let mut directory = directory();
+    fn inbox_counts_agree_with_their_nouns_in_both_languages() -> serde_json::Result<()> {
+        let mut directory = directory()?;
         for (count, conversation, unread, waiting) in [
             (1, "переписка", "непрочитанное сообщение", "ждёт"),
             (2, "переписки", "непрочитанных сообщения", "ждут"),
@@ -470,11 +471,12 @@ mod tests {
             assert!(en.contains(&format!("{conversations} {replies}")));
             assert!(en.contains(&format!("<small>Needs your reply · {unread}</small>")));
         }
+        Ok(())
     }
 
     #[test]
-    fn inbox_distinguishes_empty_counts_from_unknown_counts() {
-        let mut directory = directory();
+    fn inbox_distinguishes_empty_counts_from_unknown_counts() -> serde_json::Result<()> {
+        let mut directory = directory()?;
         let unknown = render_inbox(&directory, None, &Query::default(), Locale::Ru).into_string();
         assert!(unknown.contains("Число непрочитанных сообщений неизвестно"));
         assert!(unknown.contains("Число переписок, ожидающих вашего ответа, неизвестно"));
@@ -487,20 +489,19 @@ mod tests {
         assert!(empty.contains("0 переписок · 0 непрочитанных сообщений"));
         assert!(empty.contains("Ваш ответ пока не требуется"));
         assert!(empty.contains("По этим фильтрам переписок нет."));
+        Ok(())
     }
 
     #[test]
-    fn unavailable_thread_message_and_history_recovery_are_outside_mobile_panes() {
-        let directory = directory();
-        let query = Query::from_uri(
-            &"/admin/boosty?view=messages&dialog=12&before=5&unread=1"
-                .parse()
-                .unwrap(),
-        );
+    fn unavailable_thread_message_and_history_recovery_are_outside_mobile_panes()
+    -> anyhow::Result<()> {
+        let directory = directory()?;
+        let query =
+            Query::from_uri(&"/admin/boosty?view=messages&dialog=12&before=5&unread=1".parse()?);
         let render = render_inbox(&directory, None, &query, Locale::En).into_string();
         let (notice, panes) = render
             .split_once(r#"<div class="ed-boosty-inbox__layout">"#)
-            .unwrap();
+            .context("missing inbox layout")?;
         assert!(notice.contains("The conversation is unavailable."));
         assert!(notice.contains(r#"href="/admin/boosty?view=messages&amp;offset=0&amp;unread=1&amp;blog=current&amp;dialog=12">Latest messages</a>"#));
         assert!(notice.contains(r#"id="boosty-inbox-status" role="status" aria-live="polite""#));
@@ -508,28 +509,26 @@ mod tests {
         assert!(!panes.contains(r#"id="boosty-inbox-status""#));
         assert!(!render.contains(r#"data-dialog="12""#));
         assert!(!render.contains("boosty-inbox-compose"));
+        Ok(())
     }
 
     #[test]
-    fn stale_inbox_link_shows_the_account_notice_without_opening_a_thread() {
-        let directory = directory();
+    fn stale_inbox_link_shows_the_account_notice_without_opening_a_thread() -> anyhow::Result<()> {
+        let directory = directory()?;
         let thread = serde_json::from_value(json!({
             "blog": "current",
             "dialog": {"id": "12", "canWrite": true},
             "messages": []
-        }))
-        .unwrap();
+        }))?;
         for blog in ["previous", "current"] {
             let query = Query::from_uri(
-                &format!("/admin/boosty?view=messages&dialog=12&before=5&blog={blog}")
-                    .parse()
-                    .unwrap(),
+                &format!("/admin/boosty?view=messages&dialog=12&before=5&blog={blog}").parse()?,
             );
             let html = render_inbox(&directory, Some(&thread), &query, Locale::En).into_string();
             if blog == "previous" {
                 let (notice, _) = html
                     .split_once(r#"<div class="ed-boosty-inbox__layout">"#)
-                    .unwrap();
+                    .context("missing inbox layout")?;
                 assert!(notice.contains("This link points to a different Boosty account."));
                 assert!(!notice.contains("Latest messages"));
                 assert!(!html.contains("boosty-inbox-compose"));
@@ -542,5 +541,6 @@ mod tests {
                 assert!(html.contains(r#"id="boosty-inbox-compose""#));
             }
         }
+        Ok(())
     }
 }

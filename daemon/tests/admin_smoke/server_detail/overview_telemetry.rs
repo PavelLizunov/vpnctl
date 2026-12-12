@@ -551,7 +551,7 @@ async fn server_detail_tab_labels_copy_contract() {
         ("status", "activity", "Status", "Статус"),
         ("activity", "activity", "Activity", "Активность"),
         ("protocols", "network", "Protocols", "Протоколы"),
-        ("grants", "key-round", "Grants · 0", "Гранты · 0"),
+        ("grants", "key-round", "Grants · 0", "Доступы · 0"),
         ("setup", "settings-2", "Setup", "Настройка"),
     ] {
         for (html, label) in [(&en, en_label), (&ru, ru_label)] {

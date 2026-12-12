@@ -75,7 +75,7 @@ fn navigation_links(active: &str, lang: crate::i18n::Locale, alerts_unacked: u64
     html! {
         @for it in NAV {
             @let current = it.key == active;
-            a.on[current] href=(nav_href(it.key)) aria-current=[current.then_some("location")] {
+            a class=[current.then_some("on")] href=(nav_href(it.key)) aria-current=[current.then_some("location")] {
                 (icon(match it.key {
                     "dashboard" => "layout-dashboard",
                     "monitoring" => "activity",

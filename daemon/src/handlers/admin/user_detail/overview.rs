@@ -85,14 +85,16 @@ pub(super) async fn overview_traffic(
     Some(traffic)
 }
 
+type OverviewFacts<'a> = (
+    Option<&'a vpnctl_inventory::UserLifecycle>,
+    vpnctl_inventory::sqlite::Result<Option<chrono::DateTime<chrono::Utc>>>,
+    &'a vpnctl_inventory::SubAccessAggregates,
+    &'a [vpnctl_inventory::UaCluster],
+);
+
 pub(super) fn user_overview_summary(
     user: &vpnctl_core::User,
-    facts: (
-        Option<&vpnctl_inventory::UserLifecycle>,
-        vpnctl_inventory::sqlite::Result<Option<chrono::DateTime<chrono::Utc>>>,
-        &vpnctl_inventory::SubAccessAggregates,
-        &[vpnctl_inventory::UaCluster],
-    ),
+    facts: OverviewFacts<'_>,
     traffic: Option<&[OverviewTraffic]>,
     inventory: (
         &[vpnctl_core::Server],

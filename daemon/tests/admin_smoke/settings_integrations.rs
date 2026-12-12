@@ -2234,17 +2234,24 @@ async fn settings_telegram_missing_proxy_stays_selected_until_an_explicit_change
     assert_eq!(cfg.language.as_deref(), Some("ru"));
 }
 
+// Keep CREATE and DROP on one connection so repeated trigger names never
+// encounter a stale schema from another pooled connection.
+async fn settings_fixture_connection(dir: &TempDir) -> sqlx::SqliteConnection {
+    use sqlx::Connection as _;
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db"));
+    sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn settings_telegram_and_language_rollback_ignored_or_aborted_writes() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     let inv = s.inv.clone();
     let app = router(s);
-    let db = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
-    )
-    .await
-    .unwrap();
+    let mut db = settings_fixture_connection(&dir).await;
     let telegram = "/admin/settings/telegram";
     let language = "/admin/settings/notification-language";
     let change = "telegram_bot_token=1234567890%3AABCDEFghijklmn&telegram_chat_id=987654321";
@@ -2254,7 +2261,7 @@ async fn settings_telegram_and_language_rollback_ignored_or_aborted_writes() {
             let trigger = format!(
                 "CREATE TRIGGER reject_notification_write BEFORE {event} BEGIN SELECT RAISE({failure}); END"
             );
-            sqlx::query(&trigger).execute(&db).await.unwrap();
+            sqlx::query(&trigger).execute(&mut db).await.unwrap();
             let noop = post_notification_form(
                 &app,
                 telegram,
@@ -2285,13 +2292,13 @@ async fn settings_telegram_and_language_rollback_ignored_or_aborted_writes() {
                 assert!(inv.recent_audit(20).await.unwrap().is_empty());
             }
             sqlx::query("DROP TRIGGER reject_notification_write")
-                .execute(&db)
+                .execute(&mut db)
                 .await
                 .unwrap();
         }
     }
     sqlx::query("DELETE FROM notification_settings WHERE id = 1")
-        .execute(&db)
+        .execute(&mut db)
         .await
         .unwrap();
     for (path, body) in [(telegram, change), (language, "language=ru")] {
@@ -4431,11 +4438,7 @@ async fn admin_timezone_and_public_url_rollback_ignored_or_aborted_writes() {
     let s = state(&dir).await;
     let inv = s.inv.clone();
     let app = router(s);
-    let db = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
-    )
-    .await
-    .unwrap();
+    let mut db = settings_fixture_connection(&dir).await;
     let cases = [
         (
             "/admin/settings/public-url",
@@ -4449,7 +4452,7 @@ async fn admin_timezone_and_public_url_rollback_ignored_or_aborted_writes() {
             let trigger = format!(
                 "CREATE TRIGGER reject_display_write BEFORE {event} BEGIN SELECT RAISE({failure}); END"
             );
-            sqlx::query(&trigger).execute(&db).await.unwrap();
+            sqlx::query(&trigger).execute(&mut db).await.unwrap();
             for (path, unchanged, change) in cases {
                 let response = post_display_setting_form(&app, path, "en", unchanged).await;
                 assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -4466,13 +4469,13 @@ async fn admin_timezone_and_public_url_rollback_ignored_or_aborted_writes() {
                 }
             }
             sqlx::query("DROP TRIGGER reject_display_write")
-                .execute(&db)
+                .execute(&mut db)
                 .await
                 .unwrap();
         }
     }
     sqlx::query("DELETE FROM display_settings WHERE id = 1")
-        .execute(&db)
+        .execute(&mut db)
         .await
         .unwrap();
     for (path, unchanged, change) in cases {
@@ -4488,13 +4491,13 @@ async fn admin_timezone_and_public_url_rollback_ignored_or_aborted_writes() {
     }
     assert!(inv.recent_audit(10).await.unwrap().is_empty());
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM display_settings")
-        .fetch_one(&db)
+        .fetch_one(&mut db)
         .await
         .unwrap();
     assert_eq!(rows, 0);
 
     sqlx::query("DROP TABLE display_settings")
-        .execute(&db)
+        .execute(&mut db)
         .await
         .unwrap();
     for (tab, path, en, ru) in [

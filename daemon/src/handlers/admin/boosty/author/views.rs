@@ -544,14 +544,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn subscriber_detail_explains_empty_sections_in_both_languages() {
+    fn subscriber_detail_explains_empty_sections_in_both_languages() -> serde_json::Result<()> {
         let person = serde_json::from_value(json!({
             "user": {"id": "42", "name": "Test subscriber", "present": true},
             "history": [],
             "events": [],
             "money": []
-        }))
-        .unwrap();
+        }))?;
         for (lang, history, payments, events) in [
             (
                 Locale::En,
@@ -574,17 +573,17 @@ mod tests {
             assert!(rendered.contains(events));
             assert!(!rendered.contains("<table"));
         }
+        Ok(())
     }
 
     #[test]
-    fn subscriber_detail_keeps_populated_records_and_vpn_account_links() {
+    fn subscriber_detail_keeps_populated_records_and_vpn_account_links() -> serde_json::Result<()> {
         let person = serde_json::from_value(json!({
             "user": {"id": "42", "name": "Test subscriber", "present": true},
             "history": [{"observedAt": "2026-01-01T00:00:00Z", "level": "Member", "active": true}],
             "events": [{"source": "events", "title": "Subscription renewed"}],
             "money": [{"source": "donations", "title": "Test payment", "amountMinor": 1500, "currency": "RUB"}]
-        }))
-        .unwrap();
+        }))?;
         let links = account_links(vec![(vpnctl_core::UserId("test-user".into()), 42)]);
         let rendered = person_detail(&person, &links, Locale::En).into_string();
         assert!(rendered.contains(r#"<a href="/admin/users/test-user">test-user</a>"#));
@@ -593,5 +592,6 @@ mod tests {
         assert!(rendered.contains("Subscription renewed"));
         assert!(rendered.contains("Test payment"));
         assert!(rendered.contains("15.00 RUB"));
+        Ok(())
     }
 }

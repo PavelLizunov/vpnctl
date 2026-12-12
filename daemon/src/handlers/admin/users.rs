@@ -217,13 +217,24 @@ pub(crate) async fn users(
             last_activity: entry.last_activity,
         })
         .collect();
-    let sort_kind = match query.sort.as_deref() {
-        Some(
-            sort @ ("id-desc" | "created" | "created-desc" | "activity" | "activity-desc"
-            | "servers" | "servers-desc" | "traffic" | "traffic-asc"),
-        ) => sort,
-        _ => "id",
-    };
+    let sort_kind = query
+        .sort
+        .as_deref()
+        .filter(|&sort| {
+            matches!(
+                sort,
+                "id-desc"
+                    | "created"
+                    | "created-desc"
+                    | "activity"
+                    | "activity-desc"
+                    | "servers"
+                    | "servers-desc"
+                    | "traffic"
+                    | "traffic-asc"
+            )
+        })
+        .unwrap_or("id");
     match sort_kind {
         "id-desc" => pairs.sort_by(|a, b| b.user.id.0.cmp(&a.user.id.0)),
         "created" => pairs.sort_by(|a, b| {
