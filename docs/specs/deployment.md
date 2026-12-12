@@ -314,11 +314,16 @@ configs containing private or preshared keys.
   SQLite creates new WAL/SHM sidecars with the database's private permissions.
   Existing database/sidecar permissions are preserved; group/world access
   produces a warning at open rather than silently changing ownership policy.
-- **Node-proxied GeoIP refresh.** Each compressed download is capped at
-  128 MiB and each decompressed MMDB at 512 MiB on the controller. Oversized
-  responses fail without replacing the installed database. Local SSH attempts
-  share `VPNCTLD_GEOIP_DEADLINE_SECS` (default 480 seconds); exit and handled
-  HUP/INT/TERM signals remove that updater's partial files.
+- **GeoIP refresh.** Both the direct Admin action (`vpnctl geoip-update`) and
+  the node-proxied updater cap each compressed download at 128 MiB and each
+  expanded MMDB at 512 MiB on the controller. The direct updater requires
+  HTTPS, including redirects, and counts streamed bytes even when the reported
+  length is missing or wrong. It tries the current month then the previous
+  month for each database and atomically replaces the installed file only
+  after a successful City or ASN probe. A failed attempt removes only its own
+  partial files and leaves the installed database intact. For the node-proxied
+  updater, local SSH attempts share `VPNCTLD_GEOIP_DEADLINE_SECS` (default
+  480 seconds). Exit and handled HUP/INT/TERM signals remove its partial files.
 - **WgTurn and DNS Tunnel decommission and node cleanup gate.** The WgTurn and
   DNS Tunnel removal release must **NOT** be deployed to production until legacy
   `wgturn.service`, `wg-quick@wgturn-be`, `dns-tunnel.service`, and

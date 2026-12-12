@@ -230,7 +230,11 @@ async fn create_task(api: &Api, job: &Job) -> anyhow::Result<Option<Task>> {
 
 pub(super) async fn create_completed(api: &Api, job: &Job) -> anyhow::Result<bool> {
     if job.create_action_id.is_none() {
-        return Ok(!job.serverspace_create_rejected && known_create_vps(job)?.is_some());
+        ensure!(
+            !job.serverspace_create_rejected,
+            "Serverspace rejected the request but lists an exact candidate. Review or discard it before any new order."
+        );
+        return Ok(known_create_vps(job)?.is_some());
     }
     match create_task(api, job).await?.map(|task| task.state) {
         Some(TaskState::Completed) => Ok(true),
@@ -278,7 +282,7 @@ async fn listed_order(api: &Api, job: &Job, known: Option<&str>) -> anyhow::Resu
 }
 
 pub(super) async fn reconcile_order(job: &mut Job, api: &Api) -> anyhow::Result<bool> {
-    if job.first_request.is_none() || job.serverspace_create_rejected {
+    if job.first_request.is_none() {
         return Ok(false);
     }
     let task = create_task(api, job).await?;

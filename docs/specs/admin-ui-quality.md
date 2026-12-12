@@ -20,6 +20,22 @@
     stays in progress until the next phase starts; only terminal `ok` completes
     the last phase. Repeated phase events and errors never mark it complete.
 
+### Display timezone
+
+Settings → Appearance keeps the saved IANA timezone selected even when it is
+outside the suggested list. `POST /admin/settings/timezone` requires one
+explicit `tz=<value>` form field. Decode names and values once. Missing,
+bare, unknown or duplicate fields (including encoded aliases), invalid
+encoding and invalid timezones return a localised HTTP 400 without echoing
+the input or changing the setting.
+
+Compare the saved name inside a write transaction. Saving the same name
+skips the update and audit. Each change updates the singleton once and writes
+one `settings.timezone.set` event by `admin` for `display` with the `timezone`
+payload. A missing singleton or any failed or ignored write rolls back and
+returns an opaque HTTP 500. Refresh the display cache only after success,
+then redirect to `/admin/settings/appearance#timezone-section` with HTTP 303.
+
 ## 2. The six layers
 
 | # | Layer | Catches | Misses |

@@ -153,9 +153,38 @@ async fn search_empty_q_renders_prompt_no_groups() {
         "search form must render"
     );
     assert!(
-        !html.contains("hits across") && !html.contains("совпадений"),
-        "no group summary when q is empty"
+        html.contains(r#"<label class="ed-sr-only" for="admin-search-query">Search query</label>"#)
     );
+    assert!(html.contains("Find <em>an entry</em>"));
+    assert!(
+        !html.contains("<em>matches</em>") && !html.contains("/admin/audit?target="),
+        "empty search must omit the submitted-query heading and result summary"
+    );
+}
+
+#[tokio::test]
+async fn search_localizes_match_counts() {
+    let dir = TempDir::new().unwrap();
+    let st = state(&dir).await;
+    seed(&st.inv, 0, 4, &[]).await;
+    let app = router(st);
+
+    for (query, expected) in [
+        ("u0", "1 <em>совпадение</em>"),
+        ("u", "4 <em>совпадения</em>"),
+        ("missing", "0 <em>совпадений</em>"),
+    ] {
+        let html = fetch_html_with_cookie(
+            app.clone(),
+            &format!("/admin/search?q={query}"),
+            "vpnctl_lang=ru",
+        )
+        .await;
+        assert!(html.contains(expected), "missing {expected}");
+    }
+
+    let english = fetch_html_with_cookie(app, "/admin/search?q=u0", "vpnctl_lang=en").await;
+    assert!(english.contains("1 <em>match</em>"));
 }
 
 #[tokio::test]

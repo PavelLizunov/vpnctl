@@ -36,7 +36,7 @@ async fn admin_delivery_tip_distinguishes_sub_token_and_app_config_links_in_both
             ),
             (
                 "vpnctl_lang=ru",
-                "Приложение опрашивает этот URL по расписанию. Ротация sub-token мгновенно делает ссылки с ним недействительными; ссылки app-config используют device_id и остаются без изменений.",
+                "Приложение обновляет настройки по расписанию. Если заменить ключ подписки, старые ссылки с этим ключом перестанут работать. Ссылки на настройки приложения сохранятся.",
             ),
         ] {
             let html =
@@ -483,6 +483,10 @@ async fn admin_user_detail_flow_a_card_uses_share_link_card_with_copy_textarea()
         html.contains("data-select-on-click"),
         "share_link_card textarea must carry data-select-on-click for the admin.js wiring"
     );
+    assert!(html.contains(r#"aria-label="Import link""#));
+    assert!(html.contains("minmax(min(100%, 340px), 1fr)"));
+    assert!(html.contains("width: min(100%, 246px)"));
+    assert!(html.contains("flex: 1 1 170px;"));
     assert!(
         !html.contains("onclick="),
         "no inline event handlers — the CSP refuses them silently"
@@ -839,7 +843,7 @@ async fn v2_user_delivery_renders_subscription_recap() {
         .unwrap()
         .0;
     let link = recap
-        .split_once(r#"href="/admin/users/u0">"#)
+        .split_once(r#"href="/admin/users/u0" aria-label="QR on Overview">"#)
         .unwrap()
         .1
         .split_once("</a>")

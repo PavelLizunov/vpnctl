@@ -760,39 +760,39 @@ pub fn render_alert(
                 .get("auth")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            if auth {
+            let impact = pick(
+                loc,
+                "New and returning subscribers may still be waiting for VPN access. Users whose subscriptions expired may still have access.".into(),
+                "Новые подписчики и те, кто возобновил подписку, могут пока оставаться без доступа к VPN. У тех, чья подписка истекла, доступ может сохраниться.".into(),
+            );
+            let (title, action) = if auth {
                 (
                     pick(
                         loc,
-                        "Boosty bridge — credentials dead".into(),
-                        "Boosty-мост — креды недействительны".into(),
+                        "Check the Boosty account connection".into(),
+                        "Проверьте подключение к Boosty".into(),
                     ),
                     pick(
                         loc,
-                        "Boosty auth failed and the bridge cannot self-heal: the stored refresh token was consumed or revoked. New subscribers are NOT being enabled.".into(),
-                        "Авторизация Boosty упала, и мост не восстановится сам: сохранённый refresh-токен использован или отозван. Новые подписчики НЕ включаются.".into(),
+                        "Open /admin/boosty?view=sync in Admin and follow the Quick Connect steps. Check the blog name, then select “Connect and sync” to confirm.".into(),
+                        "В панели управления откройте /admin/boosty?view=sync и следуйте инструкции в разделе «Быстрое подключение в 1 клик». Проверьте название блога и подтвердите подключение кнопкой «Подключить и синхронизировать».".into(),
                     ),
-                    Some(pick(
-                        loc,
-                        "Paste a fresh refresh token + device id on /admin/boosty.".into(),
-                        "Вставь свежий refresh token + device id на /admin/boosty.".into(),
-                    )),
                 )
             } else {
                 (
                     pick(
                         loc,
-                        "Boosty sync failed".into(),
-                        "Boosty-синк упал".into(),
+                        "Boosty subscription sync did not finish".into(),
+                        "Не удалось завершить синхронизацию подписок Boosty".into(),
                     ),
                     pick(
                         loc,
-                        "The subscriber-roster sync failed (network / Boosty API). Usually transient — the next tick retries automatically.".into(),
-                        "Синхронизация ростера подписчиков упала (сеть / API Boosty). Обычно временно — следующий тик повторит сам.".into(),
+                        "Open /admin/boosty?view=sync in Admin. Check that the blog name is correct, the Boosty account is connected and sync is enabled. Then select “Sync now”.".into(),
+                        "В панели управления откройте /admin/boosty?view=sync. Убедитесь, что название блога указано верно, аккаунт Boosty подключён и синхронизация включена. Затем нажмите «Синхронизировать».".into(),
                     ),
-                    None,
                 )
-            }
+            };
+            (title, impact, Some(action))
         }
 
         other => {

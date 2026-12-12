@@ -170,7 +170,12 @@ pub(super) async fn preflight(
     )
     .await?;
     ensure!(
-        result.ok && result.record.is_some() == domain.is_some(),
+        result.ok
+            && result.record.is_some() == domain.is_some()
+            && result
+                .record
+                .as_ref()
+                .is_none_or(|record| record.ip == old_ip),
         "Probe route and DNS preflight did not pass."
     );
     Ok(result.record)

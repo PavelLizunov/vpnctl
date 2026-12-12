@@ -435,7 +435,12 @@ impl Api {
             "ServersCamp VPS lookup returned HTTP {}.",
             status.as_u16()
         );
-        Ok(Some(parse(&data)?))
+        let vm: Vps = parse(&data)?;
+        ensure!(
+            vm.id == id,
+            "ServersCamp returned a different VPS identifier."
+        );
+        Ok(Some(vm))
     }
 
     pub(super) async fn preflight(

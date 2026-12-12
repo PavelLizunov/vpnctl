@@ -29,6 +29,8 @@ serving.
   be staged. An inconclusive response keeps the saved attempt open. Admin
   can close a definitively rejected request after complete absence read-back,
   or a failed or canceled create task after that read-back and 24 hours.
+  If read-back finds the exact candidate after a rejection, Admin exposes
+  its identity for inspection or discard and pauses before staging.
 - After cutover, verify the active candidate and exact original identity
   again. Record removal intent before the DELETE. Read any accepted task
   and require disappearance from both detail and complete inventory

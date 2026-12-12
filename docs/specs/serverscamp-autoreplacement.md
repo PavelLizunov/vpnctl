@@ -16,18 +16,31 @@ itself be replaced under its own policy. See
 
 Every two minutes, a trusted helper first verifies its direct egress and then
 checks SSH and every configured TCP VPN port on the original IPv4 from the
-client route. Three consecutive all-timeout rounds are required. Control
-failure, a port answering or refusing the connection, no configured VPN
-ports, or recent recorded activity resets the evidence. Traffic in the last
-six minutes is reported as active, observed zero, or missing. Missing samples
-are never described as zero. The provider must still report the bound VPS
-running. The worker rechecks the trigger before sending a paid order alongside
-the original or issuing a one-slot delete. If the trigger clears before an
-order or deletion intent, the worker cancels and restores any held DNS and
-subscription delivery. One-slot deletion records its intent and sends the
-request in the same worker step. After an uncertain deletion, the worker
-keeps delivery held and checks for confirmed release of the slot. The job
-can continue when both the provider and DNS confirm the old endpoint is gone.
+client route. Three consecutive all-timeout rounds on the same port set are
+required. Control failure, a port answering or refusing the connection, a
+change to the port set or recent recorded activity resets the evidence. An
+empty port set cannot trigger a job. Traffic in the last six minutes is
+reported as active, observed zero, or missing. The provider must still
+report the bound VPS running. The worker rechecks the trigger and port set
+before sending a paid order alongside the original or issuing a one-slot
+delete. A saved automatic job without the original port set cannot authorize
+a new mutation. Before the first intent, cancel it and let the enabled policy
+collect three fresh rounds under its normal cooldown. Keep committed intents
+available for read-back. Deletion and purchase have separate intents. After
+confirmed one-slot removal, never probe the missing endpoint. With the saved
+port set the approved order can proceed. Without it, keep delivery held and
+require explicit operator approval for this purchase before recording the
+first order request. A saved order still reconciles under its original key.
+
+After gateway and outage checks, the worker verifies the original VPS
+identity and running state, the approved price, stock and balance again.
+It checks the inventory revision before recording the deletion intent and
+sends the DELETE in the same worker step. If the trigger clears or these
+checks fail before intent, the worker cancels. It restores held DNS and
+subscription delivery when it can still verify the original endpoint.
+After an uncertain deletion, the worker keeps delivery held and checks
+for confirmed release of the slot. The job can continue when both the
+provider and DNS confirm the old endpoint is gone.
 
 ## Interface and data contract
 
@@ -56,6 +69,13 @@ can continue when both the provider and DNS confirm the old endpoint is gone.
 - Check enabled, off and unavailable states in the Fleet row.
 - Prove that idle, an unreachable verifier, TCP refusal, recent activity,
   ambiguous identity and a single failed round cannot queue a job.
+- Confirm that source or quote drift at the final one-slot check cancels
+  before any DELETE and preserves the DNS recovery path.
+- Load a legacy job with no saved ports at preflight, before a parallel order
+  and before a one-slot delete. Verify cancellation without provider writes.
+  Verify reconciliation of existing intents. After confirmed removal, count
+  zero paid requests without evidence or approval, then one for the explicitly
+  approved attempt. Verify that saved port evidence permits the normal order.
 - Prove job, alert, cooldown and daily cap commit together and survive restart.
   Prove a concurrent start or changed policy cannot create a second job.
 - Prove a ServersCamp source with a configured SSH gateway and a direct client

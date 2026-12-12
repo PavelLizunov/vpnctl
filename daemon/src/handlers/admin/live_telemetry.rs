@@ -128,8 +128,9 @@ pub(super) fn flow_total<'a>(
 #[derive(Default)]
 pub(super) struct Presence {
     per_user: HashMap<String, BTreeMap<String, usize>>,
-    has_snapshot: bool,
-    applicable: bool,
+    fresh: usize,
+    eligible: usize,
+    has_unattributed_flows: bool,
 }
 
 impl Presence {
@@ -142,11 +143,11 @@ impl Presence {
             .into_iter()
             .filter(|s| s.kernels.iter().any(|k| k.0 == "sing-box"))
         {
-            result.applicable = true;
+            result.eligible += 1;
             let Some(snapshot) = cache.get_live(&server.id) else {
                 continue;
             };
-            result.has_snapshot = true;
+            result.fresh += 1;
             for flow in &snapshot.snapshot.connections {
                 if let Some(user) = connection_user(flow) {
                     *result
@@ -155,6 +156,8 @@ impl Presence {
                         .or_default()
                         .entry(server.id.0.clone())
                         .or_default() += 1;
+                } else {
+                    result.has_unattributed_flows = true;
                 }
             }
         }
@@ -174,20 +177,39 @@ impl Presence {
             .map_or(0, |counts| counts.values().sum())
     }
 
+    pub(super) fn coverage(&self, lang: Locale) -> String {
+        let hint = tr(
+            lang,
+            "Fresh Clash snapshots on sing-box nodes",
+            "Свежие снимки Clash на узлах sing-box",
+        );
+        let scope = format!("{hint} · {}/{}", self.fresh, self.eligible);
+        if self.has_unattributed_flows {
+            let note = tr(
+                lang,
+                "Some flows have no known user",
+                "У части потоков пользователь не определён",
+            );
+            format!("{scope} · {note}")
+        } else {
+            scope
+        }
+    }
+
     pub(super) fn badge(&self, user: &UserId, lang: Locale) -> Markup {
         let count = self.count(user);
         html! {
             @if count > 0 {
-                span.ed-stat.ed-stat--active {
+                span.ed-stat.ed-stat--active title=(self.coverage(lang)) {
                     (super::icons::icon("circle"))
                     (tr(lang, "online", "онлайн")) " · " (count) " "
                     (crate::i18n::noun_for(lang, count as u64, "sing-box flow", "sing-box flows", "поток sing-box", "потока sing-box", "потоков sing-box"))
                 }
             } @else {
-                span.ed-stat.ed-stat--unknown {
-                    @if self.has_snapshot {
+                span.ed-stat.ed-stat--unknown title=(self.coverage(lang)) {
+                    @if self.fresh > 0 {
                         (tr(lang, "No user flows observed in sing-box", "Потоки пользователя в sing-box не замечены"))
-                    } @else if self.applicable {
+                    } @else if self.eligible > 0 {
                         (tr(lang, "No fresh sing-box data", "Нет свежих данных sing-box"))
                     } @else {
                         (observation_label(None, lang))

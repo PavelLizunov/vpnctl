@@ -1,7 +1,11 @@
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use vpnctl_core::shell::single_quote;
 
 use crate::ssh_subprocess::SubprocessSshTransport;
-use vpnctl_core::shell::single_quote;
 
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
@@ -41,38 +45,29 @@ pub enum AlertSinkError {
 
 pub fn classify_ssh_failure(stderr: &str) -> String {
     if stderr.contains("Permission denied (publickey") {
-        format!(
-            "deploy SSH key not authorised on the proxy server. \
-             Open the server detail page → «Deploy SSH key — push to this server» \
-             section → click «push deploy key» (uses VPNCTLD_REFERENCE_SSH_KEY \
-             if set, or asks for root password). \
-             Raw error: {stderr}"
-        )
+        "deploy SSH key not authorised on the proxy server. \
+         Open the server detail page → «Deploy SSH key — push to this server» \
+         section → click «push deploy key» (uses VPNCTLD_REFERENCE_SSH_KEY \
+         if set, or asks for root password)."
     } else if stderr.contains("Connection refused") {
-        format!(
-            "SSH connection refused — the server's sshd isn't listening on the \
-             configured port. Check the server's `ssh_port` on /admin/servers/<id> \
-             matches what's actually open. Raw error: {stderr}"
-        )
-    } else if stderr.contains("Connection timed out") || stderr.contains("Connection timeout") {
-        format!(
-            "SSH connection timed out — proxy server unreachable from the daemon. \
-             Likely causes: server is down, firewall blocking the daemon's outbound, \
-             wrong address on /admin/servers/<id>. Raw error: {stderr}"
-        )
+        "SSH connection refused — the server's sshd isn't listening on the \
+         configured port. Check the server's `ssh_port` on /admin/servers/<id> \
+         matches what's actually open."
+    } else if stderr.contains("Connection timed out")
+        || stderr.contains("Connection timeout")
+        || stderr.contains("(remote command killed)")
+    {
+        "SSH connection or command timed out — check whether the proxy server \
+         is reachable and can connect to Telegram."
     } else if stderr.contains("Host key verification failed") {
-        format!(
-            "SSH host-key mismatch — the server's host key changed since the daemon \
-             first connected. Verify the new fingerprint via console then update on \
-             /admin/servers/<id> (Trusted host fingerprint section). Raw error: {stderr}"
-        )
+        "SSH host-key mismatch — the server's host key changed since the daemon \
+         first connected. Verify the new fingerprint via console then update on \
+         /admin/servers/<id> (Trusted host fingerprint section)."
     } else {
-        format!(
-            "SSH transport failed: {stderr} \
-             (deploy key authorised on the proxy server? \
-             server reachable on its SSH port?)"
-        )
+        "SSH transport failed (deploy key authorised on the proxy server? \
+         server reachable on its SSH port?)"
     }
+    .into()
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -109,14 +104,9 @@ pub struct TelegramSink {
 impl std::fmt::Debug for TelegramSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TelegramSink")
-            .field("token", &format!("•••• ({} chars)", self.token.len()))
-            .field("chat_id", &self.chat_id)
-            .field("proxy", &self.proxy)
-            .field(
-                "via_ssh",
-                &self.via_ssh.as_ref().map(|_| "<SubprocessSshTransport>"),
-            )
-            .finish()
+            .field("http_proxy_configured", &self.proxy.is_some())
+            .field("via_ssh", &self.via_ssh.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -171,34 +161,39 @@ impl TelegramSink {
         Self::new(token, chat_id, proxy)
     }
 
-    fn redact_token(&self, s: &str) -> String {
-        if self.token.is_empty() {
-            return s.to_string();
+    fn curl_config(&self, method: &str, body_json: &str, proxy: Option<&str>) -> Vec<u8> {
+        let url = curl_config_value(&format!(
+            "https://api.telegram.org/bot{}/{method}",
+            self.token
+        ));
+        let body = curl_config_value(body_json);
+        let mut config = format!(
+            "silent\n\
+             connect-timeout = 10\n\
+             max-time = 20\n\
+             max-filesize = {MAX_RESPONSE_BYTES}\n\
+             request = POST\n\
+             header = \"Content-Type: application/json\"\n\
+             write-out = \"\\n%{{http_code}}\"\n\
+             url = \"{url}\"\n\
+             data-raw = \"{body}\"\n"
+        );
+        if let Some(proxy) = proxy {
+            config.push_str(&format!("proxy = \"{}\"\n", curl_config_value(proxy)));
         }
-        let last4: &str = self
-            .token
-            .get(self.token.len().saturating_sub(4)..)
-            .unwrap_or("");
-        s.replace(&self.token, &format!("••••{last4}"))
-    }
-
-    fn curl_config(&self, method: &str) -> Vec<u8> {
-        let url = format!("https://api.telegram.org/bot{}/{method}", self.token)
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\r', "\\r")
-            .replace('\n', "\\n");
-        format!("url = \"{url}\"\n").into_bytes()
+        config.into_bytes()
     }
 
     pub fn build_remote_curl_invocation(&self, method: &str, body_json: &str) -> (String, Vec<u8>) {
-        let cmd = format!(
-            "curl -sS --connect-timeout 10 --max-time 20 -X POST \
-             -H 'Content-Type: application/json' --data {body} -K -",
-            body = single_quote(body_json),
-        );
-        let stdin = self.curl_config(method);
-        (cmd, stdin)
+        // Keep the response bounded even with curl versions that enforce
+        // --max-filesize only when Content-Length is known.
+        let limit = MAX_SSH_OUTPUT_BYTES + 1;
+        let cmd =
+            format!("{{ curl -q -K - 2>/dev/null; printf '\\n%03d' \"$?\"; }} | head -c {limit}");
+        (
+            format!("sh -c {}", single_quote(&cmd)),
+            self.curl_config(method, body_json, None),
+        )
     }
 
     pub fn build_curl_local_invocation(
@@ -206,115 +201,198 @@ impl TelegramSink {
         method: &str,
         body_json: &str,
     ) -> (Vec<String>, Vec<u8>) {
-        let mut args: Vec<String> = vec![
-            "-sS".into(),
-            "--connect-timeout".into(),
-            "10".into(),
-            "--max-time".into(),
-            "20".into(),
-            "-X".into(),
-            "POST".into(),
-            "-H".into(),
-            "Content-Type: application/json".into(),
-            "--data".into(),
-            body_json.into(),
-        ];
-        if let Some(p) = &self.proxy {
-            args.push("--proxy".into());
-            args.push(p.clone());
-        }
-        args.push("-K".into());
-        args.push("-".into());
-        let stdin = self.curl_config(method);
-        (args, stdin)
+        let args = ["-q", "-K", "-"].map(String::from).to_vec();
+        (
+            args,
+            self.curl_config(method, body_json, self.proxy.as_deref()),
+        )
     }
 
     async fn call(
         &self,
         method: &str,
         body_json: &str,
-    ) -> Result<serde_json::Value, AlertSinkError> {
-        let response_body: String = if let Some(ssh) = &self.via_ssh {
+    ) -> Result<TelegramResponse, AlertSinkError> {
+        if let Some(ssh) = &self.via_ssh {
             let (remote_cmd, stdin) = self.build_remote_curl_invocation(method, body_json);
-            let bytes = ssh.exec_with_stdin(&remote_cmd, stdin).await.map_err(|e| {
-                let redacted = self.redact_token(&e.to_string());
+            let output = ssh.exec_with_stdin(&remote_cmd, stdin).await.map_err(|e| {
                 AlertSinkError::NonZeroExit {
                     tool: "ssh-then-curl",
                     code: None,
-                    stderr: classify_ssh_failure(&redacted),
+                    stderr: classify_ssh_failure(&e.to_string()),
                 }
             })?;
-            String::from_utf8_lossy(&bytes).into_owned()
+            if output.len() > MAX_SSH_OUTPUT_BYTES {
+                return Err(response_too_large());
+            }
+            let (response, curl_exit) = split_status(&output).ok_or_else(|| {
+                delivery_error(
+                    "ssh-then-curl",
+                    None,
+                    "missing or invalid remote curl status",
+                )
+            })?;
+            if curl_exit != 0 {
+                return Err(curl_failure("ssh-then-curl", Some(curl_exit)));
+            }
+            parse_telegram_response(response)
         } else {
             let (args, stdin) = self.build_curl_local_invocation(method, body_json);
-            let res = tokio::task::spawn_blocking(move || {
-                use std::io::Write;
-                let mut child = Command::new("curl")
-                    .args(&args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
-                if let Some(mut sin) = child.stdin.take() {
-                    sin.write_all(&stdin)?;
-                    drop(sin);
-                } else {
-                    return Err::<std::process::Output, std::io::Error>(std::io::Error::other(
-                        "curl stdin pipe missing (Stdio::piped was ignored?)",
-                    ));
-                }
-                child.wait_with_output()
-            })
-            .await
-            .map_err(|e| AlertSinkError::Spawn {
-                tool: "curl",
-                source: std::io::Error::other(format!("tokio spawn_blocking JoinError: {e}")),
-            })?
-            .map_err(|e| AlertSinkError::Spawn {
-                tool: "curl",
-                source: e,
-            })?;
-
-            if !res.status.success() {
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                let truncated: String = stderr.chars().take(200).collect();
-                return Err(AlertSinkError::NonZeroExit {
-                    tool: "curl",
-                    code: res.status.code(),
-                    stderr: self.redact_token(&truncated),
-                });
-            }
-            String::from_utf8_lossy(&res.stdout).into_owned()
-        };
-
-        const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-        let trimmed: String = if response_body.len() > MAX_RESPONSE_BYTES {
-            tracing::warn!(
-                target = "vpnctld::alert_sink",
-                got_bytes = response_body.len(),
-                cap = MAX_RESPONSE_BYTES,
-                "Telegram response body exceeded cap; truncating"
-            );
-            response_body.chars().take(MAX_RESPONSE_BYTES).collect()
-        } else {
-            response_body.clone()
-        };
-        let parsed: serde_json::Value =
-            serde_json::from_str(&trimmed).unwrap_or(serde_json::Value::Null);
-        let ok_field = parsed.get("ok").and_then(serde_json::Value::as_bool);
-        if ok_field != Some(true) {
-            let truncated: String = response_body.chars().take(200).collect();
-            return Err(AlertSinkError::NonZeroExit {
-                tool: "telegram-api",
-                code: Some(200),
-                stderr: format!("logical error from api.telegram.org: {truncated}"),
-            });
+            let response = run_local_curl(&args, stdin).await?;
+            parse_telegram_response(&response)
         }
-        Ok(parsed
-            .get("result")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null))
     }
+}
+
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const RESPONSE_LIMIT_MESSAGE: &str = "response exceeds the 64 KiB byte limit";
+// Each status is a newline and three ASCII digits.
+const STATUS_BYTES: usize = 4;
+const MAX_CURL_OUTPUT_BYTES: usize = MAX_RESPONSE_BYTES + STATUS_BYTES;
+const MAX_SSH_OUTPUT_BYTES: usize = MAX_CURL_OUTPUT_BYTES + STATUS_BYTES;
+
+fn curl_config_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+fn delivery_error(
+    tool: &'static str,
+    code: Option<i32>,
+    message: impl Into<String>,
+) -> AlertSinkError {
+    AlertSinkError::NonZeroExit {
+        tool,
+        code,
+        stderr: message.into(),
+    }
+}
+
+fn response_too_large() -> AlertSinkError {
+    delivery_error("telegram-api", None, RESPONSE_LIMIT_MESSAGE)
+}
+
+fn curl_failure(tool: &'static str, code: Option<i32>) -> AlertSinkError {
+    let reason = match code {
+        Some(5 | 6) => "could not resolve proxy or destination",
+        Some(7) => "could not connect",
+        Some(28) => "request timed out",
+        Some(35 | 60) => "TLS connection or certificate verification failed",
+        Some(63) => RESPONSE_LIMIT_MESSAGE,
+        _ => "request failed",
+    };
+    delivery_error(tool, code, reason)
+}
+
+fn curl_io_error(source: std::io::Error) -> AlertSinkError {
+    AlertSinkError::Spawn {
+        tool: "curl",
+        source,
+    }
+}
+
+async fn run_local_curl(args: &[String], stdin: Vec<u8>) -> Result<Vec<u8>, AlertSinkError> {
+    let mut child = Command::new("curl")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(curl_io_error)?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| curl_io_error(std::io::Error::other("curl stdin pipe missing")))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| curl_io_error(std::io::Error::other("curl stdout pipe missing")))?
+        .take((MAX_CURL_OUTPUT_BYTES + 1) as u64);
+    let mut output = Vec::new();
+    let (written, read) = tokio::join!(
+        async move { input.write_all(&stdin).await },
+        stdout.read_to_end(&mut output),
+    );
+    read.map_err(curl_io_error)?;
+    if output.len() > MAX_CURL_OUTPUT_BYTES {
+        return Err(response_too_large());
+    }
+    let status = child.wait().await.map_err(curl_io_error)?;
+    if !status.success() {
+        return Err(curl_failure("curl", status.code()));
+    }
+    written.map_err(curl_io_error)?;
+    Ok(output)
+}
+
+fn split_status(output: &[u8]) -> Option<(&[u8], i32)> {
+    let (body, suffix) = output.split_at_checked(output.len().checked_sub(STATUS_BYTES)?)?;
+    let status = suffix.strip_prefix(b"\n")?;
+    if !status.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let code = std::str::from_utf8(status).ok()?.parse().ok()?;
+    Some((body, code))
+}
+
+struct TelegramResponse {
+    status: i32,
+    result: Value,
+}
+
+impl TelegramResponse {
+    fn message_id(&self) -> Option<i64> {
+        self.result.get("message_id")?.as_i64().filter(|id| *id > 0)
+    }
+
+    fn invalid_result(&self, message: &'static str) -> AlertSinkError {
+        delivery_error("telegram-api", Some(self.status), message)
+    }
+}
+
+fn parse_telegram_response(output: &[u8]) -> Result<TelegramResponse, AlertSinkError> {
+    if output.len() > MAX_CURL_OUTPUT_BYTES {
+        return Err(response_too_large());
+    }
+    let (body, status) = split_status(output)
+        .filter(|(_, status)| (100..=599).contains(status))
+        .ok_or_else(|| delivery_error("telegram-api", None, "missing or invalid HTTP status"))?;
+    let mut parsed = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    let ok = parsed.get("ok").and_then(Value::as_bool);
+    if ok == Some(false) {
+        let reason = match parsed.get("error_code").and_then(Value::as_i64) {
+            Some(code) if (100..=599).contains(&code) => {
+                format!("Telegram rejected the request (API code {code})")
+            }
+            _ => "Telegram rejected the request".into(),
+        };
+        return Err(delivery_error("telegram-api", Some(status), reason));
+    }
+    if !(200..300).contains(&status) {
+        return Err(delivery_error(
+            "telegram-api",
+            Some(status),
+            "HTTP request failed",
+        ));
+    }
+    if ok != Some(true) {
+        return Err(delivery_error(
+            "telegram-api",
+            Some(status),
+            "invalid Telegram response",
+        ));
+    }
+    Ok(TelegramResponse {
+        status,
+        result: parsed
+            .get_mut("result")
+            .map(std::mem::take)
+            .unwrap_or_default(),
+    })
 }
 
 #[async_trait::async_trait]
@@ -334,21 +412,19 @@ impl AlertSink for TelegramSink {
             "disable_notification": silent,
         })
         .to_string();
-        let result = self.call("sendMessage", &body).await?;
-        Ok(result
-            .get("message_id")
-            .and_then(serde_json::Value::as_i64)
-            .map(|id| id.to_string()))
+        let response = self.call("sendMessage", &body).await?;
+        let id = response
+            .message_id()
+            .ok_or_else(|| response.invalid_result("sendMessage returned no usable message_id"))?;
+        Ok(Some(id.to_string()))
     }
 
     async fn edit_text(&self, message_id: &str, text: &str) -> Result<(), AlertSinkError> {
-        let mid: i64 = message_id
-            .parse()
-            .map_err(|_| AlertSinkError::NonZeroExit {
-                tool: "telegram-api",
-                code: None,
-                stderr: format!("non-numeric message_id {message_id:?}; cannot edit"),
-            })?;
+        let mid = message_id
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| delivery_error("telegram-api", None, "invalid message_id for edit"))?;
         let body = serde_json::json!({
             "chat_id": self.chat_id,
             "message_id": mid,
@@ -357,8 +433,11 @@ impl AlertSink for TelegramSink {
             "disable_web_page_preview": true,
         })
         .to_string();
-        self.call("editMessageText", &body).await?;
-        Ok(())
+        let response = self.call("editMessageText", &body).await?;
+        if response.result.as_bool() == Some(true) || response.message_id() == Some(mid) {
+            return Ok(());
+        }
+        Err(response.invalid_result("editMessageText returned an invalid result"))
     }
 
     fn name(&self) -> &'static str {
@@ -442,158 +521,110 @@ mod tests {
         }
     }
 
+    const FAKE_TOKEN: &str = "543210:TestFixtureOnlyToken";
+    const FAKE_CHAT: &str = "@test_private_channel";
+    const FAKE_PROXY: &str = "http://fixture-user:fixture-password@proxy.invalid:3128";
+    const FAKE_MESSAGE: &str = "private test message 💡";
+
+    fn curl_config_entry(config: &str, name: &str) -> Option<String> {
+        let prefix = format!("{name} = ");
+        config.lines().find_map(|line| {
+            line.strip_prefix(&prefix)
+                .map(|quoted| serde_json::from_str(quoted).unwrap())
+        })
+    }
+
+    fn proxied_sink() -> TelegramSink {
+        TelegramSink::new(FAKE_TOKEN.into(), FAKE_CHAT.into(), Some(FAKE_PROXY.into())).unwrap()
+    }
+
     #[test]
-    fn curl_config_escapes_method_without_adding_directives() {
+    fn curl_config_escapes_method_body_and_proxy_without_adding_directives() {
+        let proxy = "http://proxy.invalid\"\r\nnext\nurl = \"fixture.invalid\"\\";
         let sink =
-            TelegramSink::new("123456:AAAAAAAAAAAAAAAAAAAA".into(), "987".into(), None).unwrap();
-        let method = "sendMessage\"\r\nnext\noutput = \"/tmp/key\"\\";
-        let (_, local) = sink.build_curl_local_invocation(method, "{}");
-        let (_, remote) = sink.build_remote_curl_invocation(method, "{}");
-        assert_eq!(local, remote);
-        let config = String::from_utf8(local).unwrap();
-        assert_eq!(config.lines().count(), 1);
-        assert_eq!(config.matches('\r').count(), 0);
-        assert_eq!(config.matches('\n').count(), 1);
-        assert!(config.contains(r#"sendMessage\"\r\nnext\noutput = \"/tmp/key\"\\"#));
+            TelegramSink::new(FAKE_TOKEN.into(), FAKE_CHAT.into(), Some(proxy.into())).unwrap();
+        let method = "sendMessage\"\r\nnext\noutput = \"/tmp/fixture\"\\";
+        let body = "fixture \"\r\nnext\noutput = \"/tmp/fixture\"\\";
+        let (_, local) = sink.build_curl_local_invocation(method, body);
+        let (_, remote) = sink.build_remote_curl_invocation(method, body);
+        let local = String::from_utf8(local).unwrap();
+        let remote = String::from_utf8(remote).unwrap();
+        for config in [&local, &remote] {
+            assert!(
+                !config
+                    .lines()
+                    .any(|line| line.starts_with("next") || line.starts_with("output"))
+            );
+            assert_eq!(
+                curl_config_entry(config, "url").unwrap(),
+                format!("https://api.telegram.org/bot{FAKE_TOKEN}/{method}"),
+            );
+            assert_eq!(curl_config_entry(config, "data-raw").as_deref(), Some(body));
+        }
+        assert_eq!(curl_config_entry(&local, "proxy").as_deref(), Some(proxy));
+        assert_eq!(curl_config_entry(&remote, "proxy"), None);
     }
 
     #[test]
-    fn local_invocation_argv_contains_no_token() {
-        let s = TelegramSink::new(
-            "1234567890:SECRETTOKEN".into(),
-            "@test_channel".into(),
-            None,
-        )
-        .unwrap();
-        let (args, stdin) = s.build_curl_local_invocation("sendMessage", r#"{"x":1}"#);
-        let joined = args.join(" ");
-        assert!(
-            !joined.contains("1234567890:SECRETTOKEN"),
-            "token MUST NOT appear in argv: {joined}"
-        );
-        let stdin_str = std::str::from_utf8(&stdin).unwrap();
-        assert!(
-            stdin_str.contains("1234567890:SECRETTOKEN"),
-            "token MUST appear in stdin config: {stdin_str:?}"
-        );
-        assert!(args.iter().any(|a| a == "POST"));
-        assert!(args.iter().any(|a| a == "Content-Type: application/json"));
-        let k_pos = args
-            .iter()
-            .position(|a| a == "-K")
-            .expect("must include -K");
+    fn curl_invocations_keep_request_and_credentials_in_stdin() {
+        let sink = proxied_sink();
+        let body = serde_json::json!({
+            "chat_id": FAKE_CHAT,
+            "message_id": 42,
+            "text": format!("{FAKE_MESSAGE} \"quote\" 'apostrophe' \\escape\nsecond line"),
+        })
+        .to_string();
+        let (args, local) = sink.build_curl_local_invocation("editMessageText", &body);
+        let (cmd, remote) = sink.build_remote_curl_invocation("editMessageText", &body);
+        assert_eq!(args, ["-q", "-K", "-"]);
+        assert!(cmd.contains("curl -q -K -"));
+        for secret in [FAKE_TOKEN, FAKE_CHAT, FAKE_PROXY, FAKE_MESSAGE] {
+            assert!(!args.iter().any(|arg| arg.contains(secret)));
+            assert!(!cmd.contains(secret));
+        }
+        let local = String::from_utf8(local).unwrap();
+        let remote = String::from_utf8(remote).unwrap();
+        let url = format!("https://api.telegram.org/bot{FAKE_TOKEN}/editMessageText");
+        for config in [&local, &remote] {
+            assert_eq!(
+                curl_config_entry(config, "url").as_deref(),
+                Some(url.as_str())
+            );
+            assert_eq!(
+                curl_config_entry(config, "data-raw").as_deref(),
+                Some(body.as_str())
+            );
+            assert_eq!(
+                curl_config_entry(config, "header").as_deref(),
+                Some("Content-Type: application/json"),
+            );
+            // The fake curl supplies this suffix even if the real directive is missing.
+            assert_eq!(
+                config
+                    .lines()
+                    .filter(|line| line.starts_with("write-out"))
+                    .collect::<Vec<_>>(),
+                [r#"write-out = "\n%{http_code}""#],
+            );
+            assert!(config.lines().any(|line| line == "request = POST"));
+        }
         assert_eq!(
-            args.get(k_pos + 1).map(String::as_str),
-            Some("-"),
-            "argv MUST have `-K -` (config from stdin)"
+            curl_config_entry(&local, "proxy").as_deref(),
+            Some(FAKE_PROXY)
         );
-    }
-
-    #[test]
-    fn local_invocation_stdin_is_curl_config_url_line() {
-        let s = TelegramSink::new("1234567890:FAKETOK123".into(), "987".into(), None).unwrap();
-        let (_args, stdin) = s.build_curl_local_invocation("sendMessage", "{}");
-        let stdin_str = std::str::from_utf8(&stdin).unwrap();
-        assert_eq!(
-            stdin_str, "url = \"https://api.telegram.org/bot1234567890:FAKETOK123/sendMessage\"\n",
-            "stdin must be valid curl config syntax"
-        );
-    }
-
-    #[test]
-    fn remote_invocation_does_not_embed_token_in_shell_command() {
-        let s = TelegramSink::new(
-            "1234567890:SECRETTOKEN".into(),
-            "@test_channel".into(),
-            None,
-        )
-        .unwrap();
-        let (cmd, stdin) = s.build_remote_curl_invocation("sendMessage", r#"{"x":1}"#);
-        assert!(
-            !cmd.contains("1234567890:SECRETTOKEN"),
-            "token MUST NOT appear in the remote shell command \
-             (would be visible via ps on the proxy server): {cmd}"
-        );
-        let stdin_str = std::str::from_utf8(&stdin).unwrap();
-        assert!(
-            stdin_str.contains("1234567890:SECRETTOKEN"),
-            "token MUST appear in stdin config piped to remote curl"
-        );
-        assert!(cmd.contains(" -K -"), "must use config-from-stdin: {cmd}");
-        assert!(
-            cmd.contains(r#"--data '{"x":1}'"#),
-            "body must remain in argv as single-quoted literal: {cmd}"
-        );
-    }
-
-    #[test]
-    fn local_invocation_edit_message_text_builds_valid_url_and_data() {
-        let s = TelegramSink::new("1234567890:FAKETOK123".into(), "987".into(), None).unwrap();
-        let (_args, stdin) = s.build_curl_local_invocation(
-            "editMessageText",
-            r#"{"chat_id":"987","message_id":42,"text":"recovered"}"#,
-        );
-        let stdin_str = std::str::from_utf8(&stdin).unwrap();
-        assert_eq!(
-            stdin_str,
-            "url = \"https://api.telegram.org/bot1234567890:FAKETOK123/editMessageText\"\n",
-            "stdin must target editMessageText endpoint"
-        );
+        assert_eq!(curl_config_entry(&remote, "proxy"), None);
     }
 
     #[tokio::test]
-    async fn edit_text_rejects_non_numeric_message_id_synchronously() {
-        let s = TelegramSink::new("1234567890:FAKETOK123".into(), "987".into(), None).unwrap();
-        let err = s.edit_text("not-a-number", "text").await.unwrap_err();
-        match err {
-            AlertSinkError::NonZeroExit { stderr, .. } => {
-                assert!(stderr.contains("non-numeric message_id"));
-            }
-            other => panic!("expected NonZeroExit, got {other:?}"),
+    async fn edit_text_rejects_invalid_message_id_without_echoing_it() {
+        for invalid in [FAKE_MESSAGE, "0", "-1", "9223372036854775808"] {
+            let err = proxied_sink()
+                .edit_text(invalid, FAKE_MESSAGE)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("invalid message_id"));
+            assert!(!format!("{err:?}").contains(FAKE_MESSAGE));
         }
-    }
-
-    #[test]
-    fn local_invocation_includes_proxy_when_set() {
-        let s = TelegramSink::new(
-            "1234567890:FAKETOKEN".into(),
-            "@test_channel".into(),
-            Some("http://192.168.0.142:18080".into()),
-        )
-        .unwrap();
-        let (args, _stdin) = s.build_curl_local_invocation("sendMessage", "{}");
-        assert!(args.iter().any(|a| a == "--proxy"));
-        assert!(args.iter().any(|a| a == "http://192.168.0.142:18080"));
-    }
-
-    #[test]
-    fn local_invocation_omits_proxy_when_none() {
-        let s =
-            TelegramSink::new("1234567890:FAKETOKEN".into(), "@test_channel".into(), None).unwrap();
-        let (args, _stdin) = s.build_curl_local_invocation("sendMessage", "{}");
-        assert!(!args.iter().any(|a| a == "--proxy"));
-    }
-
-    #[test]
-    fn redact_token_replaces_with_last4_marker() {
-        let s = TelegramSink::new(
-            "1234567890:SECRETtoken12abcd".into(),
-            "@test_channel".into(),
-            None,
-        )
-        .unwrap();
-        let leaked = "curl error: https://api.telegram.org/bot1234567890:SECRETtoken12abcd/sendMessage failed";
-        let safe = s.redact_token(leaked);
-        assert!(
-            !safe.contains("1234567890:SECRETtoken12abcd"),
-            "token must be replaced: {safe}"
-        );
-        assert!(
-            safe.contains("••••abcd"),
-            "must include last4 marker: {safe}"
-        );
-        assert!(safe.contains("curl error:"));
-        assert!(safe.contains("api.telegram.org"));
     }
 
     #[test]
@@ -605,35 +636,30 @@ mod tests {
     }
 
     #[test]
-    fn new_treats_empty_proxy_as_none() {
-        let s = TelegramSink::new(
-            "1234567890:FAKETOKEN".into(),
-            "@test_channel".into(),
-            Some(String::new()),
-        )
-        .unwrap();
-        let (args, _stdin) = s.build_curl_local_invocation("sendMessage", "{}");
-        assert!(!args.iter().any(|a| a == "--proxy"));
+    fn local_invocation_omits_unconfigured_or_empty_proxy() {
+        for proxy in [None, Some(String::new())] {
+            let sink = TelegramSink::new(FAKE_TOKEN.into(), FAKE_CHAT.into(), proxy).unwrap();
+            let (_, config) = sink.build_curl_local_invocation("sendMessage", "{}");
+            assert_eq!(
+                curl_config_entry(std::str::from_utf8(&config).unwrap(), "proxy"),
+                None
+            );
+        }
     }
 
     #[test]
-    fn debug_redacts_token_length_only() {
-        let s = TelegramSink::new(
-            "1234567890:SECRETtoken67890".into(),
-            "@test_channel".into(),
-            None,
-        )
-        .unwrap();
-        let dbg = format!("{s:?}");
-        assert!(
-            !dbg.contains("SECRET"),
-            "token bytes must NOT appear in Debug"
-        );
-        assert!(dbg.contains("••••"), "must include redaction marker");
-        assert!(
-            dbg.contains(&format!("{} chars", s.token.len())),
-            "must include token length"
-        );
+    fn debug_hides_token_chat_and_proxy() {
+        let debug = format!("{:?}", proxied_sink());
+        assert!(debug.contains("http_proxy_configured: true"));
+        for secret in [
+            FAKE_TOKEN,
+            FAKE_CHAT,
+            FAKE_PROXY,
+            "fixture-password",
+            "proxy.invalid",
+        ] {
+            assert!(!debug.contains(secret));
+        }
     }
 
     #[test]
@@ -653,10 +679,7 @@ mod tests {
             !msg.contains("echo '<paste>'") && !msg.contains(">> ~/.ssh/authorized_keys"),
             "MUST NOT include manual `echo … >> authorized_keys` instructions: {msg}"
         );
-        assert!(
-            msg.contains(raw),
-            "must preserve raw stderr for full context"
-        );
+        assert!(!msg.contains("1.2.3.4"), "must omit raw stderr");
     }
 
     #[test]
@@ -669,7 +692,8 @@ mod tests {
     #[test]
     fn classify_ssh_failure_recognises_timeout() {
         let msg = classify_ssh_failure("ssh: connect to host 1.2.3.4: Connection timed out");
-        assert!(msg.contains("server unreachable"));
+        assert!(msg.contains("timed out"));
+        assert!(!msg.contains("1.2.3.4"));
     }
 
     #[test]
@@ -686,7 +710,220 @@ mod tests {
     fn classify_ssh_failure_falls_through_to_generic_for_unknown() {
         let msg = classify_ssh_failure("some completely novel weirdness");
         assert!(msg.contains("SSH transport failed"));
-        assert!(msg.contains("some completely novel weirdness"));
+        assert!(!msg.contains("some completely novel weirdness"));
+    }
+
+    fn fake_response(body: &[u8], status: &[u8]) -> Vec<u8> {
+        [body, b"\n", status].concat()
+    }
+
+    #[test]
+    fn response_limit_counts_complete_utf8_bytes() {
+        let message = r#"{"ok":true,"result":{"message_id":42,"text":"💡"}}"#;
+        let mut body = message.as_bytes().to_vec();
+        body.resize(MAX_RESPONSE_BYTES, b' ');
+        let exact = fake_response(&body, b"200");
+        assert_eq!(
+            parse_telegram_response(&exact)
+                .ok()
+                .and_then(|reply| reply.message_id()),
+            Some(42),
+        );
+
+        let multibyte = "💡".repeat(MAX_RESPONSE_BYTES / "💡".len());
+        let body = serde_json::json!({
+            "ok": true,
+            "result": {"message_id": 42, "text": multibyte},
+        });
+        let oversized = fake_response(&serde_json::to_vec(&body).unwrap(), b"200");
+        assert!(matches!(
+            parse_telegram_response(&oversized),
+            Err(AlertSinkError::NonZeroExit { stderr, .. }) if stderr.contains("byte limit")
+        ));
+
+        let invalid_utf8 = b"{\"ok\":true,\"result\":{\"message_id\":42,\"text\":\"\xff\"}}";
+        assert!(parse_telegram_response(&fake_response(invalid_utf8, b"200")).is_err());
+        assert!(parse_telegram_response(message.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn telegram_delivery_checks_local_and_ssh_replies() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+
+        const FIXTURE: &str = "VPNCTL_ALERT_SINK_TEST_FIXTURE";
+        const COMPLETED: &str = "transport-checks-complete";
+        let Some(fixture) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let curl = dir.path().join("curl");
+            let ssh = dir.path().join("ssh");
+            fs::write(
+                &curl,
+                r#"#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = -q ] && [ "$2" = -K ] && [ "$3" = - ] || exit 90
+/bin/cat >/dev/null
+/bin/cat "$VPNCTL_ALERT_SINK_TEST_FIXTURE/response"
+/bin/cat "$VPNCTL_ALERT_SINK_TEST_FIXTURE/stderr" >&2
+exit "$(/bin/cat "$VPNCTL_ALERT_SINK_TEST_FIXTURE/exit")"
+"#,
+            )
+            .unwrap();
+            fs::write(
+                &ssh,
+                r#"#!/bin/sh
+if [ -f "$VPNCTL_ALERT_SINK_TEST_FIXTURE/fail-ssh" ]; then
+    /bin/cat >/dev/null
+    /bin/cat "$VPNCTL_ALERT_SINK_TEST_FIXTURE/stderr" >&2
+    exit 255
+fi
+for command do :; done
+exec /bin/sh -c "$command"
+"#,
+            )
+            .unwrap();
+            for path in [&curl, &ssh] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "alert_sink::tests::telegram_delivery_checks_local_and_ssh_replies",
+                ])
+                .env(FIXTURE, dir.path())
+                .env_remove("VPNCTLD_HA_EXECUTOR_SOCKET")
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            // The test harness also exits successfully when --exact matches zero tests.
+            assert!(
+                dir.path().join(COMPLETED).is_file(),
+                "child did not complete the local and SSH transport checks"
+            );
+            return;
+        };
+
+        fn write_reply(fixture: &Path, body: &[u8], http_status: &[u8], curl_exit: u8) {
+            fs::write(fixture.join("response"), fake_response(body, http_status)).unwrap();
+            fs::write(fixture.join("exit"), curl_exit.to_string()).unwrap();
+        }
+
+        fn assert_safe_error(error: &AlertSinkError, category: &str, code: Option<i32>) {
+            assert!(
+                matches!(error, AlertSinkError::NonZeroExit { code: actual, .. } if *actual == code)
+            );
+            assert!(error.to_string().contains(category), "{error}");
+            for secret in [FAKE_TOKEN, FAKE_CHAT, FAKE_PROXY, FAKE_MESSAGE] {
+                assert!(!error.to_string().contains(secret));
+                assert!(!format!("{error:?}").contains(secret));
+            }
+        }
+
+        let upstream_secrets = format!("{FAKE_TOKEN} {FAKE_CHAT} {FAKE_PROXY} {FAKE_MESSAGE}");
+        fs::write(fixture.join("stderr"), &upstream_secrets).unwrap();
+        let direct = proxied_sink();
+        let relayed = proxied_sink().with_via_ssh(SubprocessSshTransport::new(
+            "relay.invalid",
+            "root",
+            PathBuf::from("/dev/null"),
+        ));
+        for sink in [&direct, &relayed] {
+            let success = br#"{"ok":true,"result":{"message_id":42}}"#;
+            write_reply(&fixture, success, b"200", 0);
+            assert_eq!(
+                sink.send_text("fixture", "info", FAKE_MESSAGE, false)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("42"),
+            );
+            sink.edit_text("42", FAKE_MESSAGE).await.unwrap();
+            write_reply(&fixture, br#"{"ok":true,"result":true}"#, b"200", 0);
+            sink.edit_text("42", FAKE_MESSAGE).await.unwrap();
+
+            for body in [
+                br#"{"ok":true}"#.as_slice(),
+                br#"{"ok":true,"result":true}"#,
+                br#"{"ok":true,"result":{"message_id":0}}"#,
+                br#"{"ok":true,"result":{"message_id":-1}}"#,
+                br#"{"ok":true,"result":{"message_id":1.5}}"#,
+                br#"{"ok":true,"result":{"message_id":"42"}}"#,
+                br#"{"ok":true,"result":{"message_id":9223372036854775808}}"#,
+            ] {
+                write_reply(&fixture, body, b"200", 0);
+                let error = sink
+                    .send_text("fixture", "info", FAKE_MESSAGE, false)
+                    .await
+                    .unwrap_err();
+                assert_safe_error(&error, "no usable message_id", Some(200));
+            }
+
+            for body in [
+                br#"{"ok":true}"#.as_slice(),
+                br#"{"ok":true,"result":false}"#,
+                br#"{"ok":true,"result":{"message_id":43}}"#,
+            ] {
+                write_reply(&fixture, body, b"200", 0);
+                let error = sink.edit_text("42", FAKE_MESSAGE).await.unwrap_err();
+                assert_safe_error(&error, "invalid result", Some(200));
+            }
+
+            let rejected = serde_json::json!({
+                "ok": false,
+                "error_code": 429,
+                "description": upstream_secrets,
+            });
+            write_reply(&fixture, &serde_json::to_vec(&rejected).unwrap(), b"503", 0);
+            let error = sink
+                .send_text("fixture", "info", FAKE_MESSAGE, false)
+                .await
+                .unwrap_err();
+            assert_safe_error(&error, "API code 429", Some(503));
+
+            write_reply(&fixture, success, b"502", 0);
+            let error = sink
+                .send_text("fixture", "info", FAKE_MESSAGE, false)
+                .await
+                .unwrap_err();
+            assert_safe_error(&error, "HTTP request failed", Some(502));
+
+            write_reply(&fixture, upstream_secrets.as_bytes(), b"200", 0);
+            let error = sink
+                .send_text("fixture", "info", FAKE_MESSAGE, false)
+                .await
+                .unwrap_err();
+            assert_safe_error(&error, "invalid Telegram response", Some(200));
+
+            write_reply(&fixture, upstream_secrets.as_bytes(), b"000", 7);
+            let error = sink
+                .send_text("fixture", "info", FAKE_MESSAGE, false)
+                .await
+                .unwrap_err();
+            assert_safe_error(&error, "could not connect", Some(7));
+
+            let mut oversized = success.to_vec();
+            oversized.resize(MAX_RESPONSE_BYTES + 1, b' ');
+            write_reply(&fixture, &oversized, b"200", 0);
+            let error = sink
+                .send_text("fixture", "info", FAKE_MESSAGE, false)
+                .await
+                .unwrap_err();
+            assert_safe_error(&error, "byte limit", None);
+        }
+
+        fs::write(fixture.join("fail-ssh"), []).unwrap();
+        fs::write(
+            fixture.join("stderr"),
+            format!("Permission denied (publickey). {upstream_secrets}"),
+        )
+        .unwrap();
+        let error = relayed
+            .send_text("fixture", "info", FAKE_MESSAGE, false)
+            .await
+            .unwrap_err();
+        assert_safe_error(&error, "push deploy key", None);
+        fs::write(fixture.join(COMPLETED), []).unwrap();
     }
 
     #[test]

@@ -721,6 +721,7 @@
     var server = form.elements.server;
     var sort = form.elements.sort;
     var reset = form.querySelector("[data-users-reset]");
+    var filterButton = form.querySelector("button[type='submit']");
     var status = document.getElementById("users-filter-status");
     var applied = new URL(location.href);
     var request = null;
@@ -774,7 +775,9 @@
         results.replaceChildren(...nextResults.childNodes);
         var grid = results.querySelector("#users-grid");
         if (grid) grid.scrollLeft = scrollLeft;
-        if (focus === reset && reset.hidden) search.focus({ preventScroll: true });
+        if (focus === reset && reset.hidden && filterButton) {
+          filterButton.focus({ preventScroll: true });
+        }
         if (focus && focus.matches("[data-users-sort]")) {
           var activeSort = results.querySelector('th[aria-sort]:not([aria-sort="none"]) a[data-users-sort]');
           (activeSort || search).focus({ preventScroll: true });
@@ -856,10 +859,11 @@
   }
 
   function wireBoostyQuickConnect() {
+    var prefix = "#quick_connect=";
     if (document.getElementById("boosty-author-dashboard")) {
       function openSyncView() {
         var hash = window.location.hash;
-        if (hash.indexOf("#quick_connect=") === 0) {
+        if (hash.startsWith(prefix)) {
           window.location.replace("/admin/boosty?view=sync" + hash);
         }
       }
@@ -877,82 +881,108 @@
       });
     }
 
+    var ru = document.documentElement.lang === "ru";
     var copyBtn = document.querySelector("[data-copy-bookmarklet]");
     if (copyBtn) {
+      var copyStatus = document.createElement("span");
+      copyStatus.setAttribute("role", "status");
+      copyBtn.after(copyStatus);
+      var copyTimer = null;
       copyBtn.addEventListener("click", function () {
-        var s = this.getAttribute("data-script") || "";
-        function feedback() {
-          var orig = copyBtn.textContent;
-          copyBtn.textContent = "Скопировано!";
-          setTimeout(function () { copyBtn.textContent = orig; }, 1800);
+        var script = copyBtn.getAttribute("data-script");
+        if (!script) return;
+        clearTimeout(copyTimer);
+        copyStatus.textContent = "";
+
+        function confirmCopy() {
+          copyStatus.textContent = ru ? "Скопировано" : "Copied";
+          clearTimeout(copyTimer);
+          copyTimer = setTimeout(function () { copyStatus.textContent = ""; }, 1800);
         }
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(s).then(feedback).catch(function () {
-            prompt("Скопируйте скрипт:", s);
-          });
-        } else {
-          var t = document.createElement("textarea");
-          t.value = s;
-          document.body.appendChild(t);
-          t.select();
+
+        function fallback() {
+          var focused = document.activeElement;
+          var source = document.createElement("textarea");
+          source.className = "ed-sr-only";
+          source.readOnly = true;
+          source.value = script;
+          document.body.appendChild(source);
+          var copied = false;
           try {
-            document.execCommand("copy");
-            feedback();
-          } catch (_) {
-            prompt("Скопируйте скрипт:", s);
-          }
-          document.body.removeChild(t);
+            source.select();
+            copied = document.execCommand("copy");
+          } catch (_) {}
+          var restoreFocus = document.activeElement === source;
+          source.remove();
+          if (restoreFocus && focused) focused.focus({ preventScroll: true });
+
+          if (copied) confirmCopy();
+          else window.prompt(ru ? "Скопируйте скрипт:" : "Copy the script:", script);
+        }
+
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(script).then(confirmCopy, fallback);
+        } else {
+          fallback();
         }
       });
     }
 
-    var hash = window.location.hash || "";
-    if (hash.indexOf("#quick_connect=") === 0) {
-      var raw = hash.substring(15);
-      var data = null;
-      try {
-        data = JSON.parse(raw);
-      } catch (_) {
-        try {
-          data = JSON.parse(decodeURIComponent(raw));
-        } catch (e) {
-          console.error("Boosty quick connect error", e);
-        }
-      }
+    var hash = window.location.hash;
+    if (!hash.startsWith(prefix)) return;
 
-      try {
-        history.replaceState(null, "", window.location.pathname + window.location.search);
-      } catch (_) {}
-
-      if (data && typeof data === "object") {
-        if (data.blog) {
-          var elBlog = document.getElementById("boosty_blog_url");
-          if (elBlog) elBlog.value = data.blog;
-          var info = document.getElementById("quick-connect-blog-info");
-          if (info) info.textContent = "Блог: " + data.blog;
-        }
-        if (data.access_token) {
-          var elAccess = document.getElementById("boosty_access");
-          if (elAccess) elAccess.value = data.access_token;
-        }
-        if (data.refresh_token) {
-          var elRefresh = document.getElementById("boosty_refresh");
-          if (elRefresh) elRefresh.value = data.refresh_token;
-        }
-        if (data.device_id) {
-          var elDevice = document.getElementById("boosty_device");
-          if (elDevice) elDevice.value = data.device_id;
-        }
-        var cb = document.getElementById("boosty_enabled");
-        if (cb) cb.checked = true;
-
-        var banner = document.getElementById("quick-connect-banner");
-        if (banner) {
-          banner.style.display = "block";
-          banner.scrollIntoView({ behavior: "smooth" });
-        }
-      }
+    try {
+      history.replaceState(history.state, "", window.location.pathname + window.location.search);
+    } catch (_) {
+      // Replace the fragment in the same document if the History API is unavailable.
+      window.location.replace("#");
     }
+
+    var banner = document.getElementById("quick-connect-banner");
+    if (!banner) return;
+    var raw = hash.slice(prefix.length);
+    var data;
+    try {
+      data = JSON.parse(raw);
+    } catch (_) {
+      try {
+        data = JSON.parse(decodeURIComponent(raw));
+      } catch (_) {}
+    }
+
+    var fields = {
+      blog: document.getElementById("boosty_blog_url"),
+      access_token: document.getElementById("boosty_access"),
+      refresh_token: document.getElementById("boosty_refresh"),
+      device_id: document.getElementById("boosty_device")
+    };
+    var names = Object.keys(fields);
+    var enabled = document.getElementById("boosty_enabled");
+    var complete = data && typeof data === "object" && names.every(function (name) {
+      var value = data[name];
+      return fields[name] && typeof value === "string" && value.trim() !== "";
+    });
+
+    var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    var scrollOptions = { behavior: reducedMotion ? "instant" : "smooth", block: "nearest" };
+    if (!complete || !enabled) {
+      var error = document.createElement("div");
+      error.className = "ed-alert ed-alert--warn";
+      error.setAttribute("role", "alert");
+      error.textContent = ru
+        ? "Не удалось загрузить полную сессию Boosty. Войдите на boosty.to, откройте страницу своего блога и снова запустите закладку «Подключить Boosty». Или воспользуйтесь ручной настройкой ниже."
+        : "Quick Connect could not import the full Boosty session. Sign in at boosty.to, open your creator page, and run the Connect Boosty bookmark again. You can also use Manual settings below.";
+      banner.before(error);
+      error.scrollIntoView(scrollOptions);
+      return;
+    }
+
+    names.forEach(function (name) { fields[name].value = data[name]; });
+    enabled.checked = true;
+    var info = document.getElementById("quick-connect-blog-info");
+    if (info) info.textContent = (ru ? "Блог: " : "Blog: ") + data.blog;
+    banner.style.display = "block";
+    banner.scrollIntoView(scrollOptions);
   }
 
   function refreshCheckPanel(panel, url, errorSelector, apply) {

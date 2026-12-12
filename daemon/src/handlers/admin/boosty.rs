@@ -1,25 +1,34 @@
 use crate::handlers::admin::icons::icon;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
+use sha2::{Digest, Sha256};
+use vpnctl_boosty_bridge::SyncReport;
+use vpnctl_inventory::BoostySettings;
 
 use super::audit::{action_kind, redact_audit_payload, summarize_audit_payload};
 use super::helpers::{
     bad_request, error_resp, format_msk_iso, internal_error, render_page, theme_accent_lang,
-    user_not_found,
 };
 use crate::AppState;
 use crate::boosty_bandwidth::{Roster, RosterIssue};
 use crate::http_util::{form_field, path_segment_encode};
-use crate::i18n::tr;
+use crate::i18n::{Locale, tr};
 
 mod author;
 
 const DASHBOARD_PATH: &str = "/admin/boosty";
 const SYNC_PATH: &str = "/admin/boosty?view=sync";
+
+// internal_error logs its full error chain. Inventory errors may contain
+// provider or credential data, so pass only a fixed operation name.
+fn boosty_inventory_error(operation: &'static str) -> Response {
+    internal_error(anyhow::anyhow!("Boosty {operation} failed"))
+}
 
 fn sync_redirect(state: &AppState) -> Response {
     Redirect::to(if state.boosty_dashboard_url.is_some() {
@@ -28,6 +37,65 @@ fn sync_redirect(state: &AppState) -> Response {
         DASHBOARD_PATH
     })
     .into_response()
+}
+
+struct SavedReport {
+    data: SyncReport,
+    raw: String,
+    synced_at: String,
+    identity: Sha256,
+}
+
+impl SavedReport {
+    fn parse(raw: String, synced_at: String) -> Option<Self> {
+        if !raw.trim_start().starts_with('{') {
+            return None;
+        }
+        let data = serde_json::from_str(&raw).ok()?;
+        let mut identity = Sha256::new();
+        identity.update(b"vpnctl boosty lapse confirmation");
+        identity.update(Sha256::digest(raw.as_bytes()));
+        identity.update((synced_at.len() as u64).to_be_bytes());
+        identity.update(synced_at.as_bytes());
+        Some(Self {
+            data,
+            raw,
+            synced_at,
+            identity,
+        })
+    }
+
+    fn snapshot_for(&self, user: &str) -> String {
+        let mut hash = self.identity.clone();
+        hash.update(user.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
+fn format_rubles(kopecks: i64) -> String {
+    format!("{}.{:02} ₽", kopecks / 100, kopecks % 100)
+}
+
+fn boosty_configured(settings: &BoostySettings) -> bool {
+    let set = |value: &Option<String>| {
+        value
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    set(&settings.blog_url)
+        && (set(&settings.access_token) || set(&settings.refresh_token) && set(&settings.device_id))
+}
+
+fn sync_button(lang: Locale, label: &'static str) -> Markup {
+    html! {
+        form method="post" action="/admin/boosty/sync" style="margin: 0;" {
+            button type="submit"
+                   title=(tr(lang, "Check subscriptions and update VPN access.", "Проверить подписки и обновить доступ к VPN."))
+                   class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
+                (icon("rotate-cw")) (label)
+            }
+        }
+    }
 }
 
 pub(crate) async fn boosty_author_refresh(State(state): State<AppState>) -> Response {
@@ -105,29 +173,6 @@ pub(crate) async fn boosty_page(
     }
     let (theme, accent, lang) = theme_accent_lang(&headers);
 
-    let settings = state
-        .inv
-        .get_boosty_settings()
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
-    let links = state
-        .inv
-        .list_boosty_links()
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
-    let users = state
-        .inv
-        .list_users()
-        .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
-
-    let linked_ids: std::collections::HashSet<&str> =
-        links.iter().map(|(u, _)| u.0.as_str()).collect();
-    let unlinked_users: Vec<&str> = users
-        .iter()
-        .map(|u| u.id.0.as_str())
-        .filter(|id| !linked_ids.contains(id))
-        .collect();
     let author_roster = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         Roster::fetch(&state.boosty_roster_url),
@@ -136,32 +181,78 @@ pub(crate) async fn boosty_page(
     .unwrap_or(Err(RosterIssue::Unavailable));
     let author_roster =
         (state.boosty_dashboard_url.is_some() || author_roster.is_ok()).then_some(author_roster);
-    let linked_sub_ids: std::collections::HashSet<i64> =
-        links.iter().map(|(_, sid)| *sid).collect();
 
-    let last_report: Option<(vpnctl_boosty_bridge::SyncReport, String)> =
-        match state.inv.boosty_last_report().await {
-            Ok(Some((json, ts))) => serde_json::from_str(&json).ok().map(|r| (r, ts)),
-            _ => None,
-        };
-    let report = last_report.as_ref().map(|(r, _)| r);
-    let last_sync_at = last_report.as_ref().map(|(_, ts)| ts.as_str());
+    let settings = state
+        .inv
+        .get_boosty_settings()
+        .await
+        .map_err(|_| boosty_inventory_error("settings read"))?;
+    let links = state
+        .inv
+        .list_boosty_links_with_lapse()
+        .await
+        .map_err(|_| boosty_inventory_error("link lookup"))?;
+    let users = state
+        .inv
+        .list_users()
+        .await
+        .map_err(|_| boosty_inventory_error("account lookup"))?;
+
+    let linked_ids: HashSet<&str> = links.iter().map(|(u, _, _)| u.0.as_str()).collect();
+    let unlinked_users: Vec<&str> = users
+        .iter()
+        .map(|u| u.id.0.as_str())
+        .filter(|id| !linked_ids.contains(id))
+        .collect();
+    let linked_sub_ids: HashSet<i64> = links.iter().map(|(_, sid, _)| *sid).collect();
+    let last_report = match state.inv.boosty_last_report().await {
+        Ok(Some((raw, synced_at))) => SavedReport::parse(raw, synced_at),
+        _ => None,
+    };
+    let report = last_report.as_ref().map(|report| &report.data);
+    let last_sync_at = last_report.as_ref().map(|report| report.synced_at.as_str());
+
+    let enabled_ids: HashSet<&str> = users
+        .iter()
+        .filter(|user| !user.disabled)
+        .map(|user| user.id.0.as_str())
+        .collect();
+    let current_lapses: HashMap<&str, (i64, i64)> = links
+        .iter()
+        .filter_map(|(id, subscriber, since)| {
+            since.map(|since| (id.0.as_str(), (*subscriber, since)))
+        })
+        .collect();
+    let mut confirmations = Vec::new();
+    let mut legacy_lapses = false;
+    if let Some(report) = &last_report {
+        for uid in &report.data.lapsed_pending {
+            let Some(decision) = report.data.lapse_decisions.get(uid) else {
+                legacy_lapses = true;
+                continue;
+            };
+            if enabled_ids.contains(uid.as_str())
+                && current_lapses.get(uid.as_str()) == Some(decision)
+            {
+                confirmations.push((uid, report.snapshot_for(uid)));
+            }
+        }
+    }
     let boosty_events = state
         .inv
         .recent_audit_paginated(50, 0, None, Some("boosty."), None, None)
         .await
-        .map_err(|e| internal_error(anyhow::Error::new(e)))?;
+        .map_err(|_| boosty_inventory_error("audit lookup"))?;
 
-    let configured = settings.blog_url.as_deref().is_some_and(|v| !v.is_empty())
-        && (settings
-            .access_token
-            .as_deref()
-            .is_some_and(|v| !v.is_empty())
-            || (settings
-                .refresh_token
-                .as_deref()
-                .is_some_and(|v| !v.is_empty())
-                && settings.device_id.as_deref().is_some_and(|v| !v.is_empty())));
+    let configured = boosty_configured(&settings);
+    let can_sync = settings.enabled && configured;
+    let interval_secs =
+        crate::boosty_sync_poller::effective_interval_secs(settings.poll_interval_secs);
+    let interval_hint = tr(
+        lang,
+        "Minimum 60 seconds. When no sync is running, interval changes take effect within 30 seconds.",
+        "Минимум 60 секунд. Если синхронизация не идёт, новый интервал начнёт действовать в течение 30 секунд.",
+    );
 
     let peer_ip = req
         .extensions()
@@ -176,7 +267,7 @@ pub(crate) async fn boosty_page(
     let default_blog_js = serde_json::to_string(default_blog).unwrap_or_default();
 
     let bookmarklet_js = format!(
-        r#"(function(){{function toast(icon,title,desc,color){{var el=document.getElementById('vpnctl-toast');if(!el){{el=document.createElement('div');el.id='vpnctl-toast';el.style.cssText='position:fixed;top:20px;right:20px;z-index:2147483647;background:#18181b;color:#fff;padding:14px 18px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;font-size:13px;box-shadow:0 12px 36px rgba(0,0,0,0.6);border:2px solid '+color+';display:flex;align-items:center;gap:12px;max-width:380px;line-height:1.4;';document.body.appendChild(el);}}el.style.borderColor=color;el.textContent='';var iS=document.createElement('span');iS.style.cssText='font-size:22px;flex-shrink:0;';iS.textContent=icon;var cD=document.createElement('div');var tB=document.createElement('b');tB.style.cssText='color:'+color+';font-size:14px;';tB.textContent=title;var dD=document.createElement('div');dD.style.cssText='color:#d4d4d8;margin-top:2px;';dD.textContent=desc;cD.appendChild(tB);cD.appendChild(dD);el.appendChild(iS);el.appendChild(cD);}}if(location.hostname!=='boosty.to'&&!location.hostname.endsWith('.boosty.to')){{toast('⚠️','vpnctl Connect','Откройте вкладку блога на boosty.to и нажмите закладку снова!','#f59e0b');return;}}toast('🔄','vpnctl Connect','Считываем токены авторизации Boosty...','#3b82f6');function c(n){{var m=document.cookie.match(new RegExp('(?:^|; )'+n+'=([^;]*)'));return m?decodeURIComponent(m[1]):null;}}var lsAuth=null,lsClient=null;try{{lsAuth=localStorage.getItem('auth');lsClient=localStorage.getItem('_clientId')||localStorage.getItem('_clentId');}}catch(e){{}}var a=lsAuth||c('auth'),d=lsClient||c('_clientId')||c('_clentId');if(!a){{toast('❌','vpnctl Connect','Токены не найдены. Убедитесь, что вы авторизованы на boosty.to!','#ef4444');return;}}try{{var j=JSON.parse(a),p=location.pathname.split('/').filter(Boolean),b=(p.length>0&&!['app','feed','dialog','settings','messages'].includes(p[0]))?p[0]:'';b=b||{default_blog_js};var origin={admin_origin_js};var payload={{v:2,blog:b,access_token:j.accessToken||'',refresh_token:j.refreshToken||'',device_id:d||''}};if(!b||!payload.access_token||!payload.refresh_token||!payload.device_id){{toast('❌','vpnctl Connect','Нужна полная сессия для автоматического продления. Откройте свой блог и войдите в Boosty заново.','#ef4444');return;}}toast('✅','vpnctl Connect','Токены блога «'+b+'» найдены! Перенаправляем в админку...','#22c55e');setTimeout(function(){{location.href=origin+'/admin/boosty#quick_connect='+encodeURIComponent(JSON.stringify(payload));}},500);}}catch(e){{toast('❌','vpnctl Connect','Ошибка чтения токенов: '+e,'#ef4444');}}}})();"#
+        r#"(function(){{function toast(icon,title,desc,color){{var el=document.getElementById('vpnctl-toast');if(!el){{el=document.createElement('div');el.id='vpnctl-toast';el.style.cssText='position:fixed;top:20px;right:20px;z-index:2147483647;background:#18181b;color:#fff;padding:14px 18px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;font-size:13px;box-shadow:0 12px 36px rgba(0,0,0,0.6);border:2px solid '+color+';display:flex;align-items:center;gap:12px;max-width:380px;line-height:1.4;';document.body.appendChild(el);}}el.style.borderColor=color;el.textContent='';var iS=document.createElement('span');iS.style.cssText='font-size:22px;flex-shrink:0;';iS.textContent=icon;var cD=document.createElement('div');var tB=document.createElement('b');tB.style.cssText='color:'+color+';font-size:14px;';tB.textContent=title;var dD=document.createElement('div');dD.style.cssText='color:#d4d4d8;margin-top:2px;';dD.textContent=desc;cD.appendChild(tB);cD.appendChild(dD);el.appendChild(iS);el.appendChild(cD);}}if(location.hostname!=='boosty.to'&&!location.hostname.endsWith('.boosty.to')){{toast('⚠️','vpnctl Connect','Откройте вкладку блога на boosty.to и нажмите закладку снова!','#f59e0b');return;}}toast('🔄','vpnctl Connect','Считываем токены авторизации Boosty...','#3b82f6');function c(n){{var m=document.cookie.match(new RegExp('(?:^|; )'+n+'=([^;]*)'));return m?decodeURIComponent(m[1]):null;}}var lsAuth=null,lsClient=null;try{{lsAuth=localStorage.getItem('auth');lsClient=localStorage.getItem('_clientId')||localStorage.getItem('_clentId');}}catch(e){{}}var a=lsAuth||c('auth'),d=lsClient||c('_clientId')||c('_clentId');if(!a){{toast('❌','vpnctl Connect','Токены не найдены. Убедитесь, что вы авторизованы на boosty.to!','#ef4444');return;}}try{{var j=JSON.parse(a),p=location.pathname.split('/').filter(Boolean),b=(p.length>0&&!['app','feed','dialog','settings','messages'].includes(p[0]))?p[0]:'';b=b||{default_blog_js};var origin={admin_origin_js};var payload={{v:2,blog:b,access_token:j.accessToken||'',refresh_token:j.refreshToken||'',device_id:d||''}};if(!b||!payload.access_token||!payload.refresh_token||!payload.device_id){{toast('❌','vpnctl Connect','Нужна полная сессия для автоматического продления. Откройте свой блог и войдите в Boosty заново.','#ef4444');return;}}toast('✅','vpnctl Connect','Токены блога «'+b+'» найдены! Перенаправляем в админку...','#22c55e');setTimeout(function(){{location.href=origin+'/admin/boosty?view=sync#quick_connect='+encodeURIComponent(JSON.stringify(payload));}},500);}}catch(e){{toast('❌','vpnctl Connect','Не удалось прочитать сеанс Boosty. Войдите в Boosty заново.','#ef4444');}}}})();"#
     );
     let bookmarklet_href = format!("javascript:{}", bookmarklet_js);
 
@@ -184,19 +275,19 @@ pub(crate) async fn boosty_page(
         div.ed-art-eyebrow { "Boosty" }
         div.ed-headrow {
             h1.ed-art-h1 {
-                (tr(lang, "subscription ", "мост ")) em { (tr(lang, "bridge", "подписок")) }
+                (tr(lang, "Subscription ", "Синхронизация ")) em { (tr(lang, "sync", "подписок")) }
             }
             span.ed-tip title=(tr(
                 lang,
-                "The poller reconciles vpnctl access with Boosty subscription state on its own interval: active subscribers get their VPN user enabled, lapses are surfaced here to disable (or auto-disabled). This page renders the LAST APPLIED sync — a GET never triggers a live pass (it would rotate the refresh token and race the poller).",
-                "Поллер сам сверяет доступ vpnctl со статусом подписки Boosty по своему интервалу: активным подписчикам включается VPN-юзер, отвалившиеся всплывают здесь для отключения (или отключаются авто). Страница показывает ПОСЛЕДНИЙ применённый синк — GET не запускает живой проход (он бы ротировал refresh-токен и гонялся с поллером).",
+                "This page shows the last completed subscription check. Sync updates access for linked VPN accounts.",
+                "Здесь показан результат последней проверки подписок. Синхронизация обновляет доступ для связанных учётных записей VPN.",
             )) { (icon("info")) }
             span.ed-stat style=(if settings.enabled { "color: var(--green);" } else { "color: var(--mute);" }) {
                 @if settings.enabled {
                     (icon("circle"))
-                    (tr(lang, "polling on", "опрос включён"))
+                    (tr(lang, "polling on", "Автопроверка включена"))
                 } @else {
-                    (tr(lang, "polling off", "опрос выключен"))
+                    (tr(lang, "polling off", "Автопроверка выключена"))
                 }
             }
             div.ed-headrow__actions {
@@ -205,55 +296,61 @@ pub(crate) async fn boosty_page(
                         (tr(lang, "Author dashboard", "Панель автора"))
                     }
                 }
-                form method="post" action="/admin/boosty/sync" style="margin: 0;" {
-                    button type="submit"
-                           title=(tr(
-                               lang,
-                               "Run one reconcile pass right now (POST — safe). Auto-enables active subscribers; lapses appear below.",
-                               "Прогнать один проход сверки сейчас (POST — безопасно). Включает активных; отвалившиеся появятся ниже.",
-                           ))
-                           class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
-                        (icon("rotate-cw")) (tr(lang, "sync now", "синхронизировать"))
-                    }
+                @if can_sync {
+                    (sync_button(lang, tr(lang, "Sync now", "Синхронизировать")))
                 }
             }
         }
         p.ed-art-deck {
             (tr(lang,
-                "Link Boosty subscribers to VPN users; access follows the subscription.",
-                "Связь подписчиков Boosty с VPN-пользователями; доступ следует за подпиской."))
+                "Link Boosty subscribers to VPN accounts so their access follows their paid subscription.",
+                "Свяжите подписчиков Boosty с учётными записями VPN, чтобы доступ зависел от оплаченной подписки."))
         }
 
+        @if !can_sync {
+            p.ed-form-hint {
+                @if !settings.enabled {
+                    (tr(lang, "Subscription sync is disabled.", "Синхронизация подписок выключена."))
+                } @else {
+                    (tr(lang, "Connect Boosty before syncing subscriptions.", "Подключите Boosty, чтобы синхронизировать подписки."))
+                }
+                " " a href="#boosty-settings-form" { (tr(lang, "Sync settings", "Настройки синхронизации")) }
+            }
+        }
         @if let Some(r) = report {
             @if !r.suppressed_disables.is_empty() {
                 div style="border: 1px solid var(--red); border-left-width: 3px; background: color-mix(in oklab, var(--red) 8%, var(--paper)); padding: 8px 12px; margin: 12px 0; font-family: var(--serif); font-size: 12px; line-height: 1.5;" {
-                    b style="color: var(--red);" { (icon("triangle-alert")) (tr(lang, "Unconfirmed subscription loss — disables suppressed.", "Потеря подписки не подтверждена — отключения подавлены.")) }
+                    b style="color: var(--red);" { (icon("triangle-alert")) (tr(lang, "Unconfirmed subscription loss — disables suppressed.", "Истечение подписки не подтверждено. Доступ сохранён.")) }
                     " "
                     (tr(lang,
-                        "The last roster had no VPN-eligible subscribers. Access was preserved for linked users absent from the roster. Untouched: ",
-                        "В последнем ростере нет подписчиков с правом на VPN. Доступ сохранён связанным пользователям, отсутствующим в ростере. Не тронуты: "))
+                        "The latest subscriber list had no active paid subscriptions. These linked users kept access: ",
+                        "В последнем списке нет активных платных подписок. Доступ сохранился у следующих пользователей: "))
                     span.ed-mono { (r.suppressed_disables.join(", ")) }
                 }
             }
             @if !r.errors.is_empty() {
                 div style="border: 1px solid var(--red); border-left-width: 3px; background: color-mix(in oklab, var(--red) 8%, var(--paper)); padding: 8px 12px; margin: 12px 0; font-family: var(--serif); font-size: 12px; line-height: 1.5;" {
-                    b style="color: var(--red);" { (tr(lang, "Last sync errors:", "Ошибки последнего синка:")) }
-                    " " span.ed-mono { (r.errors.join(" · ")) }
+                    b style="color: var(--red);" {
+                        (tr(lang, "Some changes could not be applied.", "Часть изменений не удалось применить."))
+                    }
+                    " "
+                    (tr(lang, "Check VPN access for linked users and try syncing again.", "Проверьте доступ у привязанных пользователей и повторите синхронизацию."))
+                    " " a href="/admin/alerts" { (tr(lang, "Open alerts", "Открыть уведомления")) }
                 }
             }
         }
 
-        div.ed-status-strip style="grid-template-columns: repeat(4, minmax(0, 1fr));" {
+        div.ed-status-strip {
             div.ed-status-tile {
-                div.ed-status-tile__k { (tr(lang, "bridge", "мост")) }
+                div.ed-status-tile__k { (tr(lang, "Boosty connection", "Подключение Boosty")) }
                 div.ed-status-tile__v style=(if configured { "color: var(--green);" } else { "color: var(--warm);" }) {
-                    @if configured { (tr(lang, "configured", "настроен")) }
-                    @else { (tr(lang, "incomplete", "не настроен")) }
+                    @if configured { (tr(lang, "configured", "настроено")) }
+                    @else { (tr(lang, "incomplete", "не настроено")) }
                 }
                 div style="font-family: var(--mono); font-size: 10px; color: var(--mute); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" {
                     @match &settings.blog_url {
                         Some(b) => (b),
-                        None => (tr(lang, "no blog url", "нет blog url")),
+                        None => (tr(lang, "no blog specified", "блог не указан")),
                     }
                 }
             }
@@ -262,16 +359,22 @@ pub(crate) async fn boosty_page(
                 div.ed-status-tile__v { (links.len()) }
             }
             div.ed-status-tile {
-                div.ed-status-tile__k { (tr(lang, "poll interval", "интервал опроса")) }
-                div.ed-status-tile__v { (settings.poll_interval_secs / 60) (tr(lang, " min", " мин")) }
+                div.ed-status-tile__k { (tr(lang, "check interval", "интервал проверки")) }
+                div.ed-status-tile__v title=(interval_hint) {
+                    @if interval_secs.is_multiple_of(60) {
+                        (interval_secs / 60) (tr(lang, " min", " мин"))
+                    } @else {
+                        (interval_secs) (tr(lang, " s", " с"))
+                    }
+                }
                 div style="font-family: var(--mono); font-size: 10px; color: var(--mute); margin-top: 2px;" {
-                    (tr(lang, "auto-disable ", "авто-откл. "))
+                    (tr(lang, "auto-disable ", "автоотключение "))
                     @if settings.auto_disable_lapsed { b style="color: var(--green);" { (tr(lang, "on", "вкл")) } }
                     @else { (tr(lang, "off", "выкл")) }
                 }
             }
             div.ed-status-tile {
-                div.ed-status-tile__k { (tr(lang, "last applied sync", "последний синк")) }
+                div.ed-status-tile__k { (tr(lang, "last sync", "последняя синхронизация")) }
                 div.ed-status-tile__v style="font-size: 14px;" {
                     @match last_sync_at {
                         Some(ts) => @match chrono::DateTime::parse_from_rfc3339(ts) {
@@ -286,23 +389,23 @@ pub(crate) async fn boosty_page(
 
         @if let Some(r) = report {
             @let income = r.income_summary();
-            div.ed-status-strip style="grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 14px;" {
+            div.ed-status-strip {
                 div.ed-status-tile {
-                    div.ed-status-tile__k { (tr(lang, "monthly income (mrr)", "доход в месяц (mrr)")) }
+                    div.ed-status-tile__k { (tr(lang, "monthly income", "доход в месяц")) }
                     div.ed-status-tile__v style="color: var(--green); font-family: var(--mono); font-weight: 600;" {
-                        (format!("{:.2} ₽", income.mrr_rub_cents as f64 / 100.0))
+                        (format_rubles(income.mrr_rub_cents))
                     }
                     div style="font-family: var(--mono); font-size: 10px; color: var(--mute); margin-top: 2px;" {
                         (income.active_payers) " " (tr(lang, "paying subscriber(s)", "платящих подписчиков"))
                     }
                 }
                 div.ed-status-tile {
-                    div.ed-status-tile__k { (tr(lang, "total revenue (to date)", "всего собрано (to date)")) }
+                    div.ed-status-tile__k { (tr(lang, "cumulative payments", "накопленные платежи")) }
                     div.ed-status-tile__v style="font-family: var(--mono); font-weight: 600;" {
-                        (format!("{:.2} ₽", income.total_revenue_rub_cents as f64 / 100.0))
+                        (format_rubles(income.total_revenue_rub_cents))
                     }
                     div style="font-family: var(--mono); font-size: 10px; color: var(--mute); margin-top: 2px;" {
-                        (tr(lang, "cumulative subscriber payments", "суммарные выплаты по ростеру"))
+                        (tr(lang, "subscribers in the latest snapshot", "по подписчикам из последнего отчёта"))
                     }
                 }
                 div.ed-status-tile {
@@ -312,7 +415,7 @@ pub(crate) async fn boosty_page(
                     }
                     div style="font-family: var(--mono); font-size: 10px; color: var(--mute); margin-top: 2px;" {
                         @if r.excluded_unpaid > 0 {
-                            (r.excluded_unpaid) " " (tr(lang, "free followers", "бесплатных фолловеров"))
+                            (r.excluded_unpaid) " " (tr(lang, "free followers", "бесплатных подписчиков"))
                         } @else {
                             (tr(lang, "all on paid tiers", "все на платных уровнях"))
                         }
@@ -345,7 +448,7 @@ pub(crate) async fn boosty_page(
                     span.ed-tip title=(tr(
                         lang,
                         "Active Boosty subscribers the last sync found that aren't linked to a vpnctl user yet. Pick a user to bind them — access then follows the subscription automatically.",
-                        "Активные подписчики Boosty из последнего синка, ещё не привязанные к юзеру vpnctl. Выбери юзера — дальше доступ следует за подпиской автоматически.",
+                        "У этих подписчиков есть активная платная подписка. Выберите учётную запись VPN, чтобы связать её с подпиской.",
                     )) { (icon("info")) }
                 }
                 table.ed-grid style="margin-top: 8px;" {
@@ -365,7 +468,9 @@ pub(crate) async fn boosty_page(
                                 td {
                                     form id=(form_id) method="post" action="/admin/boosty/link" style="margin: 0;" {
                                         input type="hidden" name="subscriber_id" value=(sub.subscriber_id);
-                                        select name="user" required {
+                                        select name="user" required aria-label=(format!("{} {} (#{})",
+                                            tr(lang, "VPN account for Boosty subscriber", "VPN-аккаунт для подписчика Boosty"),
+                                            sub.name, sub.subscriber_id)) {
                                             option value="" { (tr(lang, "link to user…", "привязать к…")) }
                                             @for uid in &unlinked_users {
                                                 option value=(uid) { (uid) }
@@ -384,24 +489,37 @@ pub(crate) async fn boosty_page(
                 }
             }
 
-            @if !r.lapsed_pending.is_empty() {
+            @if !confirmations.is_empty() || legacy_lapses {
                 div.ed-rule {}
                 div.ed-art-eyebrow {
-                    (tr(lang, "Lapsed — confirm disable", "Отвалились — подтвердите отключение")) " · " (r.lapsed_pending.len()) " "
-                    span.ed-tip title=(tr(
-                        lang,
-                        "Linked users whose Boosty subscription has lapsed. With auto-disable OFF you confirm each one here; disabling cuts their VPN access (reversible — re-subscribing re-enables on the next sync).",
-                        "Привязанные юзеры, чья подписка Boosty истекла. При выключенном авто-отключении подтверждаешь каждого здесь; отключение режет VPN-доступ (обратимо — при возобновлении подписки включится на следующем синке).",
-                    )) { (icon("info")) }
+                    (tr(lang, "Expired subscriptions", "Истёкшие подписки"))
+                }
+                p.ed-art-deck {
+                    (tr(lang, "Confirm which users should lose VPN access. A renewed subscription can restore access at the next sync.",
+                        "Подтвердите, кому отключить доступ к VPN. Если подписка возобновится, следующая синхронизация сможет вернуть доступ."))
+                }
+                @if legacy_lapses {
+                    p.ed-form-hint {
+                        (tr(lang, "An earlier report lacks the information needed to confirm some expirations.",
+                            "В старом отчёте не хватает данных для подтверждения некоторых отключений."))
+                    }
+                    @if can_sync {
+                        (sync_button(lang, tr(lang, "Sync again", "Повторить синхронизацию")))
+                    } @else {
+                        a href="#boosty-settings-form" {
+                            (tr(lang, "Check sync settings", "Проверить настройки синхронизации"))
+                        }
+                    }
                 }
                 div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px;" {
-                    @for uid in &r.lapsed_pending {
-                        form method="post" action=(format!("/admin/boosty/disable/{uid}")) style="margin: 0;"
-                             data-confirm=(crate::i18n::tr(lang, "Disable this user's VPN access?", "Отключить VPN-доступ этого пользователя?")) {
+                    @for (uid, snapshot) in &confirmations {
+                        form method="post" action=(format!("/admin/boosty/disable/{}", path_segment_encode(uid))) style="margin: 0;"
+                             data-confirm=(tr(lang, "Disable this user's VPN access?", "Отключить VPN-доступ этого пользователя?")) {
+                            input type="hidden" name="snapshot" value=(snapshot);
                             button type="submit"
-                                   title=(tr(lang, "Disable this user's VPN access (subscription lapsed).", "Отключить VPN-доступ юзера (подписка истекла)."))
+                                   title=(tr(lang, "Disable VPN access for this expired subscription.", "Отключить доступ к VPN из-за истёкшей подписки."))
                                    class="ed-abtn ed-abtn--warning ed-abtn--sm" {
-                                (icon("pause")) (uid) " · " (tr(lang, "disable", "отключить"))
+                                (icon("pause")) (uid) " · " (tr(lang, "disable access", "отключить доступ"))
                             }
                         }
                     }
@@ -411,7 +529,7 @@ pub(crate) async fn boosty_page(
             @if !r.grace_pending.is_empty() {
                 div.ed-rule {}
                 div.ed-art-eyebrow {
-                    (tr(lang, "Inside grace period", "Внутри отсрочки")) " · " (r.grace_pending.len())
+                    (tr(lang, "Within the grace period", "Отключение отложено")) " · " (r.grace_pending.len())
                 }
                 p style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin: 8px 0 0;" {
                     (r.grace_pending.join(", ")) " · "
@@ -434,13 +552,13 @@ pub(crate) async fn boosty_page(
                 div style="display: flex; flex-wrap: wrap; gap: 28px; font-family: var(--mono); font-size: 11px; color: var(--mute);" {
                     @if !r.enabled.is_empty() {
                         div {
-                            (tr(lang, "Enabled by last sync: ", "Включены последним синком: "))
+                            (tr(lang, "Access restored by the last sync: ", "Доступ восстановлен при последней синхронизации: "))
                             span style="color: var(--green);" { (r.enabled.join(", ")) }
                         }
                     }
                     @if !r.disabled.is_empty() {
                         div {
-                            (tr(lang, "Auto-disabled by last sync: ", "Авто-отключены последним синком: "))
+                            (tr(lang, "Access disabled by the last sync: ", "Доступ отключён при последней синхронизации: "))
                             span style="color: var(--warm);" { (r.disabled.join(", ")) }
                         }
                     }
@@ -460,7 +578,7 @@ pub(crate) async fn boosty_page(
                 } @else {
                     (tr(lang,
                         "No Boosty links yet. Configure the bridge below, run a sync, then bind new subscribers to users.",
-                        "Привязок Boosty пока нет. Настрой мост ниже, запусти синк, затем привяжи новых подписчиков к юзерам."))
+                        "Привязок Boosty пока нет. Подключите аккаунт, синхронизируйте список и свяжите подписчиков с учётными записями VPN."))
                 }
             }
         } @else {
@@ -471,7 +589,7 @@ pub(crate) async fn boosty_page(
                     th style="width: 110px;" {}
                 }}
                 tbody {
-                    @for (uid, sid) in &links {
+                    @for (uid, sid, _) in &links {
                         @let uid_enc = path_segment_encode(&uid.0);
                         tr {
                             td { a.ed-grid__id href=(format!("/admin/users/{uid_enc}")) { (uid.0) } }
@@ -479,8 +597,9 @@ pub(crate) async fn boosty_page(
                             td.num {
                                 form method="post" action=(format!("/admin/boosty/unlink/{}", uid_enc)) style="margin: 0;"
                                      data-confirm=(crate::i18n::tr(lang, "Unlink this user from the Boosty subscriber? Automatic enable/disable stops for them.", "Отвязать пользователя от подписчика Boosty? Автоматическое включение и отключение для него прекратится.")) {
+                                    input type="hidden" name="subscriber_id" value=(sid);
                                     button type="submit"
-                                           title=(tr(lang, "Remove the Boosty↔user link. Does NOT disable the VPN user; just stops the subscription driving their access.", "Убрать связь Boosty↔юзер. НЕ отключает VPN-юзера; лишь перестаёт управлять доступом по подписке."))
+                                           title=(tr(lang, "Remove the Boosty↔user link. Does NOT disable the VPN user; just stops the subscription driving their access.", "Убрать связь с подпиской Boosty. Текущий доступ к VPN сохранится."))
                                            class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
                                         (icon("unlink")) (tr(lang, "unlink", "отвязать"))
                                     }
@@ -496,14 +615,14 @@ pub(crate) async fn boosty_page(
             @if !r.subscribers.is_empty() {
                 div.ed-rule {}
                 div.ed-art-eyebrow {
-                    (tr(lang, "Boosty roster snapshot", "Снимок подписчиков Boosty")) " · "
+                    (tr(lang, "Boosty roster snapshot", "Список подписчиков Boosty")) " · "
                     (r.subscribers.iter().filter(|s| s.present).count())
                 }
                 p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 8px;" {
                     (tr(
                         lang,
                         "Payments is Boosty's observed cumulative value, not a transaction, refund or currency ledger. Missing means absent from the latest API roster, not a confirmed unsubscribe.",
-                        "Payments — наблюдаемое накопительное значение Boosty, а не реестр транзакций, возвратов или валют. Missing означает отсутствие в последнем ответе API, а не подтверждённую отписку.",
+                        "Платежи — общая сумма, которую показал Boosty. Если подписчик отсутствует в списке, окончание подписки ещё нужно подтвердить.",
                     ))
                 }
                 table.ed-grid {
@@ -511,7 +630,7 @@ pub(crate) async fn boosty_page(
                         th { (tr(lang, "subscriber", "подписчик")) }
                         th { (tr(lang, "status", "статус")) }
                         th { (tr(lang, "level", "уровень")) }
-                        th { (tr(lang, "price / payments", "цена / payments")) }
+                        th { (tr(lang, "price / payments", "цена / платежи")) }
                         th { (tr(lang, "on / off / next pay", "начало / конец / след. платёж")) }
                         th { (tr(lang, "API flags", "флаги API")) }
                     }}
@@ -526,7 +645,7 @@ pub(crate) async fn boosty_page(
                                     @if sub.present {
                                         (sub.status)
                                     } @else {
-                                        span style="color: var(--warm);" { "missing" }
+                                        span style="color: var(--warm);" { (tr(lang, "Missing from list", "Нет в списке")) }
                                         " · " span.ed-grid__mut { (boosty_time(sub.missing_since)) }
                                     }
                                 }
@@ -560,7 +679,7 @@ pub(crate) async fn boosty_page(
         }
         @if boosty_events.is_empty() {
             p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 0;" {
-                (tr(lang, "No Boosty events yet; the first successful sync records a baseline.", "Событий Boosty пока нет; первый успешный синк запишет базовую точку."))
+                (tr(lang, "No Boosty events yet; the first successful sync records a baseline.", "События появятся после первой успешной синхронизации."))
             }
         } @else {
             div.ed-time.ed-time--compact {
@@ -588,23 +707,23 @@ pub(crate) async fn boosty_page(
 
         div.ed-rule {}
         div.ed-art-eyebrow {
-            (tr(lang, "Bridge settings", "Настройки моста")) " "
+            (tr(lang, "Sync settings", "Настройки синхронизации")) " "
             span.ed-tip title=(tr(
                 lang,
                 "Boosty API credentials + poll cadence. Preferred: 1-Click Quick Connect. Manual fields are available below in fallback settings.",
-                "Учётные данные API Boosty + интервал опроса. Основной способ: 1-Click подключение. Ручные поля доступны ниже в резервных настройках.",
+                "Подключите аккаунт Boosty и задайте интервал проверки подписок. Данные для подключения можно перенести закладкой или ввести вручную.",
             )) { (icon("info")) }
         }
 
         div.ed-card style="margin: 10px 0 16px; border: 1px solid color-mix(in oklab, var(--acc) 50%, var(--rule)); background: color-mix(in oklab, var(--acc) 4%, var(--paper)); padding: 16px 20px; border-radius: 4px;" {
             div.ed-card__hd {
-                (tr(lang, "1-Click Quick Connect (No DevTools / F12)", "Быстрое подключение в 1 клик (без F12 и консоли)"))
+                (tr(lang, "1-Click Quick Connect (No DevTools / F12)", "Быстрое подключение в 1 клик"))
             }
             p style="font-family: var(--serif); font-size: 13px; color: var(--ink); margin: 0 0 14px; line-height: 1.5;" {
                 (tr(
                     lang,
                     "No console commands or manual cookie copying: drag the button below to your browser bookmarks bar, open your creator page on boosty.to, and click the bookmark. It will automatically read tokens and connect this server.",
-                    "Без консоли и ручного копирования кук: перетащите кнопку ниже на панель закладок браузера, откройте страницу блога на boosty.to и нажмите закладку. Она сама считает токены и мгновенно свяжет ваш сервер.",
+                    "Перетащите кнопку на панель закладок. Откройте свой блог на boosty.to и нажмите закладку. Затем подтвердите подключение в панели.",
                 ))
             }
             div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;" {
@@ -679,7 +798,7 @@ pub(crate) async fn boosty_page(
                 }
                 div {
                     button type="submit" form="boosty-settings-form" name="quick_sync_now" value="1" class="ed-abtn ed-abtn--primary" style="padding: 6px 18px; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;" {
-                        (icon("rotate-cw")) (tr(lang, "🔑 Confirm & Sync now", "🔑 Подтвердить подключение и синхронизировать"))
+                        (icon("rotate-cw")) (tr(lang, "Connect and sync", "Подключить и синхронизировать"))
                     }
                 }
             }
@@ -689,15 +808,15 @@ pub(crate) async fn boosty_page(
             div style="display: flex; flex-wrap: wrap; gap: 18px; align-items: center; margin: 14px 0 16px; padding: 10px 14px; background: var(--paper-2); border: 1px solid var(--rule); border-radius: 4px;" {
                 label style="display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; color: var(--ink);" {
                     input id="boosty_enabled" type="checkbox" name="enabled" checked[settings.enabled];
-                    (tr(lang, "enabled (poller runs)", "включено (поллер работает)"))
+                    (tr(lang, "Enable subscription sync", "Синхронизировать подписки"))
                 }
                 label style="display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; color: var(--ink);" {
                     input type="checkbox" name="auto_disable_lapsed" checked[settings.auto_disable_lapsed];
-                    (tr(lang, "auto-disable lapsed subscribers", "авто-отключать отвалившихся"))
+                    (tr(lang, "Disable access automatically when a subscription expires", "Автоматически отключать доступ, если подписка истекла"))
                 }
                 label style="display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; color: var(--ink);" {
                     input type="checkbox" name="auto_create_users" checked[settings.auto_create_users];
-                    (tr(lang, "auto-create users for new paid subscribers", "авто-создавать пользователей для новых платных подписчиков"))
+                    (tr(lang, "Create accounts for new paid subscribers", "Создавать учётные записи для новых платных подписчиков"))
                 }
                 button type="submit" class="ed-abtn ed-abtn--secondary ed-abtn--sm" style="margin-left: auto;" {
                     (icon("save")) (crate::i18n::t(lang, crate::i18n::K::BtnSave))
@@ -723,7 +842,7 @@ pub(crate) async fn boosty_page(
                     }
                     div style="display: grid; grid-template-columns: 200px 1fr; gap: 10px 14px; align-items: center; max-width: 720px;" {
                         label for="boosty_blog_url" style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                            (tr(lang, "blog url / slug", "блог url / slug"))
+                            (tr(lang, "blog url / slug", "адрес или имя блога"))
                         }
                         input id="boosty_blog_url" type="text" name="blog_url"
                               value=(settings.blog_url.as_deref().unwrap_or(""))
@@ -751,16 +870,17 @@ pub(crate) async fn boosty_page(
                             (tr(lang, "poll interval (s)", "интервал опроса (с)"))
                         }
                         input id="boosty_interval" type="number" name="poll_interval_secs" min="60"
-                              title=(tr(lang, "Minimum 60 seconds. Applies after a daemon restart.", "Минимум 60 секунд. Применяется после рестарта демона."))
-                              value=(settings.poll_interval_secs);
+                              title=(interval_hint) aria-describedby="boosty-interval-hint"
+                              value=(interval_secs);
 
                         label for="boosty_grace_days" style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
                             (tr(lang, "disable grace (days)", "отсрочка отключения (дни)"))
                         }
                         input id="boosty_grace_days" type="number" name="grace_days" min="0" max="365"
-                              title=(tr(lang, "Automatic disable waits this many days after Boosty off_time or the first observed lapse.", "Авто-отключение ждёт столько дней после Boosty off_time или первого обнаружения просрочки."))
+                              title=(tr(lang, "Automatic disable waits this many days after Boosty off_time or the first observed lapse.", "Через сколько дней после окончания подписки автоматически отключать доступ."))
                               value=(settings.grace_days);
                     }
+                    p.ed-form-hint id="boosty-interval-hint" { (interval_hint) }
                     div style="margin-top: 14px;" {
                         button type="submit" class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
                             (icon("save")) (crate::i18n::t(lang, crate::i18n::K::BtnSave))
@@ -815,20 +935,27 @@ fn roster_link_form(roster: Option<&Roster>, users: &[&str], lang: crate::i18n::
     }
 }
 
-pub(crate) async fn boosty_settings_save(State(state): State<AppState>, body: String) -> Response {
+pub(crate) async fn boosty_settings_save(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    body: String,
+) -> Response {
+    let (_, _, lang) = theme_accent_lang(&headers);
     let quick_connect = form_field(&body, "quick_sync_now").is_some();
     if quick_connect
         && ["blog_url", "access_token", "refresh_token", "device_id"]
             .iter()
             .any(|field| form_field(&body, field).is_none_or(|value| value.trim().is_empty()))
     {
-        return bad_request(
+        return bad_request(tr(
+            lang,
             "Quick Connect requires a blog, access token, refresh token and device ID from the same Boosty session. Open your Boosty blog and use Connect Boosty again.",
-        );
+            "Для быстрого подключения нужны данные из одной сессии Boosty. Откройте свой блог и снова запустите закладку «Подключить Boosty».",
+        ));
     }
     let mut s = match state.inv.get_boosty_settings().await {
         Ok(s) => s,
-        Err(e) => return internal_error(anyhow::Error::new(e)),
+        Err(_) => return boosty_inventory_error("settings read"),
     };
 
     if let Some(b) = form_field(&body, "blog_url") {
@@ -867,14 +994,21 @@ pub(crate) async fn boosty_settings_save(State(state): State<AppState>, body: St
     s.auto_disable_lapsed = form_field(&body, "auto_disable_lapsed").is_some();
     s.auto_create_users = form_field(&body, "auto_create_users").is_some();
 
-    if let Err(e) = state.inv.set_boosty_settings(&s).await {
-        return internal_error(anyhow::Error::new(e));
+    if quick_connect && (!s.enabled || !boosty_configured(&s)) {
+        return bad_request(tr(
+            lang,
+            "Enable subscription sync and reconnect the Boosty account to use Quick Connect.",
+            "Включите синхронизацию подписок и заново подключите аккаунт Boosty.",
+        ));
+    }
+    if state.inv.set_boosty_settings(&s).await.is_err() {
+        return boosty_inventory_error("settings save");
     }
 
     if quick_connect
-        && s.enabled
         && let Err(resp) =
-            run_boosty_sync_and_deploy(&state, s.auto_disable_lapsed, "boosty.quick_connect").await
+            run_boosty_sync_and_deploy(&state, s.auto_disable_lapsed, "boosty.quick_connect", lang)
+                .await
     {
         return resp;
     }
@@ -886,6 +1020,7 @@ async fn run_boosty_sync_and_deploy(
     state: &AppState,
     auto_disable_lapsed: bool,
     source_tag: &'static str,
+    lang: Locale,
 ) -> Result<(), Response> {
     use vpnctl_boosty_bridge::ApplyMode;
     let mode = if auto_disable_lapsed {
@@ -894,7 +1029,7 @@ async fn run_boosty_sync_and_deploy(
         ApplyMode::EnableOnly
     };
     let inv = state.inv.clone();
-    await_boosty_sync_and_deploy(state, source_tag, async move {
+    await_boosty_sync_and_deploy(state, source_tag, lang, async move {
         vpnctl_boosty_bridge::sync_from_inventory(&inv, mode).await
     })
     .await
@@ -903,6 +1038,7 @@ async fn run_boosty_sync_and_deploy(
 async fn await_boosty_sync_and_deploy(
     state: &AppState,
     source_tag: &'static str,
+    lang: Locale,
     sync: impl std::future::Future<
         Output = Result<vpnctl_boosty_bridge::SyncReport, vpnctl_boosty_bridge::BridgeError>,
     > + Send
@@ -913,15 +1049,13 @@ async fn await_boosty_sync_and_deploy(
     let task = tokio::spawn(async move {
         match sync.await {
             Ok(report) => {
-                let _ = state
-                    .inv
-                    .ack_open_alerts(crate::boosty_sync_poller::SYNC_FAILED_ALERT_KIND, None)
-                    .await;
+                crate::boosty_sync_poller::note_sync_report(&state.inv, &report).await;
                 tracing::info!(
                     target = "vpnctld::boosty",
                     enabled = report.enabled.len(),
                     disabled = report.disabled.len(),
                     provisioned = report.provisioned.len(),
+                    errors = report.errors.len(),
                     "{source_tag} boosty sync"
                 );
                 let flipped: Vec<String> = report
@@ -931,164 +1065,259 @@ async fn await_boosty_sync_and_deploy(
                     .chain(report.provisioned.iter())
                     .cloned()
                     .collect();
-                if !flipped.is_empty() {
-                    let inv = state.inv.clone();
-                    let registry = std::sync::Arc::clone(&state.registry);
-                    let key = crate::app::deploy_key_path();
-                    tokio::spawn(async move {
-                        crate::boosty_sync_poller::deploy_flipped_users(
-                            &inv, &registry, &key, &flipped, source_tag,
-                        )
-                        .await;
-                    });
-                }
+                queue_boosty_deploy(&state, flipped, source_tag);
                 Ok(())
             }
             Err(e) => {
-                tracing::warn!(target = "vpnctld::boosty", error = %e, "{source_tag} sync failed");
-                Err(bad_request(&format!("boosty sync failed: {e}")))
+                let auth = e.is_auth_failure();
+                tracing::warn!(target = "vpnctld::boosty", auth, "{source_tag} sync failed");
+                Err(sync_failed(lang, auth))
             }
         }
     });
     match task.await {
         Ok(result) => result,
-        Err(e) => {
-            tracing::warn!(target = "vpnctld::boosty", error = %e, "{source_tag} sync task failed");
-            Err(bad_request(&format!("boosty sync failed: {e}")))
+        Err(_) => {
+            tracing::warn!(target = "vpnctld::boosty", "{source_tag} sync task failed");
+            Err(sync_failed(lang, false))
         }
     }
 }
 
-pub(crate) async fn boosty_sync_now(State(state): State<AppState>) -> Response {
+fn queue_boosty_deploy(state: &AppState, flipped: Vec<String>, source_tag: &'static str) {
+    if flipped.is_empty() {
+        return;
+    }
+    let inv = state.inv.clone();
+    let registry = std::sync::Arc::clone(&state.registry);
+    let key = crate::app::deploy_key_path();
+    tokio::spawn(async move {
+        crate::boosty_sync_poller::deploy_flipped_users(
+            &inv, &registry, &key, &flipped, source_tag,
+        )
+        .await;
+    });
+}
+
+fn sync_failed(lang: Locale, auth: bool) -> Response {
+    error_resp(
+        StatusCode::SERVICE_UNAVAILABLE,
+        if auth {
+            tr(
+                lang,
+                "Boosty rejected the connection. Reconnect your account on the sync page and try again.",
+                "Не удалось войти в Boosty. Подключите аккаунт заново на странице синхронизации и повторите попытку.",
+            )
+        } else {
+            tr(
+                lang,
+                "Boosty sync could not finish. Reload the sync page and try again.",
+                "Не удалось завершить синхронизацию с Boosty. Обновите страницу синхронизации и повторите попытку.",
+            )
+        },
+    )
+}
+
+pub(crate) async fn boosty_sync_now(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    let (_, _, lang) = theme_accent_lang(&headers);
     let settings = match state.inv.get_boosty_settings().await {
         Ok(s) => s,
-        Err(e) => return internal_error(anyhow::Error::new(e)),
+        Err(_) => return boosty_inventory_error("settings read"),
     };
     if !settings.enabled {
-        return bad_request("boosty bridge is disabled — enable it in the settings first");
+        return bad_request(tr(
+            lang,
+            "Boosty sync is disabled. Enable it in the sync settings first.",
+            "Синхронизация с Boosty выключена. Включите её в настройках.",
+        ));
     }
-    if let Err(resp) =
-        run_boosty_sync_and_deploy(&state, settings.auto_disable_lapsed, "boosty.sync_now").await
+    if !boosty_configured(&settings) {
+        return bad_request(tr(
+            lang,
+            "Connect the Boosty account in the sync settings before syncing.",
+            "Перед синхронизацией подключите аккаунт Boosty в настройках.",
+        ));
+    }
+    if let Err(resp) = run_boosty_sync_and_deploy(
+        &state,
+        settings.auto_disable_lapsed,
+        "boosty.sync_now",
+        lang,
+    )
+    .await
     {
         return resp;
     }
     sync_redirect(&state)
 }
 
-pub(crate) async fn boosty_link(State(state): State<AppState>, body: String) -> Response {
-    let user = form_field(&body, "user").unwrap_or_default();
-    if user.is_empty() {
-        return bad_request("missing `user` field");
-    }
-    let subscriber_id = match form_field(&body, "subscriber_id").and_then(|v| v.parse::<i64>().ok())
-    {
-        Some(id) => id,
-        None => return bad_request("missing or invalid `subscriber_id`"),
-    };
-    if let Some(blog) = form_field(&body, "boosty_blog") {
-        let roster = match Roster::fetch(&state.boosty_roster_url).await {
-            Ok(roster) => roster,
-            Err(issue) => return error_resp(StatusCode::SERVICE_UNAVAILABLE, &issue.to_string()),
-        };
-        if blog != roster.blog || !roster.active_subscribers().contains_key(&subscriber_id) {
-            return bad_request(
-                "The subscriber is no longer eligible. Reload the Boosty accounts page and select a current paid subscriber.",
-            );
-        }
-    }
-
-    let uid = vpnctl_core::UserId(user.clone());
-    match state.inv.get_user(&uid).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return user_not_found(&user),
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    }
-    let changed = match state.inv.link_boosty_subscriber(&uid, subscriber_id).await {
-        Ok(b) => b,
-        Err(e) => return bad_request(&e.to_string()),
-    };
-    if changed
-        && let Err(e) = state
-            .inv
-            .audit(
-                "admin",
-                "boosty.link",
-                Some(&user),
-                Some(&serde_json::json!({ "subscriber_id": subscriber_id })),
-            )
-            .await
-    {
-        tracing::warn!(target = "vpnctld::boosty", error = %e, "audit boosty.link failed");
-    }
-    sync_redirect(&state)
+pub(crate) async fn boosty_link(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    body: String,
+) -> Response {
+    change_boosty_link(&state, Locale::from_request(&headers), None, &body).await
 }
 
 pub(crate) async fn boosty_unlink(
+    headers: HeaderMap,
     State(state): State<AppState>,
     Path(user): Path<String>,
+    body: String,
 ) -> Response {
-    let changed = match state
+    change_boosty_link(&state, Locale::from_request(&headers), Some(user), &body).await
+}
+
+async fn change_boosty_link(
+    state: &AppState,
+    lang: Locale,
+    unlink_user: Option<String>,
+    body: &str,
+) -> Response {
+    let invalid = || {
+        bad_request(tr(
+            lang,
+            "Invalid Boosty link form. Reload the sync page and check the VPN account and subscriber.",
+            "Неверные данные привязки Boosty. Обновите страницу синхронизации и проверьте учётную запись VPN и подписчика.",
+        ))
+    };
+    // The route determines the operation. Reject ambiguous or repeated fields
+    // instead of using the first occurrence of a subscriber or account.
+    let unlink = unlink_user.is_some();
+    let mut user = unlink_user;
+    let mut subscriber = None;
+    let mut blog = None;
+    for (key, value) in url::form_urlencoded::parse(body.as_bytes()) {
+        if value.trim().is_empty() {
+            return invalid();
+        }
+        match key.as_ref() {
+            "user" if user.is_none() => user = Some(value.into_owned()),
+            "subscriber_id" if subscriber.is_none() => {
+                let Ok(id) = value.parse::<i64>() else {
+                    return invalid();
+                };
+                subscriber = Some(id);
+            }
+            "boosty_blog" if !unlink && blog.is_none() => blog = Some(value.into_owned()),
+            _ => return invalid(),
+        }
+    }
+    // Old links can contain nonpositive IDs. Only an exact removal may use one.
+    let (Some(user), Some(id)) = (user, subscriber.filter(|id| unlink || *id > 0)) else {
+        return invalid();
+    };
+    if let Some(blog) = blog {
+        let Ok(roster) = Roster::fetch(&state.boosty_roster_url).await else {
+            return error_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                tr(
+                    lang,
+                    "Could not verify Boosty subscribers. Refresh the subscriber list in the author dashboard and try again.",
+                    "Не удалось проверить подписчиков Boosty. Обновите список в панели автора и повторите попытку.",
+                ),
+            );
+        };
+        if blog != roster.blog || !roster.active_subscribers().contains_key(&id) {
+            return bad_request(tr(
+                lang,
+                "Reload the sync page and select a current paid subscriber of this Boosty blog.",
+                "Обновите страницу синхронизации и выберите действующего платного подписчика этого блога Boosty.",
+            ));
+        }
+    }
+    let (expected, desired) = if unlink {
+        (Some(id), None)
+    } else {
+        (None, Some(id))
+    };
+    match state
         .inv
-        .unlink_boosty_subscriber(&vpnctl_core::UserId(user.clone()))
+        .set_boosty_admin_link(&vpnctl_core::UserId(user), expected, desired)
         .await
     {
-        Ok(b) => b,
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    };
-    if changed
-        && let Err(e) = state
-            .inv
-            .audit("admin", "boosty.unlink", Some(&user), None)
-            .await
-    {
-        tracing::warn!(target = "vpnctld::boosty", error = %e, "audit boosty.unlink failed");
+        Ok(true) => sync_redirect(state),
+        Ok(false) if id <= 0 => invalid(),
+        Ok(false) => error_resp(
+            StatusCode::CONFLICT,
+            tr(
+                lang,
+                "The VPN account or its Boosty link has changed. Reload the sync page and check the current link.",
+                "Учётная запись VPN или её привязка к Boosty изменилась. Обновите страницу синхронизации и проверьте текущую привязку.",
+            ),
+        ),
+        Err(_) => boosty_inventory_error("link update"),
     }
-    sync_redirect(&state)
 }
 
 pub(crate) async fn boosty_disable(
+    headers: HeaderMap,
     State(state): State<AppState>,
     Path(user): Path<String>,
+    body: String,
 ) -> Response {
-    let uid = vpnctl_core::UserId(user.clone());
-    let changed = match state.inv.set_user_disabled(&uid, true).await {
-        Ok(b) => b,
-        Err(vpnctl_inventory::SqliteInventoryError::Invalid(msg))
-            if msg.starts_with("no such user") =>
-        {
-            return user_not_found(&user);
-        }
-        Err(e) => return internal_error(anyhow::Error::new(e)),
+    let (_, _, lang) = theme_accent_lang(&headers);
+    let stale = || {
+        error_resp(
+            StatusCode::CONFLICT,
+            tr(
+                lang,
+                "This Boosty decision is no longer current. Reload the sync page and check the subscription before trying again.",
+                "Это решение Boosty уже не актуально. Обновите страницу синхронизации и проверьте подписку.",
+            ),
+        )
     };
-    if changed {
-        if let Err(e) = state
-            .inv
-            .audit(
-                "admin",
-                "boosty.disable",
-                Some(&user),
-                Some(&serde_json::json!({ "reason": "operator-confirmed lapse" })),
-            )
-            .await
-        {
-            tracing::warn!(target = "vpnctld::boosty", error = %e, "audit boosty.disable failed");
-        }
-        let inv = state.inv.clone();
-        let registry = std::sync::Arc::clone(&state.registry);
-        let key = crate::app::deploy_key_path();
-        let users = vec![user.clone()];
-        tokio::spawn(async move {
-            crate::boosty_sync_poller::deploy_flipped_users(
-                &inv,
-                &registry,
-                &key,
-                &users,
-                "boosty.disable",
-            )
-            .await;
-        });
+    let Some(snapshot) = form_field(&body, "snapshot").filter(|snapshot| snapshot.len() == 64)
+    else {
+        return stale();
+    };
+    let saved = match state.inv.boosty_last_report().await {
+        Ok(Some((raw, synced_at))) => SavedReport::parse(raw, synced_at),
+        Ok(None) => None,
+        Err(_) => return boosty_inventory_error("report read"),
+    };
+    let Some(saved) = saved.filter(|saved| {
+        saved.snapshot_for(&user) == snapshot && saved.data.lapsed_pending.contains(&user)
+    }) else {
+        return stale();
+    };
+    let Some(&(subscriber, since)) = saved.data.lapse_decisions.get(&user) else {
+        return stale();
+    };
+    let uid = vpnctl_core::UserId(user.clone());
+    let inv = state.inv.clone();
+    let redirect = sync_redirect(&state);
+    match await_lapse_confirmation(
+        async move {
+            inv.confirm_boosty_lapse(&uid, subscriber, since, &saved.raw, &saved.synced_at)
+                .await
+        },
+        move || queue_boosty_deploy(&state, vec![user], "boosty.disable"),
+    )
+    .await
+    {
+        Ok(true) => redirect,
+        Ok(false) => stale(),
+        Err(_) => boosty_inventory_error("lapse confirmation"),
     }
-    sync_redirect(&state)
+}
+
+async fn await_lapse_confirmation(
+    confirm: impl std::future::Future<Output = Result<bool, vpnctl_inventory::SqliteInventoryError>>
+    + Send
+    + 'static,
+    queue_deploy: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<bool> {
+    // The client can disconnect while SQLite is committing. Keep the write
+    // and its deployment decision together even if the request goes away.
+    tokio::spawn(async move {
+        let changed = confirm.await?;
+        if changed {
+            queue_deploy();
+        }
+        Ok(changed)
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -1182,6 +1411,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_save_failure_keeps_inventory_text_out_of_logs_and_response() {
+        use tracing::instrument::WithSubscriber;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inv.db");
+        let inv = SqliteInventory::open(&path).await.unwrap();
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_settings BEFORE UPDATE ON boosty_settings
+             BEGIN SELECT RAISE(ABORT, 'SETTINGS_SENTINEL'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (state, writer) =
+            crate::app::make_app_state_for_tests(inv.clone(), Arc::new(Registry::new()));
+        let log = dir.path().join("settings.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let response = boosty_settings_save(HeaderMap::new(), State(state), "enabled=on".into())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(
+            !std::str::from_utf8(&body)
+                .unwrap()
+                .contains("SETTINGS_SENTINEL")
+        );
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains("Boosty settings save failed"));
+        assert!(!log.contains("SETTINGS_SENTINEL"));
+        assert!(!inv.get_boosty_settings().await.unwrap().enabled);
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_manual_and_quick_sync_leave_failure_alert_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        inv.insert_alert_if_no_unacked(
+            crate::boosty_sync_poller::SYNC_FAILED_ALERT_KIND,
+            None,
+            "warning",
+            "test sync failure",
+            None,
+        )
+        .await
+        .unwrap();
+        let (state, writer) =
+            crate::app::make_app_state_for_tests(inv.clone(), Arc::new(Registry::new()));
+        for trigger in ["boosty.sync_now", "boosty.quick_connect"] {
+            await_boosty_sync_and_deploy(&state, trigger, Locale::En, async {
+                Ok(SyncReport {
+                    errors: vec!["fixture provider error".into()],
+                    ..Default::default()
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(inv.unacked_alert_count().await.unwrap(), 1);
+        }
+        let response = await_boosty_sync_and_deploy(&state, "boosty.sync_now", Locale::En, async {
+            Err(vpnctl_boosty_bridge::BridgeError::Config(
+                "fixture private provider response".into(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("Boosty sync could not finish."));
+        assert!(!body.contains("fixture private provider response"));
+        assert_eq!(inv.unacked_alert_count().await.unwrap(), 1);
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_lapse_confirmation_still_queues_deploy_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let uid = UserId("lapse-cancel".into());
+        inv.add_user(&User {
+            id: uid.clone(),
+            uuid: "00000000-0000-0000-0000-000000000001".into(),
+            tuic_password: None,
+            wireguard_pubkey: None,
+            wireguard_private: None,
+            sub_token: None,
+            vpn_router_device_id: None,
+            disabled: false,
+        })
+        .await
+        .unwrap();
+        inv.link_boosty_subscriber(&uid, 100).await.unwrap();
+        inv.observe_boosty_lapse_for(&uid, 100, Some(123))
+            .await
+            .unwrap();
+        inv.set_boosty_last_report(
+            r#"{"lapsed_pending":["lapse-cancel"],"lapse_decisions":{"lapse-cancel":[100,123]}}"#,
+        )
+        .await
+        .unwrap();
+        let (report, synced_at) = inv.boosty_last_report().await.unwrap().unwrap();
+        let (committed, commit_done) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (deploy, queued) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(await_lapse_confirmation(
+            async move {
+                let changed = inv
+                    .confirm_boosty_lapse(&uid, 100, 123, &report, &synced_at)
+                    .await?;
+                committed.send(changed).unwrap();
+                released.await.unwrap();
+                Ok(changed)
+            },
+            move || deploy.send(()).unwrap(),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), commit_done)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        // No sleep or scheduler race: the write has committed, and the
+        // confirmation future cannot return until the request is gone.
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .expect("deployment must still be queued");
+    }
+
+    #[tokio::test]
+    async fn stale_and_failed_lapse_confirmations_never_queue_deploy() {
+        for result in [
+            Ok(false),
+            Err(vpnctl_inventory::SqliteInventoryError::Invalid(
+                "fixture".into(),
+            )),
+        ] {
+            let failed = result.is_err();
+            let (deploy, queued) = tokio::sync::oneshot::channel();
+            let outcome =
+                await_lapse_confirmation(async move { result }, move || deploy.send(()).unwrap())
+                    .await;
+            if failed {
+                assert!(outcome.is_err());
+            } else {
+                assert!(!outcome.unwrap());
+            }
+            assert!(queued.await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn manual_sync_cancellation_still_queues_redeploy() {
         let dir = tempfile::tempdir().unwrap();
         let inv = SqliteInventory::open(&dir.path().join("inv.db"))
@@ -1234,10 +1638,10 @@ mod tests {
         let sync_inv = inv.clone();
         let sync_uid = uid.clone();
         let request = tokio::spawn(async move {
-            await_boosty_sync_and_deploy(&state, "boosty.sync_now", async move {
+            await_boosty_sync_and_deploy(&state, "boosty.sync_now", Locale::En, async move {
                 assert!(
                     sync_inv
-                        .set_boosty_user_disabled(&sync_uid, 100, false)
+                        .apply_boosty_subscription_state(&sync_uid, 100, None)
                         .await
                         .unwrap()
                 );

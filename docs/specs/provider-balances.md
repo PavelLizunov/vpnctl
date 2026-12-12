@@ -26,8 +26,15 @@ Links open the provider portals for payment and account details.
   Read `/api/v1/project/consumption/daily` in parallel for seven completed dates
   ending two days before the current UTC date. Use the average daily cost only
   for a final period that matches every requested date and the project currency,
-  with finite, nonnegative totals and positive average spend. The estimated
-  runway is balance divided by that average, with the same seven-day warning.
+  with finite, nonnegative daily costs and positive weekly spend. Compare the
+  reported weekly total with the sum of the seven daily costs. Allow up to
+  0.04 currency units for independent rounding of all eight values to the
+  nearest hundredth. This is a fixed inclusive limit for every amount.
+  Compare the original JSON numbers as exact decimal values, including
+  exponent notation. Withhold the estimate if a cost or the daily sum cannot
+  be represented exactly as a nonnegative 128-bit integer scaled by 10¹⁸.
+  Convert to floating point only after the totals agree within the limit.
+  Runway is balance divided by the daily average, with the same seven-day warning.
   The project balance remains available when consumption cannot give an estimate.
 - Zero or negative balances call for immediate top-up. Missing configuration,
   failed reads, and invalid data have their own text. Clouding's public API
@@ -42,4 +49,7 @@ Links open the provider portals for payment and account details.
   malformed summaries. Confirm the ServersCamp reserve displays zero once reached.
 - Reject a mismatched project, bad currency, incomplete consumption period, and
   nonfinal or invalid totals. Confirm consumption failure leaves balance visible.
+- Check weekly totals above and below the daily sum, including the rounding
+  boundary at 10¹³ units. A difference of 0.04 is acceptable, 0.05 is not.
+  A zero, inconsistent or unrepresentable weekly cost leaves the balance visible.
 - Verify both locales render provider-specific states and the Clouding portal link.

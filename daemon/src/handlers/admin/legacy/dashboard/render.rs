@@ -62,13 +62,13 @@ fn dashboard_summary_bar(
     let grants = stats.grants_by_server.values().sum::<i64>();
     let tip = tr(
         lang,
-        "Counts straight from the SQLite inventory backing this daemon (/var/lib/vpnctl/inv.db). Servers, users, grants and the daemon version update on every reload.",
-        "Счётчики читаются напрямую из SQLite-инвентаря этого демона (/var/lib/vpnctl/inv.db). Серверы, пользователи, выданные доступы и версия демона обновляются при каждой перезагрузке.",
+        "Server, user and access counts are updated whenever you open or refresh this page.",
+        "Количество серверов, пользователей и выданных доступов обновляется при открытии или обновлении страницы.",
     );
     html! {
         div.ed-sumbar {
             h1.ed-sumbar__h {
-                (tr(lang, "fleet ", "парк "))
+                (tr(lang, "fleet ", "VPN "))
                 em { (tr(lang, "at a glance", "одним взглядом")) }
             }
             span.ed-tip title=(tip) { (status("info", lang, "Information", "Информация")) }
@@ -78,14 +78,14 @@ fn dashboard_summary_bar(
             }
             span.ed-sumbar__stat {
                 b { (stats.users) } " "
-                (crate::i18n::noun_for(lang, stats.users as u64, "user", "users", "юзер", "юзера", "юзеров"))
+                (crate::i18n::noun_for(lang, stats.users as u64, "user", "users", "пользователь", "пользователя", "пользователей"))
                 @if stats.disabled_users > 0 {
                     " · "
                     a.ed-sumbar__warn href="/admin/users"
                       title=(tr(
                           lang,
-                          "Users with disabled=true (soft-suspended). Click to drill into the user list.",
-                          "Пользователи с disabled=true (на паузе). Кликни, чтобы открыть список.",
+                          "Open the user list to review paused accounts.",
+                          "Откройте список пользователей, чтобы посмотреть, чьи учётные записи приостановлены.",
                       )) {
                         b { (stats.disabled_users) } (tr(lang, " paused", " на паузе"))
                     }
@@ -407,7 +407,7 @@ async fn dashboard_render(
     let likely_shared = if tab != DashboardTab::Activity {
         load_likely_shared(&state.inv).await
     } else {
-        Vec::new()
+        None
     };
 
     let flows = crate::handlers::admin::live_telemetry::flow_total(active_conns_now.values(), lang);
@@ -437,7 +437,7 @@ async fn dashboard_render(
         @if let Some((fleet_quality, (recent_alerts, unacked_total))) = overview_data {
             (dashboard_quality_ranking(&fleet_quality, &names, &stats.grants_by_server, &idle_servers, lang))
             div.ed-dash-cols {
-                (dashboard_abuse_summary(&likely_shared, lang))
+                (dashboard_abuse_summary(likely_shared.as_deref(), lang))
                 (dashboard_health_feed(&recent_alerts, unacked_total, lang))
             }
             div style="margin-top: 14px;" {
@@ -462,7 +462,7 @@ async fn dashboard_render(
         }
 
         @if tab == DashboardTab::Sharing {
-            (sharing_review(&likely_shared, &query, lang))
+            (sharing_review(likely_shared.as_deref(), &query, lang))
         }
     };
     Ok(render_page(&state, "dashboard", &theme, &accent, lang, body).await)

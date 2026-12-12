@@ -56,7 +56,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 anyhow = "1"
 nix = { version = "0.31", default-features = false, features = ["signal", "process", "user"] }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde-saphyr = { workspace = true, features = ["serialize"] }
 clap = { version = "4", features = ["derive", "env"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

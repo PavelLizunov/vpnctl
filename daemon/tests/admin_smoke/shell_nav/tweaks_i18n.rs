@@ -491,12 +491,12 @@ async fn i18n_ru_renders_translated_body_copy_on_each_page() {
 
     let h = fetch("/admin/").await;
     assert!(
-        h.contains("одним взглядом"),
-        "dashboard H1 must read 'парк одним взглядом' under ru"
+        h.contains(r#"<h1 class="ed-sumbar__h">VPN <em>одним взглядом</em></h1>"#),
+        "Russian dashboard title must describe the VPN overview"
     );
     assert!(
-        h.contains("Счётчики читаются напрямую из SQLite-инвентаря"),
-        "dashboard deck must be translated"
+        h.contains("Количество серверов, пользователей и выданных доступов обновляется при открытии или обновлении страницы."),
+        "Russian dashboard help must explain when counts refresh"
     );
     let h_activity = fetch("/admin/activity").await;
     assert!(
@@ -506,8 +506,8 @@ async fn i18n_ru_renders_translated_body_copy_on_each_page() {
 
     let h = fetch("/admin/monitoring").await;
     assert!(
-        h.contains("Здоровье"),
-        "monitoring H1 must read 'Здоровье флота' under ru"
+        h.contains(r#"<h1 class="ed-sumbar__h">Состояние <em>серверов</em></h1>"#),
+        "Russian monitoring title must describe server health"
     );
     assert!(
         h.contains("Пороги алертов"),
@@ -520,8 +520,8 @@ async fn i18n_ru_renders_translated_body_copy_on_each_page() {
         "servers H1 must read 'N серверов в инвентаре'"
     );
     assert!(
-        h.contains("Читаются напрямую из SQLite-инвентаря"),
-        "servers deck must be translated"
+        h.contains("Мастер подключит сервер, установит VPN и проверит работу сервиса."),
+        "Russian servers help must explain what the setup wizard does"
     );
 
     let h = fetch("/admin/users").await;
@@ -548,12 +548,12 @@ async fn i18n_ru_renders_translated_body_copy_on_each_page() {
 
     let h = fetch("/admin/settings").await;
     assert!(
-        h.contains("парк: ") && h.contains("управление"),
-        "settings H1 must read 'парк: управление'"
+        h.contains(r#"<h1 class="ed-art-h1">Управление <em>панелью</em></h1>"#),
+        "Russian settings title must describe panel-wide controls"
     );
     assert!(
-        h.contains("Здесь лежат настройки уровня всего демона"),
-        "settings deck must be translated"
+        h.contains("Здесь можно настроить панель управления, резервное копирование, уведомления и параметры системы."),
+        "Russian settings deck must name the available settings"
     );
 
     let h = fetch("/admin/servers/s0/protocols").await;

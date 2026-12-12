@@ -252,39 +252,33 @@ pub(crate) fn user_subscription_origins_section(
 }
 
 pub(crate) fn user_source_ips_section(
-    rows: &[vpnctl_inventory::VpnUserSourceIpRow],
+    rows: Option<&[vpnctl_inventory::VpnUserSourceIpRow]>,
     geo: &HashMap<String, (Option<String>, Option<String>)>,
     lang: Locale,
 ) -> Markup {
     let unknown = tr(lang, "(unknown)", "(неизвестно)");
-    let distinct_public = rows
-        .iter()
-        .filter(|r| classify_reserved_ip(&r.source_ip).is_none())
-        .count();
     html! {
         div.ed-rule {}
         div.ed-art-eyebrow id="source-ips" {
-            (tr(lang, "Source IPs · last 30 days", "Source IP · 30 дней"))
+            (tr(lang, "Top VPN source IPs · 30-day UTC cutoff", "Частые IP-адреса VPN · от даты 30 дней назад по UTC"))
         }
-        @if rows.is_empty() {
+        @if rows.is_none() {
+            p role="status" { (tr(lang, "VPN source IPs unavailable", "IP-адреса VPN недоступны")) }
+        } @else if rows.unwrap_or_default().is_empty() {
             p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 0;" {
                 (tr(
                     lang,
-                    "No source-IP history yet. The poller records one hit per (client IP, 5-min tick) a connection was attributed to this user — wait for the next clash-api scrape, or the user simply hasn't connected.",
-                    "Истории по source IP ещё нет. Поллер пишет один hit на (клиентский IP, 5-мин тик), в котором соединение отнесено к этому юзеру — подожди следующий скрейп clash-api, либо юзер просто не подключался.",
+                    "No VPN source IPs were observed for this account in the period.",
+                    "За этот период IP-адреса подключений этого пользователя не зафиксированы.",
                 ))
             }
         } @else {
             p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 12px;" {
                 (tr(
                     lang,
-                    "Which client IPs this user actually connected FROM (real VPN connections, not /sub fetches), over the last 30 days. Activity-weighted: hits = 5-min ticks the IP was live, not bytes. Private / LAN / CGNAT addresses are labelled rather than left as «(unknown)». Many distinct public IPs or countries = the strongest grounded sharing signal.",
-                    "С каких клиентских IP юзер реально подключался (реальные VPN-соединения, не обращения к /sub) за 30 дней. Взвешено активностью: hits = 5-мин тики, в которых IP был живой, не байты. Приватные / LAN / CGNAT адреса подписаны, а не оставлены как «(неизвестно)». Много разных публичных IP или стран = самый достоверный сигнал расшаривания.",
+                    "Up to 20 addresses, ranked by the number of Clash observations that linked the address to this user.",
+                    "До 20 адресов по числу наблюдений Clash, в которых этот адрес был связан с пользователем.",
                 ))
-            }
-            p style="font-family: var(--mono); font-size: 12px; color: var(--ink); margin: 0 0 14px;" {
-                "≈ " b { (distinct_public) } " "
-                (tr(lang, "distinct public IPs · 30d", "уник. публичных IP · 30д"))
             }
             table style="width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11px;" {
                 thead {
@@ -292,14 +286,14 @@ pub(crate) fn user_source_ips_section(
                         th style=(format!("text-align: left; {ORIGINS_TH}")) { (tr(lang, "source ip", "source ip")) }
                         th style=(format!("text-align: left; {ORIGINS_TH}")) { (tr(lang, "country / ISP", "страна / ISP")) }
                         th style=(format!("text-align: right; {ORIGINS_TH}"))
-                           title=(tr(lang, "Number of 5-min clash ticks where this user had a live connection from this IP. Not bytes, not connection count — activity time.", "Число 5-мин тиков clash, в которых у юзера было живое соединение с этого IP. Не байты и не число соединений — время активности.")) {
-                            (tr(lang, "hits · 30d", "hits · 30д"))
+                           title=(tr(lang, "Number of samples with an attributed flow from this address.", "Число замеров с потоками пользователя с этого адреса.")) {
+                            (tr(lang, "observations", "наблюдения"))
                         }
                         th style=(format!("text-align: left; {ORIGINS_TH}")) { (tr(lang, "last seen", "последний раз")) }
                     }
                 }
                 tbody {
-                    @for r in rows {
+                    @for r in rows.unwrap_or_default() {
                         @let (country, asn) = geo.get(&r.source_ip).cloned().unwrap_or((None, None));
                         tr style="border-bottom: 1px dotted var(--rule);" {
                             td style=(format!("{ORIGINS_TD} color: var(--ink); overflow-wrap: anywhere;")) { (r.source_ip) }
@@ -329,7 +323,7 @@ pub(crate) fn user_source_ips_section(
 pub(crate) async fn ua_clusters_section(
     state: &AppState,
     uid: &vpnctl_core::UserId,
-    aggregates: &vpnctl_inventory::SubAccessAggregates,
+    aggregates: Option<&vpnctl_inventory::SubAccessAggregates>,
     lang: Locale,
 ) -> Markup {
     let clusters = match state.inv.ua_clusters_for_user(uid, 24).await {
@@ -340,7 +334,7 @@ pub(crate) async fn ua_clusters_section(
                 div.ed-rule {}
                 div.ed-art-eyebrow { (tr(lang, "UA fingerprint", "Отпечаток User-Agent")) }
                 p style="font-family: var(--serif); font-style: italic; color: var(--mute);" {
-                    "(temporarily unavailable — please retry)"
+                    (tr(lang, "User-Agent data unavailable", "Данные User-Agent недоступны"))
                 }
             };
         }
@@ -394,20 +388,22 @@ pub(crate) async fn ua_clusters_section(
                 }
             }
         }
-        div style="display: flex; flex-wrap: wrap; gap: 28px; padding: 12px 0 0; font-family: var(--serif); font-size: 12px; color: var(--mute);" {
-            span title=(tr(lang, "Distinct ISO country codes the subscription was fetched from over the last 30 days (GeoIP).", "Уникальных ISO-кодов стран, из которых тянули подписку за 30 дней (GeoIP).")) {
-                span.ed-mono style="color: var(--ink);" { (aggregates.distinct_countries) }
-                " " (tr(lang, "countries · 30d", "стран · 30д"))
-            }
-            span title=(tr(lang, "Distinct ASN / ISP labels over the last 30 days (GeoIP-ASN).", "Уникальных ASN / ISP за 30 дней (GeoIP-ASN).")) {
-                span.ed-mono style="color: var(--ink);" { (aggregates.distinct_asns) }
-                " " (tr(lang, "ASNs · 30d", "ASN · 30д"))
-            }
-            span title=(tr(lang, "Most recent /sub fetch (any IP).", "Последнее обращение к /sub (любой IP).")) {
-                (tr(lang, "last seen ", "последний раз "))
-                @match aggregates.last_seen {
-                    Some(ts) => span.ed-mono style="color: var(--ink);" { (format_msk_iso(ts)) },
-                    None => em { (tr(lang, "never", "никогда")) },
+        @if let Some(aggregates) = aggregates {
+            div style="display: flex; flex-wrap: wrap; gap: 28px; padding: 12px 0 0; font-family: var(--serif); font-size: 12px; color: var(--mute);" {
+                span title=(tr(lang, "Distinct ISO country codes the subscription was fetched from over the last 30 days (GeoIP).", "Уникальных ISO-кодов стран, из которых тянули подписку за 30 дней (GeoIP).")) {
+                    span.ed-mono style="color: var(--ink);" { (aggregates.distinct_countries) }
+                    " " (tr(lang, "countries · 30d", "стран · 30д"))
+                }
+                span title=(tr(lang, "Distinct ASN / ISP labels over the last 30 days (GeoIP-ASN).", "Уникальных ASN / ISP за 30 дней (GeoIP-ASN).")) {
+                    span.ed-mono style="color: var(--ink);" { (aggregates.distinct_asns) }
+                    " " (tr(lang, "ASNs · 30d", "ASN · 30д"))
+                }
+                span title=(tr(lang, "Most recent subscription request from any source in the last 30 days.", "Последний запрос подписки с любого адреса за последние 30 дней.")) {
+                    (tr(lang, "last seen · 30d ", "последний запрос · 30 дн. "))
+                    @match aggregates.last_seen {
+                        Some(ts) => span.ed-mono style="color: var(--ink);" { (format_msk_iso(ts)) },
+                        None => em { (tr(lang, "No requests in this period", "За этот период запросов нет")) },
+                    }
                 }
             }
         }

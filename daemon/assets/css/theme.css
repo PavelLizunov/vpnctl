@@ -20,6 +20,10 @@
   --green:   oklch(0.46 0.12 155);
   --red:     oklch(0.50 0.18 25);
 
+  --focus-ring: var(--acc);
+  --control-height: 36px;
+  --control-font-size: 14px;
+
   --serif: "Newsreader", "Source Serif Pro", "Iowan Old Style", Georgia, serif;
   --sans:  "IBM Plex Sans", -apple-system, "Segoe UI", system-ui, sans-serif;
   --mono:  "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
@@ -91,7 +95,6 @@ html, body { margin:0; padding:0; height:100%; background:#f0eee9; }
   display:flex; flex-direction: column;
   letter-spacing: 0.005em;
   -webkit-font-smoothing: antialiased;
-  overflow: hidden;
 }
 
 .ed-main input:not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]),
@@ -101,8 +104,12 @@ html, body { margin:0; padding:0; height:100%; background:#f0eee9; }
   border: 1px solid var(--rule-s);
   color: var(--ink);
   font-family: var(--mono);
-  font-size: 12px;
-  padding: 4px 8px;
+  font-size: var(--control-font-size);
+  box-sizing: border-box;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: var(--control-height);
+  padding: 6px 8px;
 }
 .ed-main input::placeholder,
 .ed-main textarea::placeholder { color: var(--dim); }
@@ -110,3 +117,9 @@ html, body { margin:0; padding:0; height:100%; background:#f0eee9; }
 
 [hidden] { display: none !important; }
 
+@media (max-width: 768px) {
+  .ed {
+    --control-height: 40px;
+    --control-font-size: 16px;
+  }
+}

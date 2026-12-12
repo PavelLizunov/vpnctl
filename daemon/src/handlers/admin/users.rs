@@ -32,15 +32,15 @@ struct UserListRow<'a> {
     last_activity: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Unknown dates sort last in both directions.
-fn compare_dates(
-    a: &Option<chrono::DateTime<chrono::Utc>>,
-    b: &Option<chrono::DateTime<chrono::Utc>>,
+/// Missing observations sort last in both directions.
+fn compare_observations<T: Ord>(
+    a: Option<T>,
+    b: Option<T>,
     descending: bool,
 ) -> std::cmp::Ordering {
     match (a, b) {
-        (Some(a), Some(b)) if descending => b.cmp(a),
-        (Some(a), Some(b)) => a.cmp(b),
+        (Some(a), Some(b)) if descending => b.cmp(&a),
+        (Some(a), Some(b)) => a.cmp(&b),
         (None, None) => std::cmp::Ordering::Equal,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -62,7 +62,7 @@ fn user_row(
     idx: usize,
     row: &UserListRow<'_>,
     presence: &Presence,
-    traffic_24h: u64,
+    traffic_24h: Option<u64>,
     traffic_server: Option<&str>,
     lang: crate::i18n::Locale,
 ) -> Markup {
@@ -86,10 +86,10 @@ fn user_row(
             (date_cell(row.created_at))
             (date_cell(row.last_activity))
             td.num {
-                @if traffic_24h > 0 {
-                    a href=(traffic_href) style="color: var(--ink);" { b { (humanize_bytes(traffic_24h)) } }
+                @if let Some(bytes) = traffic_24h {
+                    a href=(traffic_href) style="color: var(--ink);" { b { (humanize_bytes(bytes)) } }
                 } @else {
-                    span.ed-grid__mut { "—" }
+                    span.ed-grid__mut title=(tr(lang, "No traffic total available", "Нет данных об объёме трафика")) { "—" }
                 }
             }
             td.ed-grid__sm title=(u.uuid) { (uuid_preview) "…" }
@@ -107,7 +107,7 @@ fn user_row(
                 @if u.wireguard_pubkey.is_some() { span style="color: var(--green);" { "wg " (status("check", lang, "Key stored", "Ключ сохранён")) } }
                 @else { span.ed-grid__mut { "wg —" } }
             }
-            td.num { a.ed-grid__open href=(detail_href) { (tr(lang, "detail · QR", "детали · QR")) (icon("arrow-right")) } }
+            td.num { a.ed-grid__open href=(detail_href) { (tr(lang, "Open user", "Открыть пользователя")) (icon("arrow-right")) } }
         }
     }
 }
@@ -175,6 +175,7 @@ pub(crate) async fn users(
             .top_users_by_traffic_for_server(&server.id, 24, u32::MAX)
             .await
             .map(|rows| rows.into_iter().collect()),
+        None if server_unavailable => Ok(HashMap::new()),
         None => state
             .inv
             .top_users_by_traffic(24, u32::MAX)
@@ -189,16 +190,13 @@ pub(crate) async fn users(
         tracing::warn!(error = %e, "users list: 24h traffic query failed; column left empty");
         HashMap::new()
     });
-    let traffic_of = |id: &UserId| traffic_24h.get(id).copied().unwrap_or(0);
+    let traffic_of = |id: &UserId| traffic_24h.get(id).copied();
 
     let presence_servers = selected_server.map_or(fleet_servers.as_slice(), std::slice::from_ref);
     let presence = Presence::collect(&state.snapshot_cache, presence_servers);
 
-    let q_lower = query
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let search = query.q.as_deref().unwrap_or_default().trim();
+    let q_lower = search.to_ascii_lowercase();
     let mut pairs: Vec<UserListRow<'_>> = user_rows
         .iter()
         .filter(|entry| server_filter.is_none() || granted_users.contains(&entry.user.id))
@@ -219,23 +217,40 @@ pub(crate) async fn users(
             last_activity: entry.last_activity,
         })
         .collect();
-    let sort_kind = query.sort.as_deref().unwrap_or("id");
+    let sort_kind = query
+        .sort
+        .as_deref()
+        .filter(|&sort| {
+            matches!(
+                sort,
+                "id-desc"
+                    | "created"
+                    | "created-desc"
+                    | "activity"
+                    | "activity-desc"
+                    | "servers"
+                    | "servers-desc"
+                    | "traffic"
+                    | "traffic-asc"
+            )
+        })
+        .unwrap_or("id");
     match sort_kind {
         "id-desc" => pairs.sort_by(|a, b| b.user.id.0.cmp(&a.user.id.0)),
         "created" => pairs.sort_by(|a, b| {
-            compare_dates(&a.created_at, &b.created_at, false)
+            compare_observations(a.created_at, b.created_at, false)
                 .then_with(|| a.user.id.0.cmp(&b.user.id.0))
         }),
         "created-desc" => pairs.sort_by(|a, b| {
-            compare_dates(&a.created_at, &b.created_at, true)
+            compare_observations(a.created_at, b.created_at, true)
                 .then_with(|| a.user.id.0.cmp(&b.user.id.0))
         }),
         "activity" => pairs.sort_by(|a, b| {
-            compare_dates(&a.last_activity, &b.last_activity, false)
+            compare_observations(a.last_activity, b.last_activity, false)
                 .then_with(|| a.user.id.0.cmp(&b.user.id.0))
         }),
         "activity-desc" => pairs.sort_by(|a, b| {
-            compare_dates(&a.last_activity, &b.last_activity, true)
+            compare_observations(a.last_activity, b.last_activity, true)
                 .then_with(|| a.user.id.0.cmp(&b.user.id.0))
         }),
         "servers" => pairs.sort_by(|a, b| {
@@ -249,13 +264,12 @@ pub(crate) async fn users(
                 .then_with(|| a.user.id.0.cmp(&b.user.id.0))
         }),
         "traffic" | "traffic-asc" => pairs.sort_by(|a, b| {
-            let order = traffic_of(&a.user.id).cmp(&traffic_of(&b.user.id));
-            let order = if sort_kind == "traffic" {
-                order.reverse()
-            } else {
-                order
-            };
-            order.then_with(|| a.user.id.0.cmp(&b.user.id.0))
+            compare_observations(
+                traffic_of(&a.user.id),
+                traffic_of(&b.user.id),
+                sort_kind == "traffic",
+            )
+            .then_with(|| a.user.id.0.cmp(&b.user.id.0))
         }),
         _ => pairs.sort_by(|a, b| a.user.id.0.cmp(&b.user.id.0)),
     }
@@ -287,7 +301,7 @@ pub(crate) async fn users(
         };
         html! {
             th class=[numeric.then_some("num")] aria-sort=(aria_sort) {
-                a href=(make_list_href(target, &q_lower, server_filter)) data-users-sort
+                a href=(make_list_href(target, search, server_filter)) data-users-sort
                   style=(if aria_sort == "none" { "display: block; color: inherit;" } else { "display: block; color: var(--ink); text-decoration: underline;" })
                   title=(crate::i18n::tr(lang, action_en, action_ru)) {
                     (label) " " (icon(arrow))
@@ -315,17 +329,19 @@ pub(crate) async fn users(
             @if !user_rows.is_empty() {
                 form method="get" action="/admin/users" data-users-filter
                      style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;" {
-                    label.ed-inbar__label for="users-search" { (crate::i18n::tr(lang, "search", "поиск")) }
-                    input id="users-search" type="text" name="q" value=(q_lower)
-                          placeholder=(crate::i18n::tr(lang, "user id substring", "подстрока user id"))
-                          autofocus;
+                    div.ed-form-row {
+                        label.ed-inbar__label for="users-search" { (crate::i18n::tr(lang, "Search by account ID", "Поиск по ID пользователя")) }
+                        span.ed-form-hint id="users-search-help" { (crate::i18n::tr(lang, "Full or partial ID", "Весь ID или его часть")) }
+                    }
+                    input id="users-search" type="search" name="q" value=(search)
+                          aria-describedby="users-search-help";
                     label style="display: inline-flex; align-items: center; gap: 6px; max-width: 100%;" {
                         span.ed-inbar__label { (crate::i18n::tr(lang, "server", "сервер")) }
                         select name="server" disabled[fleet_servers.is_empty() && server_filter.is_none()]
                                style="min-width: 0; max-width: 13rem; padding: 5px 8px; border: 1px solid var(--rule-s); background: var(--paper); color: var(--ink); font: inherit;" {
                             option value="" selected[server_filter.is_none()] { (crate::i18n::tr(lang, "All servers", "Все серверы")) }
                             @if let Some(id) = server_filter.filter(|_| server_unavailable) {
-                                option value=(id) selected disabled {
+                                option value=(id) selected {
                                     (crate::i18n::tr(lang, "Unavailable server", "Недоступный сервер")) " · " (id)
                                 }
                             }
@@ -351,8 +367,8 @@ pub(crate) async fn users(
             }
             form.ed-users-new method="post" action="/admin/users"
                  style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; padding-left: 10px; border-left: 1px dashed var(--acc);" {
-                span.ed-inbar__label { (crate::i18n::tr(lang, "new user", "новый пользователь")) }
-                input type="text" name="id" required="required"
+                label.ed-inbar__label for="new-user-id" { (crate::i18n::tr(lang, "New account ID", "ID нового пользователя")) }
+                input id="new-user-id" type="text" name="id" required="required"
                       placeholder="alice"
                       pattern="(?!.*\\.\\.)[a-z0-9][a-z0-9._\\-]{0,30}[a-z0-9]"
                       maxlength="32"
@@ -367,31 +383,36 @@ pub(crate) async fn users(
                       title=(crate::i18n::tr(
                           lang,
                           "Grant access to every READY server: workload-only servers and servers without a verified SSH deploy-key path are skipped. Uncheck to create a user with zero grants — useful for test accounts or paused users.",
-                          "Дать доступ ко ВСЕМ ГОТОВЫМ серверам: workload-only и серверы без проверенного SSH deploy-key пути пропускаются. Сними галку, чтобы создать пользователя без грантов — полезно для тестового или приостановленного аккаунта.",
+                          "Дать доступ к VPN-серверам, на которых недавно проверено подключение для развёртывания. Снимите отметку, чтобы создать пользователя без доступа к серверам.",
                       )) {
                     input type="checkbox" name="grant_all" value="1" checked="checked" style="margin: 0;";
-                    (crate::i18n::tr(lang, "grant all ready servers", "выдать все готовые серверы"))
+                    (crate::i18n::tr(lang, "grant all ready servers", "Открыть доступ на проверенных серверах"))
                 }
                 @if !fleet_servers.is_empty() {
                     span.ed-grid__mut style="font-size: 10px; line-height: 1.35; max-width: 230px;"
                          title=(crate::i18n::tr(
                              lang,
                              "Eligible servers have a fresh successful deploy-key SSH check on the route vpnctld will use (direct, or the configured jump).",
-                             "Готовые серверы имеют свежую успешную проверку SSH deploy-ключом по тому маршруту, который использует vpnctld (напрямую или через настроенный jump).",
+                             "На проверенных серверах недавно подтверждено подключение для развёртывания.",
                          )) {
-                        (ready_grant_servers.len()) " " (crate::i18n::tr(lang, "ready", "готовы"))
-                        @if !skipped_grant_servers.is_empty() {
-                            " · " (skipped_grant_servers.len()) " " (crate::i18n::tr(lang, "not ready", "не готовы"))
+                        @match lang {
+                            crate::i18n::Locale::En => {
+                                (ready_grant_servers.len()) " ready"
+                                @if !skipped_grant_servers.is_empty() { " · " (skipped_grant_servers.len()) " not ready" }
+                            }
+                            crate::i18n::Locale::Ru => {
+                                "Проверено " (ready_grant_servers.len()) " из " (fleet_servers.len())
+                            }
                         }
                     }
                 }
                 button.ed-abtn.ed-abtn--recovery.ed-abtn--sm type="submit"
                        title=(crate::i18n::tr(
                            lang,
-                           "Mint UUID + tuic_password + sub_token + WG keypair, optionally grant every READY server (unverified servers are skipped); redirect to /admin/users/<id> where keys are visible",
-                           "Сгенерирует UUID + tuic_password + sub_token + WG-пару, по-желанию выдаст все готовые серверы (непроверенные пропускаются); редирект на /admin/users/<id> где ключи видны",
+                           "Create the user and open their account page with the subscription and generated keys.",
+                           "Создать пользователя и открыть его страницу с подпиской и сгенерированными ключами.",
                        )) {
-                    (icon("plus")) (crate::i18n::tr(lang, "create", "создать")) " " (icon("arrow-right")) " " (crate::i18n::tr(lang, "mints uuid + keys", "uuid + ключи"))
+                    (icon("plus")) (crate::i18n::tr(lang, "Create user", "Создать пользователя"))
                 }
                 span.ed-tip title=(crate::i18n::tr(
                     lang,
@@ -403,10 +424,10 @@ pub(crate) async fn users(
                             title=(crate::i18n::tr(
                                 lang,
                                 "These servers currently qualify for automatic grants: fresh deploy-key SSH check on the route vpnctld will use.",
-                                "Эти серверы сейчас подходят для автоматической выдачи: свежая проверка SSH deploy-ключом по маршруту, который использует vpnctld.",
+                                "При включённой отметке пользователь получит доступ к этим серверам.",
                             )) {
                         summary style="cursor: pointer;" {
-                            (crate::i18n::tr(lang, "ready targets: ", "готовые цели: "))
+                            (crate::i18n::tr(lang, "ready targets: ", "Серверы с проверенным доступом · "))
                             (ready_grant_servers.len())
                         }
                         div style="margin: 6px 0 0 16px; line-height: 1.55;" {
@@ -473,22 +494,22 @@ pub(crate) async fn users(
                         tr {
                             th { "№" }
                             (sort_header(crate::i18n::tr(lang, "user", "пользователь"), "id", "id-desc", false))
-                            th {
+                            th title=(presence.coverage(lang)) {
                                 @if selected_server.is_some() {
-                                    (crate::i18n::tr(lang, "presence on server", "онлайн на сервере"))
-                                } @else { (crate::i18n::tr(lang, "presence", "присутствие")) }
+                                    (crate::i18n::tr(lang, "sing-box on server", "sing-box на сервере"))
+                                } @else { (crate::i18n::tr(lang, "sing-box presence", "Активность sing-box")) }
                             }
                             (sort_header(crate::i18n::tr(lang, "date added", "дата добавления"), "created", "created-desc", false))
                             (sort_header(
                                 if selected_server.is_some() {
-                                    crate::i18n::tr(lang, "last activity (all)", "активность (общая)")
-                                } else { crate::i18n::tr(lang, "last activity", "последняя активность") },
+                                    crate::i18n::tr(lang, "last recorded activity (all servers)", "последняя активность (все серверы)")
+                                } else { crate::i18n::tr(lang, "last recorded activity", "последняя активность") },
                                 "activity", "activity-desc", false,
                             ))
                             (sort_header(
                                 if selected_server.is_some() {
-                                    crate::i18n::tr(lang, "weighted server traffic 24h", "взвеш. трафик сервера 24ч")
-                                } else { crate::i18n::tr(lang, "weighted traffic 24h", "взвеш. трафик 24ч") },
+                                    crate::i18n::tr(lang, "recorded weighted server traffic · 24h", "учтённый трафик сервера с коэффициентом · 24 ч")
+                                } else { crate::i18n::tr(lang, "recorded weighted traffic · 24h", "учтённый трафик с коэффициентом · 24 ч") },
                                 "traffic-asc", "traffic", true,
                             ))
                             th { "uuid" }

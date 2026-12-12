@@ -43,8 +43,10 @@ chooses when to publish after checking the client route.
   inconclusive, the operator can attest that they verified in the original
   account or with provider support that no VPS exists and no pending create
   can still produce it. Evidence of a VPS, a live or successful create, or
-  conflicting provider data blocks operator closure. The terminal record
-  and audit distinguish operator closure from verified absence and keep
+  conflicting provider data blocks operator closure. If a paid response
+  names a VPS already bound to a different order, preserve the action ID
+  and require reconciliation while retaining the original binding. The terminal
+  record and audit distinguish operator closure from verified absence and keep
   the attempt metadata. Any later order needs a fresh quote and approval.
 - Show progress and failures in Admin. Verify the exact resource, public
   IPv4 and pinned deploy-key login before registering the inventory

@@ -11,34 +11,38 @@ pub(crate) fn user_detail_per_protocol_grid(
     registry: &vpnctl_core::Registry,
     lang: crate::i18n::Locale,
 ) -> Markup {
-    use crate::i18n::tr;
+    use crate::i18n::{Locale, tr};
+    use vpnctl_core::DpiRisk;
+
     let uid_enc = path_segment_encode(&uid.0);
     let sid_enc = path_segment_encode(&server.id.0);
     let mut pids: Vec<&vpnctl_core::ProtocolId> =
         hidden_map.map(|m| m.keys().collect()).unwrap_or_default();
     pids.sort_by(|a, b| a.0.cmp(&b.0));
     html! {
-        div style="margin: 8px 0 4px 16px; padding: 8px 12px 6px; border-left: 2px solid var(--rule); font-family: var(--mono); font-size: 11px; line-height: 1.6;" {
-            div style="color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase; font-size: 10px; margin-bottom: 6px;" {
-                (tr(lang, "Per-protocol delivery", "Доставка по протоколам"))
-            }
+        div.ed-protocols style="margin: 8px 0 4px 16px;" {
+            div.ed-form-label { (tr(lang, "Per-protocol delivery", "Протоколы в подписке")) }
             @if pids.is_empty() {
-                p style="font-family: var(--serif); font-style: italic; color: var(--mute); margin: 0; font-size: 12px;" {
+                p {
                     (tr(
                         lang,
-                        "No protocols enabled on this server yet. Add one on the ",
-                        "На этом сервере пока ничего не включено. Добавь хотя бы один через ",
+                        "No protocols are enabled yet. Choose a protocol on the ",
+                        "На сервере пока нет включённых протоколов. Выберите протокол на ",
                     ))
-                    a href=(format!("/admin/servers/{sid_enc}"))
-                      target="_blank"
-                      rel="noopener"
-                      style="color: var(--ink);" {
-                        (tr(lang, "server detail page", "страницу сервера"))
+                    a href=(format!("/admin/servers/{sid_enc}")) target="_blank" rel="noopener" {
+                        (tr(lang, "server page", "странице сервера"))
                     }
-                    (tr(lang, " — then the per-protocol toggles will appear here.", " — тогда тоглы по протоколам появятся здесь."))
+                    "."
                 }
             } @else {
-                ul style="list-style: none; padding: 0; margin: 0;" {
+                p.ed-protocols__hint {
+                    (tr(
+                        lang,
+                        "Blocking removes the protocol from this user’s subscription. It takes effect on the server after the next configuration update.",
+                        "Блокировка убирает протокол из подписки только этого пользователя. На сервере она вступит в силу после применения настроек.",
+                    ))
+                }
+                ul {
                     @for pid in &pids {
                         @let is_hidden = hidden_map
                             .and_then(|m| m.get(*pid).copied())
@@ -47,78 +51,66 @@ pub(crate) fn user_detail_per_protocol_grid(
                             .get(&(server.id.clone(), (*pid).clone()))
                             .copied()
                             .unwrap_or(false);
-                        @let pid_enc = path_segment_encode(&pid.0);
                         @let risk = registry.protocol(pid).map(|p| p.dpi_risk());
-                        @let pid_is_weak = matches!(risk, Some(vpnctl_core::DpiRisk::Weak));
-                        li style="display: flex; align-items: baseline; gap: 10px; padding: 2px 0;" {
-                            span style=(format!(
-                                "flex: 1; color: var(--ink); font-size: {};",
-                                if pid_is_weak { "10px" } else { "11px" },
-                            )) {
-                                (pid.0)
-                                @if let Some(r) = risk {
-                                    " "
-                                    span title=(r.tooltip())
-                                         style=(format!(
-                                             "font-family: var(--mono); font-size: 9px; padding: 0 4px; border: 1px solid {}; color: {}; letter-spacing: 0.04em; margin-left: 2px;",
-                                             r.border_css(),
-                                             r.text_css(),
-                                         )) {
-                                        (r.label())
+                        li.ed-protocol {
+                            div.ed-protocol__info style="min-inline-size: 0; overflow-wrap: anywhere;" {
+                                div.ed-protocol__identity {
+                                    strong.ed-protocol__weak[matches!(risk, Some(DpiRisk::Weak))] { (pid.0) }
+                                    @if let Some(r) = risk {
+                                        span.ed-protocol__dpi title=(tr(lang,
+                                            "How well the protocol resists traffic identification",
+                                            "Насколько сложно распознать трафик протокола",
+                                        )) {
+                                            (tr(lang, r.label(), match r {
+                                                DpiRisk::Strong => "Устойчивость к DPI: высокая",
+                                                DpiRisk::Moderate => "Устойчивость к DPI: средняя",
+                                                DpiRisk::Weak => "Устойчивость к DPI: низкая",
+                                            }))
+                                        }
+                                    }
+                                }
+                                div.ed-protocol__meta {
+                                    @if is_hidden && is_user_blocked {
+                                        span { (tr(
+                                            lang,
+                                            "Hidden for everyone and blocked for this user. Unblocking here leaves the protocol hidden.",
+                                            "Скрыт для всех и заблокирован для пользователя. После разблокировки протокол останется скрытым.",
+                                        )) }
+                                    } @else if is_hidden {
+                                        span { (tr(
+                                            lang,
+                                            "Hidden for everyone. Change this on the server’s Protocols tab.",
+                                            "Скрыт для всех. Изменить это можно на вкладке «Протоколы» сервера.",
+                                        )) }
+                                    } @else if is_user_blocked {
+                                        span { (icon("x")) (tr(lang, "Blocked for this user", "Заблокирован для пользователя")) }
+                                    } @else {
+                                        span.ed-protocol__on { (icon("check")) (tr(lang, "Allowed for this user", "Разрешён для пользователя")) }
                                     }
                                 }
                             }
-                            @if is_hidden && is_user_blocked {
-                                span style="color: var(--mute);" {
-                                    (tr(lang, "server-hidden + user-blocked", "скрыт-на-сервере + заблокирован-у-юзера"))
-                                }
-                                form method="post"
-                                     action=(format!("/admin/users/{uid_enc}/grants/{sid_enc}/protocols/{pid_enc}/enable"))
-                                     style="margin: 0;" {
-                                    button type="submit"
-                                           title=(tr(
-                                               lang,
-                                               "Clear this user's override. Server-hidden flag remains — adjust on the server detail page.",
-                                               "Очистить override этого пользователя. Флаг server-hidden останется — правится на странице сервера.",
-                                           ))
-                                           style="padding: 1px 6px; border: 1px solid var(--rule-s); background: transparent; color: var(--mute); font-family: var(--mono); font-size: 10px; cursor: pointer;" {
-                                        (icon("lock-keyhole-open")) (tr(lang, "unblock (user)", "разблокировать (юзер)"))
-                                    }
-                                }
-                            } @else if is_hidden {
-                                span style="color: var(--mute);" {
-                                    (tr(lang, "server-hidden (read-only here)", "скрыт на сервере (здесь только чтение)"))
-                                }
-                            } @else if is_user_blocked {
-                                span style="color: var(--acc);" {
-                                    (icon("x")) (tr(lang, "user-blocked", "заблокирован у юзера"))
-                                }
-                                form method="post"
-                                     action=(format!("/admin/users/{uid_enc}/grants/{sid_enc}/protocols/{pid_enc}/enable"))
-                                     style="margin: 0;" {
-                                    @let unblock_title = match lang {
-                                        crate::i18n::Locale::En => format!("Deliver {} to {} again on {}", pid.0, uid.0, server.id.0),
-                                        crate::i18n::Locale::Ru => format!("Начать снова доставлять {} пользователю {} на {}", pid.0, uid.0, server.id.0),
-                                    };
-                                    button type="submit"
-                                           title=(unblock_title)
-                                           style="padding: 1px 6px; border: 1px solid var(--ink); background: var(--ink); color: var(--paper); font-family: var(--mono); font-size: 10px; cursor: pointer;" {
-                                        (icon("lock-keyhole-open")) (tr(lang, "unblock", "разблокировать"))
-                                    }
-                                }
-                            } @else {
-                                span style="color: var(--acc);" { (icon("check")) (tr(lang, "delivered", "доставляется")) }
-                                form method="post"
-                                     action=(format!("/admin/users/{uid_enc}/grants/{sid_enc}/protocols/{pid_enc}/disable"))
-                                     style="margin: 0;" {
-                                    @let block_title = match lang {
-                                        crate::i18n::Locale::En => format!("Stop delivering {} to {} on {} (per-user override; other users keep getting it)", pid.0, uid.0, server.id.0),
-                                        crate::i18n::Locale::Ru => format!("Перестать доставлять {} пользователю {} на {} (per-user override; остальным продолжает идти)", pid.0, uid.0, server.id.0),
-                                    };
-                                    button type="submit"
-                                           title=(block_title)
-                                           style="padding: 1px 6px; border: 1px solid var(--rule-s); background: transparent; color: var(--mute); font-family: var(--mono); font-size: 10px; cursor: pointer;" {
-                                        (icon("lock-keyhole")) (tr(lang, "block", "заблокировать"))
+                            @if is_user_blocked || !is_hidden {
+                                @let pid_enc = path_segment_encode(&pid.0);
+                                @let action = if is_user_blocked { "enable" } else { "disable" };
+                                @let (symbol, label) = if is_user_blocked {
+                                    ("lock-keyhole-open", tr(lang, "unblock", "разблокировать"))
+                                } else {
+                                    ("lock-keyhole", tr(lang, "block", "заблокировать"))
+                                };
+                                @let name = match lang {
+                                    Locale::En => format!("{label} {} for {} on {}", pid.0, uid.0, server.id.0),
+                                    Locale::Ru => format!("{label} {} для {} на сервере {}", pid.0, uid.0, server.id.0),
+                                };
+                                form.ed-protocol__actions method="post"
+                                     action=(format!("/admin/users/{uid_enc}/grants/{sid_enc}/protocols/{pid_enc}/{action}"))
+                                     style="margin: 0; max-inline-size: 100%;" {
+                                    button type="submit" title=(&name) aria-label=(&name)
+                                           class=(if is_user_blocked && !is_hidden {
+                                               "ed-abtn ed-abtn--primary ed-abtn--sm"
+                                           } else {
+                                               "ed-abtn ed-abtn--secondary ed-abtn--sm"
+                                           }) {
+                                        (icon(symbol)) (label)
                                     }
                                 }
                             }

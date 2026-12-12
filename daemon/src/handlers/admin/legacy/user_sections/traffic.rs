@@ -8,8 +8,9 @@ use crate::AppState;
 use crate::handlers::admin::helpers::{
     display_tz, humanize_bytes, operator_server_identity, operator_server_option_label,
 };
-use crate::handlers::admin::legacy::dashboard::sparkline_svg_scaled;
 use crate::handlers::admin::legacy::server_detail::status_tile;
+use crate::handlers::admin::live_telemetry::Presence;
+use crate::handlers::admin::traffic::{ChargedTotal, TrafficBytes, aggregate_user_traffic};
 use crate::http_util::path_segment_encode;
 use crate::i18n::{K, Locale, t, tr};
 use vpnctl_core::ServerId;
@@ -75,16 +76,13 @@ pub(in crate::handlers::admin::legacy) fn pick_vpn_sparkline_window(
         .unwrap_or(VPN_SPARKLINE_WINDOWS[0])
 }
 
-/// One period definition used by the KPI tiles, per-server table, trend and
-/// chart. Fixed windows cover exactly `[now - cells × bucket, now]`; the oldest
-/// bucket may start mid-clock-hour and is included in every total. The `all`
-/// window expands its cells until the oldest retained row fits.
+/// SQL selects the rolling window. The chart bins every selected sample, even
+/// when the page's rendering clock has advanced slightly past the query clock.
 #[derive(Clone, Copy, Debug)]
 struct VpnChartWindow {
     cells: usize,
     bucket_hours: u32,
     start: i64,
-    end: i64,
 }
 
 impl VpnChartWindow {
@@ -92,17 +90,13 @@ impl VpnChartWindow {
         i64::from(self.bucket_hours) * 3600
     }
 
-    fn bucket_index(self, ts: i64) -> Option<usize> {
-        if self.cells == 0 || ts < self.start || ts > self.end {
-            return None;
-        }
-        let seconds = self.bucket_seconds().max(1);
-        Some(((ts.saturating_sub(self.start) / seconds).max(0) as usize).min(self.cells - 1))
+    fn bucket_index(self, ts: i64) -> usize {
+        let elapsed = ts.saturating_sub(self.start).max(0);
+        ((elapsed / self.bucket_seconds()) as usize).min(self.cells - 1)
     }
 
     fn bucket_start(self, index: usize) -> i64 {
-        self.start
-            .saturating_add((index as i64).saturating_mul(self.bucket_seconds()))
+        self.start + index as i64 * self.bucket_seconds()
     }
 }
 
@@ -111,35 +105,26 @@ fn vpn_chart_window_at(
     rows: &[vpnctl_inventory::VpnStatsRow],
     now: i64,
 ) -> VpnChartWindow {
-    let bucket_seconds = i64::from(window.bucket_hours).max(1) * 3600;
-    let mut cells = window.cells.max(1) as usize;
+    let mut cells = window.cells;
+    let mut bucket_hours = window.bucket_hours;
     if window.slug == "all" {
         let oldest = rows
             .iter()
+            .filter(|row| TrafficBytes::from_row(row).is_some())
             .map(|row| row.ts.timestamp())
             .min()
             .unwrap_or(now);
-        let needed = now
-            .saturating_sub(oldest)
-            .max(0)
-            .div_euclid(bucket_seconds)
-            .saturating_add(1);
-        cells = cells.max(usize::try_from(needed).unwrap_or(usize::MAX));
+        let span_seconds = (now - oldest).max(1) as u64;
+        let span_buckets = span_seconds.div_ceil(u64::from(bucket_hours) * 3600);
+        let bucket_multiple = span_buckets.div_ceil(u64::from(cells)) as u32;
+        bucket_hours *= bucket_multiple;
+        cells = span_seconds.div_ceil(u64::from(bucket_hours) * 3600) as u32;
     }
-    let start = now.saturating_sub((cells as i64).saturating_mul(bucket_seconds));
     VpnChartWindow {
-        cells,
-        bucket_hours: window.bucket_hours.max(1),
-        start,
-        end: now,
+        cells: cells as usize,
+        bucket_hours,
+        start: now - i64::from(cells) * i64::from(bucket_hours) * 3600,
     }
-}
-
-fn vpn_chart_window(
-    window: VpnSparklineWindow,
-    rows: &[vpnctl_inventory::VpnStatsRow],
-) -> VpnChartWindow {
-    vpn_chart_window_at(window, rows, Utc::now().timestamp())
 }
 
 fn nice_byte_ceiling(n: u64) -> u64 {
@@ -195,70 +180,76 @@ fn x_axis_tick_label(timestamp: i64, bucket_hours: u32) -> String {
     let fmt = if bucket_hours == 1 {
         "%H:%M"
     } else if bucket_hours == 24 {
-        "%b %d"
+        "%d.%m"
     } else {
-        "%b %Y"
+        "%m.%y"
     };
     t.with_timezone(&display_tz()).format(fmt).to_string()
-}
-
-fn vpn_traffic_trend_series(
-    rows: &[vpnctl_inventory::VpnStatsRow],
-    chart: VpnChartWindow,
-) -> Vec<f64> {
-    let mut per_cell: Vec<u64> = vec![0; chart.cells];
-    for r in rows {
-        let Some(idx) = chart.bucket_index(r.ts.timestamp()) else {
-            continue;
-        };
-        per_cell[idx] =
-            per_cell[idx].saturating_add(r.upload_bytes.saturating_add(r.download_bytes));
-    }
-    per_cell.into_iter().map(|v| v as f64).collect()
 }
 
 fn vpn_traffic_cells(
     rows: &[vpnctl_inventory::VpnStatsRow],
     chart: VpnChartWindow,
-) -> (Vec<u64>, Vec<u64>) {
-    let mut up_per_cell: Vec<u64> = vec![0; chart.cells];
-    let mut dn_per_cell: Vec<u64> = vec![0; chart.cells];
-    for r in rows {
-        let Some(idx) = chart.bucket_index(r.ts.timestamp()) else {
-            continue;
-        };
-        up_per_cell[idx] = up_per_cell[idx].saturating_add(r.upload_bytes);
-        dn_per_cell[idx] = dn_per_cell[idx].saturating_add(r.download_bytes);
+) -> Vec<Option<TrafficBytes>> {
+    let mut cells = vec![None::<TrafficBytes>; chart.cells];
+    for row in rows {
+        if let Some(bytes) = TrafficBytes::from_row(row) {
+            cells[chart.bucket_index(row.ts.timestamp())]
+                .get_or_insert_default()
+                .add(bytes);
+        }
     }
-    (up_per_cell, dn_per_cell)
+    cells
+}
+
+fn traffic_trend(cells: &[Option<TrafficBytes>], max: u64, lang: Locale) -> Markup {
+    let stride = 1156.0 / cells.len() as f64;
+    let x = |index: usize| 2.0 + (index as f64 + 0.5) * stride;
+    let y = |bytes: TrafficBytes| 58.0 - bytes.total() as f64 / max.max(1) as f64 * 56.0;
+    html! {
+        svg width="1160" height="60" viewBox="0 0 1160 60" role="img"
+            aria-label=(tr(lang, "Traffic trend. Gaps mark intervals without byte samples.", "Динамика трафика. Пропуски означают отсутствие измерений трафика."))
+            style="display: block; width: 100%; height: auto; margin: 8px 0;" {
+            @for (index, cell) in cells.iter().enumerate() {
+                @if let Some(bytes) = cell {
+                    @if let Some(previous) = index.checked_sub(1).and_then(|i| cells[i]) {
+                        line x1=(x(index - 1)) y1=(y(previous)) x2=(x(index)) y2=(y(*bytes))
+                             stroke="var(--acc)" stroke-width="1.5" {}
+                    }
+                    circle cx=(x(index)) cy=(y(*bytes)) r="2" fill="var(--acc)" {}
+                }
+            }
+        }
+    }
 }
 
 fn vpn_traffic_chart(
-    rows: &[vpnctl_inventory::VpnStatsRow],
+    samples: &[Option<TrafficBytes>],
     chart: VpnChartWindow,
     window: VpnSparklineWindow,
     lang: Locale,
 ) -> Markup {
-    let per_bucket = match lang {
-        Locale::En => window.per_bucket_en,
-        Locale::Ru => window.per_bucket_ru,
+    let interval = if window.slug == "all" {
+        format!(
+            "{} {} {}",
+            tr(lang, "per", "за"),
+            chart.bucket_hours / 24,
+            tr(lang, "days", "дн.")
+        )
+    } else {
+        tr(lang, window.per_bucket_en, window.per_bucket_ru).to_owned()
     };
     let cells = chart.cells;
-    if cells == 0 {
-        return html! {};
-    }
-    let (up_per_cell, dn_per_cell) = vpn_traffic_cells(rows, chart);
-    let raw_max = up_per_cell
+    let raw_max = samples
         .iter()
-        .zip(dn_per_cell.iter())
-        .map(|(u, d)| u.saturating_add(*d))
+        .flatten()
+        .map(|bytes| bytes.total())
         .max()
         .unwrap_or(0);
-    let total_window: u64 = up_per_cell
+    let total_window = samples
         .iter()
-        .zip(dn_per_cell.iter())
-        .map(|(u, d)| u.saturating_add(*d))
-        .sum();
+        .flatten()
+        .fold(0u64, |total, bytes| total.saturating_add(bytes.total()));
     let y_max = nice_byte_ceiling(raw_max);
     let vb_w = 720;
     let vb_h = 240;
@@ -299,44 +290,65 @@ fn vpn_traffic_chart(
         x2 = vb_w - pad_r,
         y = pad_t as f64 + plot_h,
     ));
-    for i in 0..cells {
-        let up = up_per_cell[i];
-        let dn = dn_per_cell[i];
-        let total = up.saturating_add(dn);
+    for (i, sample) in samples.iter().enumerate() {
         let x_left = pad_l as f64 + i as f64 * bar_slot + bar_gap / 2.0;
         let bucket_start = chart.bucket_start(i);
-        let tooltip = format!(
-            "{label}\n↓ download: {dn_h}\n↑ upload: {up_h}\ntotal: {t_h}",
-            label = x_axis_tick_label(bucket_start, window.bucket_hours),
-            dn_h = humanize_bytes(dn),
-            up_h = humanize_bytes(up),
-            t_h = humanize_bytes(total),
-        );
+        let label = x_axis_tick_label(bucket_start, chart.bucket_hours);
+        let (kind, tooltip) = match sample {
+            Some(bytes) => (
+                if bytes.total() > 0 {
+                    "measured"
+                } else {
+                    "zero"
+                },
+                format!(
+                    "{label}\n↓ {} {}\n↑ {} {}\n{} {}",
+                    tr(lang, "download", "получено"),
+                    humanize_bytes(bytes.download),
+                    tr(lang, "upload", "отправлено"),
+                    humanize_bytes(bytes.upload),
+                    tr(lang, "total", "всего"),
+                    humanize_bytes(bytes.total()),
+                ),
+            ),
+            None => (
+                "missing",
+                format!(
+                    "{label}\n{}",
+                    tr(lang, "No traffic samples", "Нет измерений трафика")
+                ),
+            ),
+        };
         svg_inner.push_str(&format!(
-            r#"<g><title>{tooltip}</title><rect x="{x:.1}" y="{ht_y}" width="{w:.1}" height="{ht_h:.1}" fill="transparent"/>"#,
-            x = x_left,
-            ht_y = pad_t,
-            w = bar_w,
-            ht_h = plot_h,
+            r#"<g data-sample="{kind}"><title>{tooltip}</title><rect x="{x_left:.1}" y="{pad_t}" width="{bar_w:.1}" height="{plot_h:.1}" fill="transparent"/>"#,
         ));
-        if y_max > 0 && total > 0 {
-            let up_h = (up as f64 / y_max as f64) * plot_h;
-            let dn_h = (dn as f64 / y_max as f64) * plot_h;
-            let up_y = pad_t as f64 + plot_h - up_h;
-            let dn_y = up_y - dn_h;
-            if up_h > 0.3 {
-                svg_inner.push_str(&format!(
-                    r#"<rect x="{x:.1}" y="{up_y:.1}" width="{w:.1}" height="{up_h:.1}" fill="var(--soft)"/>"#,
-                    x = x_left,
-                    w = bar_w,
-                ));
-            }
-            if dn_h > 0.3 {
-                svg_inner.push_str(&format!(
-                    r#"<rect x="{x:.1}" y="{dn_y:.1}" width="{w:.1}" height="{dn_h:.1}" fill="var(--acc)"/>"#,
-                    x = x_left,
-                    w = bar_w,
-                ));
+        let baseline = pad_t as f64 + plot_h - 1.5;
+        match sample {
+            Some(bytes) if bytes.total() == 0 => svg_inner.push_str(&format!(
+                r#"<circle cx="{:.1}" cy="{baseline:.1}" r="2" fill="var(--acc)"/>"#,
+                x_left + bar_w / 2.0,
+            )),
+            None => svg_inner.push_str(&format!(
+                r#"<line x1="{x_left:.1}" x2="{:.1}" y1="{baseline:.1}" y2="{baseline:.1}" stroke="var(--mute)" stroke-dasharray="2 2"/>"#,
+                x_left + bar_w,
+            )),
+            Some(bytes) => {
+                let up_h = (bytes.upload as f64 / y_max as f64) * plot_h;
+                let dn_h = (bytes.download as f64 / y_max as f64) * plot_h;
+                let up_y = pad_t as f64 + plot_h - up_h;
+                let dn_y = up_y - dn_h;
+                if bytes.upload > 0 {
+                    svg_inner.push_str(&format!(
+                        r#"<rect x="{x_left:.1}" y="{up_y:.1}" width="{bar_w:.1}" height="{:.1}" fill="var(--soft)"/>"#,
+                        up_h.max(0.8),
+                    ));
+                }
+                if bytes.download > 0 {
+                    svg_inner.push_str(&format!(
+                        r#"<rect x="{x_left:.1}" y="{dn_y:.1}" width="{bar_w:.1}" height="{:.1}" fill="var(--acc)"/>"#,
+                        dn_h.max(0.8),
+                    ));
+                }
             }
         }
         svg_inner.push_str("</g>");
@@ -353,7 +365,7 @@ fn vpn_traffic_chart(
         }
         let x_center = pad_l as f64 + i as f64 * bar_slot + bar_slot / 2.0;
         let bucket_start = chart.bucket_start(i);
-        let label = x_axis_tick_label(bucket_start, window.bucket_hours);
+        let label = x_axis_tick_label(bucket_start, chart.bucket_hours);
         svg_inner.push_str(&format!(
             r#"<text x="{x:.1}" y="{y}" text-anchor="middle" font-family="var(--mono)" font-size="10" fill="var(--mute)">{label}</text>"#,
             x = x_center,
@@ -361,7 +373,12 @@ fn vpn_traffic_chart(
         ));
     }
     let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb_w} {vb_h}" preserveAspectRatio="xMidYMid meet" aria-label="VPN traffic chart" style="display: block; width: 100%; max-width: 720px; height: auto;">{svg_inner}</svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb_w} {vb_h}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="{label}" style="display: block; width: 100%; max-width: 720px; height: auto;">{svg_inner}</svg>"#,
+        label = tr(
+            lang,
+            "Measured VPN traffic chart",
+            "График измеренного VPN-трафика"
+        ),
     );
     html! {
         div style="margin: 12px 0; padding: 12px 14px; background: var(--paper); border: 1px solid var(--rule);" {
@@ -373,11 +390,13 @@ fn vpn_traffic_chart(
                     "  ·  "
                     span style="display: inline-block; width: 10px; height: 10px; background: var(--soft); vertical-align: middle; margin-right: 4px;" {}
                     (tr(lang, "upload", "отправка"))
+                    " · " (tr(lang, "● 0 B recorded", "● записано 0 Б"))
+                    " · " (tr(lang, "╌ no sample", "╌ нет измерений"))
                 }
                 span {
                     (tr(lang, "max ", "макс "))
                     b style="color: var(--ink);" { (humanize_bytes(raw_max)) }
-                    " " (per_bucket) "  ·  "
+                    " " (interval) "  ·  "
                     (tr(lang, "total ", "всего "))
                     b style="color: var(--ink);" { (humanize_bytes(total_window)) }
                 }
@@ -530,8 +549,8 @@ pub(crate) async fn user_traffic_limit_section(
                 p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
                     (tr(
                         lang,
-                        "Includes traffic from all nodes with their usage multipliers for this calendar month. Alert threshold: ",
-                        "За календарный месяц по всем узлам с учётом их коэффициентов. Порог оповещения — ",
+                        "Recorded bytes from all servers since the start of the UTC month, with each server’s multiplier. Alert threshold ",
+                        "Учтённый трафик по всем серверам с начала месяца по UTC, с учётом коэффициентов. Порог оповещения ",
                     ))
                     span.ed-mono { (threshold_eff) "%" } "."
                 }
@@ -588,7 +607,7 @@ pub(crate) async fn user_traffic_limit_section(
             }
             (_, Some(used)) => {
                 p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
-                    (tr(lang, "Charged this month (weighted): ", "Начислено за месяц (взвешено): "))
+                    (tr(lang, "Recorded usage this month (UTC) ", "Учтённый расход за месяц (UTC) "))
                     span.ed-mono { (humanize_bytes(used)) }
                     (tr(lang, " — no monthly cap configured. Set one below to get the ", " — месячный лимит не задан. Задай ниже, чтобы получать "))
                     span.ed-mono { (DEFAULT_TRAFFIC_THRESHOLD_PCT) "%-" (tr(lang, "of-limit alert", "от-лимита алерт")) }
@@ -654,40 +673,6 @@ pub(crate) async fn user_traffic_limit_section(
     }
 }
 
-fn chart_totals(rows: &[vpnctl_inventory::VpnStatsRow], chart: VpnChartWindow) -> (u64, u64, u32) {
-    let mut up = 0u64;
-    let mut down = 0u64;
-    let mut peak = 0u32;
-    for row in rows {
-        if chart.bucket_index(row.ts.timestamp()).is_none() {
-            continue;
-        }
-        up = up.saturating_add(row.upload_bytes);
-        down = down.saturating_add(row.download_bytes);
-        peak = peak.max(row.active_connections);
-    }
-    (up, down, peak)
-}
-
-fn bytes_from_f64(value: f64) -> u64 {
-    if value.is_nan() || value <= 0.0 {
-        0
-    } else if !value.is_finite() || value >= u64::MAX as f64 {
-        u64::MAX
-    } else {
-        value as u64
-    }
-}
-
-fn weighted_bytes(up: u64, down: u64, coefficient: f64) -> u64 {
-    let coefficient = if coefficient.is_finite() {
-        coefficient.max(0.0)
-    } else {
-        0.0
-    };
-    bytes_from_f64((up.saturating_add(down) as f64) * coefficient)
-}
-
 fn user_traffic_href(uid: &str, slug: &str, server: Option<&str>) -> String {
     let mut href = format!(
         "/admin/users/{}/traffic?vpn_window={slug}",
@@ -737,9 +722,9 @@ fn user_traffic_controls(
              style="display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--rule); border-top: 0; background: var(--paper);" {
             input type="hidden" name="vpn_window" value=(active_slug);
             label style="display: grid; gap: 4px; font-family: var(--mono); font-size: 10px; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase;" {
-                (tr(lang, "Node", "Нода"))
+                (tr(lang, "Server", "Сервер"))
                 select name="vpn_server" style="min-width: 180px; padding: 4px 8px; border: 1px solid var(--rule-s); background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 12px;" {
-                    option value="" selected[selected_server.is_none()] { (tr(lang, "all nodes", "все ноды")) }
+                    option value="" selected[selected_server.is_none()] { (tr(lang, "All servers", "Все серверы")) }
                     @for (sid, label) in servers {
                         option value=(sid.as_str()) selected[selected_server == Some(sid.as_str())] { (label) }
                     }
@@ -752,14 +737,14 @@ fn user_traffic_controls(
             @if selected_server.is_some() {
                 a href=(user_traffic_href(uid, active_slug, None))
                   style="font-family: var(--mono); font-size: 11px; color: var(--mute); text-decoration: none; border-bottom: 1px dotted var(--mute); padding-bottom: 1px;" {
-                    (tr(lang, "clear node", "сбросить ноду"))
+                    (tr(lang, "Clear server filter", "Сбросить фильтр сервера"))
                 }
             }
             span style="font-family: var(--serif); font-style: italic; color: var(--mute); font-size: 11px; margin-left: auto;" {
                 (tr(
                     lang,
-                    "Graph, table and totals below share this period and node selection. Fixed windows roll back from now; the oldest partial bucket is included.",
-                    "График, таблица и итоги ниже используют один период и выбранную ноду. Фиксированные окна отсчитываются назад от текущего момента; самый старый неполный интервал включён.",
+                    "The chart and byte totals use this rolling period and server filter.",
+                    "График и объём трафика учитывают выбранный сервер и период до текущего момента.",
                 ))
             }
         }
@@ -771,10 +756,11 @@ pub(crate) async fn live_vpn_stats_section(
     uid: &vpnctl_core::UserId,
     window_slug: Option<&str>,
     server_slug: Option<&str>,
+    fleet_servers: &[vpnctl_core::Server],
     lang: Locale,
 ) -> Markup {
     let window = pick_vpn_sparkline_window(window_slug);
-    let selected_server = server_slug.map(str::trim).filter(|value| !value.is_empty());
+    let selected_server = server_slug.filter(|value| !value.is_empty());
     let selected_id = selected_server.map(|id| ServerId(id.to_owned()));
     let since_hours = if window.slug == "all" {
         u32::MAX
@@ -790,6 +776,7 @@ pub(crate) async fn live_vpn_stats_section(
         }
     };
 
+    let chart_now = Utc::now().timestamp();
     let (all_servers, coefficients_failed) = match state.inv.list_servers().await {
         Ok(servers) => (servers, false),
         Err(e) => {
@@ -801,6 +788,14 @@ pub(crate) async fn live_vpn_stats_section(
         .into_iter()
         .map(|server| (server.id.0.clone(), server))
         .collect();
+    let selected_unavailable =
+        !coefficients_failed && selected_server.is_some_and(|id| !all_servers.contains_key(id));
+    let presence = Presence::collect(
+        &state.snapshot_cache,
+        fleet_servers
+            .iter()
+            .filter(|server| selected_server == Some(server.id.0.as_str())),
+    );
     let coefficients: BTreeMap<String, f64> = all_servers
         .values()
         .filter(|server| server.usage_coefficient.is_finite())
@@ -858,45 +853,31 @@ pub(crate) async fn live_vpn_stats_section(
         .into_iter()
         .filter(|row| selected_server.is_none_or(|server| row.server_id.0 == server))
         .collect();
-    let chart = vpn_chart_window(window, &rows);
-    let (total_up, total_dn, peak_conns) = chart_totals(&rows, chart);
-    let mut per_server: BTreeMap<String, (u64, u64, u32)> = BTreeMap::new();
-    for row in &rows {
-        if chart.bucket_index(row.ts.timestamp()).is_none() {
-            continue;
-        }
-        let entry = per_server.entry(row.server_id.0.clone()).or_default();
-        entry.0 = entry.0.saturating_add(row.upload_bytes);
-        entry.1 = entry.1.saturating_add(row.download_bytes);
-        entry.2 = entry.2.max(row.active_connections);
-    }
-    let mut weighted_by_server: BTreeMap<String, u64> = BTreeMap::new();
-    for (server, (up, down, _)) in &per_server {
-        if let Some(coefficient) = coefficients.get(server).copied() {
-            weighted_by_server.insert(server.clone(), weighted_bytes(*up, *down, coefficient));
+    let chart = vpn_chart_window_at(window, &rows, chart_now);
+    let per_server = aggregate_user_traffic(&rows);
+    let mut total_bytes = TrafficBytes::default();
+    let mut charges = ChargedTotal::default();
+    let mut charges_known = !coefficients_failed;
+    for (server, summary) in &per_server {
+        if let Some(bytes) = summary.bytes {
+            total_bytes.add(bytes);
+            if let Some(coefficient) = coefficients.get(server) {
+                charges.add(bytes.weighted(*coefficient));
+            } else {
+                charges_known = false;
+            }
         }
     }
-    let mut weighted_total_value = 0.0_f64;
-    let mut charged_available = !coefficients_failed;
-    for row in &rows {
-        if chart.bucket_index(row.ts.timestamp()).is_none() {
-            continue;
-        }
-        let Some(coefficient) = coefficients.get(&row.server_id.0).copied() else {
-            charged_available = false;
-            continue;
-        };
-        weighted_total_value += (row.upload_bytes as f64 + row.download_bytes as f64) * coefficient;
-    }
-    // Truncate once after summing, matching the monthly SQL's CAST(SUM(...)).
-    let weighted_total = charged_available.then(|| bytes_from_f64(weighted_total_value));
-    let has_window_rows = rows
+    let weighted_total = charges_known.then(|| charges.value());
+    let peak = per_server
+        .values()
+        .filter_map(|sample| sample.observed_peak)
+        .max();
+    let sample_count = rows
         .iter()
-        .any(|row| chart.bucket_index(row.ts.timestamp()).is_some());
-    let snapshot_count = rows
-        .iter()
-        .filter(|row| chart.bucket_index(row.ts.timestamp()).is_some())
+        .filter(|row| TrafficBytes::from_row(row).is_some())
         .count();
+    let cells = vpn_traffic_cells(&rows, chart);
 
     let window_label = match lang {
         Locale::En => window.label_en,
@@ -905,7 +886,7 @@ pub(crate) async fn live_vpn_stats_section(
     html! {
         div.ed-rule {}
         div.ed-art-eyebrow {
-            (tr(lang, "Live VPN stats · ", "Живая статистика VPN · "))
+            (tr(lang, "Recorded VPN traffic · ", "Учтённый VPN-трафик · "))
             (window_label)
             @if let Some(server) = &selected_id {
                 " · " (server_identity(server))
@@ -914,8 +895,8 @@ pub(crate) async fn live_vpn_stats_section(
         p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 0;" {
             (tr(
                 lang,
-                "Measured traffic comes from the nodes’ per-user counters. Charged traffic includes each node’s multiplier and counts toward the user’s monthly limit.",
-                "Фактический трафик берётся из счётчиков пользователя на узлах. В месячный лимит он засчитывается с учётом коэффициента каждого узла.",
+                "Measured bytes come from counters that identify this user. Charged bytes apply each server’s usage multiplier.",
+                "Измеренные байты берутся из счётчиков, которые определяют этого пользователя. Расход для лимита учитывает коэффициент каждого сервера.",
             ))
         }
         (user_traffic_controls(
@@ -925,11 +906,19 @@ pub(crate) async fn live_vpn_stats_section(
             &server_options,
             lang,
         ))
-        @if load_failed {
+        @if selected_server.is_some() && !selected_unavailable {
+            p {
+                (tr(lang, "Current sing-box presence", "Текущая активность sing-box")) " · "
+                (presence.badge(uid, lang))
+            }
+        }
+        @if selected_unavailable {
+            p role="status" { (tr(lang, "The selected server is unavailable. Select a server or clear the filter.", "Выбранный сервер недоступен. Выберите сервер или сбросьте фильтр.")) }
+        } @else if load_failed {
             p style="font-family: var(--serif); font-style: italic; color: var(--mute);" {
                 (tr(lang, "(temporarily unavailable — please retry)", "(временно недоступно — повтори попытку)"))
             }
-        } @else if !has_window_rows {
+        } @else if per_server.is_empty() {
             p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
                 (tr(lang, "No traffic samples for this selection. Choose another period or check the node’s status.", "Для выбранного периода и узла нет измерений. Выберите другой период или проверьте состояние узла.")) " "
                 @if let Some(node) = selected_server {
@@ -942,13 +931,16 @@ pub(crate) async fn live_vpn_stats_section(
             }
         } @else {
             div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0 18px;" {
-                (status_tile(tr(lang, "uploaded (measured)", "Отправлено"), &humanize_bytes(total_up), "var(--ink)"))
-                (status_tile(tr(lang, "downloaded (measured)", "Получено"), &humanize_bytes(total_dn), "var(--ink)"))
-                (status_tile(tr(lang, "total (measured)", "Фактический трафик"), &humanize_bytes(total_up.saturating_add(total_dn)), "var(--ink)"))
-                (status_tile(tr(lang, "charged (weighted)", "В зачёт лимита"), &weighted_total.map(humanize_bytes).unwrap_or_else(|| "—".into()), "var(--ink)"))
-                (status_tile(tr(lang, "peak conns", "Пик подключений"), &peak_conns.to_string(), "var(--ink)"))
+                @let display_bytes = |bytes| if sample_count > 0 { humanize_bytes(bytes) } else { "—".into() };
+                (status_tile(tr(lang, "uploaded (measured)", "Отправлено"), &display_bytes(total_bytes.upload), "var(--ink)"))
+                (status_tile(tr(lang, "downloaded (measured)", "Получено"), &display_bytes(total_bytes.download), "var(--ink)"))
+                (status_tile(tr(lang, "total (measured)", "Измеренный трафик"), &display_bytes(total_bytes.total()), "var(--ink)"))
+                (status_tile(tr(lang, "charged (weighted)", "В зачёт лимита"), &weighted_total.map(|bytes| display_bytes(bytes as u64)).unwrap_or_else(|| "—".into()), "var(--ink)"))
+                (status_tile(tr(lang, "observed peak on one server", "Наблюдавшийся пик на одном сервере"), &peak.map(|count| count.to_string()).unwrap_or_else(|| "—".into()), "var(--ink)"))
             }
-            @if !charged_available {
+            @if sample_count == 0 {
+                p { (tr(lang, "No byte samples for this selection.", "Для выбранного периода и серверов нет измерений трафика.")) }
+            } @else if weighted_total.is_none() {
                 p role="status" style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--acc); margin: -4px 0 14px;" {
                     (tr(
                         lang,
@@ -957,9 +949,7 @@ pub(crate) async fn live_vpn_stats_section(
                     ))
                 }
             }
-            @let trend = vpn_traffic_trend_series(&rows, chart);
-            @if trend.iter().any(|&v| v > 0.0) {
-                @let trend_max = trend.iter().copied().fold(0.0_f64, f64::max);
+            @if let Some(trend_max) = cells.iter().flatten().map(|bytes| bytes.total()).max() {
                 div style="margin: 6px 0 18px;" {
                     div style="font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--mute); margin-bottom: 2px;" {
                         (tr(lang, "traffic trend · ", "тренд трафика · ")) (window_label)
@@ -967,9 +957,9 @@ pub(crate) async fn live_vpn_stats_section(
                             " · " (server_identity(server))
                         }
                     }
-                    (sparkline_svg_scaled(&trend, 1160, 60, None, false))
+                    (traffic_trend(&cells, trend_max, lang))
                     div style="font-family: var(--mono); font-size: 10px; color: var(--mute);" {
-                        (tr(lang, "max ", "макс ")) (humanize_bytes(trend_max as u64))
+                        (tr(lang, "max ", "макс ")) (humanize_bytes(trend_max))
                         (tr(lang, " per bucket", " на интервал"))
                     }
                 }
@@ -982,11 +972,11 @@ pub(crate) async fn live_vpn_stats_section(
                                 th style="text-align: left; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" { (tr(lang, "server", "сервер")) }
                                 th title=(tr(
                                     lang,
-                                    "Raw upload-byte deltas from the nodes' per-user accounting counters over the picked period. Counts everything the node attributes to this user's auth — VLESS, TUIC, Trojan; WireGuard is not visible to these counters.",
-                                    "Сырые upload-дельты из счётчиков пользователя на узлах за выбранный период. Учитывается всё, что узел относит к auth этого юзера — VLESS, TUIC, Trojan; WireGuard этим счётчикам не виден.",
+                                    "Upload attributed to this user by the server’s accounting counters in the selected period.",
+                                    "Отправленные данные, которые счётчики сервера отнесли к этому пользователю за выбранный период.",
                                 ))
                                    style="text-align: right; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" { (tr(lang, "uploaded · measured", "отправлено · измерено")) }
-                                th title=(tr(lang, "Same period + same caveats as uploaded — download direction, measured bytes.", "Тот же период и те же оговорки, что и у «отправлено» — направление download, измеренные байты."))
+                                th title=(tr(lang, "Download attributed to this user in the same period.", "Полученные данные этого пользователя за тот же период."))
                                    style="text-align: right; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" { (tr(lang, "downloaded · measured", "принято · измерено")) }
                                 th style="text-align: right; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" { (tr(lang, "total · measured", "всего · измерено")) }
                                 th title=(tr(
@@ -997,19 +987,17 @@ pub(crate) async fn live_vpn_stats_section(
                                    style="text-align: right; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" { (tr(lang, "charged · weighted", "начислено · взвешено")) }
                                 th title=(tr(
                                     lang,
-                                    "Maximum simultaneous active connections seen for this user during any 5-min poll window. >50 from a phone client = unusual (chat apps + browser keep ~5-15 sustained); >200 typically means torrent / web-crawler.",
-                                    "Максимум одновременных соединений юзера в любом 5-минутном окне поллера. >50 с телефона — необычно (мессенджеры + браузер держат ~5-15); >200 — обычно торрент / краулер.",
+                                    "Highest recorded number of simultaneous flows attributed to this user on the server. A dash means there is no positive flow observation in this period.",
+                                    "Наибольшее записанное число одновременных потоков пользователя на сервере. Прочерк означает, что за этот период потоки пользователя не зафиксированы.",
                                 ))
-                                   style="text-align: right; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" { (tr(lang, "peak conns", "пик соед.")) }
+                                   style="text-align: right; padding: 6px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" { (tr(lang, "observed flow peak", "пик потоков")) }
                             }
                         }
                         tbody {
-                            @for (server_id, (up, dn, conns)) in &per_server {
-                                @let total = up.saturating_add(*dn);
-                                @let weighted = weighted_by_server
-                                    .get(server_id)
-                                    .map(|bytes| humanize_bytes(*bytes))
-                                    .unwrap_or_else(|| "—".into());
+                            @for (server_id, summary) in &per_server {
+                                @let display = |value: Option<u64>| value.map(humanize_bytes).unwrap_or_else(|| "—".into());
+                                @let weighted = summary.bytes.zip(coefficients.get(server_id))
+                                    .map(|(bytes, coefficient)| bytes.weighted(*coefficient) as u64);
                                 tr style="border-bottom: 1px dotted var(--rule);" {
                                     td style="padding: 5px 8px; color: var(--ink);" {
                                         a href=(format!("/admin/servers/{}/activity?vpn_window={}#server-traffic", path_segment_encode(server_id), window.slug))
@@ -1017,32 +1005,29 @@ pub(crate) async fn live_vpn_stats_section(
                                             (server_identity(&ServerId(server_id.clone())))
                                         }
                                     }
-                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (humanize_bytes(*up)) }
-                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (humanize_bytes(*dn)) }
-                                    td style="padding: 5px 8px; text-align: right; color: var(--ink); font-weight: 600;" { (humanize_bytes(total)) }
-                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (weighted) }
-                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (conns) }
+                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (display(summary.bytes.map(|bytes| bytes.upload))) }
+                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (display(summary.bytes.map(|bytes| bytes.download))) }
+                                    td style="padding: 5px 8px; text-align: right; color: var(--ink); font-weight: 600;" { (display(summary.bytes.map(TrafficBytes::total))) }
+                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (display(weighted)) }
+                                    td style="padding: 5px 8px; text-align: right; color: var(--ink);" { (summary.observed_peak.map(|count| count.to_string()).unwrap_or_else(|| "—".into())) }
                                 }
                             }
                         }
                     }
                 }
             }
-            div id="vpn-traffic" {
-                (vpn_traffic_chart(&rows, chart, window, lang))
-            }
-            p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin-top: 10px;" {
-                (tr(lang, "Aggregated from ", "Агрегировано из ")) (snapshot_count)
-                @if snapshot_count == 1 {
-                    (tr(lang, " snapshot", " снэпшота"))
-                } @else {
-                    (tr(lang, " snapshots", " снэпшотов"))
+            @if sample_count > 0 {
+                div id="vpn-traffic" {
+                    (vpn_traffic_chart(&cells, chart, window, lang))
                 }
-                (tr(
-                    lang,
-                    " over the selected period. Rows are auto-purged after 32 days.",
-                    " за выбранный период. Строки автоудаляются через 32 дня.",
-                ))
+                p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin-top: 10px;" {
+                    (tr(lang, "Aggregated from ", "Записей трафика ")) (sample_count)
+                    @if let Locale::En = lang {
+                        (if sample_count == 1 { " byte record" } else { " byte records" })
+                    }
+                    " · "
+                    (tr(lang, "Time in MSK. Older data can include UTC daily rollups.", "Время по Москве. История может включать суточные итоги по UTC."))
+                }
             }
         }
     }
@@ -1072,45 +1057,48 @@ mod tests {
     }
 
     #[test]
-    fn all_window_includes_the_oldest_retained_bucket() {
-        let now = Utc::now().timestamp();
-        let rows = vec![row_at(now - 1500 * 86_400, 100, 200)];
-        let all_window = pick_vpn_sparkline_window(Some("all"));
-        let chart = vpn_chart_window_at(all_window, &rows, now);
-        assert!(
-            chart.cells > 30,
-            "all must expand beyond the old thirty-month cap"
+    fn all_window_includes_old_rollups_without_padding_a_short_history() {
+        let now = 1_700_000_000;
+        let all = pick_vpn_sparkline_window(Some("all"));
+        let old = row_at(now - 1500 * 86_400, 100, 200);
+        let chart = vpn_chart_window_at(all, std::slice::from_ref(&old), now);
+        assert!(chart.cells <= 30 && chart.start <= old.ts.timestamp());
+        assert_eq!(
+            vpn_traffic_cells(&[old], chart)[0].map(TrafficBytes::total),
+            Some(300)
         );
-        let trend = vpn_traffic_trend_series(&rows, chart);
-        assert!(trend.iter().any(|value| *value > 0.0));
-        let bounded = vpn_chart_window_at(pick_vpn_sparkline_window(Some("24h")), &rows, now);
-        assert_eq!(bounded.cells, 24);
-        assert_eq!(bounded.bucket_hours, 1);
+
+        let new = row_at(now - 3600, 100, 200);
+        let chart = vpn_chart_window_at(all, std::slice::from_ref(&new), now);
+        assert_eq!(chart.cells, 1);
     }
 
     #[test]
-    fn chart_cells_and_totals_include_the_oldest_partial_interval_once() {
+    fn chart_keeps_query_selected_boundary_rows_and_visually_distinguishes_gaps() {
         let now = 1_700_000_000;
-        let oldest_partial = now - 24 * 3600 + 1800;
+        let mut zero = row_at(now - 10 * 3600, 0, 0);
+        zero.active_connections = 0;
         let rows = vec![
-            row_at(oldest_partial, 10, 20),
-            row_at(now - 3600, 3, 4),
-            row_at(now - 25 * 3600, 900, 900),
+            row_at(now - 24 * 3600 - 1, 10, 20), // Query clock slightly precedes the chart clock.
+            row_at(now, 3, 4),
+            zero,
+            row_at(now - 3 * 3600, 0, 0), // Positive Clash flows, no byte sample.
         ];
-        let chart = vpn_chart_window_at(pick_vpn_sparkline_window(Some("24h")), &rows, now);
-        assert_eq!(chart.cells, 24);
-        assert_eq!(chart.bucket_index(oldest_partial), Some(0));
-        assert_eq!(chart.bucket_index(now - 25 * 3600), None);
-
-        let (up, down, _) = chart_totals(&rows, chart);
-        assert_eq!((up, down), (13, 24));
-        let (up_cells, down_cells) = vpn_traffic_cells(&rows, chart);
-        assert_eq!(up_cells.iter().sum::<u64>(), up);
-        assert_eq!(down_cells.iter().sum::<u64>(), down);
-        assert_eq!(
-            vpn_traffic_trend_series(&rows, chart).iter().sum::<f64>(),
-            37.0
-        );
+        let window = pick_vpn_sparkline_window(Some("24h"));
+        let chart = vpn_chart_window_at(window, &rows, now);
+        let samples = vpn_traffic_cells(&rows, chart);
+        assert_eq!(samples.len(), 24);
+        assert_eq!(samples[0].map(TrafficBytes::total), Some(30));
+        assert_eq!(samples[23].map(TrafficBytes::total), Some(7));
+        assert_eq!(samples[14].map(TrafficBytes::total), Some(0));
+        assert!(samples[21].is_none());
+        let en = vpn_traffic_chart(&samples, chart, window, Locale::En).into_string();
+        let ru = vpn_traffic_chart(&samples, chart, window, Locale::Ru).into_string();
+        assert_eq!(en.matches(r#"data-sample="measured""#).count(), 2);
+        assert_eq!(en.matches(r#"data-sample="zero""#).count(), 1);
+        assert_eq!(en.matches(r#"data-sample="missing""#).count(), 21);
+        assert!(en.contains("No traffic samples") && en.contains("total 0 B"));
+        assert!(ru.contains("Нет измерений трафика") && ru.contains("всего 0 B"));
     }
 
     #[test]

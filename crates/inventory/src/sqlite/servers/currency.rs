@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use sqlx::Row;
 use vpnctl_core::ServerId;
 
@@ -27,11 +29,50 @@ pub fn convert_minor(source_minor: i64, rate_micros: i64, markup_bps: i64) -> Op
 }
 
 pub fn monthly_equivalent(amount_minor: i64, cycle: BillingCycle) -> i64 {
-    let months = cycle.months() as i64;
-    if months <= 1 {
-        return amount_minor;
+    let months = i128::from(cycle.months());
+    // The addition can exceed i64::MAX. The rounded result fits in i64
+    // because every billing cycle contains at least one month.
+    ((i128::from(amount_minor) + months / 2) / months) as i64
+}
+
+/// Express the ratio of two positive rates in micros, rounding half-up.
+/// An inverse uses the identity rate as its numerator.
+fn ratio_micros(numerator: i64, denominator: i64) -> Option<i64> {
+    if numerator <= 0 || denominator <= 0 {
+        return None;
     }
-    (amount_minor + months / 2) / months
+    let denominator = i128::from(denominator);
+    let scaled = i128::from(numerator).checked_mul(i128::from(RATE_SCALE))?;
+    let rounded = scaled.checked_add(denominator / 2)? / denominator;
+    i64::try_from(rounded).ok().filter(|&micros| micros > 0)
+}
+
+fn server_spend_overflow() -> SqliteInventoryError {
+    SqliteInventoryError::Invalid("server payment total overflow".into())
+}
+
+const SELECT_CURRENCY_SETTINGS: &str =
+    "SELECT display_currency, default_markup_bps, markup_overrides_json,
+            rate_overrides_json, auto_refresh
+     FROM currency_settings WHERE id = 1";
+
+fn currency_settings_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<CurrencySettings> {
+    let overrides = |column: &str| -> Result<HashMap<String, i64>> {
+        let Some(json) = row.try_get::<Option<&str>, _>(column)? else {
+            return Ok(HashMap::new());
+        };
+        // A serde error can quote the stored value. Never expose it or silently
+        // fall back to the default markup or a different exchange rate.
+        serde_json::from_str(json)
+            .map_err(|_| SqliteInventoryError::Invalid("invalid stored currency overrides".into()))
+    };
+    Ok(CurrencySettings {
+        display_currency: row.try_get("display_currency")?,
+        default_markup_bps: row.try_get("default_markup_bps")?,
+        markup_overrides: overrides("markup_overrides_json")?,
+        rate_overrides: overrides("rate_overrides_json")?,
+        auto_refresh: row.try_get::<i64, _>("auto_refresh")? == 1,
+    })
 }
 
 impl SqliteInventory {
@@ -41,7 +82,7 @@ impl SqliteInventory {
                 "rate_micros must be positive".into(),
             ));
         }
-        sqlx::query(
+        let saved = sqlx::query(
             "INSERT INTO currency_rates (base_currency, target_currency, rate_micros, source, fetched_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(base_currency, target_currency) DO UPDATE SET
@@ -56,6 +97,11 @@ impl SqliteInventory {
         .bind(&rate.fetched_at)
         .execute(&self.pool)
         .await?;
+        if saved.rows_affected() != 1 {
+            return Err(SqliteInventoryError::Invalid(
+                "exchange rate write did not affect one row".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -83,15 +129,16 @@ impl SqliteInventory {
 
     pub async fn get_rate(&self, base: &str, target: &str) -> Result<Option<CurrencyRate>> {
         let settings = self.get_currency_settings().await?;
+        let make_rate = |rate_micros, source: &str| CurrencyRate {
+            base_currency: base.into(),
+            target_currency: target.into(),
+            rate_micros,
+            source: source.into(),
+            fetched_at: String::new(),
+        };
         let override_key = format!("{base}/{target}");
         if let Some(&micros) = settings.rate_overrides.get(&override_key) {
-            return Ok(Some(CurrencyRate {
-                base_currency: base.into(),
-                target_currency: target.into(),
-                rate_micros: micros,
-                source: "override".into(),
-                fetched_at: String::new(),
-            }));
+            return Ok((micros > 0).then(|| make_rate(micros, "override")));
         }
 
         let row = sqlx::query(
@@ -127,18 +174,10 @@ impl SqliteInventory {
             .await?
         };
 
-        if let Some(inv_micros) = inv_rate
-            && inv_micros > 0
-        {
-            let calc_micros = (RATE_SCALE as i128 * RATE_SCALE as i128 + inv_micros as i128 / 2)
-                / inv_micros as i128;
-            return Ok(Some(CurrencyRate {
-                base_currency: base.into(),
-                target_currency: target.into(),
-                rate_micros: calc_micros as i64,
-                source: "inverse".into(),
-                fetched_at: String::new(),
-            }));
+        if let Some(inv_micros) = inv_rate {
+            return Ok(
+                ratio_micros(RATE_SCALE, inv_micros).map(|micros| make_rate(micros, "inverse"))
+            );
         }
 
         let common: Option<(i64, i64)> = sqlx::query_as(
@@ -153,102 +192,41 @@ impl SqliteInventory {
         .fetch_optional(&self.pool)
         .await?;
 
-        if let Some((rate_x_base, rate_x_target)) = common
-            && rate_x_base > 0
-        {
-            let calc_micros = (rate_x_target as i128 * RATE_SCALE as i128
-                + rate_x_base as i128 / 2)
-                / rate_x_base as i128;
-            return Ok(Some(CurrencyRate {
-                base_currency: base.into(),
-                target_currency: target.into(),
-                rate_micros: calc_micros as i64,
-                source: "triangulated".into(),
-                fetched_at: String::new(),
-            }));
-        }
-
-        Ok(None)
+        Ok(common
+            .and_then(|(rate_x_base, rate_x_target)| ratio_micros(rate_x_target, rate_x_base))
+            .map(|micros| make_rate(micros, "triangulated")))
     }
 
     pub async fn get_currency_settings(&self) -> Result<CurrencySettings> {
-        let row = sqlx::query(
-            "SELECT display_currency, default_markup_bps, markup_overrides_json,
-                    rate_overrides_json, auto_refresh
-             FROM currency_settings WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(r) = row else {
-            return Ok(CurrencySettings::default());
-        };
-
-        let display_currency: String = r.try_get("display_currency")?;
-        let default_markup_bps: i64 = r.try_get("default_markup_bps")?;
-        let auto_refresh_i: i64 = r.try_get("auto_refresh")?;
-
-        let markup_overrides: std::collections::HashMap<String, i64> =
-            match r.try_get::<Option<String>, _>("markup_overrides_json")? {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).unwrap_or_default(),
-                _ => std::collections::HashMap::new(),
-            };
-
-        let rate_overrides: std::collections::HashMap<String, i64> =
-            match r.try_get::<Option<String>, _>("rate_overrides_json")? {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).unwrap_or_default(),
-                _ => std::collections::HashMap::new(),
-            };
-
-        Ok(CurrencySettings {
-            display_currency,
-            default_markup_bps,
-            markup_overrides,
-            rate_overrides,
-            auto_refresh: auto_refresh_i == 1,
-        })
+        let row = sqlx::query(SELECT_CURRENCY_SETTINGS)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => currency_settings_from_row(&row),
+            None => Ok(CurrencySettings::default()),
+        }
     }
 
     pub async fn set_currency_settings(
         &self,
         input: &CurrencySettingsInput,
     ) -> Result<CurrencySettings> {
+        let display = input.display_currency.as_deref().map(str::trim);
+        if display
+            .is_some_and(|code| code.len() != 3 || !code.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(SqliteInventoryError::Invalid(
+                "display currency must be three ASCII letters".into(),
+            ));
+        }
+        let display = display.map(str::to_ascii_uppercase);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-
-        let current = {
-            let row = sqlx::query(
-                "SELECT display_currency, default_markup_bps, markup_overrides_json,
-                        rate_overrides_json, auto_refresh
-                 FROM currency_settings WHERE id = 1",
-            )
+        let row = sqlx::query(SELECT_CURRENCY_SETTINGS)
             .fetch_one(&mut *tx)
             .await?;
+        let current = currency_settings_from_row(&row)?;
 
-            let markup_ov: std::collections::HashMap<String, i64> =
-                match row.try_get::<Option<String>, _>("markup_overrides_json")? {
-                    Some(s) if !s.is_empty() => serde_json::from_str(&s).unwrap_or_default(),
-                    _ => std::collections::HashMap::new(),
-                };
-            let rate_ov: std::collections::HashMap<String, i64> =
-                match row.try_get::<Option<String>, _>("rate_overrides_json")? {
-                    Some(s) if !s.is_empty() => serde_json::from_str(&s).unwrap_or_default(),
-                    _ => std::collections::HashMap::new(),
-                };
-            let auto_i: i64 = row.try_get("auto_refresh")?;
-
-            CurrencySettings {
-                display_currency: row.try_get("display_currency")?,
-                default_markup_bps: row.try_get("default_markup_bps")?,
-                markup_overrides: markup_ov,
-                rate_overrides: rate_ov,
-                auto_refresh: auto_i == 1,
-            }
-        };
-
-        let display = input
-            .display_currency
-            .as_deref()
-            .unwrap_or(&current.display_currency);
+        let display = display.as_deref().unwrap_or(&current.display_currency);
         let markup = input
             .default_markup_bps
             .unwrap_or(current.default_markup_bps);
@@ -267,18 +245,34 @@ impl SqliteInventory {
             .unwrap_or(&current.rate_overrides);
         let auto = input.auto_refresh.unwrap_or(current.auto_refresh);
 
-        let markup_json = if markup_ov.is_empty() {
+        let same_markup = markup_ov == &current.markup_overrides;
+        let same_rates = rate_ov == &current.rate_overrides;
+        if display == current.display_currency
+            && markup == current.default_markup_bps
+            && auto == current.auto_refresh
+            && same_markup
+            && same_rates
+        {
+            tx.commit().await?;
+            return Ok(current);
+        }
+
+        let markup_json = if same_markup {
+            row.try_get("markup_overrides_json")?
+        } else if markup_ov.is_empty() {
             None
         } else {
             Some(serde_json::to_string(markup_ov)?)
         };
-        let rate_json = if rate_ov.is_empty() {
+        let rate_json = if same_rates {
+            row.try_get("rate_overrides_json")?
+        } else if rate_ov.is_empty() {
             None
         } else {
             Some(serde_json::to_string(rate_ov)?)
         };
 
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE currency_settings SET
                 display_currency      = ?1,
                 default_markup_bps    = ?2,
@@ -295,21 +289,30 @@ impl SqliteInventory {
         .bind(if auto { 1i64 } else { 0i64 })
         .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(SqliteInventoryError::Invalid(
+                "currency settings update did not affect one row".into(),
+            ));
+        }
 
-        sqlx::query(
+        let audited = sqlx::query(
             "INSERT INTO audit_log (actor, action, target, payload)
              VALUES ('admin', 'currency.settings.set', NULL, ?1)",
         )
-        .bind(
-            serde_json::to_string(&serde_json::json!({
-                "display_currency": display,
-                "default_markup_bps": markup,
-                "auto_refresh": auto,
-            }))
-            .unwrap_or_default(),
-        )
+        .bind(serde_json::to_string(&serde_json::json!({
+            "display_currency": display,
+            "default_markup_bps": markup,
+            "auto_refresh": auto,
+        }))?)
         .execute(&mut *tx)
         .await?;
+        if audited.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(SqliteInventoryError::Invalid(
+                "currency settings audit did not insert one row".into(),
+            ));
+        }
 
         tx.commit().await?;
 
@@ -564,7 +567,8 @@ impl SqliteInventory {
         .fetch_all(&self.pool)
         .await?;
 
-        let count = rows.len() as i64;
+        let count = i64::try_from(rows.len())
+            .map_err(|_| SqliteInventoryError::Invalid("server payment count overflow".into()))?;
         let mut total_spend = 0i64;
 
         for (amount, currency, converted, snapshot_currency) in rows {
@@ -575,7 +579,9 @@ impl SqliteInventory {
                 snapshot_currency.as_deref(),
                 display_currency,
             ) {
-                total_spend = total_spend.saturating_add(spend);
+                total_spend = total_spend
+                    .checked_add(spend)
+                    .ok_or_else(server_spend_overflow)?;
             }
         }
 
@@ -615,7 +621,15 @@ impl SqliteInventory {
         )
         .bind(display)
         .fetch_all(&self.pool)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // SQLite's integer SUM can overflow within one server before
+            // the fleet loop sees a row. It has no distinct result code.
+            sqlx::Error::Database(ref db) if db.message() == "integer overflow" => {
+                server_spend_overflow()
+            }
+            other => SqliteInventoryError::from(other),
+        })?;
 
         let mut servers = Vec::with_capacity(rows.len());
         let mut total_spend: i64 = 0;
@@ -627,7 +641,9 @@ impl SqliteInventory {
             let display_name: Option<String> = r.try_get("display_name")?;
             let spend: i64 = r.try_get("total_spend")?;
             let pcount: i64 = r.try_get("payment_count")?;
-            total_spend = total_spend.saturating_add(spend);
+            total_spend = total_spend.checked_add(spend).ok_or_else(|| {
+                SqliteInventoryError::Invalid("fleet payment total overflow".into())
+            })?;
 
             let amount_cents: Option<i64> = r.try_get("amount_cents")?;
             let currency: Option<String> = r.try_get("currency")?;
@@ -665,7 +681,9 @@ impl SqliteInventory {
 
             let conv_monthly = match &converted {
                 Some(c) => {
-                    monthly_burn = monthly_burn.saturating_add(c.amount_minor);
+                    monthly_burn = monthly_burn.checked_add(c.amount_minor).ok_or_else(|| {
+                        SqliteInventoryError::Invalid("fleet monthly burn overflow".into())
+                    })?;
                     Some(c.amount_minor)
                 }
                 None => {
@@ -699,7 +717,9 @@ impl SqliteInventory {
             markup_bps: markup,
             total_spend_minor: total_spend,
             monthly_burn_minor: monthly_burn,
-            annual_burn_minor: monthly_burn.saturating_mul(12),
+            annual_burn_minor: monthly_burn.checked_mul(12).ok_or_else(|| {
+                SqliteInventoryError::Invalid("fleet annual burn overflow".into())
+            })?,
             servers,
             unconvertible,
         })
@@ -724,6 +744,171 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn settings_compare_override_contents_and_only_audit_actual_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let markup = r#"{ "USD": 11285, "GBP": 10800 }"#;
+        let rates = r#"{ "EUR/USD": 1250000, "EUR/GBP": 842000 }"#;
+        let timestamp = "2000-01-01T00:00:00Z";
+        sqlx::query(
+            "UPDATE currency_settings SET markup_overrides_json = ?1,
+                    rate_overrides_json = ?2, updated_at = ?3 WHERE id = 1",
+        )
+        .bind(markup)
+        .bind(rates)
+        .bind(timestamp)
+        .execute(inv.pool())
+        .await
+        .unwrap();
+        let mut patch = CurrencySettingsInput {
+            display_currency: Some(" eur ".into()),
+            default_markup_bps: Some(10_700),
+            markup_overrides: Some([("GBP".into(), 10_800), ("USD".into(), 11_285)].into()),
+            rate_overrides: Some(
+                [("EUR/GBP".into(), 842_000), ("EUR/USD".into(), 1_250_000)].into(),
+            ),
+            auto_refresh: Some(false),
+        };
+        let saved = inv.set_currency_settings(&patch).await.unwrap();
+        assert_eq!(saved.display_currency, "EUR");
+        assert!(inv.recent_audit(10).await.unwrap().is_empty());
+        let raw = "SELECT markup_overrides_json, rate_overrides_json, updated_at
+                   FROM currency_settings WHERE id = 1";
+        let row: (String, String, String) =
+            sqlx::query_as(raw).fetch_one(inv.pool()).await.unwrap();
+        assert_eq!(row.0, markup);
+        assert_eq!(row.1, rates);
+        assert_eq!(row.2, timestamp);
+
+        patch.markup_overrides = None;
+        patch.rate_overrides = None;
+        patch.auto_refresh = Some(true);
+        let changed = inv.set_currency_settings(&patch).await.unwrap();
+        assert_eq!(changed.markup_overrides, saved.markup_overrides);
+        assert_eq!(changed.rate_overrides, saved.rate_overrides);
+        let row: (String, String, String) =
+            sqlx::query_as(raw).fetch_one(inv.pool()).await.unwrap();
+        assert_eq!(row.0, markup);
+        assert_eq!(row.1, rates);
+        assert_ne!(row.2, timestamp);
+        let audit = inv.recent_audit(10).await.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action, "currency.settings.set");
+        assert_eq!(
+            audit[0].payload.as_ref().unwrap()["auto_refresh"].as_bool(),
+            Some(true)
+        );
+
+        // Explicitly clearing one map is a change even with identical scalar settings.
+        patch.markup_overrides = Some(Default::default());
+        let cleared = inv.set_currency_settings(&patch).await.unwrap();
+        assert!(cleared.markup_overrides.is_empty());
+        assert_eq!(cleared.rate_overrides, saved.rate_overrides);
+        inv.set_currency_settings(&patch).await.unwrap();
+        assert_eq!(inv.recent_audit(10).await.unwrap().len(), 2);
+        patch.rate_overrides = Some(Default::default());
+        inv.set_currency_settings(&patch).await.unwrap();
+        assert!(
+            inv.get_currency_settings()
+                .await
+                .unwrap()
+                .rate_overrides
+                .is_empty()
+        );
+        assert_eq!(inv.recent_audit(10).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn settings_reject_invalid_values_and_preserve_unreadable_overrides() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let mut patch = CurrencySettingsInput {
+            display_currency: Some("US1".into()),
+            default_markup_bps: None,
+            markup_overrides: None,
+            rate_overrides: None,
+            auto_refresh: Some(true),
+        };
+        assert!(inv.set_currency_settings(&patch).await.is_err());
+        patch.display_currency = Some("JPY".into());
+        patch.default_markup_bps = Some(0);
+        assert!(inv.set_currency_settings(&patch).await.is_err());
+        patch.default_markup_bps = None;
+        inv.upsert_currency_rate(&CurrencyRate {
+            base_currency: "EUR".into(),
+            target_currency: "USD".into(),
+            rate_micros: RATE_SCALE,
+            source: "fixture".into(),
+            fetched_at: "2026-12-01T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+
+        let seed = "UPDATE currency_settings SET markup_overrides_json = ?1,
+                    rate_overrides_json = ?2, updated_at = '2000-01-01T00:00:00Z' WHERE id = 1";
+        for broken in ["", " ", "{", "null", "[]", r#"{"USD":"private value"}"#] {
+            for (markup, rates) in [
+                (broken, r#"{"EUR/USD":1250000}"#),
+                (r#"{"USD":11285}"#, broken),
+            ] {
+                sqlx::query(seed)
+                    .bind(markup)
+                    .bind(rates)
+                    .execute(inv.pool())
+                    .await
+                    .unwrap();
+                for error in [
+                    inv.get_currency_settings().await.unwrap_err(),
+                    inv.set_currency_settings(&patch).await.unwrap_err(),
+                    inv.get_rate("EUR", "USD").await.unwrap_err(),
+                    inv.convert_amount(100, "EUR", "USD").await.unwrap_err(),
+                ] {
+                    assert!(matches!(
+                        error,
+                        SqliteInventoryError::Invalid(reason) if reason == "invalid stored currency overrides"
+                    ));
+                }
+                let row: (String, i64, i64, String, String, String) = sqlx::query_as(
+                    "SELECT display_currency, default_markup_bps, auto_refresh,
+                            markup_overrides_json, rate_overrides_json, updated_at
+                     FROM currency_settings WHERE id = 1",
+                )
+                .fetch_one(inv.pool())
+                .await
+                .unwrap();
+                assert_eq!(row.0, "EUR");
+                assert_eq!(row.1, 10_700);
+                assert_eq!(row.2, 0);
+                assert_eq!(row.3, markup);
+                assert_eq!(row.4, rates);
+                assert_eq!(row.5, "2000-01-01T00:00:00Z");
+            }
+        }
+        assert!(inv.recent_audit(10).await.unwrap().is_empty());
+
+        for (markup, rates) in [(None, Some("{}")), (Some("{}"), None)] {
+            sqlx::query(seed)
+                .bind(markup)
+                .bind(rates)
+                .execute(inv.pool())
+                .await
+                .unwrap();
+            let read = inv.get_currency_settings().await.unwrap();
+            assert!(read.markup_overrides.is_empty() && read.rate_overrides.is_empty());
+            let saved = inv.set_currency_settings(&patch).await.unwrap();
+            assert!(saved.markup_overrides.is_empty() && saved.rate_overrides.is_empty());
+            assert_eq!(saved.display_currency, "JPY");
+        }
+        assert_eq!(inv.recent_audit(10).await.unwrap().len(), 1);
     }
 
     #[test]
@@ -765,6 +950,117 @@ mod tests {
     }
 
     #[test]
+    fn derived_rates_round_half_up_and_require_positive_representable_micros() {
+        assert_eq!(ratio_micros(1, 2_000_001), None);
+        assert_eq!(ratio_micros(1, 2_000_000), Some(1));
+        assert_eq!(ratio_micros(5, 2_000_000), Some(3));
+        assert_eq!(ratio_micros(i64::MAX, RATE_SCALE), Some(i64::MAX));
+        assert_eq!(ratio_micros(i64::MAX, RATE_SCALE - 1), None);
+        assert_eq!(ratio_micros(i64::MAX, i64::MAX), Some(RATE_SCALE));
+        for (numerator, denominator) in [(0, 1), (1, 0), (-1, 1), (1, -1)] {
+            assert_eq!(ratio_micros(numerator, denominator), None);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn unusable_inverse_and_cross_rates_cannot_produce_conversions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        for (target, rate_micros) in [
+            ("USD", 1),
+            ("GBP", RATE_SCALE),
+            ("RUB", 2_000_000_000_000),
+            ("JPY", 18_446_744_073_710),
+            ("CHF", i64::MAX),
+        ] {
+            inv.upsert_currency_rate(&CurrencyRate {
+                base_currency: "EUR".into(),
+                target_currency: target.into(),
+                rate_micros,
+                source: "fixture".into(),
+                fetched_at: "2026-12-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        }
+
+        for (source, target) in [
+            ("USD", "JPY"), // A narrowing cast used to wrap to a positive 448384 micros.
+            ("JPY", "USD"), // Cross rate below half a micro.
+            ("JPY", "EUR"), // Inverse below half a micro.
+            ("CHF", "EUR"),
+        ] {
+            assert!(inv.get_rate(source, target).await.unwrap().is_none());
+            assert!(
+                inv.convert_amount(100, source, target)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                inv.convert_amount_spot(100, source, target)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        let inverse = inv.get_rate("RUB", "EUR").await.unwrap().unwrap();
+        assert_eq!(inverse.source, "inverse");
+        assert_eq!(inverse.rate_micros, 1);
+        let cross = inv.get_rate("GBP", "CHF").await.unwrap().unwrap();
+        assert_eq!(cross.source, "triangulated");
+        assert_eq!(cross.rate_micros, i64::MAX);
+        let converted = inv
+            .convert_amount_spot(RATE_SCALE, "GBP", "CHF")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(converted.amount_minor, i64::MAX);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn overrides_preserve_precedence_without_exposing_zero_rates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        inv.upsert_currency_rate(&CurrencyRate {
+            base_currency: "EUR".into(),
+            target_currency: "USD".into(),
+            rate_micros: RATE_SCALE,
+            source: "fixture".into(),
+            fetched_at: "2026-12-01T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+        for (micros, expected_direct, expected_inverse) in [
+            (0, None, None),
+            (-1, None, None),
+            (2_000_000, Some(2_000_000), Some(500_000)),
+            (i64::MAX, Some(i64::MAX), None),
+        ] {
+            inv.set_currency_settings(&CurrencySettingsInput {
+                rate_overrides: Some([("EUR/USD".into(), micros)].into()),
+                display_currency: None,
+                default_markup_bps: None,
+                markup_overrides: None,
+                auto_refresh: None,
+            })
+            .await
+            .unwrap();
+            let direct = inv.get_rate("EUR", "USD").await.unwrap();
+            let inverse = inv.get_rate("USD", "EUR").await.unwrap();
+            assert_eq!(direct.map(|r| r.rate_micros), expected_direct);
+            assert_eq!(inverse.map(|r| r.rate_micros), expected_inverse);
+        }
+    }
+
+    #[test]
     fn monthly_equivalent_monthly() {
         assert_eq!(monthly_equivalent(1000, BillingCycle::Monthly), 1000);
     }
@@ -783,6 +1079,49 @@ mod tests {
     fn monthly_equivalent_rounding() {
         assert_eq!(monthly_equivalent(1000, BillingCycle::Annual), 83);
         assert_eq!(monthly_equivalent(1100, BillingCycle::Annual), 92);
+        // A quarter has no exact half-cent tie. Test both sides of it.
+        assert_eq!(monthly_equivalent(7, BillingCycle::Quarterly), 2);
+        assert_eq!(monthly_equivalent(8, BillingCycle::Quarterly), 3);
+        for (cycle, tie) in [(BillingCycle::SemiAnnual, 15), (BillingCycle::Annual, 30)] {
+            assert_eq!(monthly_equivalent(tie - 1, cycle), 2);
+            assert_eq!(monthly_equivalent(tie, cycle), 3);
+            assert_eq!(monthly_equivalent(tie + 1, cycle), 3);
+        }
+    }
+
+    #[test]
+    fn monthly_equivalent_preserves_the_formula_at_both_i64_limits() {
+        for (cycle, minimum, maximum) in [
+            (BillingCycle::Monthly, i64::MIN, i64::MAX),
+            (
+                BillingCycle::Quarterly,
+                -3_074_457_345_618_258_602,
+                3_074_457_345_618_258_602,
+            ),
+            (
+                BillingCycle::SemiAnnual,
+                -1_537_228_672_809_129_300,
+                1_537_228_672_809_129_301,
+            ),
+            (
+                BillingCycle::Annual,
+                -768_614_336_404_564_650,
+                768_614_336_404_564_651,
+            ),
+        ] {
+            assert_eq!(monthly_equivalent(i64::MIN, cycle), minimum, "{cycle}");
+            assert_eq!(monthly_equivalent(0, cycle), 0, "{cycle}");
+            assert_eq!(monthly_equivalent(i64::MAX, cycle), maximum, "{cycle}");
+        }
+        // The largest annual half-cent tie also overflows a narrow addition.
+        assert_eq!(
+            monthly_equivalent(i64::MAX - 1, BillingCycle::Annual),
+            768_614_336_404_564_651
+        );
+        assert_eq!(
+            monthly_equivalent(i64::MAX - 2, BillingCycle::Annual),
+            768_614_336_404_564_650
+        );
     }
 
     #[test]

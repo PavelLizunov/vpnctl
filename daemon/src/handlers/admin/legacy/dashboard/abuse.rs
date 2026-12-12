@@ -6,6 +6,8 @@ use crate::http_util::path_segment_encode;
 const SHARING_WINDOW_DAYS: u32 = 30;
 const IMPOSSIBLE_TRAVEL_HOURS: f64 = 2.0;
 
+pub(super) type FlaggedUser = (vpnctl_core::UserId, crate::sharing_score::SharingScore);
+
 fn sharing_reason_label(
     r: crate::sharing_score::SharingReason,
     lang: crate::i18n::Locale,
@@ -26,22 +28,22 @@ fn sharing_reason_label(
         R::ImpossibleTravel(h) => {
             format!(
                 "{h}× {}",
-                tr(lang, "impossible travel", "невозможн. перемещ.")
+                tr(lang, "impossible travel", "быстрая смена страны")
             )
         }
     }
 }
 
-pub(in crate::handlers::admin::legacy) async fn load_likely_shared(
+pub(super) async fn load_likely_shared(
     inv: &vpnctl_inventory::SqliteInventory,
-) -> Vec<(vpnctl_core::UserId, crate::sharing_score::SharingScore)> {
+) -> Option<Vec<FlaggedUser>> {
     let mut rows: Vec<_> = inv
         .sharing_signals_all_users(SHARING_WINDOW_DAYS, IMPOSSIBLE_TRAVEL_HOURS)
         .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", error = %e, "sharing_signals_all_users failed");
-            Vec::new()
+        .inspect_err(|error| {
+            tracing::warn!(target = "vpnctld::admin", %error, "sharing_signals_all_users failed");
         })
+        .ok()?
         .into_iter()
         .filter(|s| !s.user_id.0.is_empty())
         .map(|s| {
@@ -50,12 +52,17 @@ pub(in crate::handlers::admin::legacy) async fn load_likely_shared(
         })
         .filter(|(_, sc)| sc.is_flagged())
         .collect();
-    rows.sort_by_key(|b| std::cmp::Reverse(b.1.score));
-    rows
+    rows.sort_by(|(left_id, left), (right_id, right)| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| left_id.0.cmp(&right_id.0))
+    });
+    Some(rows)
 }
 
-fn sharing_rows(
-    rows: &[&(vpnctl_core::UserId, crate::sharing_score::SharingScore)],
+fn sharing_rows<'a>(
+    rows: impl IntoIterator<Item = &'a FlaggedUser>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::sharing_score::SharingLevel;
@@ -87,15 +94,33 @@ fn sharing_rows(
     }
 }
 
-pub(in crate::handlers::admin::legacy) fn dashboard_abuse_summary(
-    likely_shared: &[(vpnctl_core::UserId, crate::sharing_score::SharingScore)],
+fn sharing_unavailable(retry: &Markup, lang: crate::i18n::Locale) -> Markup {
+    use crate::i18n::tr;
+    html! {
+        div.ed-empty {
+            p role="status" {
+                (tr(lang, "Sharing signals are unavailable.", "Не удалось загрузить данные о совместном использовании подписок."))
+            }
+            (retry)
+        }
+    }
+}
+
+pub(super) fn dashboard_abuse_summary(
+    likely_shared: Option<&[FlaggedUser]>,
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
-    let rows: Vec<&(vpnctl_core::UserId, crate::sharing_score::SharingScore)> = likely_shared
-        .iter()
-        .filter(|(uid, _)| !uid.0.is_empty())
-        .collect();
+    let Some(rows) = likely_shared else {
+        return sharing_unavailable(
+            &html! {
+                a.ed-abtn.ed-abtn--secondary.ed-abtn--sm href="/admin/overview" {
+                    (tr(lang, "Retry loading sharing signals", "Повторить загрузку данных о подписках"))
+                }
+            },
+            lang,
+        );
+    };
     if rows.is_empty() {
         return html! {};
     }
@@ -113,7 +138,7 @@ pub(in crate::handlers::admin::legacy) fn dashboard_abuse_summary(
             }
             table.ed-feed style="margin-top: 8px;" {
                 tbody {
-                    (sharing_rows(&rows.iter().take(6).copied().collect::<Vec<_>>(), lang))
+                    (sharing_rows(rows.iter().take(6), lang))
                 }
             }
             @if n > 6 {
@@ -128,8 +153,8 @@ pub(in crate::handlers::admin::legacy) fn dashboard_abuse_summary(
     }
 }
 
-pub(in crate::handlers::admin::legacy) fn sharing_review(
-    all: &[(vpnctl_core::UserId, crate::sharing_score::SharingScore)],
+pub(super) fn sharing_review(
+    all: Option<&[FlaggedUser]>,
     query: &super::render::DashboardQuery,
     lang: crate::i18n::Locale,
 ) -> Markup {
@@ -148,7 +173,8 @@ pub(in crate::handlers::admin::legacy) fn sharing_review(
         .and_then(|v| v.parse::<u8>().ok())
         .map(|v| v.min(100));
     let rows: Vec<_> = all
-        .iter()
+        .into_iter()
+        .flatten()
         .filter(|(uid, sc)| {
             (q.is_empty() || uid.0.to_ascii_lowercase().contains(&q))
                 && level.is_none_or(|wanted| sc.level == wanted)
@@ -159,16 +185,18 @@ pub(in crate::handlers::admin::legacy) fn sharing_review(
     let body = html! {
         div.ed-art-eyebrow {
             (tr(lang, "Sharing-risk review", "Проверка риска расшаривания"))
-            " · " (rows.len()) "/" (all.len())
+            @if let Some(all) = all {
+                " · " (rows.len()) "/" (all.len())
+            }
         }
         p.ed-deck {
             (tr(
                 lang,
                 "Thirty-day account-sharing signals, strongest first. The score is a heuristic, not a probability. Open a user to inspect the VPN source networks and rotate access if needed.",
-                "Сигналы расшаривания за 30 дней, сначала самые сильные. Балл — эвристика, а не вероятность. Открой пользователя, чтобы проверить исходные сети VPN и при необходимости сменить доступ.",
+                "Признаки совместного использования за 30 дней. Балл помогает выбрать, какие учётные записи проверить в первую очередь. Откройте пользователя, чтобы проверить сети, с которых он подключался к VPN, и при необходимости сменить доступ.",
             ))
         }
-        form method="get" action="/admin/sharing" style="display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 16px 0;" {
+        form id="sharing-filters" method="get" action="/admin/sharing" style="display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 16px 0;" {
             label for="sharing-q" style="display: grid; gap: 4px; font-family: var(--mono); font-size: 11px;" {
                 (tr(lang, "User", "Пользователь"))
                 input id="sharing-q" type="search" name="q" value=(query.q.as_deref().unwrap_or("")) placeholder="user id";
@@ -193,13 +221,19 @@ pub(in crate::handlers::admin::legacy) fn sharing_review(
                 (icon("rotate-cw")) (crate::i18n::t(lang, crate::i18n::K::BtnReset))
             }
         }
-        @if rows.is_empty() {
+        @if all.is_none() {
+            (sharing_unavailable(&html! {
+                button.ed-abtn.ed-abtn--secondary.ed-abtn--sm type="submit" form="sharing-filters" {
+                    (tr(lang, "Retry loading sharing signals", "Повторить загрузку данных о подписках"))
+                }
+            }, lang))
+        } @else if rows.is_empty() {
             p.ed-empty {
                 (tr(lang, "No flagged users match these filters.", "Нет отмеченных пользователей, подходящих под эти фильтры."))
             }
         } @else {
             table.ed-feed {
-                tbody { (sharing_rows(&rows, lang)) }
+                tbody { (sharing_rows(rows, lang)) }
             }
         }
     };

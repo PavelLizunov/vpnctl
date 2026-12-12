@@ -98,11 +98,26 @@ request ID. The name fits the ServersCamp limit of 24 characters. After an
 explicit name validation rejection, an older 28-character attempt can receive a
 new name and `Idempotency-Key` only when the provider list contains neither the
 recorded name nor its 24-character truncation. The existing node's display
-name and bandwidth settings are carried forward. If the
-24-hour retry window expires, the operator can reconcile the previous order
-and explicitly authorize a new one if the VPS remains absent. A fresh verified
-inventory snapshot precedes destructive work. On a controller that needs a
-separate recovery destination, set `VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR` to an
+name and bandwidth settings are carried forward. Before sending or replaying
+a create request, vpnctl reconciles the saved attempt and rechecks the quoted
+price. In parallel mode it also rechecks the original VPS. If the 24-hour
+retry window expires, the operator enters the exact attempt name and confirms
+that no VPS exists and no pending request can create one. The form requires
+an explicit choice with no default. A new paid order always needs separate
+approval, including when a one-slot job holds delivery. Closing the attempt
+is available only without a hold. The handler rejects an implicit submission,
+a stale attempt or multiple choices after decoding form keys. It reads the
+provider list again before acting.
+
+After confirmed one-slot removal, a legacy automatic job missing the saved
+VPN ports keeps the subscription hold. When no order intent exists, Admin
+shows the attempt, plan and price and requires an unchecked purchase approval.
+Resume cannot grant it. Approval applies to that attempt and quote only.
+The worker still reconciles the provider list and verifies the account,
+inventory binding, deploy key, price, stock and balance before ordering.
+An existing order keeps its read-back and idempotent retry path.
+A fresh verified inventory snapshot precedes destructive work. On a controller
+that needs a separate recovery destination, set `VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR` to an
 existing absolute directory owned by the daemon account with mode `0700`.
 Each replacement verifies its inventory copy in isolation and atomically
 publishes `last-verified.db` in that directory. The backup scheduler continues
@@ -112,6 +127,16 @@ the old A record and checks that the configured probe resolver has stopped
 returning it before requesting deletion. The job saves the record settings
 to recreate it at cutover. Cancellation before the VPS deletion intent
 restores the record and delivery while the original VPS still owns its address.
+If DNS suspension or a subsequent check fails before intent, preserve the
+reason and queue DNS restoration for both manual and automatic jobs. Retry
+restoration in the background while delivery stays held. Release the hold
+only after verifying the original VPS and DNS. A stale worker cannot cancel
+a deletion intent committed by another worker.
+Before sending a manual one-slot DELETE, vpnctl confirms the original VPS
+is running or stopped and rechecks the approved price, stock and account
+balance. This check also applies when resuming a saved deletion intent. An
+already deleting or absent VPS is reconciled through provider read-back.
+A failed check after intent preserves the intent and the subscription hold.
 
 Deploy with the existing server ID and settings against a pinned candidate
 transport. Prove the declared transports on the configured probe route.
@@ -121,12 +146,13 @@ credentials, grants, exceptions, caller-visible labels and topology stay in
 place. A failed verification leaves the job paused with the failed step
 visible. Enable [automatic starts](serverscamp-autoreplacement.md) on the
 same page to queue a replacement after a corroborated client-route outage.
-The job records DNS intent before PATCH. After a restart it reads the record
-before moving back to staging and conditionally restores the old address if
-the original VPS is still running at that address. Otherwise it withdraws
-the candidate's A record and checks the probe resolver before allowing
-candidate cleanup. If a temporary probe credential remains after a failure,
-the background job retries removal against the pinned candidate.
+The job records DNS intent before PATCH. Before moving back to staging, it
+verifies the original address on the probe resolver if the A record still
+points there. After DNS changes, it restores the old address if the original
+VPS is still running there. Otherwise it withdraws the candidate's A record
+and checks the probe resolver before allowing candidate cleanup. If a
+temporary probe credential remains after a failure, the background job
+retries removal against the pinned candidate.
 
 Configure `VPNCTLD_SERVERSCAMP_TOKEN_FILE` with a daemon-readable account token
 file. Release deployment installs the verifier at
@@ -143,8 +169,8 @@ IPv4 before publishing that address. After DNS cutover, the probe checks
 traffic using the public hostname and Caddy's automatic certificate
 configuration before the old VPS is retired. The action supports root/22 nodes
 with REALITY, XHTTP and WebSocket. The source can use a pinned SSH gateway.
-The candidate requires direct SSH. Reject unsupported client routes, protocols
-and XHTTP/WS per-user exceptions during preflight.
+The candidate requires a public IPv4 and direct SSH. Reject unsupported
+client routes, protocols and XHTTP/WS per-user exceptions during preflight.
 
 - The 2026-12-04 production run verified the one-slot quota failure, deletion,
   new IPv4, deploy-key login, migration of the original grant scope, the REALITY
@@ -156,3 +182,11 @@ and XHTTP/WS per-user exceptions during preflight.
   same or unreachable IPv4, exhausted balance or stock, DNS/TLS failure,
   and unchanged user entitlement when cutover is interrupted. Verify release
   with the target client networks and subscription formats.
+- Test quote drift after DNS suspension, recovery retries with a recorded
+  manual error, and failed checks racing a committed deletion. Verify that
+  Enter alone cannot authorize a paid retry in either slot mode and that the
+  server requires the exact attempt, absence confirmation and explicit choice.
+- After a legacy one-slot deletion, verify the hold survives restarts and
+  generic Resume. Reject stale approvals and duplicated choices, including
+  percent-encoded names. Verify that quote or identity drift prevents a POST
+  even after explicit purchase approval.

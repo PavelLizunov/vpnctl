@@ -447,87 +447,60 @@ pub(super) fn server_detail_fingerprint_section(
 ) -> Markup {
     use crate::i18n::{K, t, tr};
     let sid_enc = path_segment_encode(&server.id.0);
-    let current = server.trusted_host_fingerprint.clone();
     html! {
         div.ed-rule {}
-        div.ed-art-eyebrow
-            title=(tr(
-                lang,
-                "The SHA-256 of the node's SSH host public key, pinned in the inventory. Every SSH-using subsystem (deploy, probe, clash-poller) verifies the live key matches before sending any secrets — protects against MITM if someone hijacks the IP.",
-                "SHA-256 публичного SSH-ключа ноды, закреплённый в инвентаре. Все подсистемы которые используют SSH (деплой, probe, clash-poller) проверяют что live-ключ совпадает прежде чем посылать секреты — защита от MITM если кто-то перехватит IP.",
-            )) {
-            (t(lang, K::EyebrowTrustedFingerprint))
-        }
-        p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
-            (tr(
-                lang,
-                "Pinned SHA-256 of the node's SSH ed25519 host key. The CLI deploy refuses a host whose live key doesn't match; the daemon's pipelines (web deploy / probe / clash-poller) verify against their own known_hosts and use this pin to raise a fingerprint-drift warning alert — ",
-                "Закреплённый SHA-256 хост-ключа ed25519 ноды. CLI-деплой отказывается работать с хостом, чей live-ключ не совпадает; пайплайны демона (web-деплой / probe / clash-poller) сверяются со своим known_hosts, а по этому пину поднимают warning-алерт о дрейфе отпечатка — ",
-            ))
-            span title=(tr(
-                lang,
-                "Trust-On-First-Use: accept whatever host key the node presents the first time, refuse changes afterwards. Standard SSH posture; same model `~/.ssh/known_hosts` uses.",
-                "Trust-On-First-Use: принять любой host-ключ который нода предъявляет в первый раз, затем отказываться от смены. Стандартная SSH-модель; так же как `~/.ssh/known_hosts`.",
-            )) {
-                (tr(lang, "TOFU pin", "TOFU-pin"))
+        section id="host-fingerprint" aria-labelledby="host-fingerprint-heading" {
+            h2.ed-art-eyebrow id="host-fingerprint-heading" { (t(lang, K::EyebrowTrustedFingerprint)) }
+            p.ed-form-hint {
+                (tr(
+                    lang,
+                    "When applying settings or checking SSH access, the panel compares the server’s SSH key with the saved fingerprint. If they do not match, the panel refuses the connection.",
+                    "При применении настроек и проверке доступа по SSH панель сверяет ключ сервера с сохранённым отпечатком. Если они не совпадают, панель отклоняет подключение.",
+                ))
             }
-            (tr(
-                lang,
-                ", set once. Update only if the node was legitimately rebuilt (and re-confirm via console).",
-                ", задаётся один раз. Обновляй только если нода была легитимно пересоздана (и сверь через console).",
-            ))
-        }
-        div style="font-family: var(--mono); font-size: 12px; padding: 8px 12px; background: var(--paper-tint); border: 1px solid var(--rule); margin-bottom: 12px;" {
-            @match &current {
-                Some(fp) => { (tr(lang, "current: ", "текущий: ")) (fp) }
-                None => {
-                    em style="color: var(--mute);" {
-                        (tr(
-                            lang,
-                            "(no fingerprint pinned — first SSH connection will TOFU-accept whatever the host presents)",
-                            "(отпечаток не закреплён — первый SSH-коннект TOFU-примет то, что хост предъявит)",
-                        ))
-                    }
+            p.ed-form-hint id="fingerprint-trust-help" {
+                (tr(
+                    lang,
+                    "The SSH access check requires a saved fingerprint. Without one, the first direct connection may trust the key it receives, even if another server answers. Verify the fingerprint in your hosting provider’s console before saving or replacing it.",
+                    "Для проверки доступа по SSH нужен сохранённый отпечаток. Без него при первом прямом подключении панель может принять полученный ключ, даже если ответил другой сервер. Перед сохранением или заменой сверьте отпечаток в консоли хостера.",
+                ))
+            }
+            div style="padding: 8px 12px; background: var(--paper-tint); border: 1px solid var(--rule); margin: 12px 0;" {
+                @if let Some(fp) = &server.trusted_host_fingerprint {
+                    (tr(lang, "Saved fingerprint", "Сохранённый отпечаток"))
+                    code.ed-mono style="display: block; user-select: all;" { (fp) }
+                } @else {
+                    (tr(lang, "No fingerprint saved yet.", "Отпечаток пока не сохранён."))
                 }
             }
-        }
-        div style="display: flex; flex-direction: column; gap: 10px;" {
-            form.ed-form method="post"
-                 action=(format!("/admin/servers/{sid_enc}/set-fingerprint")) {
+            form.ed-form method="post" action=(format!("/admin/servers/{sid_enc}/set-fingerprint")) {
                 input type="hidden" name="mode" value="keyscan";
                 div.ed-form-row.ed-form-row--inline {
                     button.ed-abtn.ed-abtn--recovery.ed-abtn--lg type="submit"
-                           title=(tr(
-                               lang,
-                               "Run ssh-keyscan + ssh-keygen -lf - on the daemon host, pin the resulting fingerprint.",
-                               "Запустить ssh-keyscan + ssh-keygen -lf - на хосте демона и закрепить полученный отпечаток.",
-                           )) {
-                        (icon("scan")) (tr(lang, "auto-detect via ssh-keyscan", "автоопределить через ssh-keyscan"))
+                           aria-describedby="fingerprint-scan-help" {
+                        (icon("scan")) (tr(lang, "Fetch and save", "Получить и сохранить"))
                     }
-                    span style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute);" {
-                        (tr(lang, "(daemon will SSH-keyscan ", "(демон сделает ssh-keyscan "))
+                    span.ed-form-hint id="fingerprint-scan-help" style="flex: 1 1 16rem; min-inline-size: 0;" {
+                        (tr(lang, "The panel immediately saves the fingerprint from ", "Панель сразу сохранит отпечаток с адреса "))
                         span.ed-mono { (server.address) ":" (server.ssh_port) }
-                        (tr(lang, " and pin the SHA-256)", " и закрепит SHA-256)"))
+                        (tr(lang, " without verifying the server’s identity. Compare it with the value in your provider’s console before applying settings.", " без проверки подлинности сервера. Перед применением настроек сравните его со значением в консоли хостера."))
                     }
                 }
             }
-            form.ed-form method="post"
-                 action=(format!("/admin/servers/{sid_enc}/set-fingerprint")) {
+            form.ed-form method="post" action=(format!("/admin/servers/{sid_enc}/set-fingerprint")) {
                 input type="hidden" name="mode" value="manual";
-                div.ed-form-row.ed-form-row--inline.ed-form-row--grow {
-                    label.ed-form-label.ed-sr-only for="trusted-host-fingerprint" {
-                        (tr(lang, "SSH host fingerprint", "Отпечаток SSH-хоста"))
+                div.ed-form-row {
+                    label.ed-form-label for="trusted-host-fingerprint" {
+                        (tr(lang, "SSH host fingerprint", "Отпечаток SSH-ключа сервера"))
                     }
-                    input.ed-field id="trusted-host-fingerprint" type="text" name="fingerprint" placeholder="SHA256:..."
-                          pattern="SHA256:[A-Za-z0-9+\\/=_\\-]{1,44}"
-                          title="SHA256:<43-char-base64>";
-                    button.ed-abtn.ed-abtn--secondary type="submit"
-                           title=(tr(
-                               lang,
-                               "Save the SHA256 fingerprint you pasted above as the trusted host key for this server (TOFU pin). Future SSH connections refuse if the node presents a different key — protects against MITM after the initial trust.",
-                               "Сохранить вставленный выше SHA256-отпечаток как доверенный host-ключ для этого сервера (TOFU pin). Будущие SSH-коннекты откажутся если нода предъявит другой ключ — защита от MITM после первичного доверия.",
-                           )) {
-                        (icon("shield-check")) (tr(lang, "pin manually", "закрепить вручную"))
+                    div.ed-form-row.ed-form-row--inline.ed-form-row--grow {
+                        input.ed-field id="trusted-host-fingerprint" type="text" name="fingerprint" placeholder="SHA256:..."
+                              aria-describedby="fingerprint-trust-help"
+                              pattern="SHA256:[A-Za-z0-9+\\/=_\\-]{1,44}"
+                              title=(tr(lang, "Include the SHA256: prefix.", "Вставьте отпечаток вместе с префиксом SHA256:"));
+                        button.ed-abtn.ed-abtn--secondary type="submit" {
+                            (icon("shield-check")) (tr(lang, "pin manually", "закрепить вручную"))
+                        }
                     }
                 }
             }

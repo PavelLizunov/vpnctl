@@ -355,6 +355,13 @@ fn source_name(source: &str, lang: Locale) -> &str {
 }
 
 fn sources(items: &[Source], lang: Locale) -> Markup {
+    if items.is_empty() {
+        return html! {
+            p.ed-art-deck {
+                (tr(lang, "No sources loaded yet. Refresh Boosty data.", "Источники пока не загружены. Обновите данные Boosty."))
+            }
+        };
+    }
     html! {
         div.ed-grid-wrap {
             table.ed-grid {
@@ -382,5 +389,25 @@ fn source_status(status: &str, lang: Locale) -> &str {
         "pending" => tr(lang, "Waiting for data", "Ожидаем данные"),
         "partial" => tr(lang, "Partial", "Частичные данные"),
         _ => status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_sources_explain_how_to_load_data() {
+        for (lang, expected) in [
+            (Locale::En, "No sources loaded yet. Refresh Boosty data."),
+            (
+                Locale::Ru,
+                "Источники пока не загружены. Обновите данные Boosty.",
+            ),
+        ] {
+            let rendered = sources(&[], lang).into_string();
+            assert!(rendered.contains(expected));
+            assert!(!rendered.contains("<table"));
+        }
     }
 }

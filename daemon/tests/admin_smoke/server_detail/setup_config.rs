@@ -10,6 +10,105 @@ use vpnctld::router;
 use crate::common::*;
 
 #[tokio::test]
+async fn server_setup_wraps_the_complete_host_fingerprint_and_keeps_both_save_modes() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 0, &[]).await;
+    let fingerprint = format!("SHA256:{}+/A", "A".repeat(40));
+    s.inv
+        .update_trusted_fingerprint(&ServerId("s0".into()), &fingerprint)
+        .await
+        .unwrap();
+    let app = router(s);
+    let mono = include_str!("../../../assets/css/components.css")
+        .split_once(".ed-mono {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    assert!(mono.contains("overflow-wrap: anywhere"));
+    for (lang, mismatch, first_connection, verify, scan, warning, manual, empty) in [
+        (
+            "en",
+            "When applying settings or checking SSH access, the panel compares the server’s SSH key with the saved fingerprint. If they do not match, the panel refuses the connection.",
+            "The SSH access check requires a saved fingerprint. Without one, the first direct connection may trust the key it receives, even if another server answers.",
+            "Verify the fingerprint in your hosting provider’s console before saving or replacing it.",
+            "Fetch and save",
+            "without verifying the server’s identity.",
+            "pin manually",
+            "No fingerprint saved yet.",
+        ),
+        (
+            "ru",
+            "При применении настроек и проверке доступа по SSH панель сверяет ключ сервера с сохранённым отпечатком. Если они не совпадают, панель отклоняет подключение.",
+            "Для проверки доступа по SSH нужен сохранённый отпечаток. Без него при первом прямом подключении панель может принять полученный ключ, даже если ответил другой сервер.",
+            "Перед сохранением или заменой сверьте отпечаток в консоли хостера.",
+            "Получить и сохранить",
+            "без проверки подлинности сервера.",
+            "закрепить вручную",
+            "Отпечаток пока не сохранён.",
+        ),
+    ] {
+        for sid in ["s0", "s1"] {
+            let html = fetch_html_with_cookie(
+                app.clone(),
+                &format!("/admin/servers/{sid}/setup"),
+                &format!("vpnctl_lang={lang}"),
+            )
+            .await;
+            let section = html
+                .split_once(r#"<section id="host-fingerprint""#)
+                .unwrap()
+                .1
+                .split_once("</section>")
+                .unwrap()
+                .0;
+            assert!(section.contains(mismatch));
+            assert!(section.contains(first_connection));
+            assert!(section.contains(verify));
+            assert!(!section.contains("CLI"));
+            assert!(section.contains(r#"id="fingerprint-trust-help""#));
+            assert_eq!(section.contains(empty), sid == "s1");
+            if sid == "s0" {
+                let (attrs, value) = section
+                    .split_once(r#"<code class="ed-mono""#)
+                    .unwrap()
+                    .1
+                    .split_once('>')
+                    .unwrap();
+                assert!(attrs.contains("user-select: all"));
+                assert_eq!(value.split_once("</code>").unwrap().0, fingerprint);
+            }
+            let forms: Vec<_> = section
+                .split("<form ")
+                .skip(1)
+                .map(|form| form.split_once("</form>").unwrap().0)
+                .collect();
+            assert_eq!(forms.len(), 2);
+            for form in &forms {
+                assert!(form.contains(&format!(
+                    r#"method="post" action="/admin/servers/{sid}/set-fingerprint""#
+                )));
+            }
+            assert!(forms[0].contains(r#"name="mode" value="keyscan""#));
+            assert!(forms[0].contains(&format!("</svg>{scan}</button>")));
+            assert!(forms[0].contains(r#"aria-describedby="fingerprint-scan-help""#));
+            assert!(forms[0].contains(r#"id="fingerprint-scan-help""#));
+            assert!(forms[0].contains(warning));
+            assert!(forms[1].contains(r#"name="mode" value="manual""#));
+            assert!(forms[1].contains(r#"for="trusted-host-fingerprint""#));
+            assert!(forms[1].contains(r#"aria-describedby="fingerprint-trust-help""#));
+            assert!(
+                forms[1]
+                    .contains(r#"id="trusted-host-fingerprint" type="text" name="fingerprint""#)
+            );
+            assert!(forms[1].contains(&format!("</svg>{manual}</button>")));
+        }
+    }
+}
+
+#[tokio::test]
 async fn server_setup_distinguishes_inactive_services_and_missing_observations() {
     let dir = TempDir::new().unwrap();
     let state = state(&dir).await;
@@ -502,28 +601,63 @@ async fn admin_server_detail_shows_deploy_button() {
         .await
         .unwrap();
     let app = router(s);
-    let html = fetch_html(app, "/admin/servers/sb").await;
-    assert!(
-        html.contains(r#"action="/admin/servers/sb/deploy""#),
-        "deploy form must POST to /admin/servers/<id>/deploy (noscript fallback)"
-    );
-    assert!(html.contains(">deploy →<"), "submit button label drifted");
-    assert!(
-        html.contains(r#"data-sse-url="/admin/servers/sb/deploy/sse""#),
-        "deploy button must carry the SSE trigger URL"
-    );
-    assert!(
-        html.contains(r#"id="deploy-log""#),
-        "live deploy log pane must be present"
-    );
-    assert!(
-        html.contains(r#"src="/admin/assets/admin.js?v="#),
-        "external admin.js (CSP-safe SSE wiring) must be loaded"
-    );
-    assert!(
-        html.contains("<noscript>"),
-        "synchronous POST deploy must be the <noscript> fallback"
-    );
+    for (cookie, idle, busy, retry) in [
+        (
+            "vpnctl_lang=en",
+            "deploy →",
+            "Applying settings…",
+            "retry deploy",
+        ),
+        (
+            "vpnctl_lang=ru",
+            "Применить настройки",
+            "Применение настроек…",
+            "повторить применение настроек",
+        ),
+    ] {
+        let html = fetch_html_with_cookie(app.clone(), "/admin/servers/sb", cookie).await;
+        let deploy = html
+            .split_once(r#"<button id="deploy-button""#)
+            .expect("live deploy button must be present")
+            .1
+            .split_once("</button>")
+            .unwrap()
+            .0;
+        assert!(
+            deploy.contains(r#"data-sse-url="/admin/servers/sb/deploy/sse""#),
+            "deploy button must carry the SSE trigger URL"
+        );
+        assert!(deploy.contains(r#"data-log="deploy-log""#));
+        assert!(deploy.contains(r#"data-deploy-panel="deployment-status""#));
+        for (state, label) in [("idle", idle), ("busy", busy), ("retry", retry)] {
+            assert!(deploy.contains(&format!(r#"data-label-{state}="{label}""#)));
+        }
+        assert!(
+            deploy.contains(&format!(r#"<span data-icon-label>{idle}</span>"#)),
+            "initial label must match the idle label restored by the script"
+        );
+        let fallback = html
+            .split_once("<noscript>")
+            .expect("synchronous deploy must have a noscript fallback")
+            .1
+            .split_once("</noscript>")
+            .unwrap()
+            .0;
+        assert!(
+            fallback.contains(r#"<form method="post" action="/admin/servers/sb/deploy""#),
+            "noscript deployment must POST to the matching server"
+        );
+        assert!(fallback.contains(r#"<button type="submit""#));
+        assert!(fallback.contains(&format!(r#"<span data-icon-label>{idle}</span>"#)));
+        assert!(
+            html.contains(r#"id="deploy-log""#),
+            "live deploy log pane must be present"
+        );
+        assert!(
+            html.contains(r#"src="/admin/assets/admin.js?v="#),
+            "external admin.js (CSP-safe SSE wiring) must be loaded"
+        );
+    }
 }
 
 #[tokio::test]
@@ -761,7 +895,7 @@ async fn admin_server_deploy_idempotent_re_click_no_dup_keys() {
 }
 
 #[tokio::test]
-async fn admin_server_detail_deploy_caption_describes_ssh_push() {
+async fn admin_server_detail_deploy_caption_describes_applying_settings() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     let inv = s.inv.clone();
@@ -782,21 +916,31 @@ async fn admin_server_detail_deploy_caption_describes_ssh_push() {
     let app = router(s);
     let html = fetch_html(app, "/admin/servers/deploysrv").await;
 
-    assert!(
-        html.contains("ensure_installed"),
-        "deploy caption must mention ensure_installed (apt-get install side)"
+    let button = html
+        .split_once(r#"<button id="deploy-button""#)
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0;
+    let caption = button
+        .split_once(r#"title=""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(
+        caption,
+        "Applies saved settings and user access, installs required software, and restarts VPN services. Follow the result in the status panel and log.",
+        "deploy button must describe its effects and where to see the result"
     );
-    assert!(
-        html.contains("apply_config"),
-        "deploy caption must mention apply_config (systemctl restart side)"
-    );
+    for internal_name in ["ensure_installed", "apply_config"] {
+        assert!(!caption.contains(internal_name));
+    }
     assert!(
         !html.contains("Mints missing keys for every enabled protocol."),
-        "deploy caption regressed to the old keys-only wording"
-    );
-    assert!(
-        html.contains("Full deploy:") || html.contains("Full deploy "),
-        "deploy button title attribute must lead with 'Full deploy:'"
+        "deploy help must cover the full configuration update"
     );
 }
 

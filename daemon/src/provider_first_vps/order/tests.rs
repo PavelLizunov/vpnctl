@@ -891,6 +891,65 @@ async fn age_attempt(db: &SqliteInventory, id: &str) -> OrderState {
 }
 
 #[tokio::test]
+async fn conflicting_submit_receipt_preserves_the_action_and_blocks_operator_closure() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir).await;
+    let platform = FakePlatform::new(&db);
+    let original = approval(ProviderKind::Serverspace);
+    let provider = FakeProvider::new(&db, &original, SendMode::Accepted);
+    enqueue(&db, original.clone()).await.unwrap();
+    advance(&db, &original.nonce, &provider, &platform)
+        .await
+        .unwrap();
+    let previous = age_attempt(&db, &original.nonce).await;
+    provider.returns(Observation::NotListed(receipt()));
+    let closed = confirm_absent(
+        &db,
+        &original.nonce,
+        &provider,
+        &previous.attempt().unwrap().name,
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed.phase, OrderPhase::ConfirmedAbsent);
+
+    let mut next = original.clone();
+    next.nonce = vpnctl_crypto::gen_uuid();
+    let provider = FakeProvider::new(&db, &next, SendMode::Accepted);
+    enqueue(&db, next.clone()).await.unwrap();
+    let state = advance(&db, &next.nonce, &provider, &platform)
+        .await
+        .unwrap();
+    assert_eq!(state.phase, OrderPhase::NeedsReconciliation);
+    assert_eq!(state.issue, Some(StepError::ResourceMismatch));
+    assert_eq!(state.resource_id(), None);
+    assert_eq!(
+        state.attempt().unwrap().ids.action_id.as_deref(),
+        Some("action-1")
+    );
+
+    let reopened = open(&dir).await;
+    let aged = age_attempt(&reopened, &next.nonce).await;
+    *provider.read_back.lock().unwrap() = Err(StepError::Unavailable);
+    let state = close_by_operator(
+        &reopened,
+        &next.nonce,
+        &provider,
+        &aged.attempt().unwrap().name,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.phase, OrderPhase::NeedsReconciliation);
+    assert!(state.operator_closure_blocked());
+    assert_eq!(
+        load(&reopened, &original.nonce).await.unwrap().unwrap(),
+        closed
+    );
+    assert_eq!(provider.sends.load(Relaxed), 1);
+}
+
+#[tokio::test]
 async fn operator_closure_requires_old_exact_attested_attempt_and_is_audited_once() {
     let dir = TempDir::new().unwrap();
     let db = open(&dir).await;

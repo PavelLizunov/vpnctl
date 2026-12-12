@@ -56,8 +56,11 @@ pub async fn sync_from_inventory(
         sync_from_settings(inv, &settings, mode).await
     };
     let result = run_with_sync_lease(inv, &owner, sync, SYNC_LEASE_RENEW_INTERVAL).await;
-    if let Err(error) = inv.release_boosty_sync_lease(&owner).await {
-        tracing::warn!(target = "boosty_bridge", %error, "releasing Boosty sync lease failed");
+    if inv.release_boosty_sync_lease(&owner).await.is_err() {
+        tracing::warn!(
+            target = "boosty_bridge",
+            "releasing Boosty sync lease failed"
+        );
     }
     result
 }
@@ -162,19 +165,18 @@ pub async fn sync_from_settings_at(
         let events = subscriber_events(previous.as_ref(), report);
         match serde_json::to_string(report) {
             Ok(json) => {
-                if let Err(e) = inv.set_boosty_report_and_events(&json, &events).await {
+                if inv
+                    .set_boosty_report_and_events(&json, &events)
+                    .await
+                    .is_err()
+                {
                     tracing::warn!(
                         target = "boosty_bridge",
-                        error = %e,
                         "persisting sync report + subscriber events failed"
                     );
                 }
             }
-            Err(e) => tracing::warn!(
-                target = "boosty_bridge",
-                error = %e,
-                "serializing sync report failed"
-            ),
+            Err(_) => tracing::warn!(target = "boosty_bridge", "serializing sync report failed"),
         }
     }
 
@@ -277,34 +279,38 @@ pub async fn sync_once_with_policy(
     let mut lapsed_by_user = HashMap::new();
     let mut links = Vec::with_capacity(link_pairs.len());
     for (uid, sid, stored_lapse) in &link_pairs {
-        if let Some(&disabled) = disabled_by_user.get(uid.0.as_str()) {
-            let subscriber = subscriber_by_id.get(sid).copied();
+        let Some(&disabled) = disabled_by_user.get(uid.0.as_str()) else {
+            continue;
+        };
+        let subscriber = subscriber_by_id.get(sid).copied();
+        if active_count != 0 || subscriber.is_some() {
             let lapse = if subscriber.is_some_and(is_vpn_eligible) {
                 None
             } else {
-                let api_off_time = subscriber
-                    .and_then(|s| s.off_time)
-                    .filter(|ts| *ts > 0 && *ts <= now);
                 Some(
-                    stored_lapse
-                        .map(|stored| stored.min(api_off_time.unwrap_or(now)))
-                        .unwrap_or_else(|| api_off_time.unwrap_or(now)),
+                    subscriber
+                        .and_then(|s| s.off_time)
+                        .filter(|ts| *ts > 0 && *ts <= now)
+                        .unwrap_or(now),
                 )
             };
             let observed = if mode == ApplyMode::DryRun {
-                lapse
+                lapse.map(|since| stored_lapse.map_or(since, |stored| stored.min(since)))
             } else {
-                inv.observe_boosty_lapse(uid, lapse).await?
+                let Some(observed) = inv.observe_boosty_lapse_for(uid, *sid, lapse).await? else {
+                    continue;
+                };
+                observed
             };
             if let Some(since) = observed {
                 lapsed_by_user.insert(uid.0.clone(), since);
             }
-            links.push(LinkedUser {
-                user_id: uid.0.clone(),
-                subscriber_id: *sid,
-                disabled,
-            });
         }
+        links.push(LinkedUser {
+            user_id: uid.0.clone(),
+            subscriber_id: *sid,
+            disabled,
+        });
     }
 
     let mut report = SyncReport {
@@ -326,30 +332,36 @@ pub async fn sync_once_with_policy(
         match action {
             Action::Enable { user_id } => {
                 if let Some(link) = linked_by_user.get(user_id.as_str()) {
-                    apply_disabled(inv, &mut report, link, false, mode).await;
+                    apply_observed_state(inv, &mut report, link, None, mode).await;
                 }
             }
-            Action::Disable { user_id }
-                if active_count == 0
-                    && linked_by_user.get(user_id.as_str()).is_some_and(|link| {
-                        !subscriber_by_id.contains_key(&link.subscriber_id)
-                    }) =>
-            {
-                report.suppressed_disables.push(user_id);
-            }
-            Action::Disable { user_id } => match mode {
-                ApplyMode::DryRun => report.disabled.push(user_id),
-                ApplyMode::EnableOnly => report.lapsed_pending.push(user_id),
-                ApplyMode::Full => {
-                    let grace_secs = i64::from(grace_days) * 86_400;
-                    let since = lapsed_by_user.get(&user_id).copied().unwrap_or(now);
-                    if now.saturating_sub(since) < grace_secs {
-                        report.grace_pending.push(user_id);
-                    } else if let Some(link) = linked_by_user.get(user_id.as_str()) {
-                        apply_disabled(inv, &mut report, link, true, mode).await;
+            Action::Disable { user_id } => {
+                let Some(link) = linked_by_user.get(user_id.as_str()) else {
+                    continue;
+                };
+                // A protected absence has no lapse observation for this pass.
+                let Some(&since) = lapsed_by_user.get(&user_id) else {
+                    report.suppressed_disables.push(user_id);
+                    continue;
+                };
+                match mode {
+                    ApplyMode::DryRun => report.disabled.push(user_id),
+                    ApplyMode::EnableOnly => {
+                        report
+                            .lapse_decisions
+                            .insert(user_id.clone(), (link.subscriber_id, since));
+                        report.lapsed_pending.push(user_id);
+                    }
+                    ApplyMode::Full => {
+                        let grace_secs = i64::from(grace_days) * 86_400;
+                        if now.saturating_sub(since) < grace_secs {
+                            report.grace_pending.push(user_id);
+                        } else {
+                            apply_observed_state(inv, &mut report, link, Some(since), mode).await;
+                        }
                     }
                 }
-            },
+            }
             Action::NewSubscriber { subscriber_id } => {
                 let info = NewSubscriberInfo {
                     subscriber_id,
@@ -368,10 +380,8 @@ pub async fn sync_once_with_policy(
                         report.provisioned.push(user_id);
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        report.errors.push(format!(
-                            "provision Boosty subscriber {subscriber_id} failed: {e}"
-                        ));
+                    Err(_) => {
+                        report.errors.push("Creating a VPN account failed.".into());
                         report.new_subscribers.push(info);
                     }
                 }
@@ -381,7 +391,7 @@ pub async fn sync_once_with_policy(
     if !report.suppressed_disables.is_empty() {
         tracing::warn!(
             target = "boosty_bridge",
-            users = ?report.suppressed_disables,
+            suppressed = report.suppressed_disables.len(),
             total_subscribers = subscribers.len(),
             "roster yielded zero VPN-eligible subscribers — suppressed disables for absent subscribers"
         );
@@ -423,29 +433,40 @@ async fn provision_boosty_user(
     }
 }
 
-async fn apply_disabled(
+fn record_flip(report: &mut SyncReport, disabled: bool, user_id: &str) {
+    if disabled {
+        report.disabled.push(user_id.to_string());
+    } else {
+        report.enabled.push(user_id.to_string());
+    }
+}
+
+async fn apply_observed_state(
     inv: &SqliteInventory,
     report: &mut SyncReport,
     link: &LinkedUser,
-    disabled: bool,
+    observed_lapse: Option<i64>,
     mode: ApplyMode,
 ) {
+    let disabled = observed_lapse.is_some();
     let user_id = &link.user_id;
     if mode == ApplyMode::DryRun {
-        report.record(disabled, user_id);
+        record_flip(report, disabled, user_id);
         return;
     }
 
     let uid = UserId(user_id.to_string());
     match inv
-        .set_boosty_user_disabled(&uid, link.subscriber_id, disabled)
+        .apply_boosty_subscription_state(&uid, link.subscriber_id, observed_lapse)
         .await
     {
-        Ok(true) => report.record(disabled, user_id),
+        Ok(true) => record_flip(report, disabled, user_id),
         Ok(false) => {}
-        Err(e) => report
-            .errors
-            .push(format!("set disabled={disabled} for {user_id} failed: {e}")),
+        Err(_) => report.errors.push(if disabled {
+            "Disabling VPN access failed.".into()
+        } else {
+            "Enabling VPN access failed.".into()
+        }),
     }
 }
 
@@ -527,8 +548,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unlink_after_reconcile_skips_stale_enable_and_disable() {
-        for disabled in [false, true] {
+    async fn changed_link_or_lapse_after_reconcile_skips_stale_enable_and_disable() {
+        enum Change {
+            Unlink,
+            Recover,
+            NewLapse,
+        }
+        for (observed_lapse, change) in [
+            (None, Change::Unlink),
+            (Some(123), Change::Unlink),
+            (Some(123), Change::Recover),
+            (Some(123), Change::NewLapse),
+            (None, Change::NewLapse),
+        ] {
+            let disabled = observed_lapse.is_some();
             let dir = tempfile::tempdir().unwrap();
             let inv = SqliteInventory::open(&dir.path().join("inv.db"))
                 .await
@@ -547,6 +580,12 @@ mod tests {
             .await
             .unwrap();
             inv.link_boosty_subscriber(&uid, 100).await.unwrap();
+            assert_eq!(
+                inv.observe_boosty_lapse_for(&uid, 100, observed_lapse)
+                    .await
+                    .unwrap(),
+                Some(observed_lapse)
+            );
             let links = inv.list_boosty_links().await.unwrap();
             let snapshot = inv.get_user(&uid).await.unwrap().unwrap();
             let link = LinkedUser {
@@ -574,17 +613,37 @@ mod tests {
                 }]
             );
 
-            // Interleave the operator's unlink after the sync decision, before its write.
-            inv.unlink_boosty_subscriber(&uid).await.unwrap();
+            // Interleave a later observation or unlink after the decision,
+            // before the bridge tries to apply it.
+            let expected_links = match change {
+                Change::Unlink => {
+                    assert!(inv.unlink_boosty_subscriber(&uid).await.unwrap());
+                    vec![]
+                }
+                Change::Recover => {
+                    inv.observe_boosty_lapse_for(&uid, 100, None).await.unwrap();
+                    vec![(uid.clone(), 100, None)]
+                }
+                Change::NewLapse => {
+                    inv.observe_boosty_lapse_for(&uid, 100, None).await.unwrap();
+                    inv.observe_boosty_lapse_for(&uid, 100, Some(456))
+                        .await
+                        .unwrap();
+                    vec![(uid.clone(), 100, Some(456))]
+                }
+            };
             let audits_before = inv.recent_audit(20).await.unwrap().len();
             let mut report = SyncReport::default();
-            apply_disabled(&inv, &mut report, &link, disabled, ApplyMode::Full).await;
+            apply_observed_state(&inv, &mut report, &link, observed_lapse, ApplyMode::Full).await;
 
             assert_eq!(
                 inv.get_user(&uid).await.unwrap().unwrap().disabled,
                 !disabled
             );
-            assert!(inv.list_boosty_links().await.unwrap().is_empty());
+            assert_eq!(
+                inv.list_boosty_links_with_lapse().await.unwrap(),
+                expected_links
+            );
             assert!(report.enabled.is_empty());
             assert!(report.disabled.is_empty());
             assert!(report.errors.is_empty());

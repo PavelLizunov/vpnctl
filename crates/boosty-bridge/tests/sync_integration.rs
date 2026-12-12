@@ -3,7 +3,7 @@
 use boosty_api::api_client::ApiClient;
 use serde_json::json;
 use vpnctl_boosty_bridge::{
-    ApplyMode, build_client, sync_from_settings_at, sync_once, sync_once_with_policy,
+    ApplyMode, SyncReport, build_client, sync_from_settings_at, sync_once, sync_once_with_policy,
 };
 use vpnctl_core::{KernelId, Server, ServerId, User, UserId};
 use vpnctl_inventory::{BoostySettings, SqliteInventory};
@@ -147,24 +147,73 @@ async fn full_sync_enables_disables_and_surfaces_new() {
     assert!(bob.disabled, "bob disabled");
 
     let audits = inv.recent_audit(20).await.unwrap();
-    assert!(
-        audits
-            .iter()
-            .any(|a| a.action == "boosty.enable" && a.target.as_deref() == Some("alice"))
-    );
-    assert!(
-        audits
-            .iter()
-            .any(|a| a.action == "boosty.disable" && a.target.as_deref() == Some("bob"))
-    );
+    for (action, target) in [("boosty.enable", "alice"), ("boosty.disable", "bob")] {
+        let mut flips = audits.iter().filter(|row| row.action == action);
+        let row = flips.next().unwrap();
+        assert!(flips.next().is_none());
+        assert_eq!(row.actor, "boosty-bridge");
+        assert_eq!(row.target.as_deref(), Some(target));
+        assert_eq!(
+            row.payload,
+            Some(json!({"reason":"subscription reconcile"}))
+        );
+    }
 }
 
 #[tokio::test]
-async fn enable_only_mode_leaves_lapsed_pending() {
+async fn partial_provisioning_failure_persists_only_a_safe_category_and_committed_flips() {
     let mut server = mockito::Server::new_async().await;
+    let _mock = server
+        .mock("GET", "/v1/blog/ninitux/subscribers")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "data": [subscriber(100, "Alice", "active"), subscriber(321, "Bob", "active")],
+                "total": 2, "limit": 100, "offset": 0
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+        .await
+        .unwrap();
+    inv.add_user(&user("alice", true)).await.unwrap();
+    inv.link_boosty_subscriber(&UserId("alice".into()), 100)
+        .await
+        .unwrap();
+    // The automatic account name already belongs to an unrelated user.
+    // The underlying error includes that account name.
+    inv.add_user(&user("boosty-321", false)).await.unwrap();
+    let settings = BoostySettings {
+        blog_url: Some("ninitux".into()),
+        access_token: Some("fixture-bearer".into()),
+        auto_create_users: true,
+        ..Default::default()
+    };
+    let report = sync_from_settings_at(&inv, &settings, ApplyMode::Full, &server.url())
+        .await
+        .unwrap();
+    assert_eq!(report.enabled, vec!["alice"]);
+    assert!(report.provisioned.is_empty());
+    assert_eq!(report.errors, vec!["Creating a VPN account failed."]);
+    assert_eq!(report.new_subscribers[0].subscriber_id, 321);
+    let (raw, _) = inv.boosty_last_report().await.unwrap().unwrap();
+    assert!(!raw.contains("boosty-321"));
+    assert_eq!(serde_json::from_str::<SyncReport>(&raw).unwrap(), report);
+}
+
+#[tokio::test]
+async fn enable_only_persists_the_exact_pending_lapse_decision() {
+    let mut server = mockito::Server::new_async().await;
+    let since = 1_700_000_000;
     let body = json!({
-        "data": [ subscriber(200, "Bob", "inactive") ],
-        "total": 1, "limit": 100, "offset": 0
+        "data": [subscriber_with_off_time(200, "Bob", since + 60),
+                 subscriber(201, "Already disabled", "inactive")],
+        "total": 2, "limit": 100, "offset": 0
     })
     .to_string();
     let _m = server
@@ -176,24 +225,47 @@ async fn enable_only_mode_leaves_lapsed_pending() {
         .create_async()
         .await;
 
-    let client = ApiClient::new(reqwest::Client::new(), server.url());
     let dir = tempfile::tempdir().unwrap();
     let inv = SqliteInventory::open(&dir.path().join("inv.db"))
         .await
         .unwrap();
     inv.add_user(&user("bob", false)).await.unwrap();
-    inv.link_boosty_subscriber(&UserId("bob".into()), 200)
+    let bob = UserId("bob".into());
+    inv.link_boosty_subscriber(&bob, 200).await.unwrap();
+    inv.observe_boosty_lapse(&bob, Some(since)).await.unwrap();
+    inv.add_user(&user("already-disabled", true)).await.unwrap();
+    inv.link_boosty_subscriber(&UserId("already-disabled".into()), 201)
+        .await
+        .unwrap();
+    inv.add_user(&user("protected", false)).await.unwrap();
+    inv.link_boosty_subscriber(&UserId("protected".into()), 202)
         .await
         .unwrap();
 
-    let report = sync_once(&client, &inv, "ninitux", ApplyMode::EnableOnly)
+    let settings = BoostySettings {
+        blog_url: Some("ninitux".into()),
+        access_token: Some("fixture-bearer".into()),
+        ..Default::default()
+    };
+    let report = sync_from_settings_at(&inv, &settings, ApplyMode::EnableOnly, &server.url())
         .await
         .unwrap();
 
     assert_eq!(report.lapsed_pending, vec!["bob"]);
     assert!(report.disabled.is_empty());
-    let users = inv.list_users().await.unwrap();
-    assert!(!users[0].disabled, "EnableOnly must not disable bob");
+    assert_eq!(report.suppressed_disables, vec!["protected"]);
+    assert_eq!(
+        report.lapse_decisions,
+        std::collections::BTreeMap::from([(bob.0.clone(), (200, since))])
+    );
+    assert!(!inv.get_user(&bob).await.unwrap().unwrap().disabled);
+    let (stored_json, _) = inv.boosty_last_report().await.unwrap().unwrap();
+    let stored: SyncReport = serde_json::from_str(&stored_json).unwrap();
+    assert_eq!(stored.lapsed_pending, report.lapsed_pending);
+    assert_eq!(stored.lapse_decisions, report.lapse_decisions);
+    let legacy: SyncReport = serde_json::from_str(r#"{"lapsed_pending":["bob"]}"#).unwrap();
+    assert_eq!(legacy.lapsed_pending, vec!["bob"]);
+    assert!(legacy.lapse_decisions.is_empty());
 }
 
 #[tokio::test]
@@ -518,14 +590,26 @@ async fn zero_paid_roster_suppresses_disable_of_absent_subscriber() {
     inv.add_user(&user("carol", false)).await.unwrap();
     inv.link_boosty_subscriber(&uid, 600).await.unwrap();
     inv.observe_boosty_lapse(&uid, Some(1)).await.unwrap();
+    let future = UserId("future-clock".into());
+    inv.add_user(&user("future-clock", false)).await.unwrap();
+    inv.link_boosty_subscriber(&future, 602).await.unwrap();
+    inv.observe_boosty_lapse(&future, Some(i64::MAX))
+        .await
+        .unwrap();
 
     let report = sync_once_with_policy(&client, &inv, "ninitux", ApplyMode::Full, 14, false)
         .await
         .unwrap();
     assert!(report.disabled.is_empty());
     assert!(report.grace_pending.is_empty());
-    assert_eq!(report.suppressed_disables, vec!["carol"]);
+    assert_eq!(report.suppressed_disables, vec!["carol", "future-clock"]);
+    assert!(report.lapse_decisions.is_empty());
     assert!(!inv.get_user(&uid).await.unwrap().unwrap().disabled);
+    assert_eq!(
+        inv.list_boosty_links_with_lapse().await.unwrap(),
+        vec![(uid, 600, Some(1)), (future, 602, Some(i64::MAX))],
+        "a protected absence preserves the stored lapse"
+    );
     assert!(
         inv.recent_audit(20)
             .await
@@ -539,12 +623,13 @@ async fn zero_paid_roster_suppresses_disable_of_absent_subscriber() {
 async fn empty_roster_suppresses_disables() {
     let mut server = mockito::Server::new_async().await;
     let body = json!({ "data": [], "total": 0, "limit": 100, "offset": 0 }).to_string();
-    let _m = server
+    let roster = server
         .mock("GET", "/v1/blog/ninitux/subscribers")
         .match_query(mockito::Matcher::Any)
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(body)
+        .expect(3)
         .create_async()
         .await;
 
@@ -558,13 +643,18 @@ async fn empty_roster_suppresses_disables() {
         .await
         .unwrap();
 
-    let report = sync_once(&client, &inv, "ninitux", ApplyMode::Full)
-        .await
-        .unwrap();
-
-    assert!(report.disabled.is_empty(), "{report:?}");
-    assert!(report.lapsed_pending.is_empty(), "{report:?}");
-    assert_eq!(report.suppressed_disables, vec!["bob"]);
+    for mode in [ApplyMode::DryRun, ApplyMode::EnableOnly, ApplyMode::Full] {
+        let report = sync_once(&client, &inv, "ninitux", mode).await.unwrap();
+        assert!(report.disabled.is_empty(), "{report:?}");
+        assert!(report.lapsed_pending.is_empty(), "{report:?}");
+        assert!(report.lapse_decisions.is_empty(), "{report:?}");
+        assert_eq!(report.suppressed_disables, vec!["bob"]);
+        assert_eq!(
+            inv.list_boosty_links_with_lapse().await.unwrap(),
+            vec![(UserId("bob".into()), 200, None)],
+            "a protected absence cannot start the lapse clock in {mode:?}"
+        );
+    }
     let users = inv.list_users().await.unwrap();
     assert!(!users[0].disabled, "empty roster must not disable bob");
     assert!(
@@ -572,8 +662,9 @@ async fn empty_roster_suppresses_disables() {
             .await
             .unwrap()
             .iter()
-            .all(|row| row.action != "boosty.disable")
+            .all(|row| row.action != "boosty.disable" && !row.action.starts_with("boosty.lapse."))
     );
+    roster.assert_async().await;
 }
 
 #[tokio::test]
@@ -600,6 +691,7 @@ async fn api_error_aborts_with_zero_writes() {
         .await
         .unwrap();
 
+    let before = inv.recent_audit(20).await.unwrap().len();
     let res = sync_once(&client, &inv, "ninitux", ApplyMode::Full).await;
     assert!(res.is_err(), "500 must abort the pass");
 
@@ -609,7 +701,7 @@ async fn api_error_aborts_with_zero_writes() {
     assert!(!bob.disabled, "bob untouched");
     assert!(alice.disabled, "alice untouched");
     let audits = inv.recent_audit(20).await.unwrap();
-    assert!(audits.is_empty(), "no writes on API error: {audits:?}");
+    assert_eq!(audits.len(), before, "no writes on API error");
 }
 
 #[tokio::test]
@@ -1119,6 +1211,7 @@ async fn full_mode_waits_fourteen_days_before_disabling() {
 
     assert_eq!(report.grace_pending, vec!["grace"]);
     assert_eq!(report.disabled, vec!["expired"]);
+    assert!(report.lapse_decisions.is_empty());
     assert!(
         !inv.get_user(&UserId("grace".into()))
             .await

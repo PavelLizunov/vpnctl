@@ -198,20 +198,20 @@ pub(crate) async fn servers(
             span.ed-tip
                 title=(crate::i18n::tr(
                     lang,
-                    "Read straight from the SQLite inventory. To add a server, use the wizard — it connects over SSH, creates secrets and deploys the config automatically.",
-                    "Читаются напрямую из SQLite-инвентаря. Чтобы добавить сервер, запусти мастер — он подключится по SSH, создаст секреты и задеплоит конфиг.",
+                    "Use the wizard to connect a server, install the VPN service and check that it runs.",
+                    "Мастер подключит сервер, установит VPN и проверит работу сервиса.",
                 )) { (icon("info")) }
             @if !server_list.is_empty() {
                 div.ed-headrow__actions {
                     button type="button"
                            data-sse-url="/admin/servers/update-kernels-all/sse"
                            data-log="update-kernels-log"
-                           data-busy-label=(crate::i18n::tr(lang, "updating all kernels… (watch the log)", "обновляю все ядра… (смотри лог)"))
-                           data-retry-label=(crate::i18n::tr(lang, "retry update all", "повторить обновление всех"))
+                           data-busy-label=(crate::i18n::tr(lang, "Updating all kernels…", "Обновление всех ядер…"))
+                           data-retry-label=(crate::i18n::tr(lang, "Retry kernel updates", "Повторить обновление ядер"))
                            title=(crate::i18n::tr(
                                lang,
-                               "Upgrade the kernel binaries on EVERY server (apt upgrade + service restart) without re-rendering any config. Run after a kernel release to roll the new binary across the fleet. The running config is left untouched, so this is safe even on a node whose inventory has drifted. Best-effort — a down node is reported, the rest still update.",
-                               "Обновить бинарники ядер на ВСЕХ серверах (apt upgrade + рестарт сервиса) без перерендера конфига. Запусти после релиза ядра, чтобы раскатать новый бинарь по флоту. Рабочий конфиг не трогается, поэтому безопасно даже на ноде с дрейфом инвентаря. Best-effort — упавшая нода отмечается, остальные обновляются.",
+                               "Updates installed VPN software and restarts its services on every server. Existing configurations are kept. The log lists any servers that could not be updated.",
+                               "Обновляет VPN-программы и перезапускает сервисы на всех серверах. Текущие настройки сохраняются. В журнале будут указаны серверы, которые не удалось обновить.",
                            ))
                            class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
                         (icon("rotate-cw"))
@@ -222,17 +222,17 @@ pub(crate) async fn servers(
                     }
                     button id="deploy-button" type="button"
                            data-sse-url="/admin/servers/deploy-all/sse"
-                           data-busy-label=(crate::i18n::tr(lang, "deploying all… (watch the log)", "деплою все… (смотри лог)"))
-                           data-retry-label=(crate::i18n::tr(lang, "retry deploy all", "повторить деплой всех"))
+                           data-busy-label=(crate::i18n::tr(lang, "Applying settings to all servers…", "Применение настроек на всех серверах…"))
+                           data-retry-label=(crate::i18n::tr(lang, "Retry applying settings", "Повторить применение настроек"))
                            title=(crate::i18n::tr(
                                lang,
-                               "Re-deploy EVERY server: pushes each node's sing-box config so newly-added users' UUIDs land on all of them. Run once after adding a user or granting servers. Best-effort — a down node is reported, the rest still deploy.",
-                               "Передеплоить ВСЕ серверы: пушит конфиг sing-box на каждую ноду, чтобы UUID новых юзеров попали на все. Нажми один раз после добавления юзера или выдачи грантов. Best-effort — упавшая нода отмечается, остальные деплоятся.",
+                               "Applies saved configuration and user access on every server. The log lists any servers that could not be updated.",
+                               "Применяет сохранённые настройки и изменения доступа на всех серверах. В журнале будут указаны серверы, которые не удалось обновить.",
                            ))
                            class="ed-abtn ed-abtn--recovery ed-abtn--sm" {
                         (icon("upload"))
                         span data-icon-label {
-                            (crate::i18n::tr(lang, "deploy all servers", "развернуть все серверы"))
+                            (crate::i18n::tr(lang, "deploy all servers", "применить настройки на всех серверах"))
                             " (" (server_list.len()) ")"
                         }
                     }
@@ -268,8 +268,8 @@ pub(crate) async fn servers(
                 span.ed-grid__mut style="font-family: var(--serif); font-style: italic; font-size: 12px; line-height: 1.5;" {
                     (crate::i18n::tr(
                         lang,
-                        "Enter the server's address and connect with an SSH key or password. The wizard installs the deploy key, hardens the node and deploys its config. If the deploy key already works, it skips key installation.",
-                        "Укажи адрес сервера и подключись по SSH-ключу или паролю. Мастер установит ключ деплоя, подготовит ноду и развернёт конфигурацию. Если ключ уже работает, повторно устанавливать его не нужно.",
+                        "Already have a server? Enter its address. If the server already accepts a configured SSH key, leave the password blank. Otherwise use the SSH password or add the public key through your hosting provider’s console.",
+                        "Уже есть сервер? Укажите его адрес. Если сервер принимает настроенный SSH-ключ, оставьте пароль пустым. Иначе введите SSH-пароль или добавьте публичный ключ через консоль хостера.",
                     ))
                 }
             }
@@ -279,25 +279,21 @@ pub(crate) async fn servers(
             a.ed-abtn.ed-abtn--secondary href=(crate::provider_first_vps::web::ORDERS_PATH) {
                 (crate::i18n::tr(lang, "Order a VPS", "Заказать VPS"))
             }
-            span.ed-tip
-                title=(crate::i18n::tr(
-                    lang,
-                    "The wizard is the flagship add-server path: SSH bootstrap, secrets, hardening and first deploy in one flow.",
-                    "Мастер — основной путь добавления сервера: SSH-bootstrap, секреты, hardening и первый деплой одним потоком.",
-                )) { (icon("info")) }
         }
         details style="margin: -2px 0 14px;" {
             summary style="cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--mute);" {
                 (crate::i18n::tr(
                     lang,
-                    "Already have a node? Register it without bootstrapping (advanced)",
-                    "Нода уже есть? Зарегистрировать без bootstrap (для продвинутых)",
+                    "Already have a node? Register it without setup (advanced)",
+                    "Зарегистрировать сервер без настройки",
                 ))
             }
             form.ed-inbar method="post" action="/admin/servers/quick-add"
+                 aria-describedby="quick-add-help"
                  style="margin-top: 8px; border-top: 1px dashed var(--rule); padding-top: 10px;" {
                 span.ed-inbar__label { (crate::i18n::tr(lang, "register only", "только регистрация")) }
                 input type="text" name="id" required="required"
+                      aria-label=(crate::i18n::tr(lang, "Server ID", "ID сервера"))
                       placeholder=(crate::i18n::tr(lang, "e.g. fra-01", "напр. fra-01"))
                       pattern="(?!.*\\.\\.)[A-Za-z0-9](?:[A-Za-z0-9._\\-]{0,62}[A-Za-z0-9])?"
                       maxlength="64"
@@ -308,6 +304,7 @@ pub(crate) async fn servers(
                       ))
                       style="max-width: 130px;";
                 input type="text" name="address" required="required"
+                      aria-label=(crate::i18n::tr(lang, "Server address", "Адрес сервера"))
                       placeholder=(crate::i18n::tr(lang, "ip or hostname", "ip или хост"))
                       title=(crate::i18n::tr(
                           lang,
@@ -316,6 +313,7 @@ pub(crate) async fn servers(
                       ))
                       style="max-width: 180px;";
                 input type="number" name="ssh_port" value="22" min="1" max="65535"
+                      aria-label=(crate::i18n::tr(lang, "SSH port", "Порт SSH"))
                       title=(crate::i18n::tr(
                           lang,
                           "SSH port — 22 (DO) or 2222 (Cloudzy)",
@@ -324,19 +322,21 @@ pub(crate) async fn servers(
                       style="max-width: 58px;";
                 button type="submit"
                        class="ed-abtn ed-abtn--secondary ed-abtn--sm"
+                       aria-describedby="quick-add-help"
                        title=(crate::i18n::tr(
                            lang,
-                           "Registers the server with sing-box and only VLESS+REALITY enabled by default, unless SSH uses TCP 443. It does NOT install the deploy key, harden the node or deploy anything — new grants stay paused until SSH access is verified.",
-                           "Регистрирует сервер с sing-box и только VLESS+REALITY по умолчанию, если SSH не занимает TCP 443. НЕ устанавливает deploy-ключ, не готовит ноду и ничего не деплоит — новые гранты приостановлены до проверки SSH-доступа.",
+                           "Registers a server with sing-box and VLESS+REALITY as defaults. VLESS+REALITY is disabled if SSH uses TCP port 443.",
+                           "Регистрирует сервер с sing-box и VLESS+REALITY по умолчанию. Если SSH использует TCP-порт 443, VLESS+REALITY будет выключен.",
                        )) {
                     (icon("plus")) (crate::i18n::tr(lang, "register", "зарегистрировать"))
                 }
-                span.ed-tip
-                    title=(crate::i18n::tr(
-                        lang,
-                        "Register-only writes inventory defaults. You must still push the deploy key and verify SSH access on the server page before grants can be deployed.",
-                        "Регистрация только пишет дефолты в инвентарь. Deploy-ключ всё равно нужно запушить и проверить SSH-доступ на странице сервера, иначе гранты не задеплоятся.",
-                    )) { (icon("info")) }
+            }
+            p.ed-form-hint id="quick-add-help" {
+                (crate::i18n::tr(
+                    lang,
+                    "After registration, open the server’s Setup tab and install the SSH key. Verify the connection before granting users access.",
+                    "После регистрации откройте вкладку «Настройка» сервера и установите SSH-ключ. Прежде чем выдавать доступ пользователям, проверьте подключение.",
+                ))
             }
         }
 
@@ -349,13 +349,11 @@ pub(crate) async fn servers(
 
         @if server_list.is_empty() {
             p style="font-family: var(--serif); font-style: italic; color: var(--mute); padding: 24px 0;" {
-                (crate::i18n::tr(lang, "No servers yet. Click ", "Серверов ещё нет. Кликни "))
-                span.ed-mono { (crate::i18n::tr(lang, "add server →", "добавить сервер →")) }
-                (crate::i18n::tr(
-                    lang,
-                    " above and the wizard will bootstrap a fresh node — then refresh.",
-                    " выше, и мастер подготовит свежую ноду — затем обнови страницу.",
-                ))
+                (crate::i18n::tr(lang, "No servers yet. ", "Серверов ещё нет. "))
+                a href="/admin/servers/new" {
+                    (crate::i18n::tr(lang, "Start the setup wizard", "Подключить сервер через мастер"))
+                }
+                "."
             }
         } @else {
             div.ed-grid-wrap {
@@ -367,7 +365,7 @@ pub(crate) async fn servers(
                             th { (crate::i18n::tr(lang, "SSH endpoint", "Адрес SSH")) }
                             th { (crate::i18n::tr(lang, "Availability now", "Доступность сейчас")) }
                             th { (crate::i18n::tr(lang, "SSH access", "SSH-доступ")) }
-                            th.num { (crate::i18n::tr(lang, "grants", "гранты")) }
+                            th.num { (crate::i18n::tr(lang, "user access", "доступы")) }
                             th { (crate::i18n::tr(lang, "protocols", "протоколы")) }
                             th { (crate::i18n::tr(lang, "fingerprint", "отпечаток")) }
                             th.num { (crate::i18n::tr(lang, "usage ×", "коэф. ×")) }

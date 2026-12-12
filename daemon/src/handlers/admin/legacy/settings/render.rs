@@ -6,49 +6,40 @@ use maud::{Markup, html};
 
 use crate::AppState;
 use crate::handlers::admin::helpers::{
-    bad_request, format_msk_iso, internal_error, render_page, set_display_tz_cache,
-    theme_accent_lang,
+    bad_request, format_msk_iso, render_page, set_display_tz_cache, theme_accent_lang,
 };
 use crate::handlers::admin::legacy::detail_tabs;
-use crate::http_util::{form_field, path_segment_encode};
+use crate::http_util::path_segment_encode;
 use vpnctl_core::humanize::format_size_bytes;
 
 use super::backups::settings_disaster_recovery_section;
-use super::system::{settings_geoip_section, settings_public_address_section};
+use super::system::{
+    display_setting_field, display_settings_error, settings_geoip_section,
+    settings_public_address_section,
+};
 
-pub(crate) async fn settings_timezone_set(State(state): State<AppState>, body: String) -> Response {
-    let tz_name = form_field(&body, "tz").unwrap_or_default();
-    if tz_name.is_empty() {
-        return bad_request("missing `tz` field");
-    }
-    let tz: chrono_tz::Tz = match tz_name.parse() {
-        Ok(t) => t,
-        Err(_) => {
-            return bad_request(&format!(
-                "'{tz_name}' is not a valid IANA timezone name (e.g. 'Europe/Moscow', 'UTC', 'America/New_York')"
-            ));
-        }
+pub(crate) async fn settings_timezone_set(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let lang = crate::i18n::Locale::from_request(&headers);
+    let Some(tz) =
+        display_setting_field(&body, "tz").and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+    else {
+        return bad_request(crate::i18n::tr(
+            lang,
+            "Choose one timezone from the list.",
+            "Выберите один часовой пояс из списка.",
+        ));
     };
-    if let Err(e) = state.inv.set_display_timezone(&tz_name).await {
-        return internal_error(anyhow::Error::new(e));
+    // Keep concurrent saves and updates of the process-wide display cache in commit order.
+    static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SAVE.lock().await;
+    if state.inv.set_display_timezone(tz.name()).await.is_err() {
+        return display_settings_error(lang);
     }
     set_display_tz_cache(tz);
-    if let Err(e) = state
-        .inv
-        .audit(
-            "admin",
-            "settings.timezone.set",
-            Some("display"),
-            Some(&serde_json::json!({ "timezone": tz_name })),
-        )
-        .await
-    {
-        tracing::warn!(
-            target = "vpnctld::admin",
-            error = %e,
-            "audit row for settings.timezone.set failed; mutation already committed"
-        );
-    }
     Redirect::to("/admin/settings/appearance#timezone-section").into_response()
 }
 
@@ -93,8 +84,7 @@ pub(crate) async fn settings_system(headers: HeaderMap, State(state): State<AppS
 async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) -> Markup {
     let (theme, accent, lang) = theme_accent_lang(&headers);
     let deploy_key_path = crate::app::deploy_key_path();
-    let deploy_pubkey =
-        crate::ssh_subprocess::read_public_key(&deploy_key_path).map_err(|e| e.to_string());
+    let deploy_pubkey = crate::ssh_subprocess::read_public_key(&deploy_key_path);
 
     let public_base_url = state
         .inv
@@ -111,181 +101,175 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
         .ok()
         .and_then(|rows| rows.into_iter().next());
 
-    let display_tz_current = state
-        .inv
-        .get_display_timezone()
-        .await
-        .unwrap_or_else(|_| "Europe/Moscow".into());
+    let display_tz_current = state.inv.get_display_timezone().await;
 
-    let telegram_cfg = state
-        .inv
-        .get_telegram_config()
-        .await
-        .map_err(|e| e.to_string());
-
-    let servers_for_proxy_dropdown = state.inv.list_servers().await.unwrap_or_default();
-
-    let telegram_configured = matches!(
-        telegram_cfg.as_ref(),
-        Ok(Some(c)) if c.token.is_some() && c.chat_id.is_some()
-    );
+    let (telegram_cfg, servers_for_proxy_dropdown) = match (
+        state.inv.get_telegram_config().await,
+        state.inv.list_servers().await,
+    ) {
+        (Ok(cfg), Ok(servers)) => (cfg, servers),
+        _ => (None, Vec::new()),
+    };
+    let route = telegram_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.proxy_via_server_id.as_deref());
+    let unavailable = route.filter(|id| !servers_for_proxy_dropdown.iter().any(|s| s.id.0 == *id));
+    let valid_token = telegram_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.token.as_deref())
+        .is_some_and(crate::alert_sink::valid_telegram_bot_token);
+    let valid_chat = telegram_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.chat_id.as_deref())
+        .is_some_and(crate::alert_sink::valid_telegram_chat_id);
+    let telegram_configured = valid_token && valid_chat && unavailable.is_none();
 
     let body = html! {
             div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageSettings)) }
             h1.ed-art-h1 {
-                (crate::i18n::tr(lang, "fleet ", "парк: "))
-                em { (crate::i18n::tr(lang, "controls", "управление")) }
+                (crate::i18n::tr(lang, "fleet ", "Управление "))
+                em { (crate::i18n::tr(lang, "controls", "панелью")) }
             }
             p.ed-art-deck {
                 (crate::i18n::tr(
                     lang,
-                    "Daemon-wide knobs live here. Server / user mutations live on their respective pages.",
-                    "Здесь лежат настройки уровня всего демона. Изменения серверов / пользователей — на их собственных страницах.",
+                    "Configure the admin panel, backups, notifications and system settings here.",
+                    "Здесь можно настроить панель управления, резервное копирование, уведомления и параметры системы.",
                 ))
             }
 
     (detail_tabs("/admin/settings", tab.slug(), &[("appearance", crate::i18n::tr(lang, "Appearance", "Внешний вид")), ("backups", crate::i18n::tr(lang, "Backups", "Бэкапы")), ("notifications", crate::i18n::tr(lang, "Notifications", "Уведомления")), ("system", crate::i18n::tr(lang, "System", "Система"))], lang))
     @if tab == SettingsTab::Appearance {
-            div.ed-art-eyebrow style="margin-top: 14px;" { (crate::i18n::tr(lang, "Appearance — theme + accent", "Внешний вид — тема + акцент")) }
-            p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 12px;" {
-                (crate::i18n::tr(
-                    lang,
-                    "Pick a paper theme (background palette) and an accent colour. Choices are stored as cookies; one-time configuration.",
-                    "Выбери бумажную тему (фон) и акцентный цвет. Сохраняется в cookies; настраивается один раз.",
+            @let t = |en, ru| crate::i18n::tr(lang, en, ru);
+            h2.ed-art-eyebrow style="margin-top: 14px;" { (t("Appearance — theme + accent", "Внешний вид — тема и цвет")) }
+            p.ed-form-hint style="margin-bottom: 12px;" {
+                (t(
+                    "Choose a background theme and an accent colour. This browser remembers your choices in cookies.",
+                    "Выберите тему оформления и цвет выделения. Этот браузер сохранит ваш выбор в файлах cookie.",
                 ))
             }
             (crate::handlers::admin::legacy::shell::tweaks_inline(&theme, &accent, lang))
 
             div.ed-rule {}
             div #timezone-section {
-                div.ed-art-eyebrow {
-                    (crate::i18n::tr(lang, "Display timezone", "Часовой пояс отображения"))
-                }
-                p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 12px;" {
-                    (crate::i18n::tr(
-                        lang,
-                        "Every operator-visible timestamp (alerts feed, audit timeline, sub-access log, chart axis labels, …) is rendered in this timezone with its UPPERCASE abbreviation suffix (e.g. ",
-                        "Каждая видимая оператору метка времени (лента alerts, audit, sub-access лог, подписи осей графиков, …) рендерится в этом часовом поясе с прописной аббревиатурой (например ",
-                    ))
-                    span.ed-mono { "MSK" } ", " span.ed-mono { "UTC" } ", " span.ed-mono { "EST" }
-                    (crate::i18n::tr(
-                        lang,
-                        "). Pick an IANA timezone name; full database (incl. DST rules) is bundled.",
-                        "). Выбери IANA-имя часового пояса; полная база (включая DST) встроена.",
-                    ))
-                }
-                form.ed-form-inline method="post"
-                     action="/admin/settings/timezone" {
-                    label.ed-form-label for="admin-timezone" {
-                        (crate::i18n::tr(lang, "timezone", "часовой пояс"))
+                h2.ed-art-eyebrow { (t("Display timezone", "Часовой пояс панели")) }
+                @if let Ok(current) = &display_tz_current {
+                    p.ed-form-hint id="timezone-help" style="margin-bottom: 12px;" {
+                        (t(
+                            "Choose the timezone for dates and times in the panel. It applies to all browsers the next time they load a page. Daylight saving time is automatic.",
+                            "Выберите часовой пояс для дат и времени в панели. Во всех браузерах изменения появятся при следующей загрузке страницы. Переход на летнее время учитывается автоматически.",
+                        ))
                     }
-                    @let common_tzs: &[&str] = &[
-                        "UTC",
-                        "Europe/Moscow",
-                        "Europe/London",
-                        "Europe/Berlin",
-                        "Europe/Helsinki",
-                        "Europe/Istanbul",
-                        "Asia/Dubai",
-                        "Asia/Tbilisi",
-                        "Asia/Bangkok",
-                        "Asia/Shanghai",
-                        "Asia/Tokyo",
-                        "America/New_York",
-                        "America/Los_Angeles",
-                    ];
-                    select.ed-field #admin-timezone name="tz" style="min-width: 220px;" {
-                        @for tz in common_tzs {
-                            @if *tz == display_tz_current.as_str() {
-                                option value=(tz) selected="selected" { (tz) }
-                            } @else {
-                                option value=(tz) { (tz) }
+                    form.ed-form-inline method="post" action="/admin/settings/timezone" {
+                        label.ed-form-label for="admin-timezone" { (t("Timezone", "Часовой пояс")) }
+                        @let common_tzs: &[&str] = &[
+                            "UTC",
+                            "Europe/Moscow",
+                            "Europe/London",
+                            "Europe/Berlin",
+                            "Europe/Helsinki",
+                            "Europe/Istanbul",
+                            "Asia/Dubai",
+                            "Asia/Tbilisi",
+                            "Asia/Bangkok",
+                            "Asia/Shanghai",
+                            "Asia/Tokyo",
+                            "America/New_York",
+                            "America/Los_Angeles",
+                        ];
+                        @let other_tzs: Vec<_> = chrono_tz::TZ_VARIANTS.iter()
+                            .map(|zone| zone.name())
+                            .filter(|name| !common_tzs.contains(name))
+                            .collect();
+                        select.ed-field #admin-timezone name="tz" aria-describedby="timezone-help"
+                               style="flex: 0 1 20rem; min-inline-size: 0; max-inline-size: 100%;" {
+                            @for (label, zones) in [
+                                (t("Suggested", "Рекомендуемые"), common_tzs),
+                                (t("Other timezones", "Другие часовые пояса"), other_tzs.as_slice()),
+                            ] {
+                                optgroup label=(label) {
+                                    @for &tz in zones {
+                                        @if tz == current.as_str() {
+                                            option value=(tz) selected="selected" { (tz) }
+                                        } @else {
+                                            option value=(tz) { (tz) }
+                                        }
+                                    }
+                                }
                             }
                         }
-                        @if !common_tzs.contains(&display_tz_current.as_str()) {
-                            option value=(display_tz_current) selected="selected" {
-                                (display_tz_current) " (custom)"
-                            }
+                        button.ed-btn-primary type="submit" {
+                            (icon("save")) (t("save", "сохранить"))
                         }
                     }
-                    button.ed-btn-primary type="submit" {
-                        (icon("save")) (crate::i18n::tr(lang, "save", "сохранить"))
-                    }
-                    span style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute);" {
-                        (crate::i18n::tr(
-                            lang,
-                            "→ takes effect on the next page render (no restart needed)",
-                            "→ применится при следующем рендере страницы (рестарт не нужен)",
+                } @else {
+                    p role="alert" style="color: var(--red);" {
+                        (t(
+                            "Could not read the timezone. Reload the page and try again.",
+                            "Не удалось прочитать часовой пояс. Обновите страницу и повторите попытку.",
                         ))
                     }
                 }
             }
-
     }
     @if tab == SettingsTab::Backups {
-            div #backups-section.ed-art-eyebrow style="margin-top: 14px;" {
-                (crate::i18n::tr(lang, "Backups — inventory snapshots", "Бэкапы — снэпшоты инвентаря"))
+            h2 #backups-section.ed-art-eyebrow style="margin-top: 14px;" {
+                (crate::i18n::tr(lang, "Backups — inventory snapshots", "Резервные копии базы данных"))
             }
-            p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
-                (crate::i18n::tr(lang, "vpnctld snapshots ", "vpnctld делает снэпшоты "))
+            p.ed-form-hint {
+                (crate::i18n::tr(lang, "Every hour vpnctld saves a SQLite snapshot of the database (default path ", "Каждый час vpnctld сохраняет снимок базы SQLite (по умолчанию "))
                 span.ed-mono { "/var/lib/vpnctl/inv.db" }
-                (crate::i18n::tr(lang, " hourly into ", " ежечасно в "))
+                (crate::i18n::tr(lang, ") in ", ") в каталоге "))
                 span.ed-mono { (backup_dir.display()) }
+                "."
+            }
+            div.ed-alert.ed-alert--warn id="snapshot-download-warning" {
+                strong { (crate::i18n::tr(lang, "Downloaded snapshots are not encrypted.", "Скачанный снимок не зашифрован.")) }
                 (crate::i18n::tr(
                     lang,
-                    " (24 hourly + 30 daily + 12 monthly retained). ",
-                    " (хранятся 24 часовых + 30 дневных + 12 месячных). ",
-                ))
-                b { (crate::i18n::tr(lang, "Off-site is operator-driven", "Off-site копии делает оператор")) }
-                (crate::i18n::tr(lang, " — click ", " — кликни "))
-                em { (crate::i18n::tr(lang, "download", "скачать")) }
-                (crate::i18n::tr(
-                    lang,
-                    " next to a snapshot and copy it to USB / cloud / wherever you trust. The daemon never pushes anywhere by itself.",
-                    " рядом со снэпшотом и скопируй на USB / облако / куда доверяешь. Демон сам никуда не пушит.",
+                    " They contain access keys and subscription tokens. Encrypt the file before transferring it and restrict access to it.",
+                    " В нём есть ключи доступа и токены подписок. Ограничьте доступ к файлу и зашифруйте его перед передачей.",
                 ))
             }
-            div style="display: flex; gap: 12px; align-items: center; margin-bottom: 14px; flex-wrap: wrap;" {
-                form method="post" action="/admin/backup/snapshot" style="display: inline;" {
+            p.ed-form-hint {
+                (crate::i18n::tr(
+                    lang,
+                    "Off-site is operator-driven only for snapshots you download here. A separate service creates encrypted archives and sends them to the configured destinations. ",
+                    "Скачанные снимки вы переносите в другое хранилище самостоятельно. Зашифрованные архивы создаёт и отправляет отдельная служба. ",
+                ))
+                a href="#disaster-recovery" { (crate::i18n::tr(lang, "How to restore from an archive", "Как восстановить систему из архива")) }
+            }
+            div.ed-form-actions style="margin: 14px 0 6px;" {
+                form method="post" action="/admin/backup/snapshot" style="min-inline-size: 0; max-inline-size: 100%;" {
                     button type="submit"
                            title=(crate::i18n::tr(
                                lang,
-                               "Take a snapshot now (in addition to the hourly schedule). Safe to click any time.",
-                               "Сделать снэпшот сейчас (вдобавок к часовому расписанию). Безопасно нажимать в любой момент.",
+                               "Create an extra local SQLite snapshot without changing the hourly schedule.",
+                               "Создать дополнительный локальный снимок SQLite. Расписание останется прежним.",
                            ))
                            class="ed-abtn ed-abtn--secondary ed-abtn--lg" {
-                        (icon("archive")) (crate::i18n::tr(lang, "snapshot now", "снэпшот сейчас"))
+                        (icon("archive")) (crate::i18n::tr(lang, "snapshot now", "Создать снимок"))
                     }
                 }
-                form method="post" action="/admin/backup/self-test" style="display: inline;" {
-                    button type="submit"
-                           title=(crate::i18n::tr(
-                               lang,
-                               "Run restore fire-drill against the latest snapshot — does it actually restore into a usable DB? Safe to click any time; does NOT touch live inv.db.",
-                               "Запустить проверку восстановления на последнем снэпшоте — реально ли он восстанавливается в рабочую БД? Безопасно нажимать в любой момент; живую inv.db не трогает.",
-                           ))
-                           class="ed-abtn ed-abtn--recovery ed-abtn--lg" {
-                        (icon("shield-check")) (crate::i18n::tr(lang, "run restore self-test", "проверить восстановление"))
-                    }
-                }
-                span style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute);" {
-                    (crate::i18n::tr(
-                        lang,
-                        "Inventory restore requires a decrypted SQLite snapshot and a stopped daemon; follow the recovery procedure below. The self-test checks an isolated copy without touching the live DB.",
-                        "Для восстановления нужны расшифрованный SQLite-снэпшот и остановленный демон; следуй процедуре восстановления ниже. Self-test проверяет отдельную копию, не трогая живую БД.",
-                    ))
-                }
+                (super::backups::snapshot_check_form(lang))
+            }
+            p #snapshot-check-scope.ed-form-hint style="margin-bottom: 14px;" {
+                (crate::i18n::tr(
+                    lang,
+                    "The check uses a temporary copy of the latest local snapshot. It does not replace the live database, test encrypted archives or confirm that the whole system can be restored.",
+                    "Проверка идёт на временной копии последнего локального снимка. Она не заменяет рабочую базу, не проверяет зашифрованные архивы и не подтверждает, что всю систему удастся восстановить.",
+                ))
             }
             @match snapshots {
                 Ok(list) if list.is_empty() => {
-                    p style="font-family: var(--serif); font-style: italic; color: var(--mute); font-size: 12px;" {
+                    p.ed-form-hint {
                         (crate::i18n::tr(
                             lang,
-                            "No snapshots yet. The scheduler fires its first snapshot ~60 seconds after daemon start; click ",
-                            "Снэпшотов пока нет. Шедулер делает первый ~60 секунд после старта демона; кликни ",
+                            "No snapshots yet. The first one is scheduled about a minute after vpnctld starts. To check a snapshot sooner, select ",
+                            "Снимков пока нет. Первый снимок запланирован через минуту после запуска vpnctld. Чтобы начать проверку раньше, нажмите ",
                         ))
-                        b { (crate::i18n::tr(lang, "snapshot now", "снэпшот сейчас")) }
-                        (crate::i18n::tr(lang, " above to skip the wait.", " выше чтобы не ждать."))
+                        b { (crate::i18n::tr(lang, "snapshot now", "Создать снимок")) }
+                        (crate::i18n::tr(lang, ", then run the check.", ", затем проверьте снимок."))
                     }
                 }
                 Ok(list) => {
@@ -294,7 +278,7 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                             thead style="position: sticky; top: 0; background: var(--paper); z-index: 1;" {
                                 tr {
                                     th style="text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--rule); color: var(--mute); font-weight: normal; letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" {
-                                        (crate::i18n::tr(lang, "created", "создан"))
+                                        (crate::i18n::tr(lang, "created", "дата создания"))
                                     }
                                     th style="text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--rule); color: var(--mute); font-weight: normal; letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;" {
                                         (crate::i18n::tr(lang, "size", "размер"))
@@ -317,8 +301,8 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                                                 None => span.ed-grid__mut
                                                     title=(crate::i18n::tr(
                                                         lang,
-                                                        "No timestamp in the filename (manual or legacy snapshot) — shown by name.",
-                                                        "В имени файла нет метки времени (ручной или легаси-снэпшот) — показан по имени.",
+                                                        "The filename does not include a valid date and time.",
+                                                        "Не удалось определить дату и время по имени файла.",
                                                     )) {
                                                     (snap.file_name)
                                                 },
@@ -330,10 +314,11 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                                         td style="padding: 4px 8px; border-bottom: 1px dotted var(--rule);" {
                                             a href=(format!("/admin/backup/download/{}", path_segment_encode(&snap.file_name)))
                                                download=(&snap.file_name)
+                                               aria-describedby="snapshot-download-warning"
                                                title=(crate::i18n::tr(
                                                    lang,
-                                                   "Save this snapshot to your local disk for off-site storage",
-                                                   "Скачать этот снэпшот на локальный диск для off-site хранения",
+                                                   "Download this unencrypted SQLite snapshot",
+                                                   "Скачать незашифрованный снимок SQLite",
                                                ))
                                                style="color: var(--ink); text-decoration: underline;" {
                                                 (icon("download")) (crate::i18n::tr(lang, "download", "скачать"))
@@ -345,31 +330,23 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                         }
                     }
                     @if list.len() > 60 {
-                        p style="font-family: var(--serif); font-style: italic; color: var(--mute); font-size: 11px; margin-top: 8px;" {
-                            "(" (list.len() - 60)
-                            @if list.len() - 60 != 1 {
-                                (crate::i18n::tr(lang, " older snapshots hidden", " более старых снэпшотов скрыто"))
-                            } @else {
-                                (crate::i18n::tr(lang, " older snapshot hidden", " более старый снэпшот скрыт"))
-                            }
-                            (crate::i18n::tr(
-                                lang,
-                                " — the retention policy caps total count, so the table won't grow unbounded.)",
-                                " — политика хранения ограничивает количество, таблица не растёт бесконечно.)",
-                            ))
+                        p.ed-form-hint style="margin-top: 8px;" {
+                            (crate::i18n::tr(lang, "Showing the latest 60 snapshots. Older snapshots hidden: ", "Показаны последние 60 снимков. Скрыто более ранних снимков: "))
+                            (list.len() - 60)
                         }
                     }
                 }
-                Err(e) => {
-                    p style="font-family: var(--serif); font-style: italic; color: var(--red); font-size: 12px;" {
-                        (crate::i18n::tr(lang, "Can't list snapshots in ", "Не удалось перечислить снэпшоты в "))
+                Err(_) => {
+                    p.ed-form-hint style="color: var(--red);" {
+                        (crate::i18n::tr(lang, "Could not list snapshots in ", "Не удалось получить список снимков в каталоге "))
                         span.ed-mono { (backup_dir.display()) }
-                        ": " (e)
                         (crate::i18n::tr(
                             lang,
-                            ". Most likely the daemon user doesn't have access — check the permissions on the daemon's data directory.",
-                            ". Скорее всего у пользователя демона нет доступа — проверь права на каталог данных демона.",
+                            ". Check that vpnctld can read this directory, then ",
+                            ". Убедитесь, что vpnctld может читать каталог, затем ",
                         ))
+                        a href="/admin/settings/backups#backups-section" { (crate::i18n::tr(lang, "refresh the list", "обновите список")) }
+                        "."
                     }
                 }
             }
@@ -378,323 +355,271 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
 
     }
     @if tab == SettingsTab::Notifications {
+        @let t = |en, ru| crate::i18n::tr(lang, en, ru);
+        @let revision = telegram_cfg.as_ref().and_then(|cfg| {
+            super::telegram::telegram_revision(&state.admin_session_secret, cfg)
+        });
+        section aria-labelledby="telegram-notifications" style="max-inline-size: 760px; min-width: 0; overflow-wrap: anywhere;" {
             div #telegram-notifications.ed-art-eyebrow style="margin-top: 14px;" {
-                (crate::i18n::tr(
-                    lang,
-                    "Notifications — Telegram bot",
-                    "Уведомления — Telegram-бот",
-                ))
+                (t("Notifications — Telegram bot", "Уведомления — Telegram-бот"))
             }
-            p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
-                (crate::i18n::tr(
-                    lang,
-                    "When an alert fires (probe-detector or service flip), vpnctld POSTs a one-line message to a Telegram chat via ",
-                    "Когда срабатывает алерт (probe-detector или поднятие/падение сервиса), vpnctld POST-ит однострочное сообщение в Telegram-чат через ",
-                ))
-                span.ed-mono { "api.telegram.org/bot<token>/sendMessage" }
-                (crate::i18n::tr(
-                    lang,
-                    ". One operator, one chat — paste the bot token and your numeric chat-id below. Create the bot via ",
-                    ". Один оператор, один чат — вставь bot-токен и свой числовой chat-id ниже. Создай бота через ",
-                ))
-                span.ed-mono { "@BotFather" }
-                (crate::i18n::tr(lang, " on Telegram; get your chat-id by messaging ", " в Telegram; узнай свой chat-id написав "))
-                span.ed-mono { "@userinfobot" }
-                ". "
-                b { (crate::i18n::tr(lang, "The token is a secret", "Токен — секрет")) }
-                (crate::i18n::tr(lang, " — stored in ", " — хранится в "))
-                span.ed-mono { "/var/lib/vpnctl/inv.db" }
-                (crate::i18n::tr(
-                    lang,
-                    " (daemon-owned 0640), masked in this page after save. Clear both fields and re-save to disable.",
-                    " (демон-only 0640), маскируется на этой странице после сохранения. Очисти оба поля и сохрани снова чтобы отключить.",
-                ))
-            }
-
-            @match &telegram_cfg {
-                Err(e) => {
-                    p style="font-family: var(--serif); font-style: italic; color: var(--red); font-size: 12px;" {
-                        (crate::i18n::tr(lang, "Can't read notification settings: ", "Не удалось прочитать настройки уведомлений: ")) (e)
-                    }
+            @if let (Some(cfg), Some(revision)) = (&telegram_cfg, revision) {
+                p.ed-form-hint style="margin: 6px 0 12px;" {
+                    (t(
+                        "Get alerts about server problems and a daily summary in one Telegram chat. Create a bot with @BotFather, then open your bot and press Start.",
+                        "Получайте сообщения о проблемах на серверах и ежедневную сводку в одном чате Telegram. Создайте бота через @BotFather, затем откройте своего бота и нажмите «Старт».",
+                    ))
                 }
-                Ok(None) => {
-                    p style="font-family: var(--serif); font-style: italic; color: var(--red); font-size: 12px;" {
-                        (crate::i18n::tr(
-                            lang,
-                            "Settings row missing — migration 0014 didn't seed it. Daemon restart should re-run migrations.",
-                            "Строка settings отсутствует — миграция 0014 не записала её. Перезапуск демона прогонит миграции заново.",
+                p role="status" style="margin: 0 0 12px;" {
+                    (t("Status: ", "Статус: "))
+                    @if let Some(id) = unavailable {
+                        b style="color: var(--red);" { (t("disabled", "выключено")) }
+                        (t(". The saved server ", ". Сохранённый сервер ")) b { (id) }
+                        (t(
+                            " is unavailable. Choose another server or direct delivery and save.",
+                            " недоступен. Выберите другой сервер или отправку напрямую и сохраните настройки.",
                         ))
-                    }
-                }
-                Ok(Some(cfg)) if cfg.is_enabled() => {
-                    p style="font-family: var(--mono); font-size: 12px; color: var(--ink); margin: 0 0 10px;" {
-                        (crate::i18n::tr(lang, "Status: ", "Статус: ")) b { (crate::i18n::tr(lang, "enabled", "включено")) }
-                        (crate::i18n::tr(lang, " · token ", " · токен "))
-                        span style="color: var(--mute);" { "••••" (cfg.token_last4()) }
-                        (crate::i18n::tr(lang, " · chat ", " · чат "))
-                        span style="color: var(--mute);" { (cfg.chat_id.as_deref().unwrap_or("")) }
-                    }
-                }
-                Ok(Some(cfg)) if cfg.token.is_some() || cfg.chat_id.is_some() => {
-                    @let which_missing = if cfg.token.is_none() {
-                        crate::i18n::tr(lang, "bot token", "bot-токен")
-                    } else {
-                        crate::i18n::tr(lang, "chat-id", "chat-id")
-                    };
-                    p style="font-family: var(--mono); font-size: 12px; color: var(--red); margin: 0 0 10px;" {
-                        (crate::i18n::tr(lang, "Status: ", "Статус: ")) b { (crate::i18n::tr(lang, "partial config", "конфиг неполный")) }
-                        " — " (which_missing)
-                        (crate::i18n::tr(
-                            lang,
-                            " missing, transport effectively disabled. Fill in the missing field below + save, OR clear both fields to fully reset.",
-                            " отсутствует, транспорт фактически выключен. Заполни недостающее поле ниже + сохрани, ЛИБО очисти оба чтобы сбросить.",
+                    } @else if telegram_configured {
+                        b { (t("enabled", "включено")) }
+                        (t(" · chat ", " · чат ")) (cfg.chat_id.as_deref().unwrap_or(""))
+                    } @else if cfg.is_enabled() {
+                        b style="color: var(--red);" { (t("disabled", "выключено")) }
+                        (t(
+                            ". Check the saved token and chat ID before sending messages.",
+                            ". Проверьте сохранённый токен и ID чата перед отправкой сообщений.",
                         ))
-                    }
-                }
-                Ok(Some(_)) => {
-                    p style="font-family: var(--mono); font-size: 12px; color: var(--mute); margin: 0 0 10px;" {
-                        (crate::i18n::tr(lang, "Status: ", "Статус: "))
-                        b style="color: var(--ink);" { (crate::i18n::tr(lang, "disabled", "выключено")) }
-                        (crate::i18n::tr(lang, " — fill in both fields below + save.", " — заполни оба поля ниже + сохрани."))
-                    }
-                }
-            }
-
-            form method="post" action="/admin/settings/telegram" style="margin: 0 0 14px;" {
-                div style="display: grid; grid-template-columns: 140px 1fr; gap: 10px 14px; align-items: center; max-width: 720px;" {
-                    label for="telegram_bot_token" style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                        (crate::i18n::tr(lang, "bot token", "bot-токен"))
-                    }
-                    input type="password"
-                          id="telegram_bot_token"
-                          name="telegram_bot_token"
-                          placeholder=(crate::i18n::tr(
-                              lang,
-                              "blank = keep existing",
-                              "пусто = оставить как есть",
-                          ))
-                          autocomplete="off"
-                          title=(crate::i18n::tr(
-                              lang,
-                              "Token from @BotFather, shape `123456:ABC-XYZ...`. Stored in inv.db, masked after save. Leave blank to keep the existing token; paste a new value to replace it; clear BOTH fields and save to disable the Telegram sink entirely.",
-                              "Токен от @BotFather, форма `123456:ABC-XYZ...`. Хранится в inv.db, маскируется после сохранения. Пусто = оставить текущий; новое значение = заменить; очистить ОБА поля и сохранить = полностью выключить Telegram.",
-                          ))
-                          style="font-family: var(--mono); font-size: 12px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper);";
-                    label for="telegram_chat_id" style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                        (crate::i18n::tr(lang, "chat-id", "chat-id"))
-                    }
-                    input type="text"
-                          id="telegram_chat_id"
-                          name="telegram_chat_id"
-                          value=(match &telegram_cfg {
-                              Ok(Some(cfg)) => cfg.chat_id.as_deref().unwrap_or(""),
-                              _ => "",
-                          })
-                          placeholder=(crate::i18n::tr(
-                              lang,
-                              "numeric, e.g. 123456789 (or @your_channel)",
-                              "число, напр. 123456789 (или @your_channel)",
-                          ))
-                          title=(crate::i18n::tr(
-                              lang,
-                              "Numeric user/group id from @userinfobot OR a public @channel handle. Test-send button below checks this end-to-end.",
-                              "Числовой user/group id от @userinfobot ИЛИ публичный @channel-хэндл. Кнопка тестового сообщения ниже проверяет всю цепочку.",
-                          ))
-                          style="font-family: var(--mono); font-size: 12px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper);";
-
-                    label for="proxy_via_server_id" style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                        (crate::i18n::tr(lang, "egress", "выход"))
-                    }
-                    @let current_proxy_id: &str = match &telegram_cfg {
-                        Ok(Some(cfg)) => cfg.proxy_via_server_id.as_deref().unwrap_or(""),
-                        _ => "",
-                    };
-                    select name="proxy_via_server_id"
-                           id="proxy_via_server_id"
-                           title=(crate::i18n::tr(
-                               lang,
-                               "If the daemon host can't reach api.telegram.org directly (РФ blocks, NAT, etc), route the call through an inventory server's network instead. Uses the existing deploy SSH key — the public half must be on root@<proxy-server>:~/.ssh/authorized_keys (see «Deploy SSH key» section below to copy).",
-                               "Если хост демона не может достучаться до api.telegram.org напрямую (блоки РФ, NAT и т.п.), направь вызов через сеть одного из серверов инвентаря. Использует существующий deploy SSH-ключ — его публичная половина должна быть на root@<proxy-server>:~/.ssh/authorized_keys (см. секцию «Deploy SSH key» ниже).",
-                           ))
-                           style="font-family: var(--mono); font-size: 12px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper);" {
-                        option value="" selected[current_proxy_id.is_empty()] {
-                            (crate::i18n::tr(lang, "direct (local network)", "напрямую (локальная сеть)"))
+                    } @else if cfg.token.is_some() || cfg.chat_id.is_some() {
+                        b style="color: var(--red);" { (t("partial configuration", "настройка не завершена")) }
+                        @if cfg.token.is_none() {
+                            (t(". Bot token missing. Enter it and save to enable alerts.", ". Укажите токен бота и сохраните настройки, чтобы включить уведомления."))
+                        } @else {
+                            (t(" — chat-id missing. Enter it and save to enable alerts.", ". Укажите ID чата и сохраните настройки, чтобы включить уведомления."))
                         }
-                        @for s in &servers_for_proxy_dropdown {
-                            option value=(s.id.0) selected[current_proxy_id == s.id.0] {
-                                (crate::i18n::tr(lang, "via server: ", "через сервер: ")) (s.id.0) " (" (s.address) ")"
+                    } @else {
+                        b { (t("disabled", "выключено")) }
+                        (t(". Fill in both fields and save to enable alerts.", ". Заполните оба поля и сохраните настройки, чтобы включить уведомления."))
+                    }
+                }
+
+                form.ed-form method="post" action="/admin/settings/telegram" {
+                    input type="hidden" name="intent" value="save";
+                    input type="hidden" name="revision" value=(revision.as_str());
+                    div.ed-form-grid {
+                        div.ed-form-row {
+                            label for="telegram_bot_token" class="ed-form-label" { (t("bot token", "bot-токен")) }
+                            input.ed-field type="password" id="telegram_bot_token" name="telegram_bot_token"
+                                autocomplete="off" autocapitalize="none" spellcheck="false"
+                                aria-describedby="telegram-token-help"
+                                placeholder=(if valid_token {
+                                    t("Token saved", "Токен сохранён")
+                                } else {
+                                    t("Token from @BotFather", "Токен от @BotFather")
+                                });
+                            p.ed-form-hint #telegram-token-help {
+                                @if valid_token {
+                                    (t("Saved token ", "Сохранённый токен ")) span.ed-mono { "••••" (cfg.token_last4()) }
+                                    (t(
+                                        ". To keep the token, leave this field blank even if the chat ID is empty. Enter a new token to replace it.",
+                                        ". Чтобы сохранить токен, оставьте это поле пустым, даже если ID чата не указан. Для замены введите новый токен.",
+                                    ))
+                                } @else {
+                                    (t("Paste the token from @BotFather. Keep it private.", "Вставьте токен от @BotFather. Никому его не передавайте."))
+                                }
+                            }
+                        }
+                        div.ed-form-row {
+                            label for="telegram_chat_id" class="ed-form-label" { "chat-id" }
+                            input.ed-field type="text" id="telegram_chat_id" name="telegram_chat_id"
+                                value=(cfg.chat_id.as_deref().unwrap_or("")) autocomplete="off" autocapitalize="none" spellcheck="false"
+                                aria-describedby="telegram-chat-help" placeholder="123456789 / @channel";
+                            p.ed-form-hint #telegram-chat-help {
+                                (t(
+                                    "Enter the numeric ID of a chat or group, or a public @channel name. For your own ID, message @userinfobot.",
+                                    "Укажите числовой ID чата или группы либо имя публичного канала с @. Чтобы узнать свой ID, напишите @userinfobot.",
+                                ))
+                            }
+                        }
+                        div.ed-form-row.ed-form-row--wide style="grid-template-columns: minmax(0, 1fr);" {
+                            label for="proxy_via_server_id" class="ed-form-label" { (t("egress", "выход")) }
+                            select.ed-field name="proxy_via_server_id" id="proxy_via_server_id" aria-describedby="telegram-route-help" {
+                                @if let Some(id) = unavailable {
+                                    option value=(id) selected disabled {
+                                        (id) (t(" (unavailable)", " (недоступен)"))
+                                    }
+                                }
+                                option value="" selected[route.is_none()] {
+                                    (t("direct (local network)", "напрямую (локальная сеть)"))
+                                }
+                                @for s in &servers_for_proxy_dropdown {
+                                    option value=(s.id.0) selected[route == Some(s.id.0.as_str())] {
+                                        (t("via server: ", "через сервер: ")) (s.id.0) " (" (s.address) ")"
+                                    }
+                                }
+                            }
+                            p.ed-form-hint #telegram-route-help {
+                                @if servers_for_proxy_dropdown.is_empty() {
+                                    @if unavailable.is_none() {
+                                        (t("No servers in inventory yet. ", "Вы ещё не добавили серверы. "))
+                                    }
+                                    (t("For delivery through a server, ", "Для отправки через сервер "))
+                                    a href="/admin/servers" {
+                                        (t("add a server", "добавьте сервер"))
+                                    }
+                                    (t(" and select it here.", " и выберите его здесь."))
+                                } @else {
+                                    (t(
+                                        "If Telegram is unreachable directly, choose a server that can reach it.",
+                                        "Если Telegram недоступен напрямую, выберите сервер с доступом к Telegram.",
+                                    ))
+                                }
                             }
                         }
                     }
-                }
-
-                @if servers_for_proxy_dropdown.is_empty() {
-                    p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 8px 0 0; max-width: 720px;" {
-                        (crate::i18n::tr(lang, "No servers in inventory yet — only ", "Серверов в инвентаре пока нет — доступен только "))
-                        b { (crate::i18n::tr(lang, "direct", "напрямую")) }
-                        (crate::i18n::tr(lang, " egress is available. Add a server on ", " выход. Добавь сервер на "))
-                        span.ed-mono { "/admin/servers" }
-                        (crate::i18n::tr(lang, " first if your daemon host can't reach ", " если хост демона не достучивается до "))
-                        span.ed-mono { "api.telegram.org" } "."
-                    }
-                } @else {
-                    p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 8px 0 0; max-width: 720px;" {
-                        (crate::i18n::tr(lang, "Picking a ", "Выбор опции "))
-                        b { (crate::i18n::tr(lang, "via server: …", "через сервер: …")) }
-                        (crate::i18n::tr(
-                            lang,
-                            " option requires the daemon's deploy SSH pubkey to be on that server's ",
-                            " требует чтобы deploy SSH публичный ключ демона был в ",
-                        ))
-                        span.ed-mono { "~/.ssh/authorized_keys" }
-                        (crate::i18n::tr(lang, ". The pubkey lives in the ", " этого сервера. Pubkey лежит в секции "))
-                        a href="/admin/settings/system#deploy-ssh-key" style="color: var(--ink);" {
-                            b { (crate::i18n::tr(lang, "Deploy SSH key", "Deploy SSH-ключ")) }
+                    div.ed-form-actions {
+                        button.ed-btn-primary type="submit" {
+                            (icon("save")) (crate::i18n::t(lang, crate::i18n::K::BtnSave))
                         }
-                        (crate::i18n::tr(
-                            lang,
-                            " section under System. Copy it once, then ",
-                            " на вкладке «Система». Скопируй один раз, затем ",
-                        ))
-                        em { (crate::i18n::tr(lang, "send test message", "отправить тестовое сообщение")) }
-                        (crate::i18n::tr(lang, " confirms the path works.", " подтвердит что путь работает."))
-                    }
-                }
-
-                div style="margin-top: 12px;" {
-                    button.ed-btn-primary type="submit"
-                           title=(crate::i18n::tr(
-                               lang,
-                               "Save all three fields. Empty token = keep existing (unless chat-id is ALSO empty, then clear). Empty chat-id = clear. Egress dropdown is always overwritten with the selected value.",
-                               "Сохранить все три поля. Пустой токен = оставить как есть (если chat-id ТОЖЕ пуст, тогда очистить). Пустой chat-id = очистить. Egress dropdown всегда переписывается выбранным значением.",
-                           )) {
-                        (icon("save")) (crate::i18n::t(lang, crate::i18n::K::BtnSave))
-                    }
-                }
-            }
-
-            @match &telegram_cfg {
-                Ok(Some(cfg)) if cfg.is_enabled() => {
-                    form method="post" action="/admin/settings/telegram/test" style="margin-top: 10px;" {
-                        button.ed-btn-quiet type="submit"
-                               title=(crate::i18n::tr(
-                                   lang,
-                                   "Send a test message to the configured chat. Surfaces curl / Telegram-API errors inline.",
-                                   "Отправить тестовое сообщение в настроенный чат. Ошибки curl / Telegram-API показываются прямо здесь.",
-                               )) {
-                            (icon("send")) (crate::i18n::tr(lang, "send test message", "отправить тестовое сообщение"))
-                        }
-                        span style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin-left: 14px;" {
-                            (crate::i18n::tr(
-                                lang,
-                                "Posts a «🟢 Telegram connected» sample in the real alert format + your chosen language.",
-                                "Пошлёт пример «🟢 Telegram подключён» в реальном формате алертов и на выбранном языке.",
-                            ))
-                        }
-                    }
-                    form method="post" action="/admin/settings/digest-now" style="margin-top: 8px;" {
-                        button.ed-btn-quiet type="submit"
-                               title=(crate::i18n::tr(
-                                   lang,
-                                   "Send the fleet digest now: all-clear, or the list of open problems. Also sent daily.",
-                                   "Отправить дайджест по флоту сейчас: всё спокойно или список открытых проблем. Также шлётся раз в сутки.",
-                               )) {
-                            (icon("send")) (crate::i18n::tr(lang, "send digest now", "отправить дайджест"))
-                        }
-                        span style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin-left: 14px;" {
-                            (crate::i18n::tr(
-                                lang,
-                                "A daily summary is sent automatically; this sends one immediately.",
-                                "Ежедневная сводка отправляется автоматически; эта кнопка шлёт её сразу.",
+                        p.ed-form-hint {
+                            (t(
+                                "You can save the settings in stages. Clearing the chat ID pauses messages and keeps the token.",
+                                "Настройки можно сохранять по частям. Если вы очистите ID чата и сохраните настройки, сообщения перестанут приходить, а токен сохранится.",
                             ))
                         }
                     }
                 }
-                _ => {
-                    p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 10px 0 0;" {
-                        (crate::i18n::tr(
-                            lang,
-                            "Test-send button appears after both fields are saved + status is ",
-                            "Кнопка тестового сообщения появится после сохранения обоих полей и когда статус ",
+
+                @if telegram_configured {
+                    p.ed-form-hint style="margin: 16px 0 8px;" {
+                        (t(
+                            "These buttons use the saved settings. Send a test message to check delivery or get today's summary now.",
+                            "Кнопки используют сохранённые настройки. Отправьте тестовое сообщение для проверки или получите сегодняшнюю сводку сразу.",
                         ))
-                        b style="color: var(--ink);" { (crate::i18n::tr(lang, "enabled", "включено")) } "."
+                    }
+                    div.ed-form-actions {
+                        form method="post" action="/admin/settings/telegram/test" {
+                            button.ed-btn-quiet type="submit" {
+                                (icon("send")) (t("send test message", "отправить тестовое сообщение"))
+                            }
+                        }
+                        form method="post" action="/admin/settings/digest-now" {
+                            button.ed-btn-quiet type="submit" {
+                                (icon("send")) (t("send digest now", "отправить сводку сейчас"))
+                            }
+                        }
+                    }
+                } @else if unavailable.is_none() {
+                    p.ed-form-hint style="margin-top: 10px;" {
+                        (t(
+                            "The Test-send button appears after both fields are saved with valid values.",
+                            "Когда вы сохраните действующий токен и ID чата, появится кнопка проверки.",
+                        ))
                     }
                 }
-            }
 
-            @let notif_lang = match &telegram_cfg {
-                Ok(Some(cfg)) => crate::i18n::Locale::from_lang_code(cfg.language.as_deref()),
-                _ => crate::i18n::Locale::En,
-            };
-            div style="margin-top: 18px;" {
-                div.ed-art-eyebrow style="margin-bottom: 8px;" {
-                    (crate::i18n::tr(lang, "Alert language", "Язык уведомлений"))
-                }
-                @for (code, label, is_active) in [
-                    ("ru", "Русский", notif_lang == crate::i18n::Locale::Ru),
-                    ("en", "English", notif_lang == crate::i18n::Locale::En),
-                ] {
-                    form method="post" action="/admin/settings/notification-language"
-                         style="display: inline; margin: 0 8px 0 0;" {
-                        input type="hidden" name="language" value=(code);
-                        button type="submit" disabled[is_active]
-                               style=(if is_active {
-                                   "padding: 5px 12px; border: 1px solid var(--ink); background: var(--ink); color: var(--paper); font-family: var(--mono); font-size: 11px;"
-                               } else {
-                                   "padding: 5px 12px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 11px; cursor: pointer;"
-                               }) {
-                            (icon("languages")) (label)
+                @if cfg.token.is_some() || cfg.chat_id.is_some() || route.is_some() {
+                    form.ed-form-actions method="post" action="/admin/settings/telegram" style="margin-top: 18px;" {
+                        input type="hidden" name="intent" value="disable";
+                        input type="hidden" name="revision" value=(revision.as_str());
+                        button.ed-btn.ed-btn--danger type="submit" aria-describedby="telegram-disable-help" {
+                            (t("Disable Telegram", "Отключить Telegram"))
+                        }
+                        p.ed-form-hint #telegram-disable-help {
+                            (t(
+                                "To disable Telegram, use this button. It removes the saved token, chat ID and server selection.",
+                                "Чтобы отключить Telegram, нажмите эту кнопку. Она удалит сохранённый токен и ID чата и сбросит выбор сервера.",
+                            ))
                         }
                     }
                 }
-                span style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin-left: 6px;" {
-                    (crate::i18n::tr(
-                        lang,
-                        "Telegram alerts are sent in this language.",
-                        "Алерты в Telegram приходят на этом языке.",
+
+                @let notif_lang = crate::i18n::Locale::from_lang_code(cfg.language.as_deref());
+                div.ed-art-eyebrow style="margin: 20px 0 8px;" {
+                    (t("Alert language", "Язык уведомлений"))
+                }
+                div.ed-form-actions {
+                    @for (code, label, active) in [
+                        ("ru", "Русский", notif_lang == crate::i18n::Locale::Ru),
+                        ("en", "English", notif_lang == crate::i18n::Locale::En),
+                    ] {
+                        form method="post" action="/admin/settings/notification-language" {
+                            input type="hidden" name="language" value=(code);
+                            button type="submit" disabled[active] aria-pressed=(if active { "true" } else { "false" })
+                                class=(if active { "ed-btn-primary" } else { "ed-btn-quiet" }) {
+                                (icon("languages")) (label)
+                            }
+                        }
+                    }
+                    p.ed-form-hint {
+                        (t(
+                            "Choosing a language saves it immediately for Telegram messages only.",
+                            "Язык сохранится сразу после выбора. Он меняется только для сообщений в Telegram.",
+                        ))
+                    }
+                }
+            } @else {
+                p role="alert" style="color: var(--red);" {
+                    (t(
+                        "Could not load notification settings. Reload the page and try again.",
+                        "Не удалось загрузить настройки уведомлений. Обновите страницу и повторите попытку.",
                     ))
                 }
             }
-
+        }
     }
     @if tab == SettingsTab::System {
-            @let probe_min = std::env::var("VPNCTLD_NODE_PROBE_INTERVAL_SECS").ok()
-                .and_then(|v| v.parse::<u64>().ok()).unwrap_or(600) / 60;
-            @let clash_min = std::env::var("VPNCTLD_POLL_INTERVAL_SECS").ok()
-                .and_then(|v| v.parse::<u64>().ok()).unwrap_or(300) / 60;
-            div.ed-art-eyebrow { (crate::i18n::tr(lang, "System", "Система")) }
-            table.ed-feed style="margin: 8px 0 16px;" {
+            @let t = |en, ru| crate::i18n::tr(lang, en, ru);
+            @let interval = |seconds: u64| {
+                if seconds.is_multiple_of(60) {
+                    format!("{} {}", seconds / 60, t("min", "мин"))
+                } else {
+                    format!("{seconds} {}", t("sec", "с"))
+                }
+            };
+            h2.ed-art-eyebrow { (t("System", "Система")) }
+            @let row_heading = "width: 160px; padding: 5px 8px; vertical-align: baseline; text-align: left; font-weight: 500; overflow-wrap: anywhere;";
+            @let divided_heading = format!("{row_heading} border-bottom: 1px solid var(--paper-3);");
+            table.ed-feed tabindex="0" aria-label=(t("System settings", "Настройки системы")) style="margin: 8px 0 16px;" {
                 tbody {
                     tr {
-                        td.ed-grid__mut style="width: 160px;" { (crate::i18n::tr(lang, "probe tick", "тик проб")) }
-                        td { b { (probe_min) " " (crate::i18n::tr(lang, "min", "мин")) } }
-                        td.num.ed-grid__mut.ed-grid__sm { "node_probe_poller · VPNCTLD_NODE_PROBE_INTERVAL_SECS" }
+                        th.ed-grid__mut scope="row" style=(divided_heading) { (t("Server check interval", "Интервал проверки серверов")) }
+                        td { b { (interval(crate::config::parse_positive_secs("VPNCTLD_NODE_PROBE_INTERVAL_SECS", 600))) } }
+                        td.ed-mono.ed-grid__mut.ed-grid__sm { "VPNCTLD_NODE_PROBE_INTERVAL_SECS" }
                     }
                     tr {
-                        td.ed-grid__mut { (crate::i18n::tr(lang, "clash poll", "опрос clash")) }
-                        td { b { (clash_min) " " (crate::i18n::tr(lang, "min", "мин")) } " · " (crate::i18n::tr(lang, "per-node traffic attribution", "атрибуция трафика по нодам")) }
-                        td.num.ed-grid__mut.ed-grid__sm { "clash_poller · VPNCTLD_POLL_INTERVAL_SECS" }
+                        th.ed-grid__mut scope="row" style=(divided_heading) { (t("Traffic polling interval", "Интервал сбора статистики трафика")) }
+                        td { b { (interval(crate::clash_poller::poll_interval_secs())) } }
+                        td.ed-mono.ed-grid__mut.ed-grid__sm { "VPNCTLD_POLL_INTERVAL_SECS" }
                     }
-                    tr {
-                        td.ed-grid__mut { (crate::i18n::tr(lang, "alert sink", "канал алертов")) }
+                    tr id="system-telegram" {
+                        th.ed-grid__mut scope="row" style=(divided_heading) { (t("Telegram configuration", "Настройка Telegram")) }
                         td {
-                            "telegram "
-                            @if telegram_configured {
-                                b style="color: var(--green);" { "on" }
+                            @if telegram_cfg.is_none() {
+                                b style="color: var(--red);" { (t("Could not read settings", "Не удалось прочитать настройки")) }
+                            } @else if unavailable.is_some() {
+                                b style="color: var(--red);" { (t("Selected server unavailable", "Выбранный сервер недоступен")) }
+                            } @else if telegram_configured {
+                                b style="color: var(--green);" { (t("Configured", "Настроено")) }
+                            } @else if telegram_cfg.as_ref().is_some_and(|cfg| cfg.token.is_some() || cfg.chat_id.is_some()) {
+                                b style="color: var(--red);" { (t("Check bot and chat settings", "Проверьте настройки бота и чата")) }
                             } @else {
-                                b.ed-grid__mut { "off" }
+                                b.ed-grid__mut { (t("Not configured", "Не настроено")) }
                             }
                         }
                         td.num.ed-grid__mut.ed-grid__sm {
                             a href="/admin/settings/notifications" style="color: var(--acc);" {
-                                (icon("settings-2")) (crate::i18n::tr(lang, "configure", "настроить"))
+                                (icon("settings-2")) (t("Notifications", "Уведомления"))
                             }
                         }
                     }
                     tr {
-                        td.ed-grid__mut { (crate::i18n::tr(lang, "rate limit", "rate limit")) }
-                        td.ed-grid__sm { "/sub + /api/v1/app/config · " (crate::i18n::tr(lang, "per-device + non-egress per-IP buckets", "пер-девайс + пер-IP (не-egress) бакеты")) }
-                        td.num.ed-grid__mut.ed-grid__sm { "rate_limit.rs" }
+                        th.ed-grid__mut scope="row" style=(row_heading) { (t("Request limits", "Ограничения частоты запросов")) }
+                        td.ed-grid__sm {
+                            (t(
+                                "The service limits requests by subscription or device. A separate limit applies to client IP addresses, except for known VPN exit addresses.",
+                                "Служба ограничивает частоту запросов для каждой подписки или устройства. Отдельный лимит по IP не действует для известных выходных адресов VPN.",
+                            ))
+                        }
+                        td.ed-mono.ed-grid__mut.ed-grid__sm { "/sub · /api/v1/app/config" }
                     }
                 }
             }
@@ -703,71 +628,41 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
             (settings_public_address_section(public_base_url.as_ref().map(|v| v.as_deref()).map_err(String::as_str), lang))
 
             div.ed-rule {}
-            (settings_geoip_section(lang))
+            (settings_geoip_section(lang, state.geo.is_loaded()))
 
             div.ed-rule {}
-            div #deploy-ssh-key.ed-art-eyebrow {
-                (crate::i18n::tr(lang, "Deploy SSH key", "Deploy SSH-ключ"))
+            h2 #deploy-ssh-key.ed-art-eyebrow {
+                (t("Deploy SSH key", "SSH-ключ панели"))
             }
-            p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
-                (crate::i18n::tr(
-                    lang,
-                    "vpnctld auto-generated this Curve25519 keypair on first start. The private half stays in ",
-                    "vpnctld сгенерировал эту Curve25519-пару при первом старте. Приватная половина остаётся в ",
+            p.ed-form-hint {
+                (t(
+                    "The panel uses this key to apply settings to VPN servers. Configured private key path",
+                    "Панель использует этот ключ для применения настроек на VPN-серверах. Путь к закрытому ключу в настройках",
                 ))
-                span.ed-mono { (deploy_key_path.display().to_string()) }
-                (crate::i18n::tr(
-                    lang,
-                    " — never shown. The public half (below) goes into each VPN node's ",
-                    " — никогда не показывается. Публичная половина (ниже) идёт в ",
-                ))
-                span.ed-mono { "~/.ssh/authorized_keys" }
-                (crate::i18n::tr(lang, ". Once authorised, every ", " каждой VPN-ноды. Когда авторизован, каждый клик "))
-                b { (crate::i18n::tr(lang, "deploy →", "деплой →")) }
-                (crate::i18n::tr(
-                    lang,
-                    " button click pushes configs through vpnctld → ssh subprocess → node, no operator-typed CLI needed.",
-                    " пушит конфиги по пути vpnctld → ssh-подпроцесс → нода, без ручных CLI-команд оператора.",
-                ))
+                " · " span.ed-mono { (deploy_key_path.display()) }
             }
             @match deploy_pubkey {
-                Ok(pk) => {
-                    pre style="font-family: var(--mono); font-size: 11px; padding: 12px 14px; background: var(--paper); border: 1px solid var(--rule); white-space: pre-wrap; word-break: break-all;" {
+                Ok(pk) if !pk.is_empty() => {
+                    pre.ed-mono style="font-size: 12px; padding: 12px 14px; background: var(--paper); border: 1px solid var(--rule); white-space: pre-wrap;" {
                         (pk)
                     }
-                    p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 8px 0 0;" {
-                        (crate::i18n::tr(lang, "Authorise this key on a server via the ", "Авторизуй этот ключ на сервере через "))
-                        a href="/admin/servers" style="color: var(--ink);" {
-                            b { "/admin/servers" }
-                        }
-                        (crate::i18n::tr(lang, " list → pick a server → ", " → выбрать сервер → "))
-                        span.ed-mono { (crate::i18n::tr(lang, "«Deploy SSH key — push to this server»", "«Deploy SSH key — push to this server»")) }
-                        (crate::i18n::tr(lang, " section → ", " секция → "))
-                        span.ed-mono { (crate::i18n::tr(lang, "«push deploy key»", "«push deploy key»")) }
-                        (crate::i18n::tr(
-                            lang,
-                            " button. The daemon handles the SSH dance for you — no manual SSH login or ",
-                            " кнопка. Демон делает SSH-танец сам — без ручного SSH-логина или редактирования ",
-                        ))
-                        span.ed-mono { "authorized_keys" }
-                        (crate::i18n::tr(
-                            lang,
-                            " editing. The pubkey above is shown for diagnostic / out-of-band-paste use only (e.g. you want to authorise the key on something that ISN'T in vpnctl's inventory).",
-                            " вручную. Pubkey выше показан только для диагностики / out-of-band вставки (например если ты хочешь авторизовать ключ на чём-то ВНЕ инвентаря vpnctl).",
+                    p.ed-form-hint {
+                        (t("To check access, select a server in ", "Чтобы проверить доступ, выберите сервер в разделе "))
+                        a href="/admin/servers" { (t("Servers", "«Серверы»")) }
+                        (t(
+                            " and open Setup. Select “Check key and save”. If the public key is missing on that server, install it on the same tab.",
+                            " и откройте вкладку «Настройка». Нажмите «Проверить ключ и сохранить». Если на сервере нет открытого ключа панели, установите его на той же вкладке.",
                         ))
                     }
                 }
-                Err(e) => {
-                    p style="font-family: var(--serif); font-style: italic; color: var(--red);" {
-                        (crate::i18n::tr(lang, "Public key file unreadable: ", "Публичный ключ не читается: ")) (e)
-                        (crate::i18n::tr(lang, ". Most common cause: ", ". Чаще всего: "))
-                        span.ed-mono { "/var/lib/vpnctl/.ssh" }
-                        (crate::i18n::tr(
-                            lang,
-                            " not writable by the daemon. Check its directory permissions; vpnctld writes there as the systemd-unit user (typically ",
-                            " недоступен на запись демону. Проверь права на каталог; vpnctld пишет туда из-под пользователя systemd-юнита (обычно ",
+                _ => {
+                    p role="alert" style="color: var(--red);" {
+                        (t("Could not read a public key from ", "Не удалось прочитать открытый ключ из файла "))
+                        span.ed-mono { (crate::ssh_subprocess::public_key_path(&deploy_key_path).display()) }
+                        (t(
+                            ". Check that the file exists, contains the public key and is readable by vpnctld. Then reload the page.",
+                            ". Убедитесь, что файл существует, содержит открытый ключ и доступен службе vpnctld для чтения. Затем обновите страницу.",
                         ))
-                        span.ed-mono { "user" } ")."
                     }
                 }
             }

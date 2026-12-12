@@ -2,7 +2,7 @@ use sqlx::{Row, Sqlite, Transaction};
 use vpnctl_core::{ServerId, UserId};
 
 use crate::sqlite::base::SqliteInventory;
-use crate::sqlite::models::{HeavyUser, Result, VpnUserDailyRow};
+use crate::sqlite::models::{Result, VpnUserDailyRow};
 
 #[allow(clippy::needless_pass_by_value)]
 fn row_to_vpn_user_daily(r: sqlx::sqlite::SqliteRow) -> Result<VpnUserDailyRow> {
@@ -29,10 +29,11 @@ async fn rollup_daily(tx: &mut Transaction<'_, Sqlite>, lower: &str, upper: &str
     let res = sqlx::query(
         "INSERT INTO vpn_user_daily
             (date, user_id, server_id, upload_bytes, download_bytes,
-             active_connections_peak, distinct_source_ips, last_rolled_up_at)
+             active_connections_peak, has_zero_byte_sample, distinct_source_ips, last_rolled_up_at)
          SELECT substr(ts, 1, 10), user_id, server_id,
                 MAX(SUM(upload_bytes), 0), MAX(SUM(download_bytes), 0),
-                MAX(MAX(active_connections), 0), 0,
+                MAX(MAX(active_connections), 0),
+                MAX(upload_bytes = 0 AND download_bytes = 0 AND active_connections = 0), 0,
                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          FROM vpn_connection_stats
          WHERE user_id IN (SELECT id FROM users) AND ts >= ?1 AND ts <= ?2
@@ -42,10 +43,18 @@ async fn rollup_daily(tx: &mut Transaction<'_, Sqlite>, lower: &str, upper: &str
              download_bytes = MAX(vpn_user_daily.download_bytes, excluded.download_bytes),
              active_connections_peak = MAX(vpn_user_daily.active_connections_peak,
                                            excluded.active_connections_peak),
-             last_rolled_up_at = excluded.last_rolled_up_at
+             has_zero_byte_sample = MAX(
+                 vpn_user_daily.has_zero_byte_sample, excluded.has_zero_byte_sample,
+                 -- A legacy zero day remains measured even if a later tick adds a peak.
+                 vpn_user_daily.upload_bytes = 0 AND vpn_user_daily.download_bytes = 0
+                     AND vpn_user_daily.active_connections_peak = 0
+             ),
+             -- Retaining a future aggregate must also retain its time bound.
+             last_rolled_up_at = MAX(vpn_user_daily.last_rolled_up_at, excluded.last_rolled_up_at)
          WHERE vpn_user_daily.upload_bytes < excluded.upload_bytes
             OR vpn_user_daily.download_bytes < excluded.download_bytes
-            OR vpn_user_daily.active_connections_peak < excluded.active_connections_peak",
+            OR vpn_user_daily.active_connections_peak < excluded.active_connections_peak
+            OR vpn_user_daily.has_zero_byte_sample < excluded.has_zero_byte_sample",
     )
     .bind(lower)
     .bind(upper)
@@ -136,82 +145,6 @@ impl SqliteInventory {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(row_to_vpn_user_daily).collect()
-    }
-
-    pub async fn top_users_by_daily_traffic(
-        &self,
-        days: u32,
-        limit: u32,
-    ) -> Result<Vec<HeavyUser>> {
-        let cutoff = (days != u32::MAX).then(|| format!("-{} days", days.saturating_sub(1)));
-        // Raw ticks keep the current day (and any not-yet-rolled-up day) fresh;
-        // daily rows contribute only the part a partially retained raw day does
-        // not cover. Taking the remainder instead of the whole daily row avoids
-        // double counting while preserving totals completed before raw purge.
-        let rows = sqlx::query(
-            "WITH raw_daily AS (
-                 SELECT s.user_id AS user_id,
-                        s.server_id AS server_id,
-                        substr(s.ts, 1, 10) AS day,
-                        SUM(s.upload_bytes) AS upload_bytes,
-                        SUM(s.download_bytes) AS download_bytes
-                 FROM vpn_connection_stats s
-                 WHERE s.user_id IN (SELECT id FROM users)
-                   AND (?1 IS NULL
-                        OR s.ts >= strftime('%Y-%m-%dT00:00:00.000Z', 'now', ?1))
-                 GROUP BY s.user_id, s.server_id, substr(s.ts, 1, 10)
-             ),
-             combined AS (
-                 SELECT user_id, server_id, upload_bytes, download_bytes
-                 FROM raw_daily
-                 UNION ALL
-                 SELECT d.user_id,
-                        d.server_id,
-                        MAX(d.upload_bytes - COALESCE(r.upload_bytes, 0), 0),
-                        MAX(d.download_bytes - COALESCE(r.download_bytes, 0), 0)
-                 FROM vpn_user_daily d
-                 LEFT JOIN raw_daily r
-                   ON r.user_id = d.user_id
-                  AND r.server_id = d.server_id
-                  AND r.day = d.date
-                 WHERE d.user_id IN (SELECT id FROM users)
-                   AND (?1 IS NULL
-                        OR d.date >= strftime('%Y-%m-%d', 'now', ?1))
-                   AND (r.user_id IS NULL
-                        OR d.upload_bytes > r.upload_bytes
-                        OR d.download_bytes > r.download_bytes)
-             )
-             SELECT c.user_id AS user_id,
-                    CAST(SUM(c.upload_bytes
-                             * COALESCE(sv.usage_coefficient, 1.0)) AS INTEGER) AS up_b,
-                    CAST(SUM(c.download_bytes
-                             * COALESCE(sv.usage_coefficient, 1.0)) AS INTEGER) AS down_b,
-                    CAST(SUM((c.upload_bytes + c.download_bytes)
-                             * COALESCE(sv.usage_coefficient, 1.0)) AS INTEGER) AS total
-             FROM combined c
-             JOIN servers sv ON sv.id = c.server_id
-             GROUP BY c.user_id
-             ORDER BY SUM((c.upload_bytes + c.download_bytes)
-                          * COALESCE(sv.usage_coefficient, 1.0)) DESC
-             LIMIT ?2",
-        )
-        .bind(&cutoff)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let uid: String = r.try_get("user_id")?;
-            let up = r.try_get::<i64, _>("up_b")?.max(0) as u64;
-            let down = r.try_get::<i64, _>("down_b")?.max(0) as u64;
-            out.push(HeavyUser {
-                user_id: UserId(uid),
-                upload_bytes: up,
-                download_bytes: down,
-                total_bytes: r.try_get::<i64, _>("total")?.max(0) as u64,
-            });
-        }
-        Ok(out)
     }
 
     pub async fn user_traffic_this_month_from_daily(&self, id: &UserId) -> Result<u64> {

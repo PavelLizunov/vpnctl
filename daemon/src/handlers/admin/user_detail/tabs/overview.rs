@@ -7,7 +7,7 @@ use vpnctl_inventory::{SubAccessAggregates, UaCluster, UserLifecycle};
 
 use crate::AppState;
 use crate::handlers::admin::legacy::{qr_svg, user_traffic_limit_section};
-use crate::handlers::admin::user_detail::overview::user_overview_summary;
+use crate::handlers::admin::user_detail::overview::{overview_traffic, user_overview_summary};
 use crate::handlers::admin::users::mask_secret;
 use crate::http_util::path_segment_encode;
 use crate::i18n::{Locale, tr};
@@ -40,16 +40,16 @@ pub(crate) async fn render_overview_tab(
     app_config_url_str: &Option<String>,
     sub_token: &Option<String>,
     sub_url_str: &Option<String>,
-    lifecycle: &UserLifecycle,
-    last_seen: Option<chrono::DateTime<chrono::Utc>>,
+    lifecycle: Option<&UserLifecycle>,
+    last_seen: vpnctl_inventory::sqlite::Result<Option<chrono::DateTime<chrono::Utc>>>,
     access_aggregates: &SubAccessAggregates,
     ua_clusters: &[UaCluster],
-    traffic_by_server: &[(ServerId, u64, u64)],
     all_servers: &[Server],
     granted_ids: &HashSet<ServerId>,
     names: &crate::handlers::admin::helpers::ServerNames,
     lang: Locale,
 ) -> Markup {
+    let traffic = overview_traffic(state, &user.id).await;
     html! {
         div.ed-user-overview {
             aside.ed-user-overview__sub {
@@ -215,7 +215,7 @@ pub(crate) async fn render_overview_tab(
                 (user_overview_summary(
                     user,
                     (lifecycle, last_seen, access_aggregates, ua_clusters),
-                    traffic_by_server,
+                    traffic.as_deref(),
                     (all_servers, granted_ids, names),
                     lang,
                 ))

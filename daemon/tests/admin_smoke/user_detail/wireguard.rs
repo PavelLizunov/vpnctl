@@ -44,11 +44,16 @@ async fn admin_user_detail_wireguard_section_shows_pubkey_and_rotate_button() {
         html.contains(pk.as_str()),
         "pubkey must render verbatim — operator wants to see what's deployed"
     );
-    assert!(
-        html.contains("/admin/users/carol/wireguard/regenerate"),
-        "rotate-keypair form must POST to the regenerate route"
-    );
     let keypair = html.split_once("WireGuard keypair</div>").unwrap().1;
+    let rotate = keypair
+        .split_once(r#"<form method="post" action="/admin/users/carol/wireguard/regenerate""#)
+        .expect("rotate-keypair form must POST to the regenerate route")
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0;
+    assert!(rotate.contains("Devices using the old keys will need to import new settings."));
+    assert!(rotate.contains("rotate WG keypair"));
     let private = keypair
         .split_once(">private </span>")
         .unwrap()
@@ -62,7 +67,7 @@ async fn admin_user_detail_wireguard_section_shows_pubkey_and_rotate_button() {
     );
     assert_eq!(
         private.split_once("</svg>").unwrap().1,
-        "stored — served via /sub/&lt;token&gt; only</span>",
+        "stored</span>",
         "private must be marker-only, never the value itself"
     );
     let priv_ = inv
@@ -154,13 +159,21 @@ async fn admin_user_detail_wireguard_flow_b_empty_state_case_b_grants_no_wg() {
         html.contains("Keys exist, but no granted server runs WireGuard"),
         "case B headline missing — operator won't understand why no QR"
     );
+    let granted = html.split_once("Currently granted: ").unwrap().1;
+    let protocol_link = granted
+        .split_once(r#"href="/admin/servers/nowg/protocols">"#)
+        .unwrap()
+        .1
+        .split_once("</a>")
+        .unwrap()
+        .0;
     assert!(
-        html.contains("nowg"),
-        "case B body must name the actually-granted servers"
+        protocol_link.contains("nowg"),
+        "case B must link the granted server by name to its Protocols page"
     );
     assert!(
-        html.contains("Settings page"),
-        "case B must point at the server's Settings page when inventory has zero WG-capable nodes"
+        html.contains("Open a server’s Protocols page to enable the AmneziaWG kernel and WireGuard protocol, then apply the settings."),
+        "case B must explain the setup steps when no server supports WireGuard yet"
     );
     assert!(
         !html.contains("vpnctl server add"),

@@ -359,7 +359,8 @@ impl SqliteInventory {
                        MAX(last_seen)   AS last_seen
                 FROM vpn_user_source_ips
                 WHERE user_id = ?1
-                  AND date >= strftime('%Y-%m-%d', 'now', ?2)
+                  AND date BETWEEN date('now', ?2) AND date('now')
+                  AND last_seen <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                   AND {pred}
                 GROUP BY user_id, source_ip
              )

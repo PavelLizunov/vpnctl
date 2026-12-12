@@ -603,7 +603,7 @@ async fn fresh_daily_ranking_merges_raw_ticks_and_rollups_without_double_countin
         sqlx::query(
             "INSERT INTO vpn_connection_stats
              (ts, server_id, user_id, upload_bytes, download_bytes, active_connections)
-             VALUES (?1 || 'T12:00:00.000Z', 's1', ?2, ?3, ?4, 1)",
+             VALUES (?1 || 'T00:00:00.000Z', 's1', ?2, ?3, ?4, 1)",
         )
         .bind(date)
         .bind(user_id)

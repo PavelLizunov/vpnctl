@@ -5,8 +5,7 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use serde::Serialize;
-use serde_json::json;
-use vpnctl_boosty_bridge::{ApplyMode, SyncReport, sync_from_inventory};
+use vpnctl_boosty_bridge::{ApplyMode, SyncReport, sync_failure_summary, sync_from_inventory};
 use vpnctl_core::UserId;
 use vpnctl_inventory::{BoostySettings, SqliteInventory};
 
@@ -57,7 +56,9 @@ pub(crate) async fn run(
     output: OutputFormat,
 ) -> anyhow::Result<()> {
     let db_path = ui::resolve_db_path(db_flag)?;
-    let inv = SqliteInventory::open(&db_path).await?;
+    let inv = SqliteInventory::open(&db_path)
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not open the Boosty inventory."))?;
 
     match cmd {
         BoostyCmd::Sync {
@@ -101,7 +102,9 @@ async fn run_sync(inv: &SqliteInventory, apply: bool, disable_lapsed: bool) -> a
         (true, true) => ApplyMode::Full,
     };
 
-    let report = sync_from_inventory(inv, mode).await?;
+    let report = sync_from_inventory(inv, mode)
+        .await
+        .map_err(|error| anyhow::Error::msg(sync_failure_summary(&error)))?;
     print_report(&report, mode);
 
     if apply {
@@ -114,7 +117,10 @@ async fn run_sync(inv: &SqliteInventory, apply: bool, disable_lapsed: bool) -> a
         if !flipped.is_empty() {
             let mut server_ids = std::collections::BTreeSet::new();
             for uid in flipped {
-                for s in inv.servers_for_user(&UserId(uid.clone())).await? {
+                let servers = inv.servers_for_user(&UserId(uid.clone())).await.map_err(|_| {
+                    anyhow::anyhow!("Could not identify affected servers. Review access on /admin/boosty?view=sync and retry via Deploy all.")
+                })?;
+                for s in servers {
                     server_ids.insert(s.id.0);
                 }
             }
@@ -126,8 +132,15 @@ async fn run_sync(inv: &SqliteInventory, apply: bool, disable_lapsed: bool) -> a
 }
 
 fn sync_result(report: &SyncReport, apply: bool) -> anyhow::Result<()> {
-    if apply && !report.errors.is_empty() {
-        anyhow::bail!("Boosty sync failed with {} error(s)", report.errors.len());
+    if !report.errors.is_empty() {
+        let summary = format!(
+            "Boosty sync failed with {} error(s). Review access and retry on /admin/boosty?view=sync.",
+            report.errors.len()
+        );
+        if apply {
+            anyhow::bail!(summary);
+        }
+        eprintln!("{summary}");
     }
     Ok(())
 }
@@ -205,12 +218,12 @@ fn print_report(r: &SyncReport, mode: ApplyMode) {
             r.suppressed_disables.join(", ")
         );
     }
-    for e in &r.errors {
-        eprintln!("error: {e}");
-    }
-    if r.enabled.is_empty()
+    if r.errors.is_empty()
+        && r.enabled.is_empty()
         && r.disabled.is_empty()
         && r.lapsed_pending.is_empty()
+        && r.grace_pending.is_empty()
+        && r.provisioned.is_empty()
         && r.new_subscribers.is_empty()
         && r.suppressed_disables.is_empty()
     {
@@ -219,20 +232,19 @@ fn print_report(r: &SyncReport, mode: ApplyMode) {
 }
 
 async fn run_link(inv: &SqliteInventory, user: &str, subscriber_id: i64) -> anyhow::Result<()> {
-    if inv.get_user(&UserId(user.to_string())).await?.is_none() {
+    if inv
+        .get_user(&UserId(user.to_string()))
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not check the VPN account."))?
+        .is_none()
+    {
         return Err(anyhow::anyhow!("no such user: {user}"));
     }
     let changed = inv
         .link_boosty_subscriber(&UserId(user.to_string()), subscriber_id)
-        .await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not link the Boosty subscriber."))?;
     if changed {
-        inv.audit(
-            "cli",
-            "boosty.link",
-            Some(user),
-            Some(&json!({ "subscriber_id": subscriber_id })),
-        )
-        .await?;
         println!("linked '{user}' to Boosty subscriber {subscriber_id}");
     } else {
         println!("'{user}' is already linked to Boosty subscriber {subscriber_id} — nothing to do");
@@ -243,9 +255,9 @@ async fn run_link(inv: &SqliteInventory, user: &str, subscriber_id: i64) -> anyh
 async fn run_unlink(inv: &SqliteInventory, user: &str) -> anyhow::Result<()> {
     let changed = inv
         .unlink_boosty_subscriber(&UserId(user.to_string()))
-        .await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not unlink the Boosty subscriber."))?;
     if changed {
-        inv.audit("cli", "boosty.unlink", Some(user), None).await?;
         println!("unlinked '{user}'");
     } else {
         println!("'{user}' has no Boosty link — nothing to do");
@@ -285,8 +297,14 @@ impl BoostyStatus {
 }
 
 async fn run_status(inv: &SqliteInventory, output: OutputFormat) -> anyhow::Result<()> {
-    let s = inv.get_boosty_settings().await?;
-    let links = inv.list_boosty_links().await?;
+    let s = inv
+        .get_boosty_settings()
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not read Boosty settings."))?;
+    let links = inv
+        .list_boosty_links()
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not read Boosty links."))?;
     let status = BoostyStatus::from_settings(&s, links.len());
     ui::print(output, &status, |status| {
         print!("{}", status_text(status));
@@ -353,7 +371,10 @@ async fn run_configure(
         return Err(anyhow::anyhow!("pass only one of --enable / --disable"));
     }
 
-    let mut s = inv.get_boosty_settings().await?;
+    let mut s = inv
+        .get_boosty_settings()
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not read Boosty settings."))?;
     if let Some(b) = blog {
         s.blog_url = Some(b);
     }
@@ -374,7 +395,9 @@ async fn run_configure(
         s.enabled = false;
     }
 
-    inv.set_boosty_settings(&s).await?;
+    inv.set_boosty_settings(&s)
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not save Boosty settings."))?;
     println!("boosty settings updated");
     Ok(())
 }
@@ -384,12 +407,75 @@ async fn run_configure(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn link_commands_audit_changes_once_and_allow_explicit_relink() {
+        let dir = tempfile::tempdir().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let uid = UserId("fixture".into());
+        inv.add_user(&vpnctl_core::User {
+            id: uid.clone(),
+            uuid: "00000000-0000-0000-0000-000000000001".into(),
+            tuic_password: None,
+            wireguard_pubkey: None,
+            wireguard_private: None,
+            sub_token: None,
+            vpn_router_device_id: None,
+            disabled: false,
+        })
+        .await
+        .unwrap();
+
+        run_link(&inv, &uid.0, 100).await.unwrap();
+        inv.observe_boosty_lapse_for(&uid, 100, Some(123))
+            .await
+            .unwrap();
+        run_link(&inv, &uid.0, 100).await.unwrap();
+        assert_eq!(
+            inv.list_boosty_links_with_lapse().await.unwrap(),
+            vec![(uid.clone(), 100, Some(123))]
+        );
+        run_link(&inv, &uid.0, 200).await.unwrap();
+        assert_eq!(
+            inv.list_boosty_links_with_lapse().await.unwrap(),
+            vec![(uid.clone(), 200, None)]
+        );
+        run_unlink(&inv, &uid.0).await.unwrap();
+        run_unlink(&inv, &uid.0).await.unwrap();
+        assert!(inv.list_boosty_links().await.unwrap().is_empty());
+        let rows = inv
+            .recent_audit(20)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| matches!(row.action.as_str(), "boosty.link" | "boosty.unlink"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .all(|row| row.actor == "cli" && row.target.as_deref() == Some("fixture"))
+        );
+        assert_eq!(rows[0].action, "boosty.unlink");
+        assert!(rows[0].payload.is_none());
+        for (row, id) in rows[1..].iter().zip([200, 100]) {
+            assert_eq!(row.action, "boosty.link");
+            assert_eq!(row.payload, Some(serde_json::json!({"subscriber_id": id})));
+        }
+    }
+
     #[test]
     fn apply_report_errors_fail_the_command() {
         let mut report = SyncReport::default();
         assert!(sync_result(&report, true).is_ok());
-        report.errors.push("test reconciliation failure".into());
-        assert!(sync_result(&report, true).is_err());
+        report
+            .errors
+            .push("https://fixture.invalid/?code=INVENTORY_SENTINEL".into());
+        let summary = sync_result(&report, true).unwrap_err().to_string();
+        assert!(summary.contains("1 error(s)"));
+        assert!(summary.contains("/admin/boosty?view=sync"));
+        assert!(!summary.contains("INVENTORY_SENTINEL"));
+        assert!(!summary.contains("fixture.invalid"));
         assert!(sync_result(&report, false).is_ok());
     }
 

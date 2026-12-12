@@ -12,7 +12,7 @@ use super::common::*;
 async fn admin_wizard_new_renders_form_with_required_fields() {
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);
-    let html = fetch_html(app, "/admin/servers/new").await;
+    let html = fetch_html(app.clone(), "/admin/servers/new").await;
     assert!(
         html.contains(r#"action="/admin/servers/new""#),
         "form action missing"
@@ -39,7 +39,15 @@ async fn admin_wizard_new_renders_form_with_required_fields() {
         .unwrap();
     assert!(password_input.contains(r#"type="password""#));
     assert!(!password_input.contains("required"));
-    assert!(html.contains("/admin/settings#deploy-ssh-key"));
+    assert!(password_input.contains(r#"aria-describedby="wizard-ssh-auth-help""#));
+    assert!(html.contains(r#"href="/admin/settings/system#deploy-ssh-key""#));
+    assert!(!html.contains(r#"href="/admin/settings#deploy-ssh-key""#));
+    let ru = fetch_html_with_cookie(app.clone(), "/admin/servers/new", "vpnctl_lang=ru").await;
+    assert!(ru.contains("Если SSH занимает TCP 443, VLESS останется выключенным. Сначала выберите для него другой порт на этой вкладке."));
+    let system = fetch_html(app, "/admin/settings/system").await;
+    assert!(system.contains(r#"id="deploy-ssh-key""#));
+    assert!(html.contains("Leave the password blank if the server accepts"));
+    assert!(html.contains("Otherwise enter the SSH password for the user above."));
     assert!(html.contains("Only VLESS+REALITY is enabled by default."));
     assert!(
         html.contains("Add server · step 1 of 2"),
