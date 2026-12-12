@@ -1,7 +1,7 @@
 # Spec: Boosty Income, P&L Overview & 1-Click Quick Connect
 
 ## 1. Intent & Invariants
-- What: Добавить финансовый учёт доходов с Boosty (MRR активных плательщиков, накопительный сбор блога), блок P&L с коэффициентом покрытия расходов на странице биллинга серверов, и надёжный 1-клик букмарклет для подключения Boosty без консоли разработчика (F12).
+- What: Добавить финансовый учёт доходов с Boosty (MRR активных плательщиков, накопленные платежи подписчиков из последнего отчёта), блок P&L с коэффициентом покрытия расходов на странице биллинга серверов, и надёжный 1-клик букмарклет для подключения Boosty без консоли разработчика (F12).
 - Invariants:
   - Нулевое влияние на работу VPN-нод и трафик клиентов (чистый контур управления, Класс A).
   - Безопасность токенов: токены передаются через client-side hash fragment (`#quick_connect=...`), исключая утечку через URL в access-логи прокси или веб-сервера.
@@ -26,10 +26,10 @@
     seconds and before the first poll of sync work. Renewal requires the current
     owner and an unexpired lease; loss or renewal failure aborts sync. Acquire, renewal and
     release changes are audited atomically; no-op renewal/release adds no audit.
-  - Reconcile enables/disables a user only if the same Boosty subscriber link and
-    the expected opposite disabled state still match. The conditional update and
-    its audit row commit in one transaction. Stale decisions add neither an audit
-    row nor an enabled/disabled report entry or redeploy request.
+  - Reconcile checks the subscriber link, opposite access state and observed
+    lapse in the same update. The change and its audit row commit together.
+    Stale decisions leave the audit log, report flips and deploy queue unchanged.
+    See [the lapse contract](boosty-session-reliability.md#5-lapse-observations-reconciliation-and-manual-confirmation).
   - An empty roster suppresses all disables. When a non-empty roster has no
     VPN-eligible subscribers, absent linked subscribers remain protected by the
     anomaly guard. A linked subscriber explicitly present as unpaid/free or
@@ -59,16 +59,26 @@
   pub async fn build_bearer_client(access_token: &str, base_url: &str) -> Result<ApiClient, BridgeError>;
   pub async fn build_refresh_client(refresh_token: &str, device_id: &str, base_url: &str) -> Result<ApiClient, BridgeError>;
   ```
-- Inventory API: `set_boosty_user_disabled(&self, user: &UserId, subscriber_id: i64,
-  disabled: bool) -> Result<bool>` returns whether the conditional update committed;
-  missing, unlinked, relinked, or already-matching users return `false`.
+- `income_summary` reads the snapshot's decimal strings exactly, including
+  whitespace around a number, an optional leading plus and decimal exponents.
+  Round each amount to kopecks, nearest with ties up, before adding. Skip
+  malformed, negative, nonfinite and out-of-range amounts. Skip a contribution
+  that would overflow its running `i64` total without saturating the balance.
+  Present active subscribers with a valid positive price contribute to MRR
+  and the payer count. Cumulative payments include every subscriber retained
+  in the saved report, including inactive and missing subscribers. The report
+  covers a limited snapshot of subscribers and cannot establish lifetime revenue.
+- The bridge uses `apply_boosty_subscription_state` after evaluating grace.
+  The legacy `set_boosty_user_disabled(&self, user: &UserId, subscriber_id: i64,
+  disabled: bool) -> Result<bool>` still checks the link and opposite access
+  state independently of the stored lapse.
 - Inventory API: `renew_boosty_sync_lease(&self, owner: &str, ttl_secs: i64)
   -> Result<bool>` extends only the named owner's unexpired lease; `false` means
   ownership was lost or the lease expired. An unchanged expiry returns `true`
   without writing an audit row.
 - Web Surfaces:
   - `/admin/boosty`:
-    - Статус-полоса доходов: `доход в месяц (MRR)`, `всего собрано (To Date)`, `плательщиков / всего`.
+    - Статус-полоса доходов показывает MRR, накопленные платежи подписчиков из последнего отчёта и количество плательщиков. Суммы выводятся из целых копеек с двумя знаками после точки.
     - Карточка «1-Click Quick Connect»: перетаскиваемая ссылка-букмарклет (`javascript:...`) и кнопка копирования скрипта в буфер.
     - Баннер приёма `#quick_connect` с кнопкой «🔑 Подключить и синхронизировать» (`quick_sync_now=1`), сохраняющей настройки, включающей опрос и запускающей немедленный синк.
     - Спойлер «Резервный способ — ручная настройка и параметры» (`details.ed-spoiler`) с техническими полями.
@@ -89,7 +99,11 @@
   alerts and queues redeploy for that user.
 - [ ] Unlinking/relinking between reconcile and apply skips the stale status change
   without an audit or report entry; audit insertion failure rolls back the update.
-- [ ] Метод `SyncReport::income_summary()` корректно вычисляет MRR и total revenue, фильтруя неактивных и бесплатных подписчиков.
+- [ ] `SyncReport::income_summary()` rounds `1.005` plus `10.00` to `11.01`,
+  covers ordinary decimals and exponent notation, and rejects invalid or
+  overflowing contributions. Inactive and missing subscribers contribute
+  only to cumulative payments. The sync page preserves both decimal places
+  even above the exact integer range of a binary floating-point number.
 - [ ] Букмарклет считывает токены из `localStorage` (с fallback на cookies) и не требует консоли разработчика (F12).
 - [ ] При наличии `access_token` клиент авторизуется без ошибки `invalid_grant`, а при 401 восстанавливает сессию через `refresh_token`.
 - [ ] Ручная форма ввода скрыта под закрытым спойлером, не загромождая основной интерфейс.

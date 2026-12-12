@@ -110,6 +110,11 @@ fn phase(job: &Job, lang: Locale) -> &'static str {
             "Restoring the original WebSocket address",
             "Восстановление прежнего WebSocket-адреса",
         ),
+        Phase::Create if job.needs_purchase_approval() => tr(
+            lang,
+            "Waiting for purchase approval",
+            "Ожидается подтверждение покупки",
+        ),
         Phase::Create => tr(lang, "Ordering the replacement", "Заказ нового VPS"),
         Phase::Wait if provider == Some(Provider::Serverspace) => tr(
             lang,
@@ -167,41 +172,52 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
     let clouding = provider == Some(Provider::Clouding);
     let parallel = requires_parallel(provider);
     let unresolved = parallel_order_unresolved(job);
+    let expired = can_close_expired_serverscamp(job, row);
+    let fresh_checks = needs_fresh_checks(job, row);
     html! {
         h2 { (phase(job, lang)) }
-        @if parallel {
-            @if let Some(route) = job.automatic_route {
-                p {
-                    (tr(lang, "Automatic start after repeated SSH and VPN timeouts from probe route",
-                        "Автозапуск после повторных тайм-аутов SSH и VPN с маршрута проверки")) " " (route)
-                }
-            } @else {
-                p { (tr(lang, "Manual start", "Ручной запуск")) }
+        @if let Some(route) = job.automatic_route {
+            p {
+                (tr(lang, "Automatic start after repeated SSH and VPN timeouts from probe route",
+                    "Автозапуск после повторных тайм-аутов SSH и VPN с маршрута проверки")) " " (route)
             }
-            p { (tr(lang, "Original VPS ID", "ID исходного VPS")) " " code { (job.source_vps) } }
-            @if let Some(id) = &job.candidate_vps {
-                p { (tr(lang, "Candidate VPS ID", "ID нового VPS")) " " code { (id) } }
-            }
-            @if job.first_request.is_some() {
-                p {
-                    (tr(lang, "Order attempt name", "Имя попытки заказа")) " " code { (job.name) } " · "
-                    @if clouding {
+        } @else {
+            p { (tr(lang, "Manual start", "Ручной запуск")) }
+        }
+        p { (tr(lang, "Original VPS ID", "ID исходного VPS")) " " code { (job.source_vps) } }
+        @if let Some(id) = &job.candidate_vps {
+            p { (tr(lang, "Candidate VPS ID", "ID нового VPS")) " " code { (id) } }
+        } @else if let Some(id) = &job.serverspace_create_vps {
+            p { (tr(lang, "VPS ID reported by Serverspace, awaiting confirmation", "ID VPS от Serverspace, ожидает подтверждения")) " " code { (id) } }
+        }
+        @if job.first_request.is_some() || can_approve_held_order(job, row) {
+            p {
+                (tr(lang, "Order attempt name", "Имя попытки заказа")) " " code { (job.name) } " · "
+                @match provider {
+                    Some(Provider::Clouding) => {
                         a href="https://panel.clouding.io/" {
                             (tr(lang, "Open Clouding console", "Открыть панель Clouding"))
                         }
-                    } @else {
+                    }
+                    Some(Provider::Serverspace) => {
                         a href="https://my.serverspace.io/" {
                             (tr(lang, "Open Serverspace console", "Открыть панель Serverspace"))
                         }
                     }
+                    Some(Provider::ServersCamp) => {
+                        a href="https://platform.serverscamp.com/" {
+                            (tr(lang, "Open ServersCamp console", "Открыть панель ServersCamp"))
+                        }
+                    }
+                    None => {}
                 }
             }
-            @if let Some(id) = &job.create_action_id {
-                p { (tr(lang, "Create action ID", "ID операции создания")) " " code { (id) } }
-            }
-            @if let Some(id) = &job.retire_action_id {
-                p { (tr(lang, "Retirement action ID", "ID операции удаления")) " " code { (id) } }
-            }
+        }
+        @if let Some(id) = &job.create_action_id {
+            p { (tr(lang, "Create action ID", "ID операции создания")) " " code { (id) } }
+        }
+        @if let Some(id) = &job.retire_action_id {
+            p { (tr(lang, "Retirement action ID", "ID операции удаления")) " " code { (id) } }
         }
         p {
             (tr(lang, "Plan", "Тариф")) " " (job.plan) " · "
@@ -216,9 +232,22 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
                     "Узел временно скрыт из новых ответов подписки."))
             }
         }
+        @if let Some(error) = &job.restore_error {
+            p.ed-alert.ed-alert--warn role="status" {
+                (tr(lang, "DNS restoration will retry automatically.", "Восстановление DNS повторится автоматически."))
+                " " (error)
+            }
+        }
+        @if fresh_checks {
+            p.ed-alert.ed-alert--warn role="status" { (fresh_checks_message(lang)) }
+        }
         @if let Some(error) = &job.error {
-            p.ed-alert.ed-alert--warn role="status" { (error) }
-            @if row.active && !unresolved {
+            @if error != super::PURCHASE_APPROVAL_REQUIRED || !can_approve_held_order(job, row) {
+                p.ed-alert.ed-alert--warn role="status" { (error) }
+            }
+        }
+        @if job.error.is_some() || fresh_checks {
+            @if row.active && job.phase != Phase::RestoreDns && !unresolved && !expired && !fresh_checks && !job.needs_purchase_approval() {
                 form method="post" action=(&destination) {
                     input type="hidden" name="action" value="resume";
                     input type="hidden" name="attempt" value=(&job.create_key);
@@ -227,8 +256,7 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
                     }
                 }
             }
-            @if provider == Some(Provider::ServersCamp)
-                && job.phase == Phase::Create && job.quota_blocked && !job.delete_first {
+            @if can_switch_to_one_slot(job, row) {
                 form method="post" action=(&destination) {
                     input type="hidden" name="action" value="one-slot";
                     input type="hidden" name="attempt" value=(&job.create_key);
@@ -241,17 +269,32 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
                     }
                 }
             }
-            @if provider == Some(Provider::ServersCamp)
-                && job.phase == Phase::Create && order_expired(job) {
-                form method="post" action=(&destination) {
-                    input type="hidden" name="action" value="retry-expired";
+            @if expired {
+                form.ed-form method="post" action=(&destination) autocomplete="off" {
+                    input type="hidden" name="action" value="resolve-expired";
                     input type="hidden" name="attempt" value=(&job.create_key);
                     p.ed-form-hint {
-                        (tr(lang, "The retry window ended. Verify the previous order in the provider console. If the VPS list contains the candidate, this action will resume it.",
-                            "Срок повтора истёк. Сверьте предыдущий заказ в панели провайдера. Если кандидат есть в списке VPS, операция продолжится с ним."))
+                        (tr(lang, "The retry window ended. If vpnctl finds this VPS, it will resume the existing replacement.",
+                            "Срок повтора истёк. Если vpnctl найдёт этот VPS, он продолжит текущую замену."))
                     }
-                    button.ed-abtn.ed-abtn--danger type="submit" {
-                        (tr(lang, "Authorize a new order if the previous VPS is absent", "Разрешить новый заказ при отсутствии прежнего VPS"))
+                    (absence_confirmation(lang))
+                    fieldset {
+                        legend { (tr(lang, "If the VPS is absent", "Если VPS отсутствует")) }
+                        @if !row.held {
+                            label {
+                                input type=(if fresh_checks { "checkbox" } else { "radio" }) name="resolution" value="close-expired" required;
+                                " " (tr(lang, "Close the attempt and disable automatic starts", "Закрыть попытку и выключить автозапуск"))
+                            }
+                        }
+                        @if !fresh_checks {
+                            label {
+                                input type=(if row.held { "checkbox" } else { "radio" }) name="resolution" value="retry-expired" required;
+                                " " (tr(lang, "Authorize a new paid order", "Разрешить новый платный заказ"))
+                            }
+                        }
+                    }
+                    button.ed-abtn.ed-abtn--primary type="submit" {
+                        (tr(lang, "Confirm selection", "Подтвердить выбор"))
                     }
                 }
             }
@@ -280,45 +323,33 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
                     }
                 }
             }
-        } @else if row.active {
+        } @else if row.active && !job.needs_purchase_approval() {
             p { (tr(lang, "You can close this page while the task is running.", "Операция продолжится, если закрыть эту страницу.")) }
             a.ed-abtn.ed-abtn--secondary href=(&destination) {
                 (tr(lang, "Refresh status", "Обновить статус"))
             }
         }
-        @if row.active && unresolved {
+        @if row.active && (unresolved || (fresh_checks && job.first_request.is_some())) {
             form method="post" action=(&destination) {
                 input type="hidden" name="action" value="read-back";
                 input type="hidden" name="attempt" value=(&job.create_key);
                 button.ed-abtn.ed-abtn--primary type="submit" {
-                    @if clouding {
+                    @if fresh_checks {
+                        (tr(lang, "Check ServersCamp for this order", "Проверить заказ в ServersCamp"))
+                    } @else if clouding {
                         (tr(lang, "Check Clouding for this order", "Проверить заказ в Clouding"))
                     } @else {
                         (tr(lang, "Check Serverspace for this order", "Проверить заказ в Serverspace"))
                     }
                 }
             }
+        }
+        @if row.active && unresolved {
             @if can_abandon_order(job, row) {
                 form.ed-form method="post" action=(&destination) {
                     input type="hidden" name="action" value=(if clouding { "abandon-clouding" } else { "abandon-serverspace" });
                     input type="hidden" name="attempt" value=(&job.create_key);
-                    @if !clouding {
-                        label {
-                            (tr(lang, "Order attempt name", "Имя попытки заказа"))
-                            input.ed-field type="text" name="attempt_name" autocomplete="off" required;
-                        }
-                    }
-                    label {
-                        input type="checkbox" name="confirmed_absent" value="1" required;
-                        " "
-                        @if clouding {
-                            (tr(lang, "I checked the Clouding console and confirmed there is no VPS for this attempt.",
-                                "Я проверил панель Clouding и подтвердил, что VPS для этой попытки отсутствует."))
-                        } @else {
-                            (tr(lang, "I checked the Serverspace console and confirmed there is no VPS for this attempt.",
-                                "Я проверил панель Serverspace и подтвердил, что VPS для этой попытки отсутствует."))
-                        }
-                    }
+                    (absence_confirmation(lang))
                     p.ed-form-hint {
                         @if clouding {
                             (tr(lang, "vpnctl checks Clouding again. If it finds the VPS, replacement resumes. If the VPS is absent, vpnctl closes the attempt and turns off automatic starts.",
@@ -352,6 +383,20 @@ fn status(job: &Job, row: &ServersCampJob, lang: Locale) -> Markup {
                     (tr(lang, "Cancel replacement", "Отменить замену"))
                 }
             }
+        }
+    }
+}
+
+fn absence_confirmation(lang: Locale) -> Markup {
+    html! {
+        label {
+            (tr(lang, "Enter the exact order attempt name shown above", "Введите точное имя попытки заказа, указанное выше"))
+            input.ed-field type="text" name="attempt_name" autocomplete="off" spellcheck="false" required;
+        }
+        label {
+            input type="checkbox" name="confirmed_absent" value="1" required;
+            " " (tr(lang, "I verified in the original provider account or with support that no VPS exists for this attempt and no pending request can still create one.",
+                "Я проверил в исходной учётной записи или через поддержку провайдера, что VPS для этой попытки отсутствует и ожидающий запрос уже не сможет его создать."))
         }
     }
 }
@@ -402,7 +447,86 @@ fn can_cancel(job: &Job, row: &ServersCampJob) -> bool {
         && job.candidate_vps.is_none()
         && (job.phase == Phase::Preflight
             || job.phase == Phase::Create
-                && (job.first_request.is_none() || job.quota_blocked || order_expired(job)))
+                && (job.first_request.is_none() || unexpired_quota_order(job, row)))
+}
+
+fn needs_fresh_checks(job: &Job, row: &ServersCampJob) -> bool {
+    row.active
+        && !row.held
+        && job.phase == Phase::Create
+        && job.candidate_vps.is_none()
+        && Provider::from_hoster(&job.source.hoster) == Some(Provider::ServersCamp)
+        && job.automatic_route.is_some()
+        && job.automatic_ports.is_empty()
+}
+
+fn fresh_checks_message(lang: Locale) -> &'static str {
+    tr(
+        lang,
+        "This automatic replacement has no record of which VPN ports timed out. A new order or one-slot replacement requires fresh outage checks.",
+        "Для этой автоматической замены не сохранились данные о том, какие порты VPN не ответили. Для нового заказа или замены с одним слотом нужно заново проверить доступность узла.",
+    )
+}
+
+fn unexpired_quota_order(job: &Job, row: &ServersCampJob) -> bool {
+    row.active
+        && !row.held
+        && Provider::from_hoster(&job.source.hoster) == Some(Provider::ServersCamp)
+        && job.phase == Phase::Create
+        && job.quota_blocked
+        && !job.delete_first
+        && !order_expired(job)
+}
+
+fn can_switch_to_one_slot(job: &Job, row: &ServersCampJob) -> bool {
+    unexpired_quota_order(job, row) && !needs_fresh_checks(job, row)
+}
+
+fn can_close_expired_serverscamp(job: &Job, row: &ServersCampJob) -> bool {
+    row.active
+        && job.candidate_vps.is_none()
+        && Provider::from_hoster(&job.source.hoster) == Some(Provider::ServersCamp)
+        && job.phase == Phase::Create
+        && order_expired(job)
+}
+
+fn can_approve_held_order(job: &Job, row: &ServersCampJob) -> bool {
+    row.active
+        && row.held
+        && job.needs_purchase_approval()
+        && job.source_confirmed
+        && job.source_delete_intent
+        && job.candidate_vps.is_none()
+        && Provider::from_hoster(&job.source.hoster) == Some(Provider::ServersCamp)
+}
+
+fn held_order_form(job: &Job, lang: Locale, secret: &str) -> Markup {
+    let Ok(fingerprint) = plan_fingerprint(secret, job) else {
+        return html! {
+            p.ed-alert.ed-alert--warn { (tr(lang, "Could not verify the replacement plan.", "Не удалось проверить план замены.")) }
+        };
+    };
+    html! {
+        form.ed-form method="post" action=(path(&job.source.id)) autocomplete="off" {
+            input type="hidden" name="action" value="authorize-held-order";
+            input type="hidden" name="attempt" value=(&job.create_key);
+            input type="hidden" name="attempt_name" value=(&job.name);
+            input type="hidden" name="plan_fingerprint" value=(fingerprint);
+            p.ed-alert.ed-alert--warn role="status" {
+                (tr(lang,
+                    "The original VPS was removed. This automatic job has no saved VPN port checks. Delivery stays on hold until the replacement is verified.",
+                    "Исходный VPS удалён. Для этой автоматической замены не сохранились результаты проверки портов VPN. Узел скрыт из подписок до проверки нового VPS."))
+            }
+            label {
+                input type="checkbox" name="resolution" value="approve-purchase" required;
+                " " (tr(lang, "I authorize one paid order for", "Я разрешаю один платный заказ по тарифу"))
+                " " (job.plan) " · " (price(job, lang))
+            }
+            button.ed-abtn.ed-abtn--danger type="submit" {
+                (tr(lang, "Approve paid replacement", "Подтвердить платную замену"))
+            }
+        }
+    }
 }
 
 pub(crate) async fn view(
@@ -471,7 +595,12 @@ pub(crate) async fn view(
                     "Для замены нужен свободный слот в Serverspace. Исходный VPS остаётся в подписках, пока замена не пройдёт проверку."))
             }
         }
-        @if let Some((job, row)) = existing.as_ref() { (status(job, row, lang)) }
+        @if let Some((job, row)) = existing.as_ref() {
+            (status(job, row, lang))
+            @if can_approve_held_order(job, row) {
+                (held_order_form(job, lang, &state.admin_session_secret))
+            }
+        }
         @if automatic_enabled {
             p { (tr(lang, "Automatic replacement is enabled.", "Автоматическая замена включена.")) }
             form method="post" action=(path(&id)) {
@@ -558,13 +687,30 @@ pub(crate) async fn view(
         .into_response()
 }
 
+fn unique_field(body: &str, key: &str) -> Option<String> {
+    let mut values = url::form_urlencoded::parse(body.as_bytes())
+        .filter_map(|(name, value)| (name == key).then_some(value));
+    let value = values.next()?;
+    values.next().is_none().then(|| value.into_owned())
+}
+
+fn expired_resolution(body: &str, held: bool) -> Option<&'static str> {
+    match unique_field(body, "resolution").as_deref() {
+        Some("retry-expired") => Some("retry-expired"),
+        Some("close-expired") if !held => Some("close-expired"),
+        _ => None,
+    }
+}
+
 pub(crate) async fn submit(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: String,
 ) -> Response {
     let id = ServerId(id);
-    let action = form_field(&body, "action");
+    let lang = Locale::from_request(&headers);
+    let action = unique_field(&body, "action");
     if action.as_deref() == Some("disable-auto") {
         return match disable_automatic(&state, &id).await {
             Ok(()) => Redirect::to(&path(&id)).into_response(),
@@ -651,7 +797,8 @@ pub(crate) async fn submit(
             | "one-slot"
             | "discard"
             | "cancel"
-            | "retry-expired"
+            | "resolve-expired"
+            | "authorize-held-order"
             | "read-back"
             | "abandon-clouding"
             | "abandon-serverspace"),
@@ -662,29 +809,71 @@ pub(crate) async fn submit(
             let Ok(mut job) = decode(&row) else {
                 return bad_request("The saved replacement could not be read.");
             };
-            if form_field(&body, "attempt").as_deref() != Some(&job.create_key) {
-                return bad_request("The replacement attempt changed. Reload its status.");
+            if unique_field(&body, "attempt").as_deref() != Some(&job.create_key) {
+                return bad_request(tr(
+                    lang,
+                    "The replacement attempt changed. Reload its status.",
+                    "Попытка замены изменилась. Обновите страницу статуса.",
+                ));
             }
-            if action == "abandon-clouding"
-                && form_field(&body, "confirmed_absent").as_deref() != Some("1")
+            if matches!(
+                action,
+                "abandon-clouding" | "abandon-serverspace" | "resolve-expired"
+            ) && (unique_field(&body, "confirmed_absent").as_deref() != Some("1")
+                || unique_field(&body, "attempt_name").as_deref() != Some(job.name.as_str()))
             {
-                return bad_request(
-                    "Confirm that the Clouding console has no VPS for this attempt.",
-                );
+                return bad_request(tr(
+                    lang,
+                    "Confirm that the VPS is absent and enter the exact saved order attempt name.",
+                    "Подтвердите отсутствие VPS и введите точное имя сохранённой попытки заказа.",
+                ));
             }
-            if action == "abandon-serverspace"
-                && (form_field(&body, "confirmed_absent").as_deref() != Some("1")
-                    || form_field(&body, "attempt_name").as_deref() != Some(job.name.as_str()))
-            {
-                return bad_request(
-                    "Confirm absence and enter the exact saved Serverspace attempt name.",
-                );
+            if action == "authorize-held-order" {
+                if !can_approve_held_order(&job, &row)
+                    || unique_field(&body, "attempt_name").as_deref() != Some(job.name.as_str())
+                    || !plan_fingerprint(&state.admin_session_secret, &job).is_ok_and(|current| {
+                        unique_field(&body, "plan_fingerprint").is_some_and(|approved| {
+                            bool::from(approved.as_bytes().ct_eq(current.as_bytes()))
+                        })
+                    })
+                {
+                    return bad_request(tr(
+                        lang,
+                        "The order or quote changed. Reload the replacement page.",
+                        "Заказ или цена изменились. Обновите страницу замены.",
+                    ));
+                }
+                if unique_field(&body, "resolution").as_deref() != Some("approve-purchase") {
+                    return bad_request(tr(
+                        lang,
+                        "Confirm the paid order for this attempt.",
+                        "Подтвердите платный заказ для этой попытки.",
+                    ));
+                }
             }
-            if let Err(error) = recover(&state, &row, &mut job, action).await {
+            let action = if action == "resolve-expired" {
+                let Some(choice) = expired_resolution(&body, row.held) else {
+                    return bad_request(tr(
+                        lang,
+                        "Choose an action for the expired order attempt.",
+                        "Выберите действие для попытки заказа с истёкшим сроком.",
+                    ));
+                };
+                choice
+            } else {
+                action
+            };
+            if let Err(error) = recover(&state, &row, &mut job, action, lang).await {
                 return bad_request(&error.to_string());
             }
         }
-        _ => return bad_request("Choose a replacement action shown on the setup page."),
+        _ => {
+            return bad_request(tr(
+                lang,
+                "Choose a replacement action shown on the setup page.",
+                "Выберите действие для замены на странице настройки.",
+            ));
+        }
     }
     Redirect::to(&path(&id)).into_response()
 }
@@ -702,20 +891,29 @@ async fn recover(
     row: &ServersCampJob,
     job: &mut Job,
     action: &str,
+    lang: Locale,
 ) -> anyhow::Result<()> {
     let provider = Provider::from_hoster(&job.source.hoster);
-    let serverscamp = provider == Some(Provider::ServersCamp);
     let serverspace = provider == Some(Provider::Serverspace);
     let parallel = requires_parallel(provider);
+    let fresh_checks = needs_fresh_checks(job, row);
     let allowed = match action {
         "cancel" => can_cancel(job, row),
-        "one-slot" => {
-            serverscamp && job.phase == Phase::Create && job.quota_blocked && !job.delete_first
-        }
-        "retry-expired" => serverscamp && job.phase == Phase::Create && order_expired(job),
+        "one-slot" => can_switch_to_one_slot(job, row),
+        "authorize-held-order" => can_approve_held_order(job, row),
+        "retry-expired" => !fresh_checks && can_close_expired_serverscamp(job, row),
+        "close-expired" => !row.held && can_close_expired_serverscamp(job, row),
         "discard" => can_discard(job, row),
-        "resume" => !parallel_order_unresolved(job),
-        "read-back" => parallel_order_unresolved(job),
+        "resume" => {
+            job.phase != Phase::RestoreDns
+                && !fresh_checks
+                && !job.needs_purchase_approval()
+                && !parallel_order_unresolved(job)
+                && !can_close_expired_serverscamp(job, row)
+        }
+        "read-back" => {
+            parallel_order_unresolved(job) || (fresh_checks && job.first_request.is_some())
+        }
         "abandon-clouding" => provider == Some(Provider::Clouding) && can_abandon_order(job, row),
         "abandon-serverspace" => serverspace && can_abandon_order(job, row),
         _ => false,
@@ -724,9 +922,19 @@ async fn recover(
         allowed
             && (matches!(
                 action,
-                "cancel" | "read-back" | "abandon-clouding" | "abandon-serverspace"
-            ) || job.error.is_some()),
-        "This action is unavailable at the current replacement step."
+                "cancel"
+                    | "read-back"
+                    | "abandon-clouding"
+                    | "abandon-serverspace"
+                    | "authorize-held-order"
+            ) || job.error.is_some()
+                || (fresh_checks && action == "close-expired")),
+        "{}",
+        if fresh_checks {
+            fresh_checks_message(lang)
+        } else {
+            "This action is unavailable at the current replacement step."
+        }
     );
     if matches!(
         action,
@@ -737,6 +945,16 @@ async fn recover(
             return save(state, row, job, row.held).await;
         }
         if action == "read-back" {
+            if fresh_checks {
+                anyhow::bail!(
+                    "{}",
+                    tr(
+                        lang,
+                        "ServersCamp does not list a VPS for this attempt yet. Check the ServersCamp console before closing it.",
+                        "В ServersCamp пока нет VPS для этой попытки. Перед закрытием попытки проверьте панель ServersCamp."
+                    )
+                );
+            }
             if serverspace {
                 anyhow::bail!(
                     "Serverspace has not confirmed a VPS for this attempt. Check the Serverspace console and refresh the replacement page."
@@ -753,8 +971,10 @@ async fn recover(
             );
         }
     }
-    if matches!(action, "cancel" | "one-slot" | "retry-expired")
-        && job.phase == Phase::Create
+    if matches!(
+        action,
+        "cancel" | "one-slot" | "retry-expired" | "close-expired"
+    ) && job.phase == Phase::Create
         && job.first_request.is_some()
         && reconcile_order(job, &client(&job.source).await?).await?
     {
@@ -763,11 +983,12 @@ async fn recover(
     if action == "discard" {
         ensure_unowned_candidate_ip(state, job.candidate_ip).await?;
     }
-    if parallel
-        && matches!(
-            action,
-            "discard" | "abandon-clouding" | "abandon-serverspace"
-        )
+    if action == "close-expired"
+        || (parallel
+            && matches!(
+                action,
+                "discard" | "abandon-clouding" | "abandon-serverspace"
+            ))
     {
         disable_automatic(state, &row.server_id).await?;
     }
@@ -791,9 +1012,18 @@ async fn recover(
             reset_order(job);
             job.phase = Phase::Preflight;
         }
-        "retry-expired" => reset_order(job),
+        "authorize-held-order" => job.approved_purchase_key = Some(job.create_key.clone()),
+        "retry-expired" => {
+            reset_order(job);
+            if job.needs_purchase_approval() {
+                // The paid retry was explicitly selected for this new attempt.
+                job.approved_purchase_key = Some(job.create_key.clone());
+            }
+        }
         "discard" => job.phase = Phase::Discard,
-        "abandon-clouding" | "abandon-serverspace" => job.phase = Phase::Cancelled,
+        "abandon-clouding" | "abandon-serverspace" | "close-expired" => {
+            job.phase = Phase::Cancelled
+        }
         _ => {
             job.quota_blocked = false;
             if job.phase == Phase::Wait {
@@ -869,6 +1099,9 @@ mod tests {
                 .into_string()
                 .contains("closes the attempt and turns off automatic starts")
         );
+        let html = status(&job, &row, Locale::Ru).into_string();
+        assert!(html.contains("name=\"attempt_name\""));
+        assert!(html.contains("ожидающий запрос уже не сможет его создать"));
         row.active = false;
         assert!(!can_abandon_order(&job, &row));
         row.active = true;
@@ -889,7 +1122,207 @@ mod tests {
         job.phase = Phase::Create;
         job.source.hoster = "ServersCamp".into();
         assert!(!can_abandon_order(&job, &row));
+        assert!(!can_cancel(&job, &row));
+    }
+
+    #[test]
+    fn expired_serverscamp_order_shows_the_exact_attempt_and_explicit_spending_choice() {
+        let (mut job, mut row) = clouding_fixture();
+        job.source.hoster = "ServersCamp".into();
+        job.first_request = Some(chrono::Utc::now().timestamp() - super::super::CREATE_WINDOW - 1);
+        job.error = Some("fixture order needs reconciliation".into());
+        job.quota_blocked = true;
+
+        let html = status(&job, &row, Locale::En).into_string();
+        assert!(html.contains(&job.name));
+        assert!(html.contains(&job.create_key));
+        assert!(html.contains("name=\"attempt_name\""));
+        assert!(html.contains("name=\"confirmed_absent\""));
+        assert!(
+            html.contains("type=\"radio\" name=\"resolution\" value=\"retry-expired\" required")
+        );
+        assert!(
+            html.contains("type=\"radio\" name=\"resolution\" value=\"close-expired\" required")
+        );
+        assert!(!html.contains("value=\"cancel\""));
+        assert!(!html.contains("value=\"resume\""));
+        assert!(!html.contains("value=\"one-slot\""));
+
+        row.held = true;
+        job.delete_first = true;
+        job.source_delete_intent = true;
+        let held = status(&job, &row, Locale::Ru).into_string();
+        assert!(held.contains("Разрешить новый платный заказ"));
+        assert!(
+            held.contains("type=\"checkbox\" name=\"resolution\" value=\"retry-expired\" required")
+        );
+        assert!(!held.contains("value=\"close-expired\""));
+        for markup in [html, held] {
+            assert!(markup.contains("name=\"action\" value=\"resolve-expired\""));
+            assert!(!markup.contains(" checked"));
+            assert_eq!(markup.matches("type=\"submit\"").count(), 1);
+            let (_, button) = markup.split_once("<button").unwrap();
+            let (attributes, _) = button.split_once('>').unwrap();
+            assert!(attributes.contains("type=\"submit\""));
+            assert!(!attributes.contains("name=") && !attributes.contains("value="));
+            assert_eq!(markup.matches("value=\"retry-expired\"").count(), 1);
+        }
+    }
+
+    #[test]
+    fn expired_order_requires_one_available_resolution() {
+        for held in [false, true] {
+            assert_eq!(
+                expired_resolution("resolution=retry-expired", held),
+                Some("retry-expired")
+            );
+            assert_eq!(
+                expired_resolution("resolution=close-expired", held),
+                (!held).then_some("close-expired")
+            );
+            assert_eq!(expired_resolution("confirmed_absent=1", held), None);
+            assert_eq!(
+                expired_resolution("resolution=retry-expired&resolution=close-expired", held),
+                None
+            );
+            assert_eq!(
+                expired_resolution("resolution=retry-expired&%72esolution=close-expired", held),
+                None
+            );
+            assert_eq!(
+                expired_resolution("%72esolution=retry-expired&resolution=retry-expired", held),
+                None
+            );
+            assert_eq!(
+                expired_resolution("%72esolution=retry%2Dexpired", held),
+                Some("retry-expired")
+            );
+        }
+    }
+
+    #[test]
+    fn unexpired_quota_rejection_keeps_the_manual_one_slot_option() {
+        let (mut job, row) = clouding_fixture();
+        job.source.hoster = "ServersCamp".into();
+        job.first_request = Some(chrono::Utc::now().timestamp());
+        job.quota_blocked = true;
+        job.error = Some("fixture quota rejection".into());
+        assert!(can_switch_to_one_slot(&job, &row));
         assert!(can_cancel(&job, &row));
+        let html = status(&job, &row, Locale::En).into_string();
+        assert!(html.contains("value=\"one-slot\""));
+        assert!(!html.contains("value=\"resolve-expired\""));
+    }
+
+    #[tokio::test]
+    async fn unheld_legacy_orders_keep_read_back_and_exit_without_resetting_the_attempt() {
+        use super::super::tests::{job_state, queued_job};
+        use axum::http::StatusCode;
+
+        for expired in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut job = queued_job();
+            job.source.id = ServerId("fixture-legacy-order-controls".into());
+            job.automatic_route = Some(std::net::Ipv4Addr::new(198, 51, 100, 2));
+            job.quota_blocked = !expired;
+            job.error = Some("fixture paused order".into());
+            if expired {
+                job.first_request =
+                    Some(chrono::Utc::now().timestamp() - super::super::CREATE_WINDOW - 60);
+            }
+            let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+            for (lang, reason) in [
+                (Locale::En, "fresh outage checks"),
+                (Locale::Ru, "заново проверить доступность узла"),
+            ] {
+                let html = status(&job, &row, lang).into_string();
+                assert!(html.contains(reason));
+                assert!(html.contains("value=\"read-back\""));
+                assert!(!html.contains("value=\"resume\""));
+                assert!(!html.contains("value=\"one-slot\""));
+                assert!(!html.contains("value=\"retry-expired\""));
+                if expired {
+                    assert!(html.contains("name=\"attempt_name\""));
+                    assert!(html.contains("name=\"confirmed_absent\""));
+                    assert!(html.contains(
+                        "type=\"checkbox\" name=\"resolution\" value=\"close-expired\" required"
+                    ));
+                    assert!(!html.contains("value=\"cancel\""));
+                } else {
+                    assert!(html.contains("value=\"cancel\""));
+                    assert!(!html.contains("value=\"resolve-expired\""));
+                }
+            }
+
+            let blocked = if expired {
+                format!(
+                    "action=resolve-expired&confirmed_absent=1&attempt_name={}&resolution=retry-expired",
+                    job.name
+                )
+            } else {
+                "action=one-slot".to_owned()
+            };
+            for (action, locale) in [
+                (blocked.as_str(), Locale::Ru),
+                ("action=resume", Locale::En),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "cookie",
+                    format!("vpnctl_lang={}", locale.cookie_value())
+                        .parse()
+                        .unwrap(),
+                );
+                let response = submit(
+                    State(state.clone()),
+                    Path(job.source.id.0.clone()),
+                    headers,
+                    format!("{action}&attempt={}", job.create_key),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert!(
+                    std::str::from_utf8(&body)
+                        .unwrap()
+                        .contains(fresh_checks_message(locale))
+                );
+                let saved = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+                assert!(!saved.held && saved.data == row.data);
+            }
+
+            job.automatic_ports = vec![443];
+            let valid = status(&job, &row, Locale::En).into_string();
+            assert!(!valid.contains("fresh outage checks"));
+            assert!(valid.contains(if expired {
+                "value=\"retry-expired\""
+            } else {
+                "value=\"one-slot\""
+            }));
+            writer.abort();
+        }
+    }
+
+    #[test]
+    fn held_legacy_order_keeps_explicit_paid_recovery() {
+        let (mut job, mut row) = clouding_fixture();
+        job.source.hoster = "ServersCamp".into();
+        job.automatic_route = Some(std::net::Ipv4Addr::new(198, 51, 100, 2));
+        job.source_confirmed = true;
+        job.delete_first = true;
+        job.source_delete_intent = true;
+        job.error = Some("fixture paused order".into());
+        row.held = true;
+        assert!(can_approve_held_order(&job, &row));
+        job.first_request = Some(chrono::Utc::now().timestamp() - super::super::CREATE_WINDOW - 60);
+        let html = status(&job, &row, Locale::En).into_string();
+        assert!(
+            html.contains("type=\"checkbox\" name=\"resolution\" value=\"retry-expired\" required")
+        );
+        assert!(!html.contains("value=\"close-expired\""));
+        assert!(!html.contains("fresh outage checks"));
     }
 
     #[test]

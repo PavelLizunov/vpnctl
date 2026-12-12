@@ -26,11 +26,10 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
             (tr(lang, "Connect a server ", "Подключение сервера ")) em { (tr(lang, "over SSH", "по SSH")) }
         }
         p.ed-art-deck {
-            (tr(lang, "The daemon will SSH in as the user below", "Демон зайдёт по SSH под указанным ниже пользователем"))
             (tr(
                 lang,
-                ", push its key, install fail2ban + sing-box, render the config, and prove the service is live — all on the next screen. SSH hardening (non-root user, sshd lockdown) is not part of this wizard yet.",
-                ", запушит свой ключ, установит fail2ban + sing-box, отрендерит конфиг и проверит что сервис живёт — всё это на следующем экране. SSH-hardening (non-root пользователь, lockdown sshd) пока не входит в этот мастер.",
+                "Enter the address and SSH account from your hosting provider. On the next screen, the wizard installs fail2ban and sing-box, applies the VPN configuration and checks that the service starts. SSH server settings are kept.",
+                "Укажите адрес и учётную запись SSH, выданные хостером. На следующем шаге мастер установит fail2ban и sing-box, применит настройки VPN и проверит запуск сервиса. Настройки SSH на сервере сохранятся.",
             ))
         }
 
@@ -62,27 +61,27 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
                     (tr(lang, "address", "адрес"))
                 }
                 input id="address" name="address" type="text" required="required"
-                      placeholder="198.51.100.42 or vpn-de1.example.org"
+                      placeholder=(tr(lang, "198.51.100.42 or vpn-de1.example.org", "198.51.100.42 или vpn-de1.example.org"))
                       autocomplete="off" autocapitalize="none" spellcheck="false"
                       pattern="[A-Za-z0-9.:_\\-]+"
                       title=(tr(
                           lang,
-                          "IPv4, IPv6 or hostname — no shell metacharacters",
-                          "IPv4, IPv6 или хост — без shell-метасимволов",
+                          "IPv4, IPv6 or hostname",
+                          "IPv4, IPv6 или имя сервера",
                       ))
                       style="padding: 6px 10px; border: 1px solid var(--rule-s); background: var(--paper); font-family: var(--mono); font-size: 13px; color: var(--ink);";
                 p style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
                     (tr(
                         lang,
                         "DigitalOcean droplets must keep SSH on port 22 (Cloud Firewall blocks the rest). The wizard connects on the port you enter and keeps it — no automatic port change.",
-                        "Дроплеты DigitalOcean должны держать SSH на 22 (Cloud Firewall блокирует остальное). Мастер подключается на введённый порт и оставляет его — порт автоматически не меняется.",
+                        "Для серверов DigitalOcean обычно нужен порт SSH 22. Мастер подключится на указанный порт.",
                     ))
                 }
             }
             div style="display: flex; flex-direction: column; gap: 4px;" {
                 label for="ssh_user"
                       style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase;" {
-                    (tr(lang, "ssh user (default root)", "ssh пользователь (по умолчанию root)"))
+                    (tr(lang, "SSH user (default root)", "Пользователь SSH (по умолчанию root)"))
                 }
                 input id="ssh_user" name="ssh_user" type="text" value="root"
                       autocomplete="username" autocapitalize="none" spellcheck="false"
@@ -102,17 +101,17 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
                       style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase;" {
                     (tr(lang, "SSH password (optional)", "SSH-пароль (необязательно)"))
                 }
-                input id="root_password" name="root_password" type="password"
+                input id="root_password" name="root_password" type="password" aria-describedby="wizard-ssh-auth-help"
                       autocomplete="new-password"
                       style="padding: 6px 10px; border: 1px solid var(--rule-s); background: var(--paper); font-family: var(--mono); font-size: 13px; color: var(--ink);";
-                p style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
+                p #wizard-ssh-auth-help style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
                     (tr(
                         lang,
-                        "Leave blank to use the daemon's deploy key or a configured reference SSH key. If neither key is authorized, add the public deploy key for the SSH user through your hosting provider's console.",
-                        "Оставь пустым для входа по ключу деплоя или настроенному резервному SSH-ключу. Если сервер не принимает ни один из этих ключей, добавь публичный ключ деплоя для указанного пользователя через консоль хостера.",
+                        "Leave the password blank if the server accepts the panel’s SSH key or a configured fallback key. Otherwise enter the SSH password for the user above. If your provider only allows key login, add the panel’s public key for that user through the provider’s console.",
+                        "Оставьте пароль пустым, если сервер принимает SSH-ключ панели или настроенный резервный ключ. Иначе введите SSH-пароль указанного пользователя. Если хостер разрешает вход только по ключу, добавьте публичный ключ панели для этого пользователя через консоль хостера.",
                     ))
-                    " " a href="/admin/settings#deploy-ssh-key" target="_blank" rel="noopener" {
-                        (tr(lang, "View public deploy key", "Посмотреть публичный ключ деплоя"))
+                    " " a href="/admin/settings/system#deploy-ssh-key" target="_blank" rel="noopener" {
+                        (tr(lang, "View the panel’s public SSH key", "Посмотреть публичный SSH-ключ панели"))
                     }
                 }
                 p style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
@@ -124,7 +123,7 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
             div style="display: flex; flex-direction: column; gap: 4px;" {
                 label for="ssh_port"
                       style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase;" {
-                    (tr(lang, "ssh port (optional, default 22)", "ssh порт (опционально, по умолч. 22)"))
+                    (tr(lang, "SSH port (optional, default 22)", "Порт SSH (по умолчанию 22)"))
                 }
                 input id="ssh_port" name="ssh_port" type="text" inputmode="numeric"
                       placeholder="22"
@@ -133,12 +132,12 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
                       title=(tr(lang, "leave blank for 22; Cloudzy ships 2222", "оставь пусто для 22; у Cloudzy — 2222"))
                       style="padding: 6px 10px; border: 1px solid var(--rule-s); background: var(--paper); font-family: var(--mono); font-size: 13px; color: var(--ink); max-width: 140px;";
                 p style="font-family: var(--serif); font-style: italic; font-size: 11px; color: var(--mute); margin: 0;" {
-                    (tr(lang, "Leave blank for 22 (the common case). Cloudzy is ", "Оставь пусто для 22 (обычный случай). Cloudzy — это "))
+                    (tr(lang, "Leave blank for 22 (the common case). Cloudzy is ", "Для порта 22 оставьте поле пустым. Cloudzy обычно использует порт "))
                     span.ed-mono { "2222" }
                     (tr(
                         lang,
-                        "; check the hoster's panel if SSH connect-fails on the next screen.",
-                        "; проверь панель хостера если SSH-коннект упадёт на следующем экране.",
+                        ". If the connection fails, check the port in your hosting provider’s console.",
+                        ". Если подключение не удастся, проверьте порт в панели хостера.",
                     ))
                 }
             }
@@ -146,10 +145,10 @@ pub(crate) async fn wizard_new(headers: HeaderMap, State(state): State<AppState>
                 button.ed-btn-primary type="submit" disabled[callsigns.is_empty()]
                        title=(tr(
                            lang,
-                           "Validate inputs and continue to the bootstrap log",
-                           "Проверить ввод и продолжить к bootstrap-логу",
+                           "Check your entries and start server setup",
+                           "Проверить данные и начать настройку сервера",
                        )) {
-                    (icon("arrow-right")) (tr(lang, "continue", "продолжить"))
+                    (icon("arrow-right")) (tr(lang, "Start setup", "Начать настройку"))
                 }
                 a href="/admin/servers"
                   style="font-family: var(--mono); font-size: 11px; color: var(--mute); text-decoration: none; padding: 6px 8px;" {
@@ -286,19 +285,19 @@ pub(crate) async fn wizard_step2_stub(
         }
         div.ed-headrow {
             h1.ed-sumbar__h {
-                (crate::i18n::tr(lang, "Bootstrap ", "Bootstrap ")) em { (crate::i18n::tr(lang, "a fresh node", "свежую ноду")) }
+                (crate::i18n::tr(lang, "Set up ", "Настройка ")) em { (crate::i18n::tr(lang, "the server", "сервера")) }
             }
             span.ed-tip title=(crate::i18n::tr(
                 lang,
-                "Connects as the selected SSH user, checks the deploy key and installs it if needed, then installs and verifies the VPN service. Non-root users need passwordless sudo. The live log attaches once; bootstrap finishes server-side even if you close this tab.",
-                "Подключается под указанным SSH-пользователем, проверяет ключ деплоя и при необходимости устанавливает его, затем устанавливает и проверяет VPN-сервис. Пользователю не root нужен беспарольный sudo. Живой лог подключается один раз; настройка продолжится на сервере, даже если закрыть вкладку.",
+                "The wizard checks SSH access, installs the panel’s key if needed, and sets up and checks VPN. Setup continues if you close this tab.",
+                "Мастер проверит SSH-доступ, при необходимости установит ключ панели, затем настроит и проверит VPN. Настройка продолжится, если закрыть вкладку.",
             )) { (status("info", lang, "Information", "Информация")) }
             span style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
                 (session.address) ":" (session.ssh_port) " · " (session.ssh_user) " · " (ssh_auth)
             }
         }
 
-        div style="display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 20px; align-items: start; margin-top: 12px;" {
+        div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 20px; align-items: start; margin-top: 12px;" {
             div {
                 div.ed-art-eyebrow { (crate::i18n::tr(lang, "Target", "Цель")) }
                 table.ed-feed style="margin: 8px 0 16px;" {
@@ -307,9 +306,9 @@ pub(crate) async fn wizard_step2_stub(
                             tr { td.ed-grid__mut { (crate::i18n::tr(lang,"Callsign", "Позывной")) } td { (identity.callsign) } }
                             tr { td.ed-grid__mut { (crate::i18n::tr(lang,"Provider", "Хостер")) } td { (identity.hoster) } }
                         }
-                        tr { td.ed-grid__mut style="width: 90px;" { "host" } td { (session.address) ":" (session.ssh_port) } }
-                        tr { td.ed-grid__mut { "ssh user" } td { (session.ssh_user) " · " span.ed-grid__mut { (ssh_auth) } } }
-                        tr { td.ed-grid__mut { "kernels" } td.ed-grid__sm { "sing-box" } }
+                        tr { td.ed-grid__mut style="width: 90px;" { (crate::i18n::tr(lang, "Address", "Адрес")) } td style="overflow-wrap: anywhere;" { (session.address) ":" (session.ssh_port) } }
+                        tr { td.ed-grid__mut { (crate::i18n::tr(lang, "SSH user", "Пользователь SSH")) } td { (session.ssh_user) " · " span.ed-grid__mut { (ssh_auth) } } }
+                        tr { td.ed-grid__mut { (crate::i18n::tr(lang, "VPN software", "Программа VPN")) } td.ed-grid__sm { "sing-box" } }
                     }
                 }
                 div.ed-art-eyebrow { (crate::i18n::tr(lang, "Steps", "Шаги")) }
@@ -323,15 +322,15 @@ pub(crate) async fn wizard_step2_stub(
                                 }
                             }
                         };
-                        (step_row("setup", crate::i18n::tr(lang, "load deploy key", "загрузка deploy-ключа")))
+                        (step_row("setup", crate::i18n::tr(lang, "load panel SSH key", "загрузка SSH-ключа панели")))
                         (step_row("probe", crate::i18n::tr(lang, "check SSH login + sudo", "проверка SSH-входа + sudo")))
                         (step_row("fingerprint", crate::i18n::tr(lang, "pin host fingerprint", "сохранение отпечатка хоста")))
-                        (step_row("push-key", crate::i18n::tr(lang, "install deploy key", "установка deploy-ключа")))
-                        (step_row("verify-key", crate::i18n::tr(lang, "verify deploy key login", "проверка входа по deploy-ключу")))
+                        (step_row("push-key", crate::i18n::tr(lang, "install panel SSH key", "установка SSH-ключа панели")))
+                        (step_row("verify-key", crate::i18n::tr(lang, "verify key login", "проверка входа по SSH-ключу")))
                         (step_row("register", crate::i18n::tr(lang, "register server", "регистрация сервера")))
                         (step_row("secrets", crate::i18n::tr(lang, "mint protocol secrets", "создание секретов протоколов")))
                         (step_row("install", crate::i18n::tr(lang, "install kernels", "установка ядер")))
-                        (step_row("apply", crate::i18n::tr(lang, "apply config + start services", "применить конфиг + сервисы")))
+                        (step_row("apply", crate::i18n::tr(lang, "apply configuration and start services", "применение настроек и запуск сервисов")))
                     }
                 }
                 div style="margin-top: 12px;" {
@@ -343,14 +342,13 @@ pub(crate) async fn wizard_step2_stub(
             }
             div {
                 div.ed-art-eyebrow {
-                    (crate::i18n::tr(lang, "Live log", "Живой лог"))
-                    " " span.ed-grid__mut style="font-family: var(--mono); font-size: 10px;" { "SSE · autoscroll" }
+                    (crate::i18n::tr(lang, "Setup log", "Журнал настройки"))
                 }
                 pre id="wizard-log"
                     data-sse-autostart="/admin/servers/new/step-2/sse"
                     data-steps-box="wizard-steps"
-                    style="margin: 8px 0 0; padding: 14px 18px; border: 1px solid var(--rule); background: var(--paper-tint); font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--ink); height: 360px; overflow-y: auto; white-space: pre-wrap;" {
-                    (crate::i18n::tr(lang, "▸ connecting to the daemon…", "▸ подключение к демону…"))
+                    style="margin: 8px 0 0; padding: 14px 18px; border: 1px solid var(--rule); background: var(--paper-tint); font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--ink); height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;" {
+                    (crate::i18n::tr(lang, "▸ Starting setup…", "▸ Запуск настройки…"))
                 }
             }
         }

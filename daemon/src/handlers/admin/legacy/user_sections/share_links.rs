@@ -5,6 +5,7 @@ use maud::{Markup, html};
 
 use crate::AppState;
 use crate::handlers::admin::users::mask_secret;
+use crate::i18n::{Locale, tr};
 
 fn request_base(headers: &HeaderMap) -> String {
     let host = headers
@@ -52,15 +53,11 @@ pub(crate) fn qr_svg(url: &str) -> Markup {
                 .dark_color(svg::Color("#1a1611"))
                 .light_color(svg::Color("#f5efe6"))
                 .build();
-            let card_px = QR_DISPLAY_PX + 24;
-            let inner_style = format!(
-                "width: {QR_DISPLAY_PX}px; height: {QR_DISPLAY_PX}px; \
-                 display: flex; align-items: stretch;"
-            );
+            let card_px = QR_DISPLAY_PX + 26;
             let wrapper_style = format!(
                 "display: inline-block; padding: 12px; background: var(--paper); \
-                 border: 1px solid var(--rule); width: {card_px}px; height: {card_px}px; \
-                 box-sizing: border-box;"
+                 border: 1px solid var(--rule); width: min(100%, {card_px}px); \
+                 box-sizing: border-box; flex: none; align-self: flex-start;"
             );
             html! {
                 div style=(wrapper_style) {
@@ -71,7 +68,7 @@ pub(crate) fn qr_svg(url: &str) -> Markup {
                           display: block; \
                         }"
                     }
-                    div class="vpnctl-qr-frame" style=(inner_style) {
+                    div class="vpnctl-qr-frame" style="width: 100%; aspect-ratio: 1;" {
                         (maud::PreEscaped(svg_str))
                     }
                 }
@@ -85,18 +82,19 @@ pub(crate) fn qr_svg(url: &str) -> Markup {
     }
 }
 
-pub(crate) fn share_link_card(link: &str, footnote: &Markup) -> Markup {
+pub(crate) fn share_link_card(link: &str, footnote: &Markup, lang: Locale) -> Markup {
     html! {
-        div style="display: flex; gap: 14px; align-items: stretch; margin-bottom: 14px; min-height: 244px;" {
+        div style="display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; margin-bottom: 14px;" {
             (qr_svg(link))
-            div style="flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 0;" {
+            div style="flex: 1 1 170px; display: flex; flex-direction: column; gap: 6px; min-width: 0;" {
                 div style="font-family: var(--mono); font-size: 11px; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
                      title=(mask_secret(link)) {
                     (mask_secret(link))
                 }
                 textarea readonly="readonly" rows="3"
                          data-select-on-click
-                         title="Click to select the full link (or triple-click if JS is disabled), then Ctrl+C / Cmd+C to copy"
+                         aria-label=(tr(lang, "Import link", "Ссылка для импорта"))
+                         title=(tr(lang, "Click to select the full link, then copy it.", "Нажмите, чтобы выделить всю ссылку, затем скопируйте её."))
                          style="width: 100%; padding: 8px 10px; font-family: var(--mono); font-size: 10px; line-height: 1.45; color: var(--ink); background: var(--paper); border: 1px solid var(--rule); resize: vertical; word-break: break-all; box-sizing: border-box;" {
                     (link)
                 }

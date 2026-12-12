@@ -160,6 +160,10 @@ async fn probe_all_triggers_sweep_and_audits_server_count() {
         "audit payload must record 3 servers"
     );
 
+    let russian = fetch_html_with_cookie(app.clone(), "/admin/monitoring", "vpnctl_lang=ru").await;
+    assert!(russian.contains("Состояние <em>серверов</em>"));
+    assert!(russian.contains("проверка каждые"));
+
     let html = fetch_html(app, "/admin/monitoring").await;
     assert!(
         html.contains("Fleet"),

@@ -51,13 +51,19 @@ struct Policy {
 #[derive(Default)]
 struct Evidence {
     revision: String,
+    ports: Vec<u16>,
     previous: Option<Instant>,
     count: u8,
 }
 
 impl Evidence {
-    fn record(&mut self, revision: &str, now: Instant, timeout: bool) -> bool {
+    fn record(&mut self, revision: &str, ports: &[u16], now: Instant, timeout: bool) -> bool {
+        if ports.is_empty() {
+            *self = Self::default();
+            return false;
+        }
         let consecutive = self.revision == revision
+            && self.ports.as_slice() == ports
             && self.previous.is_some_and(|previous| {
                 let elapsed = now.saturating_duration_since(previous);
                 elapsed >= INTERVAL.saturating_sub(Duration::from_secs(15))
@@ -69,6 +75,8 @@ impl Evidence {
             (true, true) => self.count.saturating_add(1),
         };
         self.revision = revision.to_owned();
+        self.ports.clear();
+        self.ports.extend_from_slice(ports);
         self.previous = Some(now);
         self.count >= REQUIRED
     }
@@ -94,7 +102,7 @@ pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
         serverspace::verify_quote(&api, job).await?;
         serverspace::verify_deploy_key(job)?;
     }
-    let route = observe_route(state, &job.source).await?;
+    let (route, _) = observe_route(state, &job.source).await?;
     let policy = Policy {
         revision: vpnctl_crypto::gen_uuid(),
         initial_source: job.source.clone(),
@@ -118,14 +126,18 @@ pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn observe_route(state: &AppState, source: &Server) -> anyhow::Result<probe::Outage> {
+async fn observe_route(
+    state: &AppState,
+    source: &Server,
+) -> anyhow::Result<(probe::Outage, Vec<u16>)> {
     let secrets = state.inv.list_server_secrets(&source.id).await?;
     let ports: Vec<_> =
         crate::quality_poller::declared_tcp_ports(&state.registry, source, &secrets)
             .into_iter()
             .collect();
     ensure!(!ports.is_empty(), "No VPN ports could be verified.");
-    probe::outage(source.address.parse()?, source.ssh_port, &ports).await
+    let route = probe::outage(source.address.parse()?, source.ssh_port, &ports).await?;
+    Ok((route, ports))
 }
 
 async fn traffic(state: &AppState, id: &ServerId) -> anyhow::Result<Option<bool>> {
@@ -148,11 +160,24 @@ async fn require_zero_traffic(state: &AppState, id: &ServerId) -> anyhow::Result
     }
 }
 
+pub(super) fn require_saved_ports(job: &Job) -> anyhow::Result<()> {
+    ensure!(
+        job.automatic_route.is_none() || !job.automatic_ports.is_empty(),
+        "No VPN ports were saved for this automatic replacement. Fresh outage checks are required."
+    );
+    Ok(())
+}
+
 pub(super) async fn require_outage(state: &AppState, job: &Job) -> anyhow::Result<()> {
     if let Some(approved_route) = job.automatic_route {
+        require_saved_ports(job)?;
         let source = original_source(state, job).await?;
         require_zero_traffic(state, &source.id).await?;
-        let route = observe_route(state, &source).await?;
+        let (route, ports) = observe_route(state, &source).await?;
+        ensure!(
+            job.automatic_ports == ports,
+            "Automatic replacement paused because the VPN ports changed since the outage checks."
+        );
         ensure!(
             route.route_ipv4 == approved_route && route.all_timed_out,
             "Automatic replacement paused because the outage is no longer confirmed."
@@ -252,7 +277,7 @@ async fn consider(
         *evidence = Evidence::default();
         return Ok(());
     }
-    let route = observe_route(state, &source).await?;
+    let (route, ports) = observe_route(state, &source).await?;
     ensure!(
         route.route_ipv4 == policy.route_ipv4,
         "The approved client route changed."
@@ -263,7 +288,7 @@ async fn consider(
         source.address,
         bound.as_deref().unwrap_or(&policy.initial_vps)
     );
-    if !evidence.record(&endpoint, Instant::now(), route.all_timed_out) {
+    if !evidence.record(&endpoint, &ports, Instant::now(), route.all_timed_out) {
         return Ok(());
     }
     if row
@@ -308,6 +333,7 @@ async fn consider(
     );
     job.source_confirmed = true;
     job.automatic_route = Some(policy.route_ipv4);
+    job.automatic_ports = ports;
     original_source(state, &job).await?;
     require_zero_traffic(state, &job.source.id).await?;
     let summary = format!(
@@ -397,15 +423,42 @@ mod tests {
     fn consecutive_timeouts_require_separate_fresh_checks_under_the_same_policy() {
         let start = Instant::now();
         let mut evidence = Evidence::default();
-        assert!(!evidence.record("first", start, true));
-        assert!(!evidence.record("first", start, true));
-        assert!(!evidence.record("first", start + INTERVAL, true));
-        assert!(!evidence.record("first", start + INTERVAL * 2, false));
-        assert!(!evidence.record("first", start + INTERVAL * 3, true));
-        assert!(!evidence.record("second", start + INTERVAL * 4, true));
-        assert!(!evidence.record("second", start + INTERVAL * 5, true));
-        assert!(evidence.record("second", start + INTERVAL * 6, true));
-        assert!(!evidence.record("second", start + INTERVAL * 10, true));
+        let ports = [443];
+        assert!(!evidence.record("first", &ports, start, true));
+        assert!(!evidence.record("first", &ports, start, true));
+        assert!(!evidence.record("first", &ports, start + INTERVAL, true));
+        assert!(!evidence.record("first", &ports, start + INTERVAL * 2, false));
+        assert!(!evidence.record("first", &ports, start + INTERVAL * 3, true));
+        assert!(!evidence.record("second", &ports, start + INTERVAL * 4, true));
+        assert!(!evidence.record("second", &ports, start + INTERVAL * 5, true));
+        assert!(evidence.record("second", &ports, start + INTERVAL * 6, true));
+        assert!(!evidence.record("second", &ports, start + INTERVAL * 10, true));
+    }
+
+    #[test]
+    fn changing_vpn_ports_restarts_outage_confirmation() {
+        let start = Instant::now();
+        let mut evidence = Evidence::default();
+        assert!(!evidence.record("fixture", &[443], start, true));
+        assert!(!evidence.record("fixture", &[443], start + INTERVAL, true));
+        assert!(!evidence.record("fixture", &[443, 8443], start + INTERVAL * 2, true));
+        assert!(!evidence.record("fixture", &[443, 8443], start + INTERVAL * 3, true));
+        assert!(evidence.record("fixture", &[443, 8443], start + INTERVAL * 4, true));
+    }
+
+    #[test]
+    fn missing_ports_discard_prior_rounds_and_cannot_confirm_an_outage() {
+        let start = Instant::now();
+        let mut evidence = Evidence::default();
+        assert!(!evidence.record("fixture", &[443], start, true));
+        assert!(!evidence.record("fixture", &[443], start + INTERVAL, true));
+        for round in 2..=4 {
+            assert!(!evidence.record("fixture", &[], start + INTERVAL * round, true));
+        }
+        assert_eq!(evidence.count, 0);
+        assert!(!evidence.record("fixture", &[443], start + INTERVAL * 5, true));
+        assert!(!evidence.record("fixture", &[443], start + INTERVAL * 6, true));
+        assert!(evidence.record("fixture", &[443], start + INTERVAL * 7, true));
     }
 
     #[tokio::test]
@@ -449,6 +502,7 @@ mod tests {
                 "{}:{}:{}",
                 policy.revision, job.source.address, job.source_vps
             ),
+            ports: vec![443],
             previous: Some(Instant::now() - INTERVAL),
             count: REQUIRED - 1,
         };

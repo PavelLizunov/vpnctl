@@ -9,6 +9,20 @@ use crate::sqlite::models::{
     Result, SqliteInventoryError, VpnCumulativeTick, VpnStatsDelta, VpnStatsRow,
 };
 
+// A full-day rollup can contain ticks ahead of the current clock. In that case
+// only the bounded raw rows are trustworthy for this user, server and UTC day.
+// Clean daily rows still contribute retained bytes and peaks after a raw purge.
+pub(super) const DAILY_THROUGH_NOW: &str = "d.date <= date('now')
+    AND (d.date < date('now') OR (
+        d.last_rolled_up_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        AND NOT EXISTS (
+            SELECT 1 FROM vpn_connection_stats future
+            WHERE future.user_id = d.user_id AND future.server_id = d.server_id
+              AND future.ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              AND future.ts < date('now', '+1 day')
+        )
+    ))";
+
 #[allow(clippy::needless_pass_by_value)]
 fn row_to_vpn_stats(r: sqlx::sqlite::SqliteRow) -> Result<VpnStatsRow> {
     let ts_s: String = r.try_get("ts")?;
@@ -372,51 +386,68 @@ impl SqliteInventory {
     }
 
     // u32::MAX selects all retained history, including daily rows after raw
-    // purge. Bounded reads merge daily remainders only for complete days
-    // inside the rolling window; the partial cutoff day stays raw-only.
+    // purge. Bounded reads merge daily remainders after the cutoff day.
+    // The partial cutoff day stays raw-only.
     pub async fn recent_vpn_stats_for_user(
         &self,
         user_id: &UserId,
         since_hours: u32,
     ) -> Result<Vec<VpnStatsRow>> {
         let cutoff = (since_hours != u32::MAX).then(|| format!("-{since_hours} hours"));
-        let rows = sqlx::query(
-            "WITH raw_daily AS (
+        let sql = format!(
+            "WITH raw_window AS (
+                 SELECT ts, server_id, user_id, upload_bytes, download_bytes, active_connections
+                 FROM vpn_connection_stats
+                 WHERE user_id = ?1
+                   AND ts > COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2), '')
+                   AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             ),
+             raw_daily AS (
                  SELECT server_id,
                         substr(ts, 1, 10) AS day,
                         SUM(upload_bytes) AS upload_bytes,
-                        SUM(download_bytes) AS download_bytes
-                 FROM vpn_connection_stats
-                 WHERE user_id = ?1
-                   AND (?2 IS NULL
-                        OR ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2))
+                        SUM(download_bytes) AS download_bytes,
+                        MAX(active_connections) AS active_connections_peak,
+                        MAX(upload_bytes = 0 AND download_bytes = 0 AND active_connections = 0)
+                            AS has_zero_byte_sample
+                 FROM raw_window
                  GROUP BY server_id, substr(ts, 1, 10)
+             ),
+             retained AS (
+                 SELECT d.date || 'T00:00:00.000Z' AS ts, d.server_id, d.user_id,
+                        MAX(d.upload_bytes - COALESCE(r.upload_bytes, 0), 0) AS upload_bytes,
+                        MAX(d.download_bytes - COALESCE(r.download_bytes, 0), 0) AS download_bytes,
+                        CASE WHEN d.active_connections_peak > COALESCE(r.active_connections_peak, 0)
+                             THEN d.active_connections_peak ELSE 0 END AS active_connections,
+                        COALESCE(r.has_zero_byte_sample, 0) = 0 AND (
+                            d.has_zero_byte_sample = 1 OR (
+                                d.upload_bytes = 0 AND d.download_bytes = 0
+                                AND d.active_connections_peak = 0
+                            )
+                        ) AS missing_zero
+                 FROM vpn_user_daily d
+                 LEFT JOIN raw_daily r
+                   ON r.server_id = d.server_id AND r.day = d.date
+                 WHERE d.user_id = ?1
+                   AND d.date > COALESCE(strftime('%Y-%m-%d', 'now', ?2), '')
+                   AND {DAILY_THROUGH_NOW}
              )
              SELECT ts, server_id, user_id, upload_bytes, download_bytes, active_connections
-             FROM vpn_connection_stats
-             WHERE user_id = ?1
-               AND (?2 IS NULL
-                    OR ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2))
+             FROM raw_window
              UNION ALL
-             SELECT d.date || 'T00:00:00.000Z' AS ts, d.server_id, d.user_id,
-                    MAX(d.upload_bytes - COALESCE(r.upload_bytes, 0), 0),
-                    MAX(d.download_bytes - COALESCE(r.download_bytes, 0), 0),
-                    d.active_connections_peak AS active_connections
-             FROM vpn_user_daily d
-             LEFT JOIN raw_daily r
-               ON r.server_id = d.server_id AND r.day = d.date
-             WHERE d.user_id = ?1
-               AND (?2 IS NULL
-                    OR d.date > strftime('%Y-%m-%d', 'now', ?2))
-               AND (r.server_id IS NULL
-                    OR d.upload_bytes > r.upload_bytes
-                    OR d.download_bytes > r.download_bytes)
-             ORDER BY ts DESC",
-        )
-        .bind(&user_id.0)
-        .bind(cutoff)
-        .fetch_all(&self.pool)
-        .await?;
+             SELECT ts, server_id, user_id, upload_bytes, download_bytes, active_connections
+             FROM retained
+             WHERE upload_bytes > 0 OR download_bytes > 0 OR active_connections > 0
+             UNION ALL
+             -- In VpnStatsRow a positive peak with no bytes means flow-only.
+             SELECT ts, server_id, user_id, 0, 0, 0 FROM retained WHERE missing_zero
+             ORDER BY ts DESC, server_id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(&user_id.0)
+            .bind(cutoff)
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter().map(row_to_vpn_stats).collect()
     }
 

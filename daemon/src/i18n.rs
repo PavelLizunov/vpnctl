@@ -57,6 +57,10 @@ impl Locale {
 #[derive(Clone, Copy, Debug)]
 pub enum K {
     MastSubtitle,
+    NavPrimary,
+    NavMenu,
+    NavSearch,
+    NavSignOut,
     NavDashboard,
     NavMonitoring,
     NavServers,
@@ -167,6 +171,14 @@ pub fn t(loc: Locale, k: K) -> &'static str {
     match (loc, k) {
         (En, MastSubtitle) => "— a daily report from your fleet",
         (Ru, MastSubtitle) => "— ежедневный отчёт по твоему парку серверов",
+        (En, NavPrimary) => "Main navigation",
+        (Ru, NavPrimary) => "Основная навигация",
+        (En, NavMenu) => "Menu",
+        (Ru, NavMenu) => "Меню",
+        (En, NavSearch) => "Search",
+        (Ru, NavSearch) => "Поиск",
+        (En, NavSignOut) => "Sign out",
+        (Ru, NavSignOut) => "Выйти",
         (En, NavDashboard) => "Dashboard",
         (Ru, NavDashboard) => "Дашборд",
         (En, NavMonitoring) => "Monitoring",

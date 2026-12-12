@@ -11,6 +11,7 @@ pub(crate) async fn render_traffic_tab(
     state: &AppState,
     uid: &vpnctl_core::UserId,
     query: &UserDetailQuery,
+    fleet_servers: &[vpnctl_core::Server],
     lang: Locale,
 ) -> Markup {
     let filters = (
@@ -24,6 +25,7 @@ pub(crate) async fn render_traffic_tab(
             uid,
             query.vpn_window.as_deref(),
             query.vpn_server.as_deref(),
+            fleet_servers,
             lang,
         ).await)
         details.ed-traffic-disclosure {

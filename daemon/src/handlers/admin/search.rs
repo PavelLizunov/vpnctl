@@ -52,28 +52,28 @@ pub(crate) async fn search(
     let total_hits = users.len() + servers.len() + alerts.len();
     let body = html! {
         div.ed-art-eyebrow {
-            (crate::i18n::tr(lang, "Fleet search", "Поиск по флоту"))
+            (crate::i18n::tr(lang, "Search", "Поиск"))
         }
         div.ed-headrow {
             h1.ed-sumbar__h {
                 @if query.is_empty() {
-                    (crate::i18n::tr(lang, "find ", "найти "))
-                    em { (crate::i18n::tr(lang, "anything", "что угодно")) }
+                    (crate::i18n::tr(lang, "Find ", "Найти "))
+                    em { (crate::i18n::tr(lang, "an entry", "запись")) }
                 } @else {
                     "«" (query) "» — " (total_hits) " "
-                    em { (crate::i18n::tr(lang, "matches", "совпадений")) }
+                    em { (crate::i18n::noun_for(lang, total_hits as u64, "match", "matches", "совпадение", "совпадения", "совпадений")) }
                 }
             }
             span.ed-tip title=(crate::i18n::tr(
                 lang,
-                "Substring match across user ids / UUIDs / sub_tokens / device_ids, server ids / addresses / names / hosting providers, and alert kinds / summaries. Case-insensitive. Cap of 50 hits per group.",
-                "Подстрочный поиск по id / UUID / sub_token / device_id пользователей, по id / адресам / названиям / хостерам серверов, по kind / summary алертов. Регистронезависимо. Не больше 50 совпадений в каждой группе.",
+                "Search by user ID, server address, hosting provider or alert text. Partial matches are accepted regardless of case. Up to 50 results per group.",
+                "Ищите по ID пользователя, адресу сервера, хостеру или тексту уведомления. Можно ввести часть слова или адреса. Регистр не важен. До 50 результатов в каждой группе.",
             )) { (icon("info")) }
             @if !query.is_empty() {
                 span style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                    (users.len()) " " (crate::i18n::tr(lang, "users", "польз."))
-                    " · " (servers.len()) " " (crate::i18n::tr(lang, "servers", "серверов"))
-                    " · " (alerts.len()) " " (crate::i18n::tr(lang, "alerts", "алертов"))
+                    (users.len()) " " (crate::i18n::noun_for(lang, users.len() as u64, "user", "users", "пользователь", "пользователя", "пользователей"))
+                    " · " (servers.len()) " " (crate::i18n::noun_for(lang, servers.len() as u64, "server", "servers", "сервер", "сервера", "серверов"))
+                    " · " (alerts.len()) " " (crate::i18n::noun_for(lang, alerts.len() as u64, "alert", "alerts", "уведомление", "уведомления", "уведомлений"))
                     " · "
                     a href=(format!("/admin/audit?target={}", path_segment_encode(query))) style="color: var(--acc);" {
                         (icon("history")) (crate::i18n::tr(lang, "audit events", "события аудита"))
@@ -86,9 +86,9 @@ pub(crate) async fn search(
             input.ed-field #admin-search-query type="text" name="q"
                   value=(query)
                   autofocus="autofocus"
-                  placeholder=(crate::i18n::tr(lang, "user id, ip, uuid, alert kind...", "id юзера, ip, uuid, kind алерта..."));
+                  placeholder=(crate::i18n::tr(lang, "User ID, server address, alert…", "ID пользователя, адрес сервера, уведомление…"));
             button.ed-btn-primary type="submit" {
-                (icon("search")) (crate::i18n::tr(lang, "search", "искать"))
+                (icon("search")) (crate::i18n::tr(lang, "Search", "Найти"))
             }
         }
 
@@ -96,30 +96,23 @@ pub(crate) async fn search(
             p style="font-family: var(--serif); font-style: italic; color: var(--mute); padding: 16px 0;" {
                 (crate::i18n::tr(
                     lang,
-                    "Type something above to begin. Hits link straight to the user / server / alert detail page.",
-                    "Введи что-нибудь выше. Каждый результат — ссылка на страницу пользователя / сервера / алерта.",
+                    "Search for a user, server or alert.",
+                    "Введите данные пользователя, сервера или уведомления.",
                 ))
             }
         } @else {
-            p style="font-family: var(--mono); font-size: 11px; color: var(--mute); padding: 4px 0;" {
-                (total_hits) " "
-                (crate::i18n::tr(lang, "hits across ", "совпадений по "))
-                (users.len()) " " (crate::i18n::tr(lang, "users · ", "юзерам · "))
-                (servers.len()) " " (crate::i18n::tr(lang, "servers · ", "серверам · "))
-                (alerts.len()) " " (crate::i18n::tr(lang, "alerts", "алертам"))
-            }
             @if total_hits == 0 {
                 p style="font-family: var(--serif); font-style: italic; color: var(--mute); padding: 16px 0;" {
                     (crate::i18n::tr(
                         lang,
-                        "No matches. Audit-log searches still live on the ",
-                        "Ничего не найдено. Поиск по audit-логу всё ещё на ",
+                        "No matches. You can also search by the start of an action name in the ",
+                        "Ничего не найдено. По началу названия действия можно поискать в ",
                     ))
                     a href=(format!("/admin/audit?action={}", path_segment_encode(query)))
                       style="color: var(--ink);" {
-                        "/admin/audit"
+                        (crate::i18n::tr(lang, "audit log", "журнале действий"))
                     }
-                    (crate::i18n::tr(lang, " page (action filter is prefix-match).", " (фильтр action ищет по префиксу)."))
+                    "."
                 }
             }
             @if !users.is_empty() {
@@ -163,7 +156,7 @@ pub(crate) async fn search(
             }
             @if !alerts.is_empty() {
                 div.ed-art-eyebrow style="margin-top: 20px;" {
-                    (crate::i18n::tr(lang, "Alerts", "Алерты")) " (" (alerts.len()) ")"
+                    (crate::i18n::tr(lang, "Alerts", "Уведомления")) " (" (alerts.len()) ")"
                 }
                 ul style="list-style: none; padding: 0; font-family: var(--serif); font-size: 13px; line-height: 1.7;" {
                     @for a in &alerts {

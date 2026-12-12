@@ -1,5 +1,5 @@
 use crate::handlers::admin::billing::{
-    clear_billing_form, metered_billing_editor, metered_billing_terms,
+    clear_billing_form, format_hundredths, metered_billing_editor, metered_billing_terms,
 };
 use crate::handlers::admin::icons::icon;
 use crate::handlers::vpn_router::server_display_label;
@@ -575,6 +575,11 @@ pub(crate) fn server_detail_billing_section(
     use vpnctl_inventory::BillingCycle;
     let sid_enc = path_segment_encode(&server.id.0);
     let return_to = format!("/admin/servers/{sid_enc}/setup");
+    // Calendar amounts are nonnegative integer hundredths. Keep the displayed
+    // and editable amounts identical even beyond floating-point precision.
+    let amount = current
+        .map(|b| format_hundredths(b.amount_cents))
+        .unwrap_or_default();
 
     html! {
         div.ed-rule {}
@@ -591,7 +596,7 @@ pub(crate) fn server_detail_billing_section(
             div style="margin: 8px 0 12px; padding: 10px 14px; background: var(--paper-2); border: 1px solid var(--rule); font-family: var(--mono); font-size: 12px;" {
                 div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;" {
                     div {
-                        b { (format!("{:.2} {}", b.amount_cents as f64 / 100.0, b.currency)) }
+                        b { (amount) " " (b.currency) }
                         " / "
                         (match (b.billing_cycle, lang) {
                             (BillingCycle::Monthly, crate::i18n::Locale::Ru) => "месяц",
@@ -683,7 +688,7 @@ pub(crate) fn server_detail_billing_section(
                                 (tr(lang, "Amount", "Стоимость"))
                             }
                             input.ed-field id="billing-amount" type="text" name="amount" placeholder="0.00"
-                                   value=(current.map(|b| format!("{:.2}", b.amount_cents as f64 / 100.0)).unwrap_or_default()) {}
+                                   value=(amount) {}
                         }
 
                         div.ed-form-row {
@@ -1440,5 +1445,87 @@ pub(crate) fn server_detail_mieru_section(
                 button.ed-btn-primary type="submit" { (icon("save")) (tr(lang, "Save Mieru settings", "Сохранить настройки Mieru")) }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod billing_tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use vpnctl_core::{KernelId, Registry, Server, ServerId};
+    use vpnctl_inventory::{BillingCycle, ServerBilling, SqliteInventory};
+
+    use super::server_detail_billing_section;
+    use crate::handlers::admin::server_set_billing;
+    use crate::i18n::Locale;
+
+    #[tokio::test]
+    async fn calendar_amounts_round_trip_through_the_server_detail_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("billing.db"))
+            .await
+            .unwrap();
+        let server = Server {
+            id: ServerId("billing-round-trip".into()),
+            address: "192.0.2.27".into(),
+            ssh_port: 22,
+            ssh_user: "fixture".into(),
+            kernels: vec![KernelId("sing-box".into())],
+            enabled_protocols: vec![],
+            trusted_host_fingerprint: None,
+            hoster: "fixture".into(),
+            jump_via: None,
+            usage_coefficient: 1.0,
+        };
+        inv.add_server(&server).await.unwrap();
+        let (state, writer) =
+            crate::app::make_app_state_for_tests(inv.clone(), Arc::new(Registry::new()));
+        for (amount_cents, expected) in [
+            (0, "0.00"),
+            (1, "0.01"),
+            (50, "0.50"),
+            (101, "1.01"),
+            (i64::MAX, "92233720368547758.07"),
+        ] {
+            let billing = ServerBilling {
+                server_id: server.id.clone(),
+                due_date: "2027-02-01".into(),
+                billing_cycle: BillingCycle::Monthly,
+                amount_cents,
+                currency: "EUR".into(),
+                auto_renew: false,
+                billing_url: None,
+                notes: None,
+                updated_at: "2026-12-01T00:00:00Z".into(),
+            };
+            let html = server_detail_billing_section(&server, Some(&billing), None, Locale::En)
+                .into_string();
+            assert!(html.contains(&format!("<b>{expected} EUR</b>")));
+            let (_, input) = html
+                .split_once(r#"id="billing-amount""#)
+                .expect("amount field");
+            let (input, _) = input.split_once('>').unwrap();
+            let (_, value) = input.split_once(r#"value=""#).expect("amount value");
+            let (value, _) = value.split_once('"').unwrap();
+            assert_eq!(value, expected);
+
+            let response = server_set_billing(
+                Path(server.id.0.clone()),
+                State(state.clone()),
+                HeaderMap::new(),
+                format!(
+                    "billing_mode=calendar&due_date={}&amount={value}",
+                    billing.due_date
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let saved = inv.get_server_billing(&server.id).await.unwrap().unwrap();
+            assert_eq!(saved.amount_cents, amount_cents);
+        }
+        writer.abort();
     }
 }

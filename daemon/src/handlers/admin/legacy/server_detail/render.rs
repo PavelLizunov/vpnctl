@@ -582,7 +582,7 @@ pub(super) async fn server_detail_render(
         html! {
             @if let Some(last_deploy) = server_audit.iter().find(|e| e.action == "server.deploy") {
                 div style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin: 0 0 10px;" {
-                    (crate::i18n::tr(lang, "last deploy ", "последний деплой "))
+                    (crate::i18n::tr(lang, "last deploy ", "настройки применены "))
                     b { (format_msk_iso(last_deploy.ts)) }
                     " · " (crate::i18n::tr(lang, "by ", "запустил ")) (last_deploy.actor)
                     " · "
@@ -659,29 +659,30 @@ pub(super) async fn server_detail_render(
                     (icon("rotate-cw")) span data-icon-label { (crate::i18n::tr(lang, "update kernels", "обновить ядра")) }
                 }
                 @let deploy_busy = matches!(deploy_view.state, "running" | "queued");
+                @let deploy_label = crate::i18n::tr(lang, "deploy →", "Применить настройки");
                 @let deploy_failed = deploy_view.state == "failed";
                 button id="deploy-button" type="button"
                        disabled[!deploy_view.can_start]
                        data-sse-url=(format!("/admin/servers/{}/deploy/sse", path_segment_encode(&server.id.0)))
                        data-log="deploy-log"
                        data-deploy-panel="deployment-status"
-                       data-label-idle=(crate::i18n::t(lang, crate::i18n::K::BtnDeploy))
-                       data-label-busy=(crate::i18n::tr(lang, "deploying… (watch the log)", "деплою… (смотри лог)"))
-                       data-label-retry=(crate::i18n::tr(lang, "retry deploy", "повторить деплой"))
+                       data-label-idle=(deploy_label)
+                       data-label-busy=(crate::i18n::tr(lang, "Applying settings…", "Применение настроек…"))
+                       data-label-retry=(crate::i18n::tr(lang, "retry deploy", "повторить применение настроек"))
                        data-label-unknown=(crate::i18n::tr(lang, "status unknown — check status", "статус неизвестен — проверь статус"))
                        data-label-done=(crate::i18n::tr(lang, "done — status updated", "готово — статус обновлён"))
                        title=(crate::i18n::tr(
                            lang,
-                           "Full deploy: streamed live — mint missing per-protocol secrets, SSH into the node, run ensure_installed + apply_config for every enabled kernel, and restart services. The status panel updates in place; this page does not reload.",
-                           "Полный деплой с живым логом: дораздать недостающие секреты, подключиться к ноде по SSH, выполнить ensure_installed + apply_config для каждого включённого ядра и перезапустить сервисы. Панель статуса обновляется на месте; страница не перезагружается.",
+                           "Applies saved settings and user access, installs required software, and restarts VPN services. Follow the result in the status panel and log.",
+                           "Применяет сохранённые настройки и доступы, устанавливает необходимое ПО и перезапускает сервисы VPN. Результат появится в панели состояния и журнале.",
                        ))
                        class={"ed-abtn ed-abtn--recovery ed-abtn--sm" (if deploy_busy { " is-loading" } else { "" })} {
                     @if deploy_busy {
-                        (icon("rotate-cw")) span data-icon-label { (crate::i18n::tr(lang, "deploying… (watch the log)", "деплоится… (смотри лог)")) }
+                        (icon("rotate-cw")) span data-icon-label { (crate::i18n::tr(lang, "Applying settings…", "Применение настроек…")) }
                     } @else if deploy_failed {
-                        (icon("rotate-cw")) span data-icon-label { (crate::i18n::tr(lang, "retry deploy", "повторить деплой")) }
+                        (icon("rotate-cw")) span data-icon-label { (crate::i18n::tr(lang, "retry deploy", "повторить применение настроек")) }
                     } @else {
-                        (icon("rocket")) span data-icon-label { (crate::i18n::t(lang, crate::i18n::K::BtnDeploy)) }
+                        (icon("rocket")) span data-icon-label { (deploy_label) }
                     }
                 }
                 noscript {
@@ -689,7 +690,7 @@ pub(super) async fn server_detail_render(
                          action=(format!("/admin/servers/{}/deploy", path_segment_encode(&server.id.0)))
                          style="display: inline;" {
                         button type="submit" class="ed-abtn ed-abtn--recovery ed-abtn--sm" {
-                            (icon("rocket")) span data-icon-label { (crate::i18n::t(lang, crate::i18n::K::BtnDeploy)) }
+                            (icon("rocket")) span data-icon-label { (deploy_label) }
                         }
                     }
                 }
@@ -721,7 +722,7 @@ pub(super) async fn server_detail_render(
         } else {
             format!("{} ⚠", crate::i18n::tr(lang, "Protocols", "Протоколы"))
         };
-        @let grants_tab_label = format!("{} · {}", crate::i18n::tr(lang, "Grants", "Гранты"), user_count);
+        @let grants_tab_label = format!("{} · {}", crate::i18n::tr(lang, "Grants", "Доступы"), user_count);
         (detail_tabs(&tab_base, tab.slug(), &[
             ("status", crate::i18n::tr(lang, "Status", "Статус")),
             ("activity", crate::i18n::tr(lang, "Activity", "Активность")),
@@ -777,7 +778,7 @@ pub(super) async fn server_detail_render(
             p id="quality-measurement-period" class="ed-grid__mut" {
                 @match quality_measurement.as_ref() {
                     Some(measurement) if measurement.provisioned_at.is_none() => {
-                        (crate::i18n::tr(lang, "Quality not measured until the first successful deployment.", "Качество ещё не измеряется до первого успешного деплоя."))
+                        (crate::i18n::tr(lang, "Quality not measured until the first successful deployment.", "Измерения качества появятся после первого успешного применения настроек."))
                     }
                     Some(measurement) => {
                         @match measurement.measurement_started_at {
@@ -858,8 +859,8 @@ pub(super) async fn server_detail_render(
                     (crate::i18n::tr(lang, "Grants", "Выданные доступы")) " "
                     span.ed-tip title=(crate::i18n::tr(
                         lang,
-                        "Grant saves access in inventory. Application status is derived from the deployment audit, not a live inspection of the node or a client connection test.",
-                        "Грант сохраняет доступ в инвентаре. Статус применения вычисляется по журналу деплоя, а не по проверке живой ноды или клиентского подключения.",
+                        "Access is saved in the panel before it is applied on the server. The status is based on the last recorded deployment.",
+                        "Доступ сохраняется в панели, а затем применяется на сервере. Статус берётся из журнала применения настроек.",
                     )) { (status("info", lang, "Information", "Информация")) }
                 }
                 span style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
@@ -868,7 +869,7 @@ pub(super) async fn server_detail_render(
                     (crate::i18n::noun_for(lang, all_users.len() as u64, "user granted", "users granted", "пользователя с доступом", "пользователей с доступом", "пользователей с доступом"))
                     " · "
                     @if pending_users_known {
-                        (crate::i18n::tr(lang, "applied grants per audit: ", "применено грантов по журналу: ")) (deployed_count)
+                        (crate::i18n::tr(lang, "applied grants per audit: ", "подтверждено журналом: ")) (deployed_count)
                     } @else {
                         (crate::i18n::tr(lang, "application status unknown", "статус применения неизвестен"))
                     }
@@ -885,7 +886,7 @@ pub(super) async fn server_detail_render(
                     }
                     div style="margin-left: auto;" {
                         a href="#deployment-status" class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
-                            (icon("activity")) (crate::i18n::tr(lang, "Deployment status", "Статус деплоя"))
+                            (icon("activity")) (crate::i18n::tr(lang, "Deployment status", "Статус применения настроек"))
                         }
                     }
                 }
@@ -893,13 +894,13 @@ pub(super) async fn server_detail_render(
         @let grant_ready = grant_readiness.is_eligible();
         @if server_role == vpnctl_inventory::ServerRole::WorkloadOnly {
             div class="ed-alert ed-alert--warn" {
-                (crate::i18n::tr(lang, "This server is workload-only. User grants are disabled by policy.", "Этот сервер workload-only. Пользовательские grants запрещены политикой."))
+                (crate::i18n::tr(lang, "This server is reserved for internal workloads. It cannot be assigned to users.", "Этот сервер предназначен для внутренних задач. Выдача доступа пользователям отключена."))
             }
         } @else if all_users.is_empty() {
             p style="font-family: var(--serif); font-style: italic; color: var(--mute); padding: 8px 0;" {
-                (crate::i18n::tr(lang, "No users in the inventory yet. Create one on ", "В инвентаре ещё нет пользователей. Создай на "))
-                a href="/admin/users" style="color: var(--ink);" { "/admin/users" }
-                (crate::i18n::tr(lang, " — then come back to grant access.", " — затем вернись сюда чтобы выдать доступ."))
+                (crate::i18n::tr(lang, "There are no users yet. ", "Пользователей пока нет. "))
+                a href="/admin/users#new-user-id" style="color: var(--ink);" { (crate::i18n::tr(lang, "Create a user", "Создать пользователя")) }
+                (crate::i18n::tr(lang, " and return here to grant access.", " и вернитесь сюда, чтобы выдать доступ."))
             }
         } @else {
             @let sid_enc_b = path_segment_encode(&server.id.0);
@@ -909,11 +910,11 @@ pub(super) async fn server_detail_render(
                 div style="border: 1px solid var(--warm); border-left-width: 3px; background: color-mix(in oklab, var(--warm) 8%, var(--paper)); padding: 9px 12px; margin: 0 0 10px; font-family: var(--serif); font-size: 12px; line-height: 1.55; color: var(--ink);" {
                     (icon("triangle-alert"))
                     " "
-                    b { (crate::i18n::tr(lang, "New grants are paused. ", "Новые гранты приостановлены. ")) }
+                    b { (crate::i18n::tr(lang, "New grants are paused. ", "Выдача доступа приостановлена. ")) }
                     (crate::i18n::tr(
                         lang,
                         "The deploy key has not been verified on the SSH route vpnctld will use. Existing grants and revokes remain available. ",
-                        "Deploy-ключ не подтверждён на SSH-маршруте, который использует vpnctld. Уже выданные доступы и отзыв остаются доступны. ",
+                        "Вход по SSH-ключу панели ещё не подтверждён. Ранее выданные доступы остаются в списке, их можно отозвать. ",
                     ))
                     span.ed-mono title=(grant_readiness.reason(lang)) { (grant_readiness.reason(lang)) }
                     " · "
@@ -922,7 +923,7 @@ pub(super) async fn server_detail_render(
                     }
                     " · "
                     a href=(crate::handlers::admin::grant_targets::GrantReadiness::push_key_href(&server.id)) style="color: var(--acc);" {
-                        (crate::i18n::tr(lang, "push deploy key", "запушить deploy-ключ"))
+                        (crate::i18n::tr(lang, "install SSH key", "установить SSH-ключ"))
                     }
                 }
             }
@@ -930,8 +931,9 @@ pub(super) async fn server_detail_render(
                 span.ed-inbar__label { (crate::i18n::tr(lang, "grant access", "выдать доступ")) }
                 @if grant_ready {
                     form method="post" action=(format!("/admin/servers/{sid_enc_b}/grants"))
-                         style="display: flex; gap: 6px; align-items: center;" {
+                         style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;" {
                         input type="text" name="user_id" required="required"
+                              aria-label=(crate::i18n::tr(lang, "User ID", "ID пользователя"))
                               placeholder=(crate::i18n::tr(lang, "user id…", "id пользователя…"))
                               style="width: 150px;";
                         button type="submit" class="ed-abtn ed-abtn--primary ed-abtn--sm" {
@@ -945,8 +947,8 @@ pub(super) async fn server_detail_render(
                 }
                 span.ed-tip title=(crate::i18n::tr(
                     lang,
-                    "Grant writes the pair into the inventory; keys are minted per protocol on the next deploy (auto-deploy runs after).",
-                    "Грант пишет пару в инвентарь; ключи чеканятся на следующем деплое (авто-деплой запускается сам).",
+                    "Saving access starts a background update for this server. Check the deployment status before sharing the user’s subscription.",
+                    "После выдачи доступа панель запускает обновление сервера. Перед отправкой подписки проверьте статус применения настроек.",
                 )) { (status("info", lang, "Information", "Информация")) }
                 div style="margin-left: auto; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px;" {
                     @if grant_ready && !ungranted.is_empty() {
@@ -956,8 +958,8 @@ pub(super) async fn server_detail_render(
                             button type="submit"
                                    title=(crate::i18n::tr(
                                        lang,
-                                       "Grant access to every user currently in the inventory who doesn't have it yet. Idempotent.",
-                                       "Выдать доступ всем юзерам инвентаря, у кого его сейчас нет. Идемпотентно.",
+                                       "Grant access to all users who do not have access to this server yet.",
+                                       "Выдать доступ всем пользователям, у которых его ещё нет.",
                                    ))
                                    class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
                                 (icon("plus")) (crate::i18n::tr(lang, "grant all ", "выдать всем "))
@@ -1062,7 +1064,7 @@ pub(super) async fn server_detail_render(
                                 @if !pending_users_known {
                                     span.ed-grid__mut { (crate::i18n::tr(lang, "application unknown", "применение неизвестно")) }
                                 } @else if is_pending {
-                                    span.ed-grid__flag { (icon("triangle-alert")) (crate::i18n::tr(lang, "pending deploy", "ждёт деплоя")) }
+                                    span.ed-grid__flag { (icon("triangle-alert")) (crate::i18n::tr(lang, "pending deploy", "ожидает применения")) }
                                 } @else {
                                     span { (icon("check")) (crate::i18n::tr(lang, "applied per audit", "применён по журналу")) }
                                 }
@@ -1073,14 +1075,14 @@ pub(super) async fn server_detail_render(
                                     None => span title=(crate::i18n::tr(
                                         lang,
                                         "Grant is older than grant-date tracking; its date was not recorded.",
-                                        "Грант старше учёта дат выдачи; дата не записана.",
+                                        "Доступ был выдан до того, как панель начала сохранять дату выдачи.",
                                     )) { "—" },
                                 }
                             }
                             td.num {
                                 form method="post"
                                      action=(format!("/admin/servers/{sid_enc_b}/grants/{uid_enc}/revoke"))
-                                     data-confirm=(crate::i18n::tr(lang, "Revoke this user's access to the server? Access ends after the next deploy.", "Отозвать доступ пользователя к серверу? Доступ пропадёт после следующего деплоя."))
+                                     data-confirm=(crate::i18n::tr(lang, "Revoke this user's access to the server? Access ends after the next deploy.", "Отозвать доступ пользователя к серверу? Доступ прекратится после применения настроек на сервере."))
                                      style="margin: 0; padding: 0; display: inline;" {
                                     button type="submit"
                                            title=(match lang {
@@ -1117,7 +1119,7 @@ pub(super) async fn server_detail_render(
                         }
                     } @else {
                         span style="color: var(--warm);" {
-                            (crate::i18n::tr(lang, "new grants paused until SSH access is verified", "новые гранты приостановлены до проверки SSH-доступа"))
+                            (crate::i18n::tr(lang, "new grants paused until SSH access is verified", "выдача доступа приостановлена до проверки SSH-подключения"))
                         }
                     }
                 }
@@ -1159,7 +1161,7 @@ pub(super) async fn server_detail_render(
                 tbody {
                     tr {
                         td style="width: 20px;" { (ok(latest.is_some())) }
-                        td { b { (crate::i18n::tr(lang, "deploy key installed", "деплой-ключ установлен")) } }
+                        td { b { (crate::i18n::tr(lang, "deploy key installed", "SSH-ключ панели установлен")) } }
                         td.num.ed-grid__mut.ed-grid__sm {
                             @if latest.is_some() { (crate::i18n::tr(lang, "probe reaches the node over it", "проба ходит на ноду по нему")) }
                             @else { (crate::i18n::tr(lang, "no probe yet — key unverified", "проб ещё нет — ключ не проверен")) }
@@ -1265,7 +1267,7 @@ pub(super) async fn server_detail_render(
                   title=(crate::i18n::tr(
                       lang,
                       "Remove this server from the inventory (grants + secrets + protocols cascade). Opens a retype-to-confirm page.",
-                      "Удалить этот сервер из инвентаря (гранты + секреты + протоколы каскадом). Откроется страница с подтверждением по перепечатке id.",
+                      "Удалить сервер из панели вместе с настройками протоколов, ключами и доступами. На следующем шаге потребуется подтвердить ID сервера.",
                   ))
                   class="ed-abtn ed-abtn--danger" {
                     (icon("trash-2")) (crate::i18n::tr(lang, "delete this server…", "удалить этот сервер…"))

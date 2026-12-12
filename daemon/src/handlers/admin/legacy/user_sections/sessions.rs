@@ -21,12 +21,9 @@ pub(crate) async fn user_sessions_section(
         .inv
         .recent_sessions_for_user(uid, LIMIT)
         .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "recent_sessions_for_user failed");
-            Vec::new()
-        });
+        .inspect_err(|error| tracing::warn!(%error, "could not read user sessions"));
     let now = Utc::now();
-    let live_cutoff = Duration::minutes(6);
+    let recent_cutoff = Duration::minutes(6);
     html! {
         div.ed-rule {}
         div.ed-art-eyebrow {
@@ -35,16 +32,18 @@ pub(crate) async fn user_sessions_section(
         p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
             (tr(
                 lang,
-                "Implicit «active from-to» windows per (user, server), newest activity first. Derived from 5-min clash-poll observations: consecutive ticks extend the session; a gap >15 minutes closes it and the next tick opens a new row. Because activity is sampled every 5 minutes, a window seen in a single tick renders «≤5m» (real duration unknown below that granularity). Peak conns shows the busiest snapshot during the session.",
-                "Окна «активна с-по» на (юзер, сервер), свежая активность сверху. Источник — 5-минутные тики clash-poll: последовательные тики расширяют сессию, пропуск >15 минут закрывает её, следующий тик открывает новую. Активность сэмплится раз в 5 минут, поэтому окно, увиденное одним тиком, показывается как «≤5m» (точная длительность ниже этой гранулярности неизвестна). Peak conns — самый загруженный snapshot в этой сессии.",
+                "Sessions group Clash observations for this account on each server. A gap of more than 15 minutes starts a new session. Duration spans the first and last observations. Rows observed in the last six minutes are marked recent.",
+                "Сеанс объединяет наблюдения Clash для этого пользователя на одном сервере. После перерыва более 15 минут начинается новый сеанс. Длительность считается между первым и последним наблюдениями. Замеры за последние шесть минут отмечены как недавние.",
             ))
         }
-        @if rows.is_empty() {
+        @if rows.is_err() {
+            p role="status" { (tr(lang, "Sessions unavailable", "Данные о сеансах недоступны")) }
+        } @else if rows.as_ref().is_ok_and(Vec::is_empty) {
             p style="font-family: var(--serif); font-style: italic; color: var(--mute);" {
                 (tr(
                     lang,
-                    "No sessions yet. The poller writes one row per (user, server, activity window) — wait for the next clash-api scrape.",
-                    "Сессий ещё нет. Поллер пишет одну запись на (юзер, сервер, окно активности) — подожди следующий скрейп clash-api.",
+                    "No sessions have been recorded for this account.",
+                    "Сеансы этого пользователя не зафиксированы.",
                 ))
             }
         } @else {
@@ -64,33 +63,34 @@ pub(crate) async fn user_sessions_section(
                             (tr(lang, "duration", "длительность"))
                         }
                         th style="text-align: right; padding: 5px 8px; font-weight: 500; color: var(--mute); letter-spacing: 0.10em; text-transform: uppercase; font-size: 10px;"
-                           title=(tr(lang, "Max active_connections observed across all 5-min ticks within the session.", "Max active_connections по всем 5-минутным тикам внутри сессии.")) {
+                           title=(tr(lang, "Largest flow count in a single snapshot during the session.", "Наибольшее число потоков в одном замере за сеанс.")) {
                             (tr(lang, "peak conns", "макс. соед."))
                         }
                     }
                 }
                 tbody {
-                    @for r in &rows {
+                    @for r in rows.as_deref().unwrap_or_default() {
                         @let dur = r.duration();
                         @let mins = dur.num_minutes().max(0);
                         @let dur_str = if mins == 0 {
-                            "≤5m".to_string()
+                            tr(lang, "<1m", "<1 мин").to_string()
                         } else if mins >= 60 {
                             format!("{}h{:02}m", mins / 60, mins % 60)
                         } else {
                             format!("{mins}m")
                         };
-                        @let is_live = now.signed_duration_since(r.last_seen) < live_cutoff;
-                        tr style=(if is_live { "border-bottom: 1px dotted var(--rule); background: color-mix(in oklab, var(--green) 7%, var(--paper));" } else { "border-bottom: 1px dotted var(--rule);" }) {
+                        @let age = now.signed_duration_since(r.last_seen);
+                        @let is_recent = age >= Duration::zero() && age < recent_cutoff;
+                        tr style=(if is_recent { "border-bottom: 1px dotted var(--rule); background: color-mix(in oklab, var(--green) 7%, var(--paper));" } else { "border-bottom: 1px dotted var(--rule);" }) {
                             td style="padding: 4px 8px;" {
                                 a href=(format!("/admin/servers/{}", path_segment_encode(&r.server_id.0))) style="color: var(--ink); text-decoration: none;" { (r.server_id.0) }
                             }
                             td style="padding: 4px 8px;" { (format_msk(r.started_at)) }
                             td style="padding: 4px 8px;" {
                                 (format_msk(r.last_seen))
-                                @if is_live {
+                                @if is_recent {
                                     " " span style="color: var(--green); font-weight: 600;" {
-                                        (icon("circle")) (tr(lang, "live", "активна"))
+                                        (icon("circle")) (tr(lang, "recent", "недавний замер"))
                                     }
                                 }
                             }

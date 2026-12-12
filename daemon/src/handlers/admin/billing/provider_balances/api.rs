@@ -8,6 +8,7 @@ use chrono::{Days, NaiveDate, Utc};
 use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
 use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
 use super::Balances;
@@ -24,6 +25,10 @@ const TOKEN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_TOKEN_BYTES: usize = 4 * 1024;
 const CONSUMPTION_DAYS: usize = 7;
+const COST_DECIMALS: u32 = 18;
+const COST_SCALE: u128 = 10_u128.pow(COST_DECIMALS);
+// Each daily amount and the weekly total can round by half a hundredth.
+const CONSUMPTION_ROUNDING: u128 = (CONSUMPTION_DAYS as u128 + 1) * COST_SCALE / 200;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ReadIssue {
@@ -96,14 +101,41 @@ struct Consumption {
     to: String,
     currency: String,
     is_final: bool,
-    total: f64,
+    total: Box<RawValue>,
     days: Vec<ConsumptionDay>,
 }
 
 #[derive(Deserialize)]
 struct ConsumptionDay {
     date: String,
-    total: f64,
+    total: Box<RawValue>,
+}
+
+// RawValue preserves the provider's exact JSON number, including exponents.
+// Drop only insignificant zeroes. A nonzero digit below our scale makes the
+// projection unavailable rather than moving the four-cent boundary.
+fn consumption_units(raw: &RawValue) -> Option<u128> {
+    let text = raw.get();
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    if !unsigned.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_end_matches('0');
+    // A zero mantissa stays zero even when its exponent cannot fit in i32.
+    if significant.is_empty() {
+        return Some(0);
+    }
+    if text.starts_with('-') {
+        return None;
+    }
+    let exponent = exponent.parse::<i32>().ok()?;
+    let shift = i64::from(COST_DECIMALS) + i64::from(exponent) + whole.len() as i64
+        - significant.len() as i64;
+    let scale = 10_u128.checked_pow(u32::try_from(shift).ok()?)?;
+    significant.parse::<u128>().ok()?.checked_mul(scale)
 }
 
 impl Project {
@@ -143,21 +175,23 @@ impl Consumption {
             || self.from != from.to_string()
             || self.to != to.to_string()
             || self.days.len() != CONSUMPTION_DAYS
-            || !valid_nonnegative(self.total)
         {
             return None;
         }
+        let weekly = consumption_units(&self.total)?;
         self.days.sort_unstable_by(|a, b| a.date.cmp(&b.date));
-        let mut total = 0.0;
+        let mut total = 0_u128;
         for (offset, day) in self.days.iter().enumerate() {
             let expected_date = from + Days::new(offset as u64);
-            if day.date != expected_date.to_string() || !valid_nonnegative(day.total) {
+            if day.date != expected_date.to_string() {
                 return None;
             }
-            total += day.total;
+            total = total.checked_add(consumption_units(&day.total)?)?;
         }
-        let average = total / CONSUMPTION_DAYS as f64;
-        (average.is_finite() && average > 0.0).then_some(average)
+        if weekly == 0 || total == 0 || weekly.abs_diff(total) > CONSUMPTION_ROUNDING {
+            return None;
+        }
+        Some(total as f64 / COST_SCALE as f64 / CONSUMPTION_DAYS as f64)
     }
 }
 
@@ -302,6 +336,36 @@ async fn get_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Resu
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|_| ReadIssue::InvalidResponse)
+}
+
+#[test]
+fn serverspace_accepts_a_zero_day_with_an_extreme_exponent() -> anyhow::Result<()> {
+    let history: Consumption = serde_json::from_str(
+        r#"{
+        "from":"2026-02-01", "to":"2026-02-07", "currency":"USD", "is_final":true,
+        "total":12, "days":[
+            {"date":"2026-02-01","total":2},
+            {"date":"2026-02-02","total":2},
+            {"date":"2026-02-03","total":2},
+            {"date":"2026-02-04","total":2},
+            {"date":"2026-02-05","total":2},
+            {"date":"2026-02-06","total":2},
+            {"date":"2026-02-07","total":0e2147483648}
+        ]
+    }"#,
+    )?;
+    let from = history.from.parse()?;
+    let to = history.to.parse()?;
+    assert_eq!(
+        history.average_daily_cost(from, to, "USD"),
+        Some(12.0 / 7.0)
+    );
+
+    for invalid in ["1e2147483648", "1e-2147483649", r#""0e2147483648""#, "null"] {
+        let raw: &RawValue = serde_json::from_str(invalid)?;
+        assert_eq!(consumption_units(raw), None, "{invalid}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

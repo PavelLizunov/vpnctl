@@ -241,7 +241,8 @@ impl SqliteInventory {
                 MIN(ts)                                                      AS first_seen
              FROM sub_access_log
              WHERE user_id = ?1
-               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)"
+               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+               AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
         );
         let row = sqlx::query(&sql)
             .bind(&user_id.0)
@@ -293,7 +294,8 @@ impl SqliteInventory {
              FROM sub_access_log
              WHERE user_id = ?1
                AND is_vpn_egress = 0
-               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)"
+               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+               AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
         );
         let row = sqlx::query(&sql)
             .bind(&user_id.0)

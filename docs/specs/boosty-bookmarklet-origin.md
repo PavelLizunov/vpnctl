@@ -22,6 +22,14 @@ not a configured hostname allowlist or a change to administrator authentication.
 - The public subscription base URL does not select the administrative origin.
   JSON/HTML escaping, fragment-only token transport, explicit operator consent,
   stored settings, client artifacts and VPN nodes are unchanged.
+- The author view forwards Quick Connect fragments to the sync view. The sync
+  view removes the fragment from the current history entry before it decodes
+  the payload. Both raw and percent-encoded JSON imports require a nonblank
+  string for the blog, access token, refresh token and device ID.
+- Complete imports fill all four fields, check the polling box and show the
+  confirmation action. Saving and syncing require an explicit submission.
+  Invalid imports preserve the draft and polling state and show localized
+  recovery instructions. Error messages contain only fixed text.
 
 ## Verification checklist
 
@@ -31,4 +39,8 @@ not a configured hostname allowlist or a change to administrator authentication.
 - [ ] Trusted HTTPS works; untrusted HTTPS, missing peers and invalid/multiple
   scheme values cannot select HTTPS or another scheme.
 - [ ] Router tests exercise untrusted peers and real IPv6 rendering.
+- [ ] Complete raw and encoded imports populate the form and await confirmation.
+- [ ] Malformed, partial and wrong-type imports clear the URL fragment, preserve
+  the form, and show localized recovery instructions. The browser console stays
+  clear of import data and parse errors.
 - [ ] Independent review and all canonical/target CI gates pass on the candidate.

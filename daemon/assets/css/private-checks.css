@@ -26,7 +26,12 @@
 .pc-totals { display: flex; gap: 24px; margin: 0; flex-shrink: 0; }
 .pc-totals dt { color: var(--soft); font-size: 11px; }
 .pc-totals dd { margin: 3px 0 0; font: 22px/1.3 var(--mono); }
-.pc-notice, .pc-poll-error { border-left: 3px solid var(--pc-bad); padding: 12px 16px; color: var(--ink); }
+.pc-notice, .pc-poll-error {
+  padding: 12px 16px;
+  border: 1px solid var(--pc-bad);
+  background: color-mix(in oklab, var(--pc-bad) 6%, var(--paper));
+  color: var(--ink);
+}
 .pc .pc-manual { display: inline-flex; min-height: 44px; align-items: center; color: var(--ink); }
 .pc-empty { padding: 36px 0; }
 .pc-empty .ed-abtn { display: inline-flex; align-items: center; min-height: 44px; margin-top: 12px; }

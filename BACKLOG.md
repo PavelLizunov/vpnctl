@@ -79,13 +79,8 @@ Investigate a supported independent authorization before
 promising unattended operation across browser-session revocation. Recovery
 must remain a web action; never ask operators to extract credentials manually.
 
-Remaining reconcile debt: `observe_boosty_lapse` needs an expected-subscriber
-guard and transactional mutation auditing, like `set_boosty_user_disabled`.
-Protected absences in an anomalous roster must not start the lapse clock.
-Manual lapse-confirmation forms also need to reject decisions after unlink,
-relink or subscription recovery instead of using unrestricted user disable.
-Cover these interleavings with deterministic tests and preserve existing
-subscription identities and grants.
+The guarded lapse writes, roster protection and report-bound confirmation are
+specified in `docs/specs/boosty-session-reliability.md`.
 
 ## Remove the SQLx SQLite security backport
 

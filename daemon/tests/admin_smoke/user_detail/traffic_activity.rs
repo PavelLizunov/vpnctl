@@ -208,7 +208,7 @@ async fn empty_traffic_selection_keeps_filters_and_links_to_node_status() {
     seed(&s.inv, 0, 1, &[]).await;
     let html = fetch_html(router(s), "/admin/users/u0/traffic").await;
     assert!(
-        html.contains("Live VPN stats"),
+        html.contains("Recorded VPN traffic"),
         "section headline must appear even in empty state"
     );
     assert!(
@@ -268,7 +268,10 @@ async fn admin_user_detail_track3_renders_kpis_and_per_server_breakdown() {
 
     assert!(html.contains("uploaded"), "uploaded KPI label missing");
     assert!(html.contains("downloaded"), "downloaded KPI label missing");
-    assert!(html.contains("peak conns"), "peak conns KPI label missing");
+    assert!(
+        html.contains("observed peak on one server"),
+        "historical peak scope missing"
+    );
     assert!(html.contains("s0"), "server s0 row missing");
     assert!(html.contains("s1"), "server s1 row missing");
     assert!(
@@ -280,8 +283,8 @@ async fn admin_user_detail_track3_renders_kpis_and_per_server_breakdown() {
         "empty-state copy leaked into populated render"
     );
     assert!(
-        html.contains("Aggregated from 2 snapshots"),
-        "snapshot count footer missing or wrong"
+        html.contains("Aggregated from 2 byte records"),
+        "byte record count footer missing or wrong"
     );
 }
 
@@ -664,10 +667,13 @@ async fn pr_user_traffic_by_server_renders_per_server_rows() {
         .unwrap();
     let html = fetch_html(router(s), "/admin/users/u0/traffic").await;
     assert!(
-        html.contains("Live VPN stats"),
+        html.contains("Recorded VPN traffic"),
         "live-stats eyebrow missing"
     );
-    assert!(html.contains("peak conns"), "peak-conns column missing");
+    assert!(
+        html.contains("observed flow peak"),
+        "observed flow peak column missing"
+    );
     assert!(html.contains("total"), "total column missing (R2)");
     assert!(html.contains("s0"), "per-server row for s0 missing");
     assert!(
@@ -789,7 +795,7 @@ async fn user_traffic_controls_render_for_empty_selection_with_quota_above_chart
     let quota = html
         .find("Traffic limit · month-to-date")
         .unwrap_or(usize::MAX);
-    let chart = html.find("Live VPN stats · ").unwrap_or(usize::MAX);
+    let chart = html.find("Recorded VPN traffic · ").unwrap_or(usize::MAX);
     assert!(
         quota < chart,
         "monthly quota and remaining must render above the traffic chart"
@@ -1075,6 +1081,54 @@ async fn v2_user_activity_renders_tiles_and_geo_log() {
 }
 
 #[tokio::test]
+async fn activity_keeps_future_requests_in_the_retained_log_only() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 0, 1, &[]).await;
+    inject_traffic_read_failure(
+        &dir,
+        "INSERT INTO sub_access_log (ts, user_id, ip, status, ua)
+         VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour'), 'u0', '192.0.2.10', 200, 'future-ua');
+         INSERT INTO vpn_user_source_ips (user_id, source_ip, date)
+         VALUES ('u0', '203.0.113.42', date('now', '+2 days'));",
+    );
+    let app = router(s);
+    let html = fetch_html(app.clone(), "/admin/users/u0/activity").await;
+    assert!(html.contains("no real-client fetches in 30d"));
+    assert!(html.contains("No requests in this period"));
+    assert!(html.contains("No external subscription fetches recorded"));
+    assert!(!html.contains("UA fingerprint"));
+    assert!(!html.contains("203.0.113.42"));
+    assert!(html.contains("future-ua"));
+    assert!(html.contains("showing 1–1 of 1"));
+    assert!(!html.contains("No fetches recorded yet."));
+
+    let beyond = fetch_html(app, "/admin/users/u0/activity?log_page=1").await;
+    assert!(beyond.contains("No requests on this page."));
+    assert!(beyond.contains("showing 0 of 1"));
+    assert!(!beyond.contains("No fetches recorded yet."));
+}
+
+#[tokio::test]
+async fn activity_preserves_log_and_sharing_read_errors() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 0, 1, &[]).await;
+    // Counting succeeds, but decoding the page fails.
+    inject_traffic_read_failure(
+        &dir,
+        "INSERT INTO sub_access_log (ts, user_id, ip, status)
+         VALUES ('malformed', 'u0', '192.0.2.10', 200);
+         DROP TABLE vpn_user_ip_concurrency;",
+    );
+    let html = fetch_html(router(s), "/admin/users/u0/activity").await;
+    assert!(html.contains("Subscription log unavailable"));
+    assert!(html.contains("Could not load sharing signals"));
+    assert!(!html.contains("No fetches recorded yet."));
+    assert!(!html.contains("no real-client fetches in 30d"));
+}
+
+#[tokio::test]
 async fn v2_user_activity_log_pagination_and_csv() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
@@ -1250,4 +1304,310 @@ async fn failed_monthly_usage_read_shows_unknown_with_and_without_cap() {
             assert!(section.contains(r#"value="5.0""#));
         }
     }
+}
+
+fn traffic_tile_value<'a>(html: &'a str, label: &str) -> &'a str {
+    let after_label = html.split_once(&format!(">{label}</div>")).unwrap().1;
+    let (tag, content) = after_label.split_once('>').unwrap();
+    assert!(tag.contains(r#"class="ed-status-tile__v""#), "{tag}");
+    content.split_once("</div>").unwrap().0
+}
+
+#[tokio::test]
+async fn user_traffic_distinguishes_flow_only_zero_and_unknown_and_rejects_future_rows() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
+    inject_traffic_read_failure(
+        &dir,
+        "INSERT INTO vpn_connection_stats
+         (ts, server_id, user_id, upload_bytes, download_bytes, active_connections)
+         VALUES
+         (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'), 's0', 'u0', 0, 0, 0),
+         (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours'), 's0', 'u0', 0, 0, 3),
+         (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'), 's1', 'u0', 0, 0, 8),
+         (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour'), 's0', 'u0', 98765, 0, 999);",
+    );
+    s.inv.catch_up_vpn_daily_rollups().await.unwrap();
+    let app = router(s);
+    let html = fetch_html(app.clone(), "/admin/users/u0/traffic?vpn_server=s0").await;
+    assert!(html.contains("Aggregated from 1 byte record"));
+    assert_eq!(html.matches(r#"data-sample="zero""#).count(), 1);
+    assert_eq!(html.matches(r#"data-sample="missing""#).count(), 23);
+    assert!(!html.contains(r#"data-sample="measured""#));
+    assert_eq!(
+        traffic_tile_value(&html, "observed peak on one server"),
+        "3"
+    );
+
+    let flow_only = fetch_html(app.clone(), "/admin/users/u0/traffic?vpn_server=s1").await;
+    assert!(flow_only.contains("No byte samples for this selection."));
+    assert!(!flow_only.contains(r#"id="vpn-traffic""#));
+    assert_eq!(
+        traffic_tile_value(&flow_only, "observed peak on one server"),
+        "8"
+    );
+
+    let missing = fetch_html(app, "/admin/users/u0/traffic?vpn_server=missing").await;
+    assert!(missing.contains("The selected server is unavailable"));
+    assert!(!missing.contains("/admin/servers/missing/status"));
+    assert!(!missing.contains(r#"id="vpn-traffic""#));
+}
+
+#[tokio::test]
+async fn traffic_history_keeps_the_zero_dot_and_flow_peak_after_raw_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
+    inject_traffic_read_failure(
+        &dir,
+        "INSERT INTO vpn_connection_stats
+         (ts, server_id, user_id, upload_bytes, download_bytes, active_connections)
+         VALUES
+         (date('now', '-40 days') || 'T01:00:00.000Z', 's0', 'u0', 0, 0, 0),
+         (date('now', '-40 days') || 'T02:00:00.000Z', 's0', 'u0', 0, 0, 7),
+         (date('now', '-40 days') || 'T03:00:00.000Z', 's1', 'u0', 0, 0, 9);",
+    );
+    assert_eq!(s.inv.purge_vpn_stats_older_than(32).await.unwrap(), 3);
+    let app = router(s);
+    let mixed = fetch_html(
+        app.clone(),
+        "/admin/users/u0/traffic?vpn_window=all&vpn_server=s0",
+    )
+    .await;
+    assert_eq!(
+        traffic_tile_value(&mixed, "observed peak on one server"),
+        "7"
+    );
+    assert_eq!(traffic_tile_value(&mixed, "charged (weighted)"), "0 B");
+    assert_eq!(mixed.matches(r#"data-sample="zero""#).count(), 1);
+    assert!(mixed.contains("Aggregated from 1 byte record"));
+    let flow = fetch_html(app, "/admin/users/u0/traffic?vpn_window=all&vpn_server=s1").await;
+    assert_eq!(
+        traffic_tile_value(&flow, "observed peak on one server"),
+        "9"
+    );
+    assert_eq!(traffic_tile_value(&flow, "charged (weighted)"), "—");
+    assert!(!flow.contains(r#"data-sample="zero""#));
+    assert!(flow.contains("No byte samples for this selection."));
+}
+
+#[tokio::test]
+async fn overview_and_traffic_drilldown_round_weighted_total_once() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 1, &[(0, 0)]).await;
+    inject_traffic_read_failure(
+        &dir,
+        "UPDATE servers SET usage_coefficient = 1.5 WHERE id = 's0';
+         INSERT INTO vpn_connection_stats
+         (ts, server_id, user_id, upload_bytes, download_bytes, active_connections)
+         VALUES
+         (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'), 's0', 'u0', 1, 1, 0),
+         (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour'), 's0', 'u0', 100, 100, 0);",
+    );
+    s.inv.catch_up_vpn_daily_rollups().await.unwrap();
+    let app = router(s);
+    let href = "/admin/users/u0/traffic?vpn_window=24h&vpn_server=s0";
+    let overview = fetch_html(app.clone(), "/admin/users/u0/overview").await;
+    let list = fetch_html(app.clone(), "/admin/users?server=s0").await;
+    let target = format!(r#"href="{}""#, href.replace('&', "&amp;"));
+    for (page, expected) in [(overview, "3 B"), (list, "<b>3 B</b>")] {
+        let link = page
+            .split_once(&target)
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .1
+            .split_once("</a>")
+            .unwrap()
+            .0;
+        assert_eq!(link, expected);
+    }
+    let traffic = fetch_html(app, href).await;
+    assert_eq!(traffic_tile_value(&traffic, "charged (weighted)"), "3 B");
+}
+
+fn assert_overview_share(overview: &str, server: &str, percent: u32) {
+    let href = format!(r#"href="/admin/users/u0/traffic?vpn_window=24h&amp;vpn_server={server}""#);
+    let row = overview
+        .split_once(&href)
+        .unwrap()
+        .1
+        .split_once("</tr>")
+        .unwrap()
+        .0;
+    assert!(
+        row.contains(&format!(r#"title="{percent}%""#))
+            && row.contains(&format!("width: {percent}%;")),
+        "{server}: {row}"
+    );
+}
+
+#[tokio::test]
+async fn overview_displays_exact_29_and_71_percent_traffic_shares() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
+    for (server, upload_bytes) in [("s0", 29), ("s1", 71)] {
+        s.inv
+            .record_vpn_stats(
+                &ServerId(server.into()),
+                &[VpnStatsDelta {
+                    user_id: Some(UserId("u0".into())),
+                    upload_bytes,
+                    download_bytes: 0,
+                    active_connections: 0,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let overview = fetch_html(router(s), "/admin/users/u0/overview").await;
+    assert_overview_share(&overview, "s0", 29);
+    assert_overview_share(&overview, "s1", 71);
+}
+
+#[tokio::test]
+async fn overview_preserves_shares_when_fractional_charges_sum_to_700_bytes() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
+    inject_traffic_read_failure(
+        &dir,
+        "UPDATE servers SET usage_coefficient = 1.4 WHERE id IN ('s0', 's1');
+         INSERT INTO vpn_connection_stats (ts, server_id, user_id, upload_bytes)
+         VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 's0', 'u0', 145),
+                (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 's1', 'u0', 355);",
+    );
+    let app = router(s);
+    let overview = fetch_html(app.clone(), "/admin/users/u0/overview").await;
+    assert_overview_share(&overview, "s0", 29);
+    assert_overview_share(&overview, "s1", 71);
+    let traffic = fetch_html(app, "/admin/users/u0/traffic?vpn_window=24h").await;
+    assert_eq!(traffic_tile_value(&traffic, "charged (weighted)"), "700 B");
+}
+
+#[tokio::test]
+async fn overview_uses_fractional_server_charges_for_shares() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
+    inject_traffic_read_failure(
+        &dir,
+        "UPDATE servers SET usage_coefficient = 0.5 WHERE id IN ('s0', 's1');
+         INSERT INTO vpn_connection_stats (ts, server_id, user_id, upload_bytes, download_bytes)
+         VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 's0', 'u0', 1, 0),
+                (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 's1', 'u0', 0, 1);",
+    );
+    let app = router(s);
+    let overview = fetch_html(app.clone(), "/admin/users/u0/overview").await;
+    for server in ["s0", "s1"] {
+        assert_overview_share(&overview, server, 50);
+    }
+    let traffic = fetch_html(app, "/admin/users/u0/traffic?vpn_window=24h").await;
+    assert_eq!(traffic_tile_value(&traffic, "charged (weighted)"), "1 B");
+}
+
+#[tokio::test]
+async fn decimal_charges_agree_across_rankings_overview_and_drilldown() {
+    // Multiplying before dividing loses a percentage point for 3 × 1.1.
+    // Naive summation loses a byte for 10 × 1.1 and inflates the denominator
+    // for 10 × 25.3, making ten equal shares appear as 9% each.
+    for (servers, bytes, expected_charge, percent) in [
+        (1, 3, 3, 100),
+        (2, 3, 6, 50),
+        (5, 19, 104, 20),
+        (10, 1, 11, 10),
+        (10, 19, 209, 10),
+        (10, 23, 253, 10),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let s = state(&dir).await;
+        let grants: Vec<_> = (0..servers).map(|index| (0, index)).collect();
+        seed(&s.inv, servers, 1, &grants).await;
+        inject_traffic_read_failure(
+            &dir,
+            &format!(
+                "UPDATE servers SET usage_coefficient = 1.1;
+                 INSERT INTO vpn_connection_stats (ts, server_id, user_id, upload_bytes)
+                 SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), id, 'u0', {bytes} FROM servers;"
+            ),
+        );
+        let ranking = s.inv.top_users_by_traffic(24, 10).await.unwrap();
+        assert_eq!(ranking.len(), 1);
+        assert_eq!(ranking[0].user_id.0, "u0");
+        assert_eq!(ranking[0].total_bytes, expected_charge);
+        assert_eq!(
+            s.inv.top_users_by_daily_traffic(2, 10).await.unwrap(),
+            ranking
+        );
+        let app = router(s);
+        let overview = fetch_html(app.clone(), "/admin/users/u0/overview").await;
+        for index in 0..servers {
+            assert_overview_share(&overview, &format!("s{index}"), percent);
+        }
+        let traffic = fetch_html(app, "/admin/users/u0/traffic?vpn_window=24h").await;
+        assert_eq!(
+            traffic_tile_value(&traffic, "charged (weighted)"),
+            format!("{} B", ranking[0].total_bytes)
+        );
+    }
+}
+
+#[tokio::test]
+async fn activity_fetch_tile_describes_its_window_when_overview_has_older_history() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 0, 1, &[]).await;
+    inject_traffic_read_failure(
+        &dir,
+        "INSERT INTO sub_access_log (ts, user_id, ip, status, bytes)
+         VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-45 days'), 'u0', '192.0.2.10', 200, 100);",
+    );
+    let app = router(s);
+    let overview = fetch_html(app.clone(), "/admin/users/u0/overview").await;
+    assert!(overview.contains("last recorded activity"));
+    assert!(!overview.contains("No activity recorded"));
+    let recent = fetch_html(app, "/admin/users/u0/activity").await;
+    assert!(recent.contains("last fetch · 30d"));
+    assert!(recent.contains("No requests in this period"));
+}
+
+#[tokio::test]
+async fn traffic_presence_keeps_an_empty_snapshot_distinct_from_stale_other_servers() {
+    use vpnctld::clash_api::{Connection, ConnectionMeta, Snapshot};
+
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
+    s.snapshot_cache
+        .store(ServerId("s0".into()), Snapshot::default());
+    let stale = chrono::Utc::now() - chrono::Duration::days(7);
+    s.snapshot_cache.store_at(
+        ServerId("s1".into()),
+        Snapshot {
+            connections: vec![Connection {
+                id: "stale-flow".into(),
+                upload: 0,
+                download: 0,
+                start: stale.to_rfc3339(),
+                metadata: ConnectionMeta {
+                    user: Some("u0".into()),
+                    ..ConnectionMeta::default()
+                },
+            }],
+            ..Snapshot::default()
+        },
+        stale,
+    );
+    let app = router(s);
+    let fresh = fetch_html(app.clone(), "/admin/users/u0/traffic?vpn_server=s0").await;
+    let stale = fetch_html(app, "/admin/users/u0/traffic?vpn_server=s1").await;
+    assert!(fresh.contains("No user flows observed in sing-box"));
+    let selected = stale.split_once("Current sing-box presence").unwrap().1;
+    let selected_presence = selected.split_once("</p>").unwrap().0;
+    assert!(selected_presence.contains("No fresh sing-box data"));
+    assert!(!selected_presence.contains("online"));
 }

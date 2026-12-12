@@ -793,17 +793,14 @@ async fn process_callback(
 ) -> Result<(), P100Error> {
     let Some((approve, request_id)) = callback.data.as_deref().and_then(parse_callback) else {
         record_update(state, update_id, None).await?;
-        answer_callback(runtime, &callback.id, "Unsupported action").await;
-        return Ok(());
+        return answer_callback(runtime, &callback.id, "Unsupported action").await;
     };
     if callback.from.id != runtime.owner_id {
         record_update(state, update_id, None).await?;
-        answer_callback(runtime, &callback.id, "Not authorized").await;
-        return Ok(());
+        return answer_callback(runtime, &callback.id, "Not authorized").await;
     }
     let result = apply_decision(state, runtime, update_id, request_id, approve, false).await?;
-    answer_callback(runtime, &callback.id, &callback_answer(&result)).await;
-    Ok(())
+    answer_callback(runtime, &callback.id, &callback_answer(&result)).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -982,7 +979,7 @@ async fn flush_outbox_locked(
             }
             return Ok(());
         };
-        match api.send_message(&item.payload).await {
+        match api.send_message(item.chat_id, &item.payload).await {
             Ok(()) => {
                 inventory
                     .suflyor_p100_mark_outbox_sent(item.id, Utc::now())
@@ -1007,7 +1004,7 @@ async fn flush_outbox_locked(
 async fn send_direct(runtime: &P100Runtime, chat_id: i64, text: &str) -> Result<(), P100Error> {
     let api = TelegramApi::new(runtime)?;
     let payload = message_payload(chat_id, text, None);
-    api.send_message(&payload).await.map_err(|error| {
+    api.send_message(chat_id, &payload).await.map_err(|error| {
         tracing::warn!(
             target = "vpnctld::p100_telegram",
             "Telegram Bot API delivery failed: {error}"
@@ -1016,16 +1013,21 @@ async fn send_direct(runtime: &P100Runtime, chat_id: i64, text: &str) -> Result<
     })
 }
 
-async fn answer_callback(runtime: &P100Runtime, callback_id: &str, text: &str) {
-    let Ok(api) = TelegramApi::new(runtime) else {
-        return;
-    };
-    if let Err(error) = api.answer_callback_query(callback_id, text).await {
-        tracing::warn!(
-            target = "vpnctld::p100_telegram",
-            "Telegram callback answer failed: {error}"
-        );
-    }
+async fn answer_callback(
+    runtime: &P100Runtime,
+    callback_id: &str,
+    text: &str,
+) -> Result<(), P100Error> {
+    TelegramApi::new(runtime)?
+        .answer_callback_query(callback_id, text)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                target = "vpnctld::p100_telegram",
+                "Telegram callback answer failed: {error}"
+            );
+            P100Error::Unavailable
+        })
 }
 
 fn callback_answer(result: &DecisionResult) -> String {
@@ -1252,6 +1254,54 @@ struct TelegramCallback {
     data: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum TelegramMethod {
+    SendMessage { chat_id: i64 },
+    AnswerCallbackQuery,
+}
+
+impl TelegramMethod {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SendMessage { .. } => "sendMessage",
+            Self::AnswerCallbackQuery => "answerCallbackQuery",
+        }
+    }
+
+    fn check_response(self, status: StatusCode, bytes: &[u8]) -> Result<(), TelegramError> {
+        let payload: Value = serde_json::from_slice(bytes)
+            .map_err(|_| TelegramError::InvalidResponse(status.as_u16()))?;
+        if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
+            // Descriptions can echo private request data. Keep only bounded numeric codes.
+            let code = payload
+                .get("error_code")
+                .and_then(Value::as_i64)
+                .filter(|code| (100..=599).contains(code));
+            return Err(TelegramError::Api {
+                status: status.as_u16(),
+                code,
+            });
+        }
+        let result = &payload["result"];
+        let valid = match self {
+            Self::SendMessage { chat_id } => {
+                result
+                    .get("message_id")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|id| id > 0)
+                    && result
+                        .get("chat")
+                        .is_none_or(|chat| chat.get("id").and_then(Value::as_i64) == Some(chat_id))
+            }
+            Self::AnswerCallbackQuery => result.as_bool() == Some(true),
+        };
+        if !valid {
+            return Err(TelegramError::InvalidResponse(status.as_u16()));
+        }
+        Ok(())
+    }
+}
+
 struct TelegramApi {
     client: reqwest::Client,
     token: String,
@@ -1282,12 +1332,12 @@ impl TelegramApi {
     fn method_url(&self, method: &str) -> Result<Url, TelegramError> {
         let base = self.base.as_str().trim_end_matches('/');
         Url::parse(&format!("{base}/bot{}/{}", self.token, method))
-            .map_err(|_| TelegramError::InvalidResponse)
+            .map_err(|_| TelegramError::InvalidRequest)
     }
 
-    async fn call(&self, method: &str, body: &Value) -> Result<Value, TelegramError> {
-        let url = self.method_url(method)?;
-        let body = serde_json::to_vec(body).map_err(|_| TelegramError::InvalidResponse)?;
+    async fn call(&self, method: TelegramMethod, body: &Value) -> Result<(), TelegramError> {
+        let url = self.method_url(method.name())?;
+        let body = serde_json::to_vec(body).map_err(|_| TelegramError::InvalidRequest)?;
         let response = self
             .client
             .post(url)
@@ -1298,24 +1348,17 @@ impl TelegramApi {
             .map_err(|_| TelegramError::Transport)?;
         let status = response.status();
         let bytes = read_body(response).await?;
-        let payload: Value =
-            serde_json::from_slice(&bytes).map_err(|_| TelegramError::InvalidResponse)?;
-        if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
-            let description = payload
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("telegram api error");
-            return Err(TelegramError::Api {
-                description: self.redact(description),
-            });
-        }
-        Ok(payload.get("result").cloned().unwrap_or(Value::Null))
+        method.check_response(status, &bytes)
     }
 
-    async fn send_message(&self, payload: &str) -> Result<(), TelegramError> {
+    async fn send_message(&self, chat_id: i64, payload: &str) -> Result<(), TelegramError> {
         let body: Value =
-            serde_json::from_str(payload).map_err(|_| TelegramError::InvalidResponse)?;
-        self.call("sendMessage", &body).await.map(|_| ())
+            serde_json::from_str(payload).map_err(|_| TelegramError::InvalidRequest)?;
+        if body.get("chat_id").and_then(Value::as_i64) != Some(chat_id) {
+            return Err(TelegramError::InvalidRequest);
+        }
+        self.call(TelegramMethod::SendMessage { chat_id }, &body)
+            .await
     }
 
     async fn answer_callback_query(
@@ -1324,35 +1367,23 @@ impl TelegramApi {
         text: &str,
     ) -> Result<(), TelegramError> {
         self.call(
-            "answerCallbackQuery",
+            TelegramMethod::AnswerCallbackQuery,
             &json!({ "callback_query_id": callback_id, "text": text }),
         )
         .await
-        .map(|_| ())
-    }
-
-    fn redact(&self, text: &str) -> String {
-        let base = self.base.as_str().trim_end_matches('/');
-        text.replace(&self.token, "<redacted>")
-            .replace(base, "<telegram-api>")
-            .replace(DEFAULT_API_BASE, "<telegram-api>")
-            .replace("api.telegram.org", "<telegram-api>")
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(200)
-            .collect()
     }
 }
 
 async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, TelegramError> {
     let mut body = Vec::new();
+    let status = response.status().as_u16();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| TelegramError::Transport)?
+        .map_err(|_| TelegramError::InvalidResponse(status))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_TELEGRAM_RESPONSE {
-            return Err(TelegramError::InvalidResponse);
+            return Err(TelegramError::InvalidResponse(status));
         }
         body.extend_from_slice(&chunk);
     }
@@ -1362,16 +1393,24 @@ async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, TelegramE
 #[derive(Debug)]
 enum TelegramError {
     Transport,
-    InvalidResponse,
-    Api { description: String },
+    InvalidRequest,
+    InvalidResponse(u16),
+    Api { status: u16, code: Option<i64> },
 }
 
 impl fmt::Display for TelegramError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport => f.write_str("telegram transport error"),
-            Self::InvalidResponse => f.write_str("telegram response was invalid"),
-            Self::Api { description } => write!(f, "telegram api error: {description}"),
+            Self::InvalidRequest => f.write_str("invalid Telegram request"),
+            Self::InvalidResponse(status) => write!(f, "invalid Telegram response (HTTP {status})"),
+            Self::Api { status, code } => {
+                write!(f, "Telegram request failed (HTTP {status}")?;
+                if let Some(code) = code {
+                    write!(f, ", API code {code}")?;
+                }
+                f.write_str(")")
+            }
         }
     }
 }
@@ -1539,19 +1578,67 @@ mod tests {
 
     #[test]
     fn telegram_api_errors_never_expose_the_bot_api_url_or_token() {
-        let api = TelegramApi::new(&runtime()).unwrap();
-        assert_eq!(api.redact(TOKEN), "<redacted>");
-        let rendered = TelegramError::Api {
-            description: api.redact(&format!(
-                "POST https://api.telegram.org/bot{TOKEN}/sendMessage failed"
-            )),
+        let method = TelegramMethod::SendMessage { chat_id: 42 };
+        let private = "synthetic-private-message";
+        for code in [
+            json!(429),
+            json!(99),
+            json!(600),
+            json!(123456789),
+            json!(private),
+        ] {
+            let reply = json!({
+                "ok": false,
+                "error_code": code,
+                "description": format!("{private} https://api.telegram.org/bot{TOKEN}/sendMessage"),
+            });
+            let error = method
+                .check_response(
+                    StatusCode::BAD_GATEWAY,
+                    &serde_json::to_vec(&reply).unwrap(),
+                )
+                .unwrap_err();
+            let expected = if code == 429 {
+                "Telegram request failed (HTTP 502, API code 429)"
+            } else {
+                "Telegram request failed (HTTP 502)"
+            };
+            assert_eq!(error.to_string(), expected);
+            let debug = format!("{error:?}");
+            for sensitive in [private, TOKEN, "api.telegram.org", "123456789"] {
+                assert!(!debug.contains(sensitive));
+            }
         }
-        .to_string();
-        assert!(!rendered.contains(TOKEN));
-        assert!(!rendered.contains("api.telegram.org"));
         let debug = format!("{:?}", runtime());
         assert!(!debug.contains(TOKEN));
         assert!(!debug.contains("synthetic-webhook-secret"));
+    }
+
+    #[test]
+    fn send_receipt_requires_a_positive_integer_and_checks_any_returned_chat() {
+        let method = TelegramMethod::SendMessage { chat_id: 42 };
+        let minimal = br#"{"ok":true,"result":{"message_id":1}}"#;
+        method.check_response(StatusCode::OK, minimal).unwrap();
+        assert!(
+            method
+                .check_response(StatusCode::BAD_GATEWAY, minimal)
+                .is_err()
+        );
+        for body in [
+            br#"{"ok":true,"result":{"message_id":0}}"#.as_slice(),
+            br#"{"ok":true,"result":{"message_id":-1}}"#,
+            br#"{"ok":true,"result":{"message_id":1.5}}"#,
+            br#"{"ok":true,"result":{"message_id":"1"}}"#,
+            br#"{"ok":true,"result":{"message_id":9223372036854775808}}"#,
+            br#"{"ok":true,"result":{"message_id":1,"chat":null}}"#,
+            br#"{"ok":true,"result":{"message_id":1,"chat":{}}}"#,
+            br#"{"ok":true,"result":{"message_id":1,"chat":{"id":"42"}}}"#,
+            br#"{"ok":false,"result":{"message_id":1}}"#,
+            br#"{"result":{"message_id":1}}"#,
+            b"not JSON",
+        ] {
+            assert!(method.check_response(StatusCode::OK, body).is_err());
+        }
     }
 
     #[test]

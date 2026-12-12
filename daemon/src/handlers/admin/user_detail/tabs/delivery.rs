@@ -36,6 +36,8 @@ pub(crate) fn render_delivery_tab(
     lang: Locale,
 ) -> Markup {
     let primary = primary_artifact(app_config_url_str, sub_url_str);
+    let user_path = format!("/admin/users/{}", path_segment_encode(&user.id.0));
+    let access_href = format!("{user_path}/access#server-access");
     let has_applied = servers.iter().any(|server| {
         deploy_evidence.contains(&server.id) && !pending_deploy_servers.contains(&server.id)
     });
@@ -50,8 +52,8 @@ pub(crate) fn render_delivery_tab(
                 (crate::i18n::tr(lang, "Recommended share", "Ссылка для пользователя")) " "
                 span.ed-tip title=(crate::i18n::tr(
                     lang,
-                    "One import-ready artefact. It is shown only when the user is enabled, an applied node has a renderable grant, deployment evidence exists, and the recipient host is not obviously local to this daemon. Private LAN/Tailscale addresses keep the copy action with a scope note. The other delivery methods stay available below.",
-                    "Передайте пользователю ссылку или QR-код. Для выдачи нужен хотя бы один доступный для импорта протокол на сервере с применёнными настройками.",
+                    "Share one link or QR code when the subscription is ready. It needs at least one usable protocol on a server where this user’s access has been applied.",
+                    "Когда подписка готова, передайте пользователю ссылку или QR-код. Нужен хотя бы один доступный протокол на сервере, где уже применены настройки доступа для этого пользователя.",
                 )) { (icon("info")) }
             }
             @if user.disabled {
@@ -73,16 +75,16 @@ pub(crate) fn render_delivery_tab(
                 }
             } @else if servers.is_empty() {
                 div style="margin-top: 8px; font-family: var(--serif); font-size: 13px; line-height: 1.6; color: var(--ink);" {
-                    b { (crate::i18n::tr(lang, "No deliverable server grants yet.", "Грантов на серверы, готовых к выдаче, пока нет.")) }
+                    b { (crate::i18n::tr(lang, "No deliverable server grants yet.", "Подписка пока не готова.")) }
                     " "
                     (crate::i18n::tr(
                         lang,
-                        "Grant at least one ready server before handing out a link; an empty subscription is not a usable artefact.",
-                        "Выдай хотя бы один готовый сервер перед выдачей ссылки; пустая подписка — не рабочий артефакт.",
+                        "Give the user access to at least one ready server before sharing a subscription.",
+                        "Выдайте пользователю доступ хотя бы к одному готовому серверу, чтобы в подписке появились настройки для подключения.",
                     ))
                     div style="margin-top: 10px;" {
                         a class="ed-abtn ed-abtn--primary ed-abtn--sm"
-                          href=(format!("/admin/users/{}/access#server-access", path_segment_encode(&user.id.0))) {
+                          href=(&access_href) {
                             (icon("plus")) (crate::i18n::tr(lang, "grant server access", "выдать доступ к серверу")) " " (icon("arrow-right"))
                         }
                     }
@@ -94,11 +96,11 @@ pub(crate) fn render_delivery_tab(
                     (crate::i18n::tr(
                         lang,
                         "The deployment history could not be read. Reload this page to check again before sharing the link.",
-                        "Не удалось прочитать историю деплоя. Обновите страницу, чтобы повторить проверку перед выдачей ссылки.",
+                        "Не удалось прочитать журнал применения настроек. Повторите проверку перед отправкой ссылки.",
                     ))
                     div style="margin-top: 10px;" {
                         a class="ed-abtn ed-abtn--secondary ed-abtn--sm"
-                          href=(format!("/admin/users/{}/delivery", path_segment_encode(&user.id.0))) {
+                          href=(format!("{user_path}/delivery")) {
                             (crate::i18n::tr(lang, "Check again", "Проверить ещё раз"))
                         }
                     }
@@ -112,38 +114,40 @@ pub(crate) fn render_delivery_tab(
                             pending_deploy_servers.len() as u64,
                             "server is not applied yet.",
                             "servers are not applied yet.",
-                            "сервер ещё не применён.",
-                            "сервера ещё не применены.",
-                            "серверов ещё не применены.",
+                            "сервер ожидает обновления.",
+                            "сервера ожидают обновления.",
+                            "серверов ожидают обновления.",
                         ))
                     }
                     " "
                     (crate::i18n::tr(
                         lang,
-                        "Access is saved, but none of the granted nodes carries this user yet. Use the deploy-pending action above, then reload before handing over the link.",
-                        "Доступ сохранён, но ни одна выданная нода ещё не знает пользователя. Нажми «задеплоить недостающие» выше и перезагрузи страницу перед выдачей ссылки.",
+                        "The user’s access is saved in the panel. Use the deploy-pending action above or open a server below to apply it before sharing the subscription.",
+                        "Доступ сохранён в панели. Примените настройки кнопкой выше или откройте нужный сервер ниже. После обновления проверьте готовность подписки.",
                     ))
                     div style="margin-top: 6px; font-family: var(--mono); font-size: 10px; color: var(--warm);" {
                         @for (index, sid) in pending_deploy_servers.iter().enumerate() {
                             @if index > 0 { ", " }
-                            (crate::handlers::admin::helpers::named_server(sid, names))
+                            a href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0))) {
+                                (crate::handlers::admin::helpers::named_server(sid, names))
+                            }
                         }
                     }
                 }
             } @else if !has_applied {
-                b { (crate::i18n::tr(lang, "Deployment is not confirmed.", "Деплой не подтверждён.")) }
+                b { (crate::i18n::tr(lang, "Deployment is not confirmed.", "Применение настроек не подтверждено.")) }
             } @else if !has_renderable_applied_grants {
                 div style="margin-top: 8px; font-family: var(--serif); font-size: 13px; line-height: 1.6; color: var(--ink);" {
                     b { (crate::i18n::tr(lang, "No renderable protocol is delivered on an applied node yet.", "Подписка пока пуста.")) }
                     " "
                     (crate::i18n::tr(
                         lang,
-                        "The grants exist, but every protocol is hidden for this user, the node is suppressed, or the link renderer failed. A link would be empty, so it is not recommended. Review user access and the server protocol settings, then reload.",
-                        "Проверьте, что пользователю разрешён хотя бы один протокол и его показ в подписках включён на сервере.",
+                        "Before sharing, check that the user has at least one allowed protocol on an available server and that the protocol is visible in subscriptions.",
+                        "Перед отправкой проверьте, что на доступном сервере пользователю разрешён хотя бы один протокол и его показ в подписках включён.",
                     ))
                     div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;" {
                         a class="ed-abtn ed-abtn--secondary ed-abtn--sm"
-                          href=(format!("/admin/users/{}/access#server-access", path_segment_encode(&user.id.0))) {
+                          href=(&access_href) {
                             (icon("users")) (crate::i18n::tr(lang, "review user access", "проверить доступ пользователя"))
                         }
                     }
@@ -167,15 +171,18 @@ pub(crate) fn render_delivery_tab(
                                 }
                             }
                         } @else {
+                            p style="margin: 8px 0 0; font-family: var(--serif);" {
+                                b { (crate::i18n::tr(lang, "Ready to share", "Подписка готова к отправке")) }
+                            }
                             div style="display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin-top: 8px;" {
                                 (qr_svg(artifact.url))
-                                div style="flex: 1; min-width: 260px; display: flex; flex-direction: column; gap: 8px;" {
-                                    div style="font-family: var(--mono); font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--mute);" {
+                                div style="flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 8px;" {
+                                    label for="recommended-share-url" style="font-family: var(--mono); font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--mute);" {
                                         (artifact.kind.label(lang))
                                     }
                                     textarea #recommended-share-url readonly="readonly" rows="3"
                                               data-select-on-click
-                                              title=(crate::i18n::tr(lang, "Click to select, then copy — or use the copy button.", "Кликни, чтобы выделить, затем скопируй — или используй кнопку."))
+                                              title=(crate::i18n::tr(lang, "Click to select, then copy — or use the copy button.", "Нажмите, чтобы выделить ссылку, или воспользуйтесь кнопкой копирования."))
                                               style="width: 100%; box-sizing: border-box; padding: 8px 10px; font-family: var(--mono); font-size: 10px; line-height: 1.45; color: var(--ink); background: var(--paper); border: 1px solid var(--rule); resize: vertical; word-break: break-all;" {
                                         (artifact.url)
                                     }
@@ -208,13 +215,13 @@ pub(crate) fn render_delivery_tab(
                             (crate::i18n::tr(
                                 lang,
                                 "This user has no subscription token and no app-config device ID. Mint a sub-token to create the universal import URL.",
-                                "У пользователя нет sub-token и device ID конфига приложения. Сгенерируй sub-token, чтобы создать универсальную ссылку для импорта.",
+                                "Создайте ключ подписки, чтобы получить ссылку для импорта в приложение.",
                             ))
                             div style="margin-top: 10px;" {
                                 form method="post"
                                      action=(format!("/admin/users/{}/sub-token/regenerate", path_segment_encode(&user.id.0))) {
                                     button type="submit" class="ed-abtn ed-abtn--primary ed-abtn--sm" {
-                                        (icon("key-round")) (crate::i18n::tr(lang, "mint sub-token", "сгенерировать sub-token"))
+                                        (icon("key-round")) (crate::i18n::tr(lang, "mint sub-token", "создать ключ подписки"))
                                     }
                                 }
                             }
@@ -231,26 +238,28 @@ pub(crate) fn render_delivery_tab(
                                 pending_deploy_servers.len() as u64,
                                 "server is still pending.",
                                 "servers are still pending.",
-                                "сервер всё ещё ждёт деплоя.",
-                                "сервера всё ещё ждут деплоя.",
-                                "серверов всё ещё ждут деплоя.",
+                                "сервер ожидает обновления.",
+                                "сервера ожидают обновления.",
+                                "серверов ожидают обновления.",
                             ))
                         }
                         " "
                         (crate::i18n::tr(
                             lang,
                             "Access for this user is still pending on these servers:",
-                            "Доступ пользователя ещё ожидает применения на серверах:",
+                            "На этих серверах ещё нужно применить доступ:",
                         ))
                         " "
                         @for (index, sid) in pending_deploy_servers.iter().enumerate() {
                             @if index > 0 { ", " }
-                            span.ed-mono { (crate::handlers::admin::helpers::named_server(sid, names)) }
+                            a.ed-mono href=(format!("/admin/servers/{}#deploy-button", path_segment_encode(&sid.0))) {
+                                (crate::handlers::admin::helpers::named_server(sid, names))
+                            }
                         }
                         (crate::i18n::tr(
                             lang,
                             ". Use the deploy-pending action above, then reload for the complete artifact.",
-                            ". Чтобы применить доступ, запустите деплой ожидающих серверов.",
+                            ". Чтобы включить эти серверы в подписку, примените настройки.",
                         ))
                     }
                 }
@@ -268,36 +277,37 @@ pub(crate) fn render_delivery_tab(
                     (crate::i18n::tr(
                         lang,
                         ". Open the server and deploy the configuration to apply this user’s access.",
-                        ". Чтобы применить доступ пользователя, откройте сервер и запустите деплой.",
+                        ". Откройте сервер и нажмите «Применить настройки».",
                     ))
                 }
             }
         }
-        details.ed-delivery-alternatives {
+        details.ed-delivery-alternatives style="min-width: 0; overflow-wrap: anywhere;" {
         summary { (crate::i18n::tr(lang, "Other clients, formats and keys", "Другие клиенты, форматы и ключи")) }
-        div.ed-inbar {
+        div.ed-inbar style="flex-wrap: wrap;" {
             span.ed-inbar__label { (crate::i18n::tr(lang, "subscription", "подписка")) }
             @match (app_config_url_str, sub_url_str) {
                 (Some(u), _) | (None, Some(u)) => {
-                    span style="font-family: var(--mono); font-size: 10px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px;" { (u) }
+                    span style="font-family: var(--mono); font-size: 10px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: min(420px, 100%);" { (u) }
                 },
                 (None, None) => {
-                    em.ed-grid__mut { (crate::i18n::tr(lang, "no subscription URL yet — mint a sub-token below", "URL подписки нет — сгенерируй sub-token ниже")) }
+                    em.ed-grid__mut { (crate::i18n::tr(lang, "No subscription link yet", "Ссылки на подписку пока нет")) }
                 },
             }
-            a.ed-grid__open href=(format!("/admin/users/{}", path_segment_encode(&user.id.0))) {
-                (crate::i18n::tr(lang, "QR on Overview", "QR на Обзоре")) (icon("arrow-right"))
+            a.ed-grid__open href=(&user_path)
+              aria-label=(crate::i18n::tr(lang, "QR on Overview", "QR-код на вкладке «Обзор»")) {
+                (crate::i18n::tr(lang, "QR on Overview", "QR-код на вкладке «Обзор»")) (icon("arrow-right"))
             }
             span.ed-tip title=(crate::i18n::tr(
                 lang,
                 "The mobile app polls this URL on a fixed schedule. Rotating the sub-token immediately invalidates links that use it; app-config links use device_id and remain unchanged.",
-                "Приложение опрашивает этот URL по расписанию. Ротация sub-token мгновенно делает ссылки с ним недействительными; ссылки app-config используют device_id и остаются без изменений.",
+                "Приложение обновляет настройки по расписанию. Если заменить ключ подписки, старые ссылки с этим ключом перестанут работать. Ссылки на настройки приложения сохранятся.",
             )) { (icon("info")) }
             @if let Some(t) = sub_token {
                 span.ed-grid__mut style="margin-left: auto; font-family: var(--mono); font-size: 10px;" {
-                    (crate::i18n::tr(lang, "legacy /sub/", "легаси /sub/"))
+                    (crate::i18n::tr(lang, "legacy /sub/", "резервная ссылка /sub/"))
                     (mask_secret(t))
-                    " · " (crate::i18n::tr(lang, "LAN-only fallback", "LAN-only fallback"))
+                    " · " (crate::i18n::tr(lang, "LAN-only fallback", "только для локальной сети"))
                 }
             }
         }
@@ -312,7 +322,7 @@ pub(crate) fn render_delivery_tab(
                         "Import this URL into Mihomo, Omarchy, Clash Meta, or compatible clients. It delivers a ready YAML config and uses dialer-proxy only when a direct entry node is available.",
                         "Импортируй этот URL в Mihomo, Omarchy, Clash Meta или совместимые клиенты. Он отдаёт готовый YAML и использует dialer-proxy только при доступном прямом входном узле.",
                     ))
-                }))
+                }, lang))
             }
             @if chain_sub_url_str.is_none() && servers.iter().any(|server| server.enabled_protocols.iter().any(|protocol| matches!(protocol.0.as_str(), "hysteria2" | "tuic-v5"))) {
                 (share_link_card(&format!("{url}?format=sing-box"), &html! {
@@ -321,7 +331,7 @@ pub(crate) fn render_delivery_tab(
                         "Import in sing-box 1.13 or later. Available Hysteria2 and TUIC routes require a verified TLS pin. Mihomo 1.19.20 or later also supports these routes.",
                         "Импортируй в sing-box 1.13 или новее. Доступные маршруты Hysteria2 и TUIC требуют проверенного отпечатка TLS. Эти маршруты также поддерживает Mihomo 1.19.20 или новее.",
                     ))
-                }))
+                }, lang))
             }
         }
         @if let Some(url) = chain_sub_url_str {
@@ -338,7 +348,7 @@ pub(crate) fn render_delivery_tab(
                         "Import this URL when the chained exit is needed. The target disappears automatically if its entry server is unavailable; standalone links remain direct-only.",
                         "Импортируй этот URL, когда нужен выход через цепочку. Целевой сервер автоматически исчезнет, если входной сервер недоступен; отдельные ссылки остаются только прямыми.",
                     ))
-                }))
+                }, lang))
             }
         }
             @if !amnezia_files.is_empty() {
@@ -361,7 +371,7 @@ pub(crate) fn render_delivery_tab(
                             span.ed-grid__mut {
                                 (crate::i18n::tr(lang,
                                     "File not ready. Review the user keypair below and server Settings, then deploy the server.",
-                                    "Файл не готов. Проверь пару ключей ниже и настройки сервера, затем задеплой сервер."))
+                                    "Файл пока не готов. Проверьте ключи ниже и настройки сервера, затем примените настройки."))
                             }
                             " " a href=(format!("/admin/servers/{}/setup", path_segment_encode(&sid.0))) {
                                 (icon("settings-2")) (crate::i18n::tr(lang, "Server Settings", "Настройки сервера"))
@@ -371,32 +381,32 @@ pub(crate) fn render_delivery_tab(
                 }
             }
             div.ed-rule {}
-            div.ed-art-eyebrow { (crate::i18n::tr(lang, "WireGuard keypair", "WireGuard-пара ключей")) }
+            div.ed-art-eyebrow { (crate::i18n::tr(lang, "WireGuard keypair", "Ключи WireGuard")) }
             @match (&user.wireguard_pubkey, &user.wireguard_private) {
                 (Some(pub_b64), Some(_priv_marker)) => {
                     div style="padding: 12px 0;" {
-                        div style="font-family: var(--mono); font-size: 12px; line-height: 1.7;" {
-                            div { span style="color: var(--mute);" { "pubkey  " } (pub_b64) }
+                        div style="font-family: var(--mono); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere;" {
+                            div { span style="color: var(--mute);" { (crate::i18n::tr(lang, "Public key ", "Публичный ключ ")) } (pub_b64) }
                             div {
-                                span style="color: var(--mute);" { "private " }
-                                span.ed-mono style="color: var(--acc);" { (icon("check")) "stored — served via /sub/<token> only" }
+                                span style="color: var(--mute);" { (crate::i18n::tr(lang, "private ", "Закрытый ключ ")) }
+                                span.ed-mono style="color: var(--acc);" { (icon("check")) (crate::i18n::tr(lang, "stored", "сохранён")) }
                             }
                         }
                         p style="font-family: var(--serif); font-style: italic; color: var(--soft); font-size: 12px; margin-top: 8px;" {
-                            "Both halves were generated when the user was created. Pick the distribution flow matching the user's client app:"
+                            (crate::i18n::tr(lang, "Choose the link or file for the user’s VPN app below.", "Выберите ниже ссылку или файл для VPN-приложения пользователя."))
                         }
                         form method="post"
                              action=(format!("/admin/users/{}/wireguard/regenerate", path_segment_encode(&user.id.0)))
-                             data-confirm=(crate::i18n::tr(lang, "Generate a new WireGuard key pair? Configs already handed to the user stop working after the next deploy.", "Сгенерировать новую пару ключей WireGuard? Выданные пользователю конфиги перестанут работать после следующего деплоя."))
+                             data-confirm=(crate::i18n::tr(lang, "Generate a new WireGuard key pair? Configs already handed to the user stop working after the next deploy.", "Сгенерировать новую пару ключей WireGuard? Выданные пользователю настройки перестанут работать после применения новых ключей."))
                              style="margin-top: 12px;" {
                             button type="submit"
-                                   title="Mint a fresh Curve25519 pair. The previous keys stop working — every device using the old config must re-import."
+                                   title=(crate::i18n::tr(lang, "Devices using the old keys will need to import new settings.", "Устройствам со старыми ключами потребуется заново импортировать настройки."))
                                    class="ed-abtn ed-abtn--warning" {
-                                (icon("rotate-cw")) "rotate WG keypair"
+                                (icon("rotate-cw")) (crate::i18n::tr(lang, "rotate WG keypair", "сменить ключи WireGuard"))
                             }
                         }
 
-                        div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; margin-top: 24px; padding-top: 16px; border-top: 1px dotted var(--rule);" {
+                        div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 20px; margin-top: 24px; padding-top: 16px; border-top: 1px dotted var(--rule);" {
                             div {
                                 div style="font-family: var(--mono); font-size: 11px; color: var(--mute); letter-spacing: 0.14em; text-transform: uppercase; margin-bottom: 8px;" {
                                     (crate::i18n::tr(lang, "Flow A — Hiddify / Sing-box", "Поток A — Hiddify / Sing-box"))
@@ -407,27 +417,27 @@ pub(crate) fn render_delivery_tab(
                                             (crate::i18n::tr(
                                                 lang,
                                                 "granted servers · visible protocols only · refreshes on its own",
-                                                "выданные серверы · только видимые протоколы · обновляется само",
+                                                "доступные серверы · видимые протоколы · автоматическое обновление",
                                             ))
                                         }
                                         (share_link_card(url, &html! {
                                             (crate::i18n::tr(
                                                 lang,
                                                 "Sing-box / Hiddify pulls the full config (visible protocols on granted servers, including WireGuard with the private key embedded when delivered) and refreshes on its own schedule. ",
-                                                "Sing-box / Hiddify тянет полный конфиг (видимые протоколы на выданных серверах, включая WireGuard с приватным ключом, когда он отдаётся) и обновляет сам по расписанию. ",
+                                                "Sing-box и Hiddify автоматически обновляют настройки для доступных серверов и протоколов. ",
                                             ))
                                             b { (crate::i18n::tr(
                                                 lang,
                                                 "Recommended default — one URL for the visible client config.",
-                                                "Рекомендованный default — один URL для видимого клиентского конфига.",
+                                                "Передайте одну ссылку для импорта настроек.",
                                             )) }
-                                        }))
+                                        }, lang))
                                     }
                                     _ => {
                                         p style="font-family: var(--serif); font-style: italic; color: var(--mute); font-size: 12px; margin: 0;" {
-                                            (crate::i18n::tr(lang, "Mint a sub-token in the ", "Сгенерируй sub-token в блоке "))
-                                            b { (crate::i18n::tr(lang, "Subscription", "Подписка")) }
-                                            (crate::i18n::tr(lang, " block above to populate this card.", " выше, чтобы заполнить эту карточку.", ))
+                                            (crate::i18n::tr(lang, "Create a subscription token on the ", "Создайте ключ подписки на вкладке "))
+                                            a href=(&user_path) { (crate::i18n::tr(lang, "Overview tab", "«Обзор»")) }
+                                            "."
                                         }
                                     }
                                 }
@@ -446,13 +456,13 @@ pub(crate) fn render_delivery_tab(
                                             (crate::i18n::tr(
                                                 lang,
                                                 "No servers granted to this user yet. Grant a server in the ",
-                                                "У пользователя пока нет грантов. Выдай сервер в секции ",
+                                                "У пользователя пока нет доступа к серверам. Откройте вкладку ",
                                             ))
-                                            b { (crate::i18n::tr(lang, "Server access", "Доступ к серверам")) }
+                                            a href=(&access_href) { (crate::i18n::tr(lang, "Server access", "Доступ к серверам")) }
                                             (crate::i18n::tr(
                                                 lang,
-                                                " section below — if it runs WireGuard, the QR appears here.",
-                                                " ниже — если сервер крутит WireGuard, QR появится здесь.",
+                                                " to grant access to a WireGuard server and generate the QR code.",
+                                                " и выдайте доступ к серверу с WireGuard, чтобы получить QR-код.",
                                             ))
                                         }
                                     } @else if wg_capable_granted.is_empty() {
@@ -460,42 +470,25 @@ pub(crate) fn render_delivery_tab(
                                             b { (crate::i18n::tr(
                                                 lang,
                                                 "Keys exist, but no granted server runs WireGuard.",
-                                                "Ключи есть, но ни на одном выданном сервере не крутится WireGuard.",
+                                                "Ключи есть, но на доступных пользователю серверах WireGuard пока не включён.",
                                             )) }
-                                            (crate::i18n::tr(
-                                                lang,
-                                                " The user has a WG keypair (see pubkey above), so the moment a WG-capable server is granted — or ",
-                                                " У пользователя есть WG-пара ключей (см. pubkey выше), так что в момент когда WG-сервер будет выдан — либо ",
-                                            ))
-                                            span.ed-mono { "wireguard" }
-                                            (crate::i18n::tr(
-                                                lang,
-                                                " is added to an existing server's ",
-                                                " добавится в ",
-                                            ))
-                                            span.ed-mono { "enabled_protocols" }
-                                            (crate::i18n::tr(
-                                                lang,
-                                                " — the QR will appear here.",
-                                                " существующего сервера — QR появится здесь.",
-                                            ))
                                         }
                                         p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 0 0 6px;" {
-                                            (crate::i18n::tr(lang, "Currently granted: ", "Текущие гранты: "))
+                                            (crate::i18n::tr(lang, "Currently granted: ", "Доступные пользователю серверы: "))
                                             @for (i, s) in servers.iter().enumerate() {
                                                 @if i > 0 { ", " }
-                                                span.ed-mono { (crate::handlers::admin::helpers::named_server(&s.id, names)) }
+                                                a.ed-mono href=(format!("/admin/servers/{}/protocols", path_segment_encode(&s.id.0))) {
+                                                    (crate::handlers::admin::helpers::named_server(&s.id, names))
+                                                }
                                             }
-                                            (crate::i18n::tr(lang, " — none have ", " — ни у одного нет "))
-                                            span.ed-mono { "wireguard" }
-                                            (crate::i18n::tr(lang, " in their protocol list.", " в списке протоколов."))
+                                            "."
                                         }
                                         @if !wg_capable_inventory.is_empty() {
                                             p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 0;" {
                                                 (crate::i18n::tr(
                                                     lang,
                                                     "WG-capable servers in the inventory you could grant: ",
-                                                    "WG-серверы в инвентаре, которые можно выдать: ",
+                                                    "Серверы с WireGuard, к которым можно выдать доступ: ",
                                                 ))
                                                 @for (i, sid) in wg_capable_inventory.iter().enumerate() {
                                                     @if i > 0 { ", " }
@@ -507,35 +500,25 @@ pub(crate) fn render_delivery_tab(
                                             p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 0;" {
                                                 (crate::i18n::tr(
                                                     lang,
-                                                    "No WG-capable server in the entire inventory. The ",
-                                                    "В инвентаре нет ни одного WG-сервера. ",
-                                                ))
-                                                span.ed-mono { "amneziawg" }
-                                                (crate::i18n::tr(lang, " kernel + ", " kernel + "))
-                                                span.ed-mono { "wireguard" }
-                                                (crate::i18n::tr(
-                                                    lang,
-                                                    " protocol need to be enabled on the server first — open its Settings page, add the protocol and kernel, then redeploy.",
-                                                    " протокол должны быть сначала включены на сервере — открой страницу настроек сервера, добавь протокол и ядро, затем задеплой.",
+                                                    "Open a server’s Protocols page to enable the AmneziaWG kernel and WireGuard protocol, then apply the settings.",
+                                                    "Откройте протоколы сервера, включите WireGuard и ядро AmneziaWG, затем примените настройки.",
                                                 ))
                                             }
                                         }
                                     } @else {
                                         p style="font-family: var(--serif); font-style: italic; color: var(--mute); font-size: 12px; margin: 0;" {
-                                            (crate::i18n::tr(lang, "Granted servers ", "Выданные серверы "))
+                                            (crate::i18n::tr(lang, "Granted servers ", "Доступные серверы "))
                                             @for (i, sid) in wg_capable_granted.iter().enumerate() {
                                                 @if i > 0 { ", " }
-                                                span.ed-mono { (crate::handlers::admin::helpers::named_server(sid, names)) }
+                                                a.ed-mono href=(format!("/admin/servers/{}/protocols", path_segment_encode(&sid.0))) {
+                                                    (crate::handlers::admin::helpers::named_server(sid, names))
+                                                }
                                             }
                                             (crate::i18n::tr(
                                                 lang,
-                                                " declare wireguard but the share-link render failed. Likely missing ",
-                                                " объявляют wireguard, но рендер share-link провалился. Скорее всего нет ",
+                                                " have WireGuard enabled. Open a server to check WireGuard settings and keys.",
+                                                " поддерживают WireGuard. Откройте сервер, чтобы проверить настройки и ключи WireGuard.",
                                             ))
-                                            span.ed-mono { "wireguard.server_public_key" }
-                                            " / "
-                                            span.ed-mono { "wireguard.server_private_key" }
-                                            (crate::i18n::tr(lang, " server secret — open the server's Settings page to review its secrets.", " серверного секрета — открой страницу настроек сервера и проверь секреты."))
                                         }
                                     }
                                 } @else {
@@ -570,7 +553,7 @@ pub(crate) fn render_delivery_tab(
                                                         "Click the box above to select-all + copy.",
                                                         "Кликни на блок выше, чтобы выделить и скопировать.",
                                                     ))
-                                                }))
+                                                }, lang))
                                             }
                                         }
                                     }
@@ -660,7 +643,7 @@ pub(crate) fn render_delivery_tab(
                                                         "Click the box above to select-all + copy.",
                                                         "Кликни на блок выше, чтобы выделить и скопировать.",
                                                     ))
-                                                }))
+                                                }, lang))
                                             }
                                         }
                                     }
@@ -693,7 +676,7 @@ pub(crate) fn render_delivery_tab(
                                                         "Click the box above to select-all + copy.",
                                                         "Кликни на блок выше, чтобы выделить и скопировать.",
                                                     ))
-                                                }))
+                                                }, lang))
                                             }
                                         }
                                     }
@@ -704,20 +687,20 @@ pub(crate) fn render_delivery_tab(
                 }
                 (Some(pub_b64), None) => {
                     div style="padding: 12px 0;" {
-                        div style="font-family: var(--mono); font-size: 12px; line-height: 1.7;" {
-                            div { span style="color: var(--mute);" { "pubkey  " } (pub_b64) }
+                        div style="font-family: var(--mono); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere;" {
+                            div { span style="color: var(--mute);" { (crate::i18n::tr(lang, "Public key ", "Публичный ключ ")) } (pub_b64) }
                             div {
-                                span style="color: var(--mute);" { "private " }
-                                span.ed-mono style="color: var(--mute);" { "on user device (operator-paranoid path)" }
+                                span style="color: var(--mute);" { (crate::i18n::tr(lang, "private ", "Закрытый ключ ")) }
+                                span.ed-mono style="color: var(--mute);" { (crate::i18n::tr(lang, "not stored in the panel", "не хранится в панели")) }
                             }
                         }
                         p.ed-grid__mut {
                             (crate::i18n::tr(lang,
                                 "Ready files require a stored private key. Rotating replaces the existing pair; devices using it must re-import after deployment.",
-                                "Для готового файла нужен сохранённый приватный ключ. Ротация заменит текущую пару; после деплоя устройствам потребуется повторный импорт."))
+                                "Для готового файла нужен сохранённый приватный ключ. Ротация заменит текущую пару; после применения настроек устройствам потребуется повторный импорт."))
                         }
                         form method="post" action=(format!("/admin/users/{}/wireguard/regenerate", path_segment_encode(&user.id.0)))
-                             data-confirm=(crate::i18n::tr(lang, "Generate a new WireGuard key pair? Configs already handed to the user stop working after the next deploy.", "Сгенерировать новую пару ключей WireGuard? Выданные пользователю конфиги перестанут работать после следующего деплоя.")) {
+                             data-confirm=(crate::i18n::tr(lang, "Generate a new WireGuard key pair? Configs already handed to the user stop working after the next deploy.", "Сгенерировать новую пару ключей WireGuard? Выданные пользователю настройки перестанут работать после применения новых ключей.")) {
                             button type="submit" class="ed-abtn ed-abtn--warning" {
                                 (icon("rotate-cw")) (crate::i18n::tr(lang, "rotate WG keypair", "сменить WG-пару ключей"))
                             }
@@ -729,17 +712,17 @@ pub(crate) fn render_delivery_tab(
                         p style="font-family: var(--serif); font-style: italic; color: var(--mute);" {
                             (crate::i18n::tr(
                                 lang,
-                                "No WireGuard keypair on this user. Imported from the legacy bash project, or created before the auto-gen default.",
-                                "У этого пользователя нет WireGuard-пары. Импортирован из старого bash-проекта или создан до того как auto-gen стал дефолтом.",
+                                "This user has no WireGuard keys. Generate a pair to prepare a link or file for import.",
+                                "У пользователя нет ключей WireGuard. Создайте пару, чтобы подготовить ссылку или файл для импорта.",
                             ))
                         }
                         form method="post"
                              action=(format!("/admin/users/{}/wireguard/regenerate", path_segment_encode(&user.id.0)))
                              style="margin-top: 8px;" {
                             button type="submit"
-                                   title="Mint a fresh Curve25519 keypair for this user (legacy self-heal — only shown when the user has no key on file). No existing WireGuard client config to break."
+                                   title=(crate::i18n::tr(lang, "Create a WireGuard key pair for this user.", "Создать пару ключей WireGuard для пользователя."))
                                    style="padding: 4px 10px; border: 1px solid var(--ink); background: transparent; font-family: var(--mono); font-size: 11px; color: var(--ink); cursor: pointer;" {
-                                (icon("key-round")) "generate WG keypair"
+                                (icon("key-round")) (crate::i18n::tr(lang, "generate WG keypair", "создать ключи WireGuard"))
                             }
                         }
                     }
@@ -760,14 +743,14 @@ pub(crate) fn render_delivery_tab(
                             (crate::i18n::tr(
                                 lang,
                                 "No share-links could be rendered (missing secrets or unregistered protocols). Open each server's Settings page to review its secrets.",
-                                "Не удалось отрендерить ни одной ссылки (нет секретов или протокол не зарегистрирован). Открой страницу настроек каждого сервера и проверь секреты.",
+                                "Не удалось создать ссылки. Проверьте настройки и ключи протоколов на серверах.",
                             ))
                         }
                     } @else {
                         ul style="list-style: none; padding: 0; margin-top: 8px; font-family: var(--mono); font-size: 11px; line-height: 1.7; color: var(--soft);" {
                             @for (sid, pid, link) in share_links {
                                 li data-share-server=(sid.0) data-share-protocol=(pid.0)
-                                   style="padding: 4px 0; border-bottom: 1px dotted var(--rule);" {
+                                   style="padding: 4px 0; border-bottom: 1px dotted var(--rule); overflow-wrap: anywhere;" {
                                     span style="color: var(--mute);" { (crate::handlers::admin::helpers::named_server(sid, names)) " · " (pid.0) " · " }
                                     (link)
                                 }

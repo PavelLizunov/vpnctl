@@ -70,6 +70,76 @@ fn both_locales_differ_for_every_kind() {
 }
 
 #[test]
+fn boosty_sync_failures_give_localized_steps_without_exposing_payload_details() {
+    for (loc, impact, connect, confirm, button, prerequisites, retry) in [
+        (
+            Locale::En,
+            "VPN access",
+            "Quick Connect",
+            "confirm",
+            "Connect and sync",
+            [
+                "blog name is correct",
+                "Boosty account is connected",
+                "sync is enabled",
+            ],
+            "Sync now",
+        ),
+        (
+            Locale::Ru,
+            "доступа к VPN",
+            "Быстрое подключение",
+            "подтвердите",
+            "Подключить и синхронизировать",
+            [
+                "название блога указано верно",
+                "аккаунт Boosty подключён",
+                "синхронизация включена",
+            ],
+            "Синхронизировать",
+        ),
+    ] {
+        for auth in [true, false] {
+            let payload = json!({
+                "auth": auth,
+                "error": "PROVIDER_SENTINEL",
+                "url": "https://fixture.invalid/?code=PRIVATE_SENTINEL",
+                "body": {"detail": "INVENTORY_SENTINEL"}
+            });
+            let alert = render_alert("boosty.sync.failed", "warning", "boosty", &payload, loc);
+            assert!(alert.body.contains(impact));
+            let action = alert.action.as_deref().unwrap();
+            assert!(action.contains("/admin/boosty?view=sync"));
+            if auth {
+                assert!(action.contains(connect));
+                assert!(action.contains(confirm));
+                assert!(action.contains(button));
+            } else {
+                for condition in prerequisites {
+                    assert!(action.contains(condition), "{loc:?}: {condition}");
+                }
+                assert!(action.contains(retry));
+                assert!(!action.contains(connect));
+            }
+            let html = to_telegram_html(&alert, loc, "now", false).to_lowercase();
+            for forbidden in [
+                "sentinel",
+                "fixture.invalid",
+                "token",
+                "токен",
+                "paste",
+                "встав",
+            ] {
+                assert!(
+                    !html.contains(forbidden),
+                    "{loc:?}, auth={auth}: {forbidden}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn auto_remediation_recovery_says_fixed_automatically() {
     let payload = json!({
         "auto_remediated": true,

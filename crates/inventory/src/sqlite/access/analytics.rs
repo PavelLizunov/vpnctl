@@ -4,7 +4,7 @@ use crate::sqlite::models::{
     UaCluster,
 };
 use crate::sqlite::{Result, SqliteInventory};
-use sqlx::Row;
+use sqlx::{Row, Sqlite, query::Query, sqlite::SqliteArguments};
 use std::collections::{HashMap, HashSet};
 use vpnctl_core::UserId;
 
@@ -21,6 +21,19 @@ fn blank_sharing_signals(user_id: &str) -> SharingSignals {
     }
 }
 
+fn sharing_query<'a>(
+    sql: &'a str,
+    ts_cut: &'a str,
+    now: &'a str,
+    user_id: Option<&'a UserId>,
+) -> Query<'a, Sqlite, SqliteArguments<'a>> {
+    let query = sqlx::query(sql).bind(ts_cut).bind(now);
+    match user_id {
+        Some(id) => query.bind(&id.0),
+        None => query,
+    }
+}
+
 impl SqliteInventory {
     pub async fn ua_clusters_for_user(
         &self,
@@ -30,7 +43,8 @@ impl SqliteInventory {
         let rows = sqlx::query(
             "SELECT ua, ip FROM sub_access_log
              WHERE user_id = ?1
-               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)",
+               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+               AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
         )
         .bind(&user_id.0)
         .bind(format!("-{since_hours} hours"))
@@ -109,6 +123,36 @@ impl SqliteInventory {
         days: u32,
         impossible_travel_hours: f64,
     ) -> Result<Vec<SharingSignals>> {
+        self.sharing_signals(None, days, impossible_travel_hours)
+            .await
+    }
+
+    /// Read the same sharing signals as the fleet query for one account.
+    pub async fn sharing_signals_for_user(
+        &self,
+        user_id: &UserId,
+        days: u32,
+        impossible_travel_hours: f64,
+    ) -> Result<Option<SharingSignals>> {
+        let mut signals = self
+            .sharing_signals(Some(user_id), days, impossible_travel_hours)
+            .await?;
+        Ok(signals.pop())
+    }
+
+    async fn sharing_signals(
+        &self,
+        user_id: Option<&UserId>,
+        days: u32,
+        impossible_travel_hours: f64,
+    ) -> Result<Vec<SharingSignals>> {
+        let (account_filter, travel_parameter) = if user_id.is_some() {
+            ("AND user_id = ?3", "?4")
+        } else {
+            ("", "?3")
+        };
+        // Keep all four windows anchored to the same UTC millisecond, even at midnight.
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let ts_cut = format!("-{days} days");
         let pred_ip = real_client_ip_predicate("ip");
         let pred_src = real_client_ip_predicate("source_ip");
@@ -124,10 +168,14 @@ impl SqliteInventory {
              FROM sub_access_log
              WHERE is_vpn_egress = 0 AND {pred_ip}
                AND user_id IS NOT NULL AND user_id != ''
-               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
+               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', ?2, ?1) AND ts <= ?2
+               {account_filter}
              GROUP BY user_id"
         );
-        for r in sqlx::query(&q1).bind(&ts_cut).fetch_all(&self.pool).await? {
+        for r in sharing_query(&q1, &ts_cut, &now, user_id)
+            .fetch_all(&self.pool)
+            .await?
+        {
             let uid: String = r.try_get("user_id")?;
             let s = acc
                 .entry(uid.clone())
@@ -138,27 +186,41 @@ impl SqliteInventory {
             s.distinct_device_classes = r.try_get::<i64, _>("d_devcls")?.max(0) as u64;
         }
 
+        // Compare the whole-millisecond boundary in the caller's units. For
+        // example, 1.1 hours multiplies to slightly more than 3,960,000 ms.
+        // Advance the exclusive limit only for a genuine fractional millisecond.
+        const MS_PER_HOUR: f64 = 3_600_000.0;
+        let whole_ms = (impossible_travel_hours * MS_PER_HOUR) as i64;
+        let travel_ms = if whole_ms as f64 / MS_PER_HOUR < impossible_travel_hours {
+            whole_ms.saturating_add(1)
+        } else {
+            whole_ms
+        };
         let q2 = format!(
-            "WITH ordered AS (
-                SELECT user_id, geo_country AS c, ts,
-                       LAG(geo_country) OVER (PARTITION BY user_id ORDER BY ts) AS pc,
-                       LAG(ts)          OVER (PARTITION BY user_id ORDER BY ts) AS pts
+            "WITH observations AS (
+                SELECT user_id, geo_country AS c, ts, id,
+                       unixepoch(ts) * 1000 + CAST(substr(ts, 21, 3) AS INTEGER) AS ts_ms
                 FROM sub_access_log
                 WHERE is_vpn_egress = 0 AND {pred_ip}
                   AND geo_country IS NOT NULL AND geo_country != ''
                   AND user_id IS NOT NULL AND user_id != ''
-                  AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
+                  AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', ?2, ?1) AND ts <= ?2
+                  {account_filter}
+             ),
+             ordered AS (
+                SELECT user_id, c, ts_ms,
+                       LAG(c) OVER w AS pc, LAG(ts_ms) OVER w AS prev_ms
+                FROM observations
+                WINDOW w AS (PARTITION BY user_id ORDER BY ts, id)
              )
              SELECT user_id, COUNT(*) AS hops
              FROM ordered
              WHERE pc IS NOT NULL AND c <> pc
-               AND (julianday(replace(ts, 'Z', '')) -
-                    julianday(replace(pts, 'Z', ''))) * 24.0 < ?2
+               AND ts_ms - prev_ms < {travel_parameter}
              GROUP BY user_id"
         );
-        for r in sqlx::query(&q2)
-            .bind(&ts_cut)
-            .bind(impossible_travel_hours)
+        for r in sharing_query(&q2, &ts_cut, &now, user_id)
+            .bind(travel_ms)
             .fetch_all(&self.pool)
             .await?
         {
@@ -168,7 +230,7 @@ impl SqliteInventory {
                 .impossible_travel_hops = r.try_get::<i64, _>("hops")?.max(0) as u64;
         }
 
-        for r in sqlx::query(
+        let q3 = format!(
             "WITH ranked AS (
                  SELECT user_id, peak_concurrent_ips,
                         ROW_NUMBER() OVER (
@@ -176,15 +238,17 @@ impl SqliteInventory {
                         ) AS rn,
                         COUNT(*) OVER (PARTITION BY user_id) AS samples
                  FROM vpn_user_ip_concurrency
-                 WHERE date >= strftime('%Y-%m-%d', 'now', ?1)
+                 WHERE date BETWEEN date(?2, ?1) AND date(?2)
+                   AND updated_at <= ?2
+                   {account_filter}
              )
              SELECT user_id, peak_concurrent_ips AS typical
              FROM ranked
-             WHERE rn = (3 * samples + 3) / 4",
-        )
-        .bind(&ts_cut)
-        .fetch_all(&self.pool)
-        .await?
+             WHERE rn = (3 * samples + 3) / 4"
+        );
+        for r in sharing_query(&q3, &ts_cut, &now, user_id)
+            .fetch_all(&self.pool)
+            .await?
         {
             let uid: String = r.try_get("user_id")?;
             acc.entry(uid.clone())
@@ -195,10 +259,15 @@ impl SqliteInventory {
         let q4 = format!(
             "SELECT user_id, date, source_ip
              FROM vpn_user_source_ips
-             WHERE date >= strftime('%Y-%m-%d', 'now', ?1) AND {pred_src}"
+             WHERE date BETWEEN date(?2, ?1) AND date(?2)
+               AND last_seen <= ?2 AND {pred_src}
+               {account_filter}"
         );
         let mut per_day_nets: HashMap<(String, String), HashSet<String>> = HashMap::new();
-        for r in sqlx::query(&q4).bind(&ts_cut).fetch_all(&self.pool).await? {
+        for r in sharing_query(&q4, &ts_cut, &now, user_id)
+            .fetch_all(&self.pool)
+            .await?
+        {
             let uid: String = r.try_get("user_id")?;
             let date: String = r.try_get("date")?;
             let ip: String = r.try_get("source_ip")?;
@@ -237,6 +306,7 @@ impl SqliteInventory {
                AND is_vpn_egress = 0
                AND {pred}
                AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+               AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              GROUP BY geo_country
              ORDER BY fetches DESC",
             pred = real_client_ip_predicate("ip")
@@ -278,6 +348,7 @@ impl SqliteInventory {
                AND is_vpn_egress = 0
                AND {pred}
                AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+               AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              GROUP BY geo_asn
              ORDER BY fetches DESC
              LIMIT ?3",
@@ -323,6 +394,7 @@ impl SqliteInventory {
                AND is_vpn_egress = 0
                AND {pred}
                AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+               AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              GROUP BY ip
              ORDER BY last_seen DESC
              LIMIT ?3",
@@ -367,7 +439,8 @@ impl SqliteInventory {
              FROM sub_access_log
              WHERE user_id = ?1
                AND is_vpn_egress = 0
-               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)",
+               AND ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+               AND ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
         )
         .bind(&user.0)
         .bind(format!("-{days} days"))

@@ -73,11 +73,11 @@ async fn servers_page_primary_action_is_the_wizard_and_register_is_demoted() {
     let html = fetch_html(router(state(&dir).await), "/admin/servers").await;
 
     let wizard = html
-        .find(r#"href="/admin/servers/new""#)
-        .expect("wizard CTA must exist");
+        .find(r#"<a class="ed-abtn ed-abtn--primary" href="/admin/servers/new""#)
+        .expect("wizard must be the primary action");
     let advanced = html
-        .find("Already have a node?")
-        .expect("register-only disclosure must exist");
+        .find("Already have a node? Register it without setup (advanced)")
+        .expect("register-only path must be described as an advanced action without setup");
     let quick_add = html
         .find(r#"action="/admin/servers/quick-add""#)
         .expect("register-only form must stay available");
@@ -86,26 +86,63 @@ async fn servers_page_primary_action_is_the_wizard_and_register_is_demoted() {
         "the wizard CTA must precede the accordion that contains register-only"
     );
     assert!(
-        html.contains("start wizard"),
-        "primary wizard label missing"
+        html[wizard..]
+            .split_once("</a>")
+            .unwrap()
+            .0
+            .contains("start wizard"),
+        "primary wizard link must have a visible label"
     );
     assert!(
         html.contains("add server"),
         "servers page must keep the 'add server' wording"
     );
     assert!(
-        html.contains("installs the deploy key, hardens the node and deploys its config"),
-        "primary path must promise the end-to-end bootstrap"
-    );
-    let register = &html[quick_add..];
-    assert!(
-        register.contains("ed-abtn--secondary"),
-        "register-only submit must be visually demoted to secondary"
+        html.contains(
+            "Use the wizard to connect a server, install the VPN service and check that it runs."
+        ),
+        "primary path must explain that setup includes installation and a service check"
     );
     assert!(
-        register.contains("does NOT install the deploy key"),
-        "register-only must warn that it is not the full bootstrap path"
+        html.contains(
+            "If the server already accepts a configured SSH key, leave the password blank."
+        ),
+        "primary path must explain when key login can be used"
     );
+    let register = html[quick_add..].split_once("</form>").unwrap().0;
+    let submit = register
+        .split_once("<button ")
+        .unwrap()
+        .1
+        .split_once("</button>")
+        .unwrap()
+        .0;
+    assert!(
+        submit.contains(r#"type="submit" class="ed-abtn ed-abtn--secondary ed-abtn--sm""#)
+            && submit.contains(">register"),
+        "register-only form must have a secondary submit action with a visible label"
+    );
+    assert!(
+        submit.contains(r#"aria-describedby="quick-add-help""#),
+        "the register button must announce the SSH setup prerequisite"
+    );
+    for (field, label) in [
+        ("id", "Server ID"),
+        ("address", "Server address"),
+        ("ssh_port", "SSH port"),
+    ] {
+        let control = register
+            .split_once(&format!(r#"name="{field}""#))
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        assert!(
+            control.contains(&format!(r#"aria-label="{label}""#)),
+            "register-only input {field} needs an accessible name"
+        );
+    }
 }
 
 #[tokio::test]
@@ -464,6 +501,16 @@ async fn delivery_recommends_one_artifact_with_explicit_copy_confirmation() {
         html.contains("Recommended share"),
         "primary heading missing"
     );
+    assert!(html.contains("<b>Ready to share</b>"));
+    let label = html
+        .split_once(r#"<label for="recommended-share-url""#)
+        .expect("recommended URL must have a visible label")
+        .1
+        .split_once("</label>")
+        .unwrap()
+        .0;
+    assert!(label.ends_with(">Hiddify / sing-box subscription"));
+    assert!(html.contains(r#"<textarea id="recommended-share-url" readonly="readonly""#));
     assert!(
         html.contains(r#"data-copy-recommended="recommended-share-url""#),
         "recommended artefact must have an explicit copy action"

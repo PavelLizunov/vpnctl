@@ -102,7 +102,7 @@ async fn user_detail_tabs_render_gate_and_mark_active() {
         (
             "/admin/users/u0/traffic",
             "traffic",
-            "Live VPN stats",
+            "Recorded VPN traffic",
             "WireGuard keypair",
         ),
     ];
@@ -382,7 +382,7 @@ async fn pr_user_lifecycle_section_renders_facts() {
     seed(&s.inv, 1, 1, &[(0, 0)]).await;
     let html = fetch_html(router(s), "/admin/users/u0").await;
     assert!(html.contains("Lifecycle"), "lifecycle eyebrow missing");
-    for label in ["created", "last seen", "last fetch", "age"] {
+    for label in ["created", "last recorded activity", "last fetch", "age"] {
         assert!(html.contains(label), "lifecycle label '{label}' missing");
     }
 }
@@ -407,7 +407,7 @@ async fn pr_user_info_cards_headlines_en() {
     let traffic = fetch_html(app, "/admin/users/u0/traffic").await;
     for (html, needle) in [
         (&overview, "Presence"),
-        (&traffic, "Live VPN stats"),
+        (&traffic, "Recorded VPN traffic"),
         (&overview, "Sharing verdict"),
         (&overview, "Lifecycle"),
         (&overview, "Traffic limit"),
@@ -439,7 +439,7 @@ async fn pr_user_info_cards_headlines_ru() {
     let traffic = fetch_html_with_cookie(app, "/admin/users/u0/traffic", "vpnctl_lang=ru").await;
     for (html, needle) in [
         (&overview, "Присутствие"),
-        (&traffic, "Живая статистика VPN"),
+        (&traffic, "Учтённый VPN-трафик"),
         (&overview, "Вердикт по расшариванию"),
         (&overview, "Жизненный цикл"),
         (&overview, "Лимит трафика"),

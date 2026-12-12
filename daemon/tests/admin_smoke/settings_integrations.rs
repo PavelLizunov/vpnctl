@@ -230,48 +230,476 @@ async fn boosty_page_renders_and_is_in_nav() {
 }
 
 #[tokio::test]
+async fn boosty_interval_and_subscriber_selects_are_clear_in_both_languages() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    s.inv.add_user(&mk_user("alice", false)).await.unwrap();
+    s.inv
+        .set_boosty_settings(&vpnctl_inventory::BoostySettings {
+            poll_interval_secs: 90,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    s.inv.set_boosty_last_report(
+        r#"{"new_subscribers":[{"subscriber_id":10,"name":"Lee"},{"subscriber_id":11,"name":"Lee"}]}"#,
+    )
+    .await
+    .unwrap();
+    let app = router(s);
+    for (cookie, interval, hint, stale, label) in [
+        (
+            "vpnctl_lang=en",
+            "90 s",
+            "When no sync is running, interval changes take effect within 30 seconds.",
+            "after a daemon restart",
+            "VPN account for Boosty subscriber Lee",
+        ),
+        (
+            "vpnctl_lang=ru",
+            "90 с",
+            "Если синхронизация не идёт, новый интервал начнёт действовать в течение 30 секунд.",
+            "после перезапуска сервиса",
+            "VPN-аккаунт для подписчика Boosty Lee",
+        ),
+    ] {
+        let html = fetch_html_with_cookie(app.clone(), "/admin/boosty?view=sync", cookie).await;
+        assert!(html.contains(&format!(">{interval}</div>")));
+        assert!(html.contains(hint));
+        assert!(!html.contains(stale));
+        assert!(html.contains(r#"aria-describedby="boosty-interval-hint" value="90""#));
+        for id in [10, 11] {
+            assert!(html.contains(&format!(r#"aria-label="{label} (#{id})""#)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn boosty_income_preserves_kopecks_and_identifies_the_payment_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    s.inv.set_boosty_last_report(
+        &serde_json::json!({
+            "subscribers": [
+                {"subscriber_id": 1, "status": "active", "price": "92233720368547758.07", "payments": "1.005"},
+                {"subscriber_id": 2, "status": "inactive", "price": "0", "payments": "10.00"}
+            ]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let app = router(s);
+    for (cookie, scope, stale) in [
+        (
+            "vpnctl_lang=en",
+            "subscribers in the latest snapshot",
+            "total revenue",
+        ),
+        (
+            "vpnctl_lang=ru",
+            "по подписчикам из последнего отчёта",
+            "всего собрано",
+        ),
+    ] {
+        let html = fetch_html_with_cookie(app.clone(), "/admin/boosty?view=sync", cookie).await;
+        assert!(html.contains("92233720368547758.07 ₽"));
+        assert!(html.contains("11.01 ₽"));
+        assert!(html.contains(scope));
+        assert!(!html.contains(stale));
+    }
+}
+
+#[tokio::test]
+async fn boosty_manual_sync_requires_enabled_settings_and_credentials() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    for (enabled, access_token, expected_error) in [
+        (false, Some("fixture-session"), "Boosty sync is disabled."),
+        (
+            true,
+            None,
+            "Connect the Boosty account in the sync settings",
+        ),
+        (
+            true,
+            Some("   "),
+            "Connect the Boosty account in the sync settings",
+        ),
+    ] {
+        inv.set_boosty_settings(&vpnctl_inventory::BoostySettings {
+            enabled,
+            blog_url: Some("test-blog".into()),
+            access_token: access_token.map(str::to_owned),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let html = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+        assert!(!html.contains(r#"action="/admin/boosty/sync""#));
+        let response = app
+            .clone()
+            .oneshot(
+                add_same_origin(Request::builder().method("POST").uri("/admin/boosty/sync"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body).unwrap().contains(expected_error));
+    }
+}
+
+const BOOSTY_LINK: &str = "/admin/boosty/link";
+const BOOSTY_UNLINK_ALICE: &str = "/admin/boosty/unlink/alice";
+
+async fn post_boosty_form(
+    app: &axum::Router,
+    path: &str,
+    body: impl Into<Body>,
+    cookie: &str,
+) -> axum::response::Response {
+    let body: Body = body.into();
+    app.clone()
+        .oneshot(
+            add_same_origin(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header(
+                        "referer",
+                        format!("http://{SAME_ORIGIN_HOST}/admin/boosty?view=sync"),
+                    ),
+            )
+            .body(body)
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
 async fn boosty_link_then_unlink_via_web() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    seed(&inv, 1, 0, &[]).await;
+    inv.add_user(&mk_user("alice", true)).await.unwrap();
+    inv.add_user(&mk_user("bob", false)).await.unwrap();
+    let alice = UserId("alice".into());
+    let bob = UserId("bob".into());
+    let app = router(s);
+    for user in ["alice", "bob"] {
+        let body = format!("user={user}&subscriber_id=4242");
+        let response = post_boosty_form(&app, BOOSTY_LINK, body, "vpnctl_lang=en").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    assert_eq!(
+        inv.list_boosty_links().await.unwrap(),
+        vec![(alice.clone(), 4242), (bob.clone(), 4242)]
+    );
+    assert!(inv.servers_for_user(&alice).await.unwrap().is_empty());
+    assert!(inv.servers_for_user(&bob).await.unwrap().is_empty());
+    assert!(inv.get_user(&alice).await.unwrap().unwrap().disabled);
+    inv.observe_boosty_lapse_for(&bob, 4242, Some(123))
+        .await
+        .unwrap();
+    let html = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+    let form = html
+        .split_once(BOOSTY_UNLINK_ALICE)
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0;
+    assert!(form.contains(r#"type="hidden" name="subscriber_id" value="4242""#));
+
+    for status in [StatusCode::SEE_OTHER, StatusCode::CONFLICT] {
+        let response = post_boosty_form(
+            &app,
+            BOOSTY_UNLINK_ALICE,
+            "subscriber_id=4242",
+            "vpnctl_lang=en",
+        )
+        .await;
+        assert_eq!(response.status(), status);
+    }
+    assert_eq!(
+        inv.list_boosty_links_with_lapse().await.unwrap(),
+        vec![(bob, 4242, Some(123))]
+    );
+    assert!(inv.get_user(&alice).await.unwrap().unwrap().disabled);
+    let rows = inv
+        .recent_audit(20)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| matches!(row.action.as_str(), "boosty.link" | "boosty.unlink"))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.actor == "admin"));
+    assert_eq!(rows[0].action, "boosty.unlink");
+    assert_eq!(rows[0].target.as_deref(), Some("alice"));
+    assert!(rows[0].payload.is_none());
+    for (row, user) in rows[1..].iter().zip(["bob", "alice"]) {
+        assert_eq!(row.action, "boosty.link");
+        assert_eq!(row.target.as_deref(), Some(user));
+        assert_eq!(
+            row.payload,
+            Some(serde_json::json!({"subscriber_id": 4242}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn boosty_web_removes_only_exact_legacy_links_and_rejects_replays() {
+    for (legacy, replacement, cookie, guidance) in [
+        (0, -42, "vpnctl_lang=en", "Reload the sync page"),
+        (-42, 0, "vpnctl_lang=ru", "Обновите страницу синхронизации"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let s = state(&dir).await;
+        let inv = s.inv.clone();
+        let alice = UserId("alice".into());
+        inv.add_user(&mk_user("alice", true)).await.unwrap();
+        inv.link_boosty_subscriber(&alice, legacy).await.unwrap();
+        inv.observe_boosty_lapse_for(&alice, legacy, Some(123))
+            .await
+            .unwrap();
+        let app = router(s);
+        let html = fetch_html_with_cookie(app.clone(), "/admin/boosty?view=sync", cookie).await;
+        let form = html
+            .split_once(BOOSTY_UNLINK_ALICE)
+            .unwrap()
+            .1
+            .split_once("</form>")
+            .unwrap()
+            .0;
+        assert!(form.contains(&format!(
+            r#"type="hidden" name="subscriber_id" value="{legacy}""#
+        )));
+        let before = inv.recent_audit(100).await.unwrap().len();
+        let body = format!("subscriber_id={legacy}");
+        let removed = post_boosty_form(&app, BOOSTY_UNLINK_ALICE, body.clone(), cookie).await;
+        assert_eq!(removed.status(), StatusCode::SEE_OTHER);
+        assert!(inv.list_boosty_links().await.unwrap().is_empty());
+        assert!(inv.get_user(&alice).await.unwrap().unwrap().disabled);
+        let audits = inv.recent_audit(100).await.unwrap();
+        assert_eq!(audits.len(), before + 1);
+        assert_eq!(audits[0].actor, "admin");
+        assert_eq!(audits[0].action, "boosty.unlink");
+        assert_eq!(audits[0].target.as_deref(), Some("alice"));
+        assert!(audits[0].payload.is_none());
+
+        // Neither replaying the removal nor creating a new nonpositive link is valid.
+        for (path, invalid) in [
+            (BOOSTY_UNLINK_ALICE, body.clone()),
+            (BOOSTY_LINK, format!("user=alice&{body}")),
+        ] {
+            let response = post_boosty_form(&app, path, invalid, cookie).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains(guidance));
+        }
+        assert!(inv.list_boosty_links().await.unwrap().is_empty());
+        assert_eq!(inv.recent_audit(100).await.unwrap().len(), audits.len());
+
+        inv.link_boosty_subscriber(&alice, replacement)
+            .await
+            .unwrap();
+        inv.observe_boosty_lapse_for(&alice, replacement, Some(456))
+            .await
+            .unwrap();
+        let before_replay = inv.recent_audit(100).await.unwrap().len();
+        let stale = post_boosty_form(&app, BOOSTY_UNLINK_ALICE, body, cookie).await;
+        assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            inv.list_boosty_links_with_lapse().await.unwrap(),
+            vec![(alice, replacement, Some(456))]
+        );
+        assert_eq!(inv.recent_audit(100).await.unwrap().len(), before_replay);
+    }
+}
+
+#[tokio::test]
+async fn competing_boosty_link_forms_commit_one_winner_and_one_audit() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     let inv = s.inv.clone();
     inv.add_user(&mk_user("alice", false)).await.unwrap();
     let app = router(s);
+    let (first, second) = tokio::join!(
+        post_boosty_form(
+            &app,
+            BOOSTY_LINK,
+            "user=alice&subscriber_id=100",
+            "vpnctl_lang=en"
+        ),
+        post_boosty_form(
+            &app,
+            BOOSTY_LINK,
+            "user=alice&subscriber_id=200",
+            "vpnctl_lang=en"
+        ),
+    );
+    let winner = match (first.status(), second.status()) {
+        (StatusCode::SEE_OTHER, StatusCode::CONFLICT) => 100,
+        (StatusCode::CONFLICT, StatusCode::SEE_OTHER) => 200,
+        statuses => panic!("expected one winner and one rejected link, got {statuses:?}"),
+    };
+    assert_eq!(
+        inv.list_boosty_links().await.unwrap(),
+        vec![(UserId("alice".into()), winner)]
+    );
+    let audits = inv.recent_audit(20).await.unwrap();
+    let links = audits
+        .iter()
+        .filter(|row| row.action == "boosty.link")
+        .collect::<Vec<_>>();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].actor, "admin");
+    assert_eq!(links[0].target.as_deref(), Some("alice"));
+    assert_eq!(
+        links[0].payload,
+        Some(serde_json::json!({"subscriber_id": winner}))
+    );
+}
 
-    let resp = app
-        .clone()
-        .oneshot(
-            add_same_origin(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/boosty/link")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .header("referer", format!("http://{SAME_ORIGIN_HOST}/admin/boosty")),
-            )
-            .body(Body::from("user=alice&subscriber_id=4242"))
-            .unwrap(),
-        )
+#[tokio::test]
+async fn boosty_stale_and_invalid_forms_cannot_replace_or_remove_a_newer_link() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let alice = UserId("alice".into());
+    inv.add_user(&mk_user("alice", false)).await.unwrap();
+    inv.add_user(&mk_user("bob", false)).await.unwrap();
+    inv.link_boosty_subscriber(&alice, 100).await.unwrap();
+    let app = router(s);
+    let html = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+    assert!(html.contains(r#"name="subscriber_id" value="100""#));
+    // A second operator action replaces the link before the old form is submitted.
+    inv.link_boosty_subscriber(&alice, 200).await.unwrap();
+    inv.observe_boosty_lapse_for(&alice, 200, Some(456))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "link must redirect");
-    let links = inv.list_boosty_links().await.unwrap();
-    assert_eq!(links, vec![(UserId("alice".into()), 4242)]);
+    let before = inv.recent_audit(100).await.unwrap().len();
+    for (cookie, instruction) in [
+        ("vpnctl_lang=en", "Reload the sync page"),
+        ("vpnctl_lang=ru", "Обновите страницу синхронизации"),
+    ] {
+        for (path, body, expected) in [
+            (
+                BOOSTY_LINK,
+                "user=alice&subscriber_id=300",
+                StatusCode::CONFLICT,
+            ),
+            (
+                BOOSTY_LINK,
+                "user=alice&subscriber_id=200",
+                StatusCode::CONFLICT,
+            ),
+            (
+                BOOSTY_LINK,
+                "user=missing&subscriber_id=300",
+                StatusCode::CONFLICT,
+            ),
+            (
+                BOOSTY_UNLINK_ALICE,
+                "subscriber_id=100",
+                StatusCode::CONFLICT,
+            ),
+            (BOOSTY_UNLINK_ALICE, "", StatusCode::BAD_REQUEST),
+            (
+                BOOSTY_UNLINK_ALICE,
+                "subscriber_id=0",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                BOOSTY_UNLINK_ALICE,
+                "subscriber_id=200&subscriber_id=100",
+                StatusCode::BAD_REQUEST,
+            ),
+            (BOOSTY_LINK, "subscriber_id=300", StatusCode::BAD_REQUEST),
+            (
+                BOOSTY_LINK,
+                "user=bob&subscriber_id=-1",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                BOOSTY_LINK,
+                "user=bob&subscriber_id=bad",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                BOOSTY_LINK,
+                "user=bob&user=alice&subscriber_id=300",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = post_boosty_form(&app, path, body, cookie).await;
+            assert_eq!(response.status(), expected, "{path} {body}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains(instruction));
+        }
+    }
+    assert_eq!(
+        inv.list_boosty_links_with_lapse().await.unwrap(),
+        vec![(alice, 200, Some(456))]
+    );
+    assert_eq!(inv.recent_audit(100).await.unwrap().len(), before);
+}
 
-    let resp = app
-        .oneshot(
-            add_same_origin(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/boosty/unlink/alice")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .header("referer", format!("http://{SAME_ORIGIN_HOST}/admin/boosty")),
-            )
-            .body(Body::empty())
-            .unwrap(),
-        )
+#[tokio::test]
+async fn boosty_admin_link_and_unlink_roll_back_on_audit_failure() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let alice = UserId("alice".into());
+    inv.add_user(&mk_user("alice", false)).await.unwrap();
+    inv.add_user(&mk_user("bob", false)).await.unwrap();
+    inv.link_boosty_subscriber(&alice, 100).await.unwrap();
+    inv.observe_boosty_lapse_for(&alice, 100, Some(789))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "unlink must redirect");
-    assert!(inv.list_boosty_links().await.unwrap().is_empty());
+    let before = inv.recent_audit(100).await.unwrap().len();
+    let conn = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_link_audit BEFORE INSERT ON audit_log
+         WHEN NEW.actor = 'admin' AND NEW.action IN ('boosty.link', 'boosty.unlink')
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected audit'); END",
+    )
+    .execute(&conn)
+    .await
+    .unwrap();
+    let app = router(s);
+    for (path, body) in [
+        (BOOSTY_LINK, "user=bob&subscriber_id=200"),
+        (BOOSTY_UNLINK_ALICE, "subscriber_id=100"),
+    ] {
+        let response = post_boosty_form(&app, path, body, "vpnctl_lang=en").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("fixture rejected audit")
+        );
+    }
+    assert_eq!(
+        inv.list_boosty_links_with_lapse().await.unwrap(),
+        vec![(alice, 100, Some(789))]
+    );
+    assert_eq!(inv.recent_audit(100).await.unwrap().len(), before);
 }
 
 #[tokio::test]
@@ -489,33 +917,179 @@ async fn boosty_page_explains_bearer_first_and_refresh_recovery_in_both_language
     }
 }
 
+const BOOSTY_CONFIRM_PATH: &str = "/admin/boosty/disable/bob";
+const BOOSTY_LAPSE_SINCE: i64 = 1_754_000_000;
+
+async fn boosty_pending_lapse(inv: &vpnctl_inventory::SqliteInventory) -> String {
+    let bob = UserId("bob".into());
+    inv.add_user(&mk_user("bob", false)).await.unwrap();
+    inv.link_boosty_subscriber(&bob, 4242).await.unwrap();
+    inv.observe_boosty_lapse_for(&bob, 4242, Some(BOOSTY_LAPSE_SINCE))
+        .await
+        .unwrap();
+    let raw = serde_json::json!({
+        "lapsed_pending": ["bob"],
+        "lapse_decisions": {"bob": [4242, BOOSTY_LAPSE_SINCE]},
+    })
+    .to_string();
+    inv.set_boosty_last_report(&raw).await.unwrap();
+    raw
+}
+
+fn boosty_lapse_snapshot(html: &str) -> &str {
+    let form = html
+        .split_once(r#"action="/admin/boosty/disable/bob""#)
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0;
+    let snapshot = form
+        .split_once(r#"name="snapshot" value=""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(snapshot.len(), 64);
+    assert!(snapshot.bytes().all(|b| b.is_ascii_hexdigit()));
+    snapshot
+}
+
+async fn post_boosty_confirmation(
+    app: &axum::Router,
+    body: String,
+    cookie: &str,
+) -> axum::response::Response {
+    post_boosty_form(app, BOOSTY_CONFIRM_PATH, body, cookie).await
+}
+
+async fn boosty_disable_audits(inv: &vpnctl_inventory::SqliteInventory) -> usize {
+    inv.recent_audit(20)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|row| row.action == "boosty.disable" && row.target.as_deref() == Some("bob"))
+        .count()
+}
+
 #[tokio::test]
-async fn boosty_disable_button_soft_mutes_user() {
+async fn boosty_disable_rejects_missing_and_forged_confirmation() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     let inv = s.inv.clone();
-    inv.add_user(&mk_user("bob", false)).await.unwrap();
+    boosty_pending_lapse(&inv).await;
     let app = router(s);
+    for body in [String::new(), format!("snapshot={}", "0".repeat(64))] {
+        let response = post_boosty_confirmation(&app, body, "vpnctl_lang=ru").await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.starts_with("vpnctl admin: Это решение Boosty уже не актуально."));
+        assert!(text.ends_with('\n'));
+    }
+    assert!(
+        !inv.get_user(&UserId("bob".into()))
+            .await
+            .unwrap()
+            .unwrap()
+            .disabled
+    );
+    assert_eq!(boosty_disable_audits(&inv).await, 0);
+}
 
-    let resp = app
-        .oneshot(
-            add_same_origin(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/boosty/disable/bob")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .header("referer", format!("http://{SAME_ORIGIN_HOST}/admin/boosty")),
-            )
-            .body(Body::empty())
-            .unwrap(),
-        )
+#[tokio::test]
+async fn boosty_disable_rejects_confirmation_after_a_new_report_or_timestamp() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    let raw = boosty_pending_lapse(&inv).await;
+    let app = router(s);
+    let initial = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+    assert!(
+        !initial.contains("lapse_decisions"),
+        "form must use an opaque snapshot"
+    );
+    let snapshot = boosty_lapse_snapshot(&initial);
+    let conn = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE boosty_settings SET last_sync_at = '2040-01-01T00:00:00.000Z' WHERE id = 1",
+    )
+    .execute(&conn)
+    .await
+    .unwrap();
+    assert_eq!(inv.boosty_last_report().await.unwrap().unwrap().0, raw);
+    let response =
+        post_boosty_confirmation(&app, format!("snapshot={snapshot}"), "vpnctl_lang=en").await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let latest = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+    let latest_snapshot = boosty_lapse_snapshot(&latest);
+    assert_ne!(latest_snapshot, snapshot);
+    inv.set_boosty_last_report(r#"{"lapsed_pending":[],"lapse_decisions":{}}"#)
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let response = post_boosty_confirmation(
+        &app,
+        format!("snapshot={latest_snapshot}"),
+        "vpnctl_lang=en",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let refreshed = fetch_html(app, "/admin/boosty?view=sync").await;
+    assert!(!refreshed.contains(BOOSTY_CONFIRM_PATH));
+    assert!(
+        !inv.get_user(&UserId("bob".into()))
+            .await
+            .unwrap()
+            .unwrap()
+            .disabled
+    );
+    assert_eq!(boosty_disable_audits(&inv).await, 0);
+}
 
-    let users = inv.list_users().await.unwrap();
-    let bob = users.iter().find(|u| u.id.0 == "bob").unwrap();
-    assert!(bob.disabled, "disable button must soft-mute the user");
+#[tokio::test]
+async fn boosty_lapse_actions_disappear_after_recovery_unlink_or_relink() {
+    for change in ["recovery", "unlink", "relink"] {
+        let dir = TempDir::new().unwrap();
+        let s = state(&dir).await;
+        let inv = s.inv.clone();
+        boosty_pending_lapse(&inv).await;
+        let app = router(s);
+        let initial = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+        let snapshot = boosty_lapse_snapshot(&initial);
+        let bob = UserId("bob".into());
+        match change {
+            "recovery" => {
+                inv.observe_boosty_lapse_for(&bob, 4242, None)
+                    .await
+                    .unwrap();
+            }
+            "unlink" => {
+                inv.unlink_boosty_subscriber(&bob).await.unwrap();
+            }
+            _ => {
+                inv.link_boosty_subscriber(&bob, 4243).await.unwrap();
+                inv.observe_boosty_lapse_for(&bob, 4243, Some(BOOSTY_LAPSE_SINCE))
+                    .await
+                    .unwrap();
+            }
+        }
+        let html = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+        assert!(!html.contains(BOOSTY_CONFIRM_PATH), "{change}");
+        let response =
+            post_boosty_confirmation(&app, format!("snapshot={snapshot}"), "vpnctl_lang=en").await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{change}");
+        assert!(
+            !inv.get_user(&bob).await.unwrap().unwrap().disabled,
+            "{change}"
+        );
+        assert_eq!(boosty_disable_audits(&inv).await, 0, "{change}");
+    }
 }
 
 #[tokio::test]
@@ -523,6 +1097,7 @@ async fn boosty_page_renders_stored_report_without_live_sync() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     let inv = s.inv.clone();
+    boosty_pending_lapse(&inv).await;
     let mut cfg = inv.get_boosty_settings().await.unwrap();
     cfg.enabled = true;
     cfg.blog_url = Some("ninitux".into());
@@ -541,7 +1116,7 @@ async fn boosty_page_renders_stored_report_without_live_sync() {
             "grace_pending": ["eve"],
             "new_subscribers": [{"subscriber_id": 300, "name": "Carol"}],
             "provisioned": ["boosty-301"],
-            "errors": [],
+            "errors": ["fixture private provider response"],
             "suppressed_disables": ["dave"],
             "subscribers": [{
                 "subscriber_id": 300,
@@ -574,9 +1149,14 @@ async fn boosty_page_renders_stored_report_without_live_sync() {
     let app = router(s);
     let html = fetch_html(app, "/admin/boosty").await;
     assert!(
-        html.contains("/admin/boosty/disable/bob"),
-        "lapsed user gets a confirm-disable button: {html}"
+        !html.contains(BOOSTY_CONFIRM_PATH),
+        "legacy lapse report must not offer to disable access"
     );
+    assert!(html.contains("An earlier report lacks the information needed"));
+    assert!(html.contains("Sync again"));
+    assert!(html.contains(r#"action="/admin/boosty/sync""#));
+    assert!(html.contains("Some changes could not be applied."));
+    assert!(!html.contains("fixture private provider response"));
     assert!(html.contains("Carol"), "new subscriber from stored report");
     assert!(html.contains("boosty-301"), "auto-created user renders");
     assert!(html.contains("eve"), "grace-period user renders");
@@ -592,7 +1172,7 @@ async fn boosty_page_renders_stored_report_without_live_sync() {
     );
     assert!(
         html.contains("1500.00 ₽"),
-        "total revenue renders in revenue strip"
+        "cumulative payments for the saved snapshot render in the income strip"
     );
     assert!(html.contains("boosty.subscriber.changed"));
     assert!(html.contains("{…}"), "full event payload is expandable");
@@ -648,34 +1228,27 @@ async fn boosty_disable_double_submit_audits_once() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     let inv = s.inv.clone();
-    inv.add_user(&mk_user("bob", false)).await.unwrap();
+    boosty_pending_lapse(&inv).await;
     let app = router(s);
-
-    for _ in 0..2 {
-        let resp = app
-            .clone()
-            .oneshot(
-                add_same_origin(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/admin/boosty/disable/bob")
-                        .header("content-type", "application/x-www-form-urlencoded")
-                        .header("referer", format!("http://{SAME_ORIGIN_HOST}/admin/boosty")),
-                )
-                .body(Body::empty())
-                .unwrap(),
-            )
+    let initial = fetch_html(app.clone(), "/admin/boosty?view=sync").await;
+    let body = format!("snapshot={}", boosty_lapse_snapshot(&initial));
+    let (first, second) = tokio::join!(
+        post_boosty_confirmation(&app, body.clone(), "vpnctl_lang=en"),
+        post_boosty_confirmation(&app, body, "vpnctl_lang=en"),
+    );
+    let mut statuses = [first.status(), second.status()];
+    statuses.sort_by_key(|status| status.as_u16());
+    assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+    assert!(
+        inv.get_user(&UserId("bob".into()))
             .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    }
-
-    let audits = inv.recent_audit(20).await.unwrap();
-    let disable_rows = audits
-        .iter()
-        .filter(|a| a.action == "boosty.disable")
-        .count();
-    assert_eq!(disable_rows, 1, "double-submit must audit exactly once");
+            .unwrap()
+            .unwrap()
+            .disabled
+    );
+    assert_eq!(boosty_disable_audits(&inv).await, 1);
+    let html = fetch_html(app, "/admin/boosty?view=sync").await;
+    assert!(!html.contains(BOOSTY_CONFIRM_PATH));
 }
 
 #[tokio::test]
@@ -1344,7 +1917,8 @@ async fn settings_telegram_test_error_uses_localized_field_labels() {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let error = std::str::from_utf8(&bytes).unwrap();
         assert!(error.contains(prefix));
-        assert!(error.contains("curl test failure"));
+        assert!(error.contains("could not connect"));
+        assert!(!error.contains("curl test failure"));
         assert!(error.contains(&format!("«{label}»")));
         assert!(error.contains("/admin/settings/notifications"));
         if language == "ru" {
@@ -2271,22 +2845,19 @@ async fn settings_digest_now_splits_messages_and_reports_delivery_result() {
         std::fs::write(
             &curl,
             r#"#!/bin/bash
-/bin/cat >/dev/null
-while (( $# )); do
-    if [[ "$1" == "--data" ]]; then
-        printf '%s\n' "$2" >> "$VPNCTL_DIGEST_TEST_CALLS"
-        break
+while IFS= read -r line; do
+    if [[ "$line" == "data-raw = "* ]]; then
+        printf '%s\n' "${line#data-raw = }" >> "$VPNCTL_DIGEST_TEST_CALLS"
     fi
-    shift
 done
 count=$(/usr/bin/wc -l < "$VPNCTL_DIGEST_TEST_CALLS")
 if [[ "$count" -eq 2 ]]; then
     case "$VPNCTL_DIGEST_DELIVERY_TEST_MODE" in
         transport) printf '%s\n' 'digest test transport failure' >&2; exit 7 ;;
-        api) printf '%s\n' '{"ok":false,"description":"digest test API failure"}'; exit 0 ;;
+        api) printf '%s\n%s' '{"ok":false,"error_code":429,"description":"digest test API failure"}' 429; exit 0 ;;
     esac
 fi
-printf '%s\n' '{"ok":true,"result":{"message_id":42}}'
+printf '%s\n%s' '{"ok":true,"result":{"message_id":42}}' 200
 "#,
         )
         .unwrap();
@@ -2350,18 +2921,26 @@ printf '%s\n' '{"ok":true,"result":{"message_id":42}}'
         "long digest must use multiple requests"
     );
     for line in requests.lines() {
-        let body: serde_json::Value = serde_json::from_str(line).unwrap();
+        let body_json: String = serde_json::from_str(line).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_json).unwrap();
         let text = body["text"].as_str().unwrap();
         assert!(vpnctld::alert_text::to_plain(text).encode_utf16().count() <= 4096);
         assert_eq!(text.matches("<b>").count(), text.matches("</b>").count());
     }
-    if std::env::var(MODE).unwrap() != "success" {
+    let mode = std::env::var(MODE).unwrap();
+    if mode != "success" {
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert!(resp.headers().get("location").is_none());
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let error = std::str::from_utf8(&bytes).unwrap();
         assert!(error.contains("digest delivery failed"));
-        assert!(error.contains("digest test"));
+        let category = if mode == "transport" {
+            "could not connect"
+        } else {
+            "API code 429"
+        };
+        assert!(error.contains(category));
+        assert!(!error.contains("digest test"));
         assert!(
             !inv.recent_audit(20)
                 .await

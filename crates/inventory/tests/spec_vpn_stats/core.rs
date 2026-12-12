@@ -367,7 +367,7 @@ async fn raw_retention_preserves_the_longest_calendar_month_and_limit_usage() {
         sqlx::query(
             "INSERT INTO vpn_connection_stats
              (ts, server_id, user_id, upload_bytes, download_bytes, active_connections)
-             VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1, '+1 second'), 's1', 'alice', 400, 100, 0)",
+             VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1), 's1', 'alice', 400, 100, 0)",
         )
         .bind(offset)
         .execute(&pool)

@@ -1,8 +1,15 @@
 use sqlx::Row;
 use vpnctl_core::{ServerId, UserId};
 
+use super::ingest::DAILY_THROUGH_NOW;
 use crate::sqlite::base::SqliteInventory;
 use crate::sqlite::models::{HeavyUser, Result, SqliteInventoryError};
+
+#[derive(Clone, Copy)]
+enum RankingWindow {
+    RollingHours(u32),
+    CalendarDays(u32),
+}
 
 impl SqliteInventory {
     pub async fn set_user_traffic_limit(
@@ -66,7 +73,8 @@ impl SqliteInventory {
              FROM vpn_connection_stats s
              JOIN servers sv ON sv.id = s.server_id
              WHERE s.user_id = ?1
-               AND s.ts >= strftime('%Y-%m-01T00:00:00', 'now')",
+               AND s.ts >= strftime('%Y-%m-01T00:00:00', 'now')
+               AND s.ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
         )
         .bind(&id.0)
         .fetch_one(&self.pool)
@@ -87,7 +95,8 @@ impl SqliteInventory {
                              FROM vpn_connection_stats s
                              JOIN servers sv ON sv.id = s.server_id
                              WHERE s.user_id = u.id
-                               AND s.ts >= strftime('%Y-%m-01T00:00:00', 'now')),
+                               AND s.ts >= strftime('%Y-%m-01T00:00:00', 'now')
+                               AND s.ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                             0
                         ) AS INTEGER
                     ) AS used
@@ -130,18 +139,76 @@ impl SqliteInventory {
         since_hours: u32,
         limit: u32,
     ) -> Result<Vec<HeavyUser>> {
-        let cutoff = (since_hours != u32::MAX).then(|| format!("-{since_hours} hours"));
-        let rows = sqlx::query(
+        self.ranked_traffic(RankingWindow::RollingHours(since_hours), None, limit)
+            .await
+    }
+
+    pub async fn top_users_by_traffic_for_server(
+        &self,
+        server: &ServerId,
+        since_hours: u32,
+        limit: u32,
+    ) -> Result<Vec<(UserId, u64)>> {
+        let ranked = self
+            .ranked_traffic(
+                RankingWindow::RollingHours(since_hours),
+                Some(server),
+                limit,
+            )
+            .await?;
+        Ok(ranked
+            .into_iter()
+            .map(|row| (row.user_id, row.total_bytes))
+            .collect())
+    }
+
+    pub async fn top_users_by_daily_traffic(
+        &self,
+        days: u32,
+        limit: u32,
+    ) -> Result<Vec<HeavyUser>> {
+        self.ranked_traffic(RankingWindow::CalendarDays(days), None, limit)
+            .await
+    }
+
+    // Calendar and rolling views differ only at the lower bound. A partial
+    // first day must use raw ticks. A calendar day includes its midnight tick.
+    async fn ranked_traffic(
+        &self,
+        window: RankingWindow,
+        server: Option<&ServerId>,
+        limit: u32,
+    ) -> Result<Vec<HeavyUser>> {
+        let (cutoff, raw_from, daily_from) = match window {
+            RankingWindow::RollingHours(hours) => (
+                (hours != u32::MAX).then(|| format!("-{hours} hours")),
+                "s.ts > COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1), '')",
+                "d.date > COALESCE(date('now', ?1), '')",
+            ),
+            RankingWindow::CalendarDays(days) => (
+                (days != u32::MAX).then(|| format!("-{} days", days.saturating_sub(1))),
+                "s.ts >= COALESCE(strftime('%Y-%m-%dT00:00:00.000Z', 'now', ?1), '')",
+                "d.date >= COALESCE(date('now', ?1), '')",
+            ),
+        };
+        let (raw_server, daily_server) = if server.is_some() {
+            ("AND s.server_id = ?3", "AND d.server_id = ?3")
+        } else {
+            ("", "")
+        };
+        let sql = format!(
             "WITH raw_daily AS (
                  SELECT s.user_id AS user_id,
                         s.server_id AS server_id,
                         substr(s.ts, 1, 10) AS day,
-                        SUM(s.upload_bytes) AS upload_bytes,
-                        SUM(s.download_bytes) AS download_bytes
+                        TOTAL(s.upload_bytes) AS upload_bytes,
+                        TOTAL(s.download_bytes) AS download_bytes
                  FROM vpn_connection_stats s
                  WHERE s.user_id IN (SELECT id FROM users)
-                   AND (?1 IS NULL
-                        OR s.ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1))
+                   AND {raw_from}
+                   {raw_server}
+                   AND s.ts <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                   AND (s.upload_bytes > 0 OR s.download_bytes > 0 OR s.active_connections = 0)
                  GROUP BY s.user_id, s.server_id, substr(s.ts, 1, 10)
              ),
              combined AS (
@@ -157,11 +224,21 @@ impl SqliteInventory {
                   AND r.server_id = d.server_id
                   AND r.day = d.date
                  WHERE d.user_id IN (SELECT id FROM users)
-                   AND (?1 IS NULL
-                        OR d.date > strftime('%Y-%m-%d', 'now', ?1))
+                   AND {daily_from}
+                   {daily_server}
+                   AND {DAILY_THROUGH_NOW}
+                   AND (d.upload_bytes > 0 OR d.download_bytes > 0
+                        OR d.active_connections_peak = 0 OR d.has_zero_byte_sample = 1)
                    AND (r.user_id IS NULL
                         OR d.upload_bytes > r.upload_bytes
                         OR d.download_bytes > r.download_bytes)
+             ),
+             server_totals AS (
+                 SELECT user_id, server_id,
+                        TOTAL(upload_bytes) AS upload_bytes,
+                        TOTAL(download_bytes) AS download_bytes
+                 FROM combined
+                 GROUP BY user_id, server_id
              )
              SELECT c.user_id AS user_id,
                     CAST(SUM(c.upload_bytes
@@ -170,17 +247,18 @@ impl SqliteInventory {
                              * COALESCE(sv.usage_coefficient, 1.0)) AS INTEGER) AS down_b,
                     CAST(SUM((c.upload_bytes + c.download_bytes)
                              * COALESCE(sv.usage_coefficient, 1.0)) AS INTEGER) AS total
-             FROM combined c
+             FROM server_totals c
              JOIN servers sv ON sv.id = c.server_id
              GROUP BY c.user_id
              ORDER BY SUM((c.upload_bytes + c.download_bytes)
-                          * COALESCE(sv.usage_coefficient, 1.0)) DESC
-             LIMIT ?2",
-        )
-        .bind(&cutoff)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?;
+                          * COALESCE(sv.usage_coefficient, 1.0)) DESC, c.user_id
+             LIMIT ?2"
+        );
+        let mut query = sqlx::query(&sql).bind(cutoff).bind(i64::from(limit));
+        if let Some(server) = server {
+            query = query.bind(&server.0);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let uid: String = r.try_get("user_id")?;
@@ -192,66 +270,6 @@ impl SqliteInventory {
                 download_bytes: down,
                 total_bytes: r.try_get::<i64, _>("total")?.max(0) as u64,
             });
-        }
-        Ok(out)
-    }
-
-    pub async fn top_users_by_traffic_for_server(
-        &self,
-        server: &ServerId,
-        since_hours: u32,
-        limit: u32,
-    ) -> Result<Vec<(UserId, u64)>> {
-        let cutoff = (since_hours != u32::MAX).then(|| format!("-{since_hours} hours"));
-        let rows = sqlx::query(
-            "WITH raw_daily AS (
-                 SELECT s.user_id AS user_id,
-                        substr(s.ts, 1, 10) AS day,
-                        SUM(s.upload_bytes) AS upload_bytes,
-                        SUM(s.download_bytes) AS download_bytes
-                 FROM vpn_connection_stats s
-                 WHERE s.server_id = ?1
-                   AND s.user_id IN (SELECT id FROM users)
-                   AND (?2 IS NULL
-                        OR s.ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2))
-                 GROUP BY s.user_id, substr(s.ts, 1, 10)
-             ),
-             combined AS (
-                 SELECT user_id, upload_bytes, download_bytes FROM raw_daily
-                 UNION ALL
-                 SELECT d.user_id,
-                        MAX(d.upload_bytes - COALESCE(r.upload_bytes, 0), 0),
-                        MAX(d.download_bytes - COALESCE(r.download_bytes, 0), 0)
-                 FROM vpn_user_daily d
-                 LEFT JOIN raw_daily r
-                   ON r.user_id = d.user_id AND r.day = d.date
-                 WHERE d.server_id = ?1
-                   AND d.user_id IN (SELECT id FROM users)
-                   AND (?2 IS NULL
-                        OR d.date > strftime('%Y-%m-%d', 'now', ?2))
-                   AND (r.user_id IS NULL
-                        OR d.upload_bytes > r.upload_bytes
-                        OR d.download_bytes > r.download_bytes)
-             )
-             SELECT c.user_id AS user_id,
-                    CAST(SUM((c.upload_bytes + c.download_bytes)
-                             * COALESCE(sv.usage_coefficient, 1.0)) AS INTEGER) AS total
-             FROM combined c
-             JOIN servers sv ON sv.id = ?1
-             GROUP BY c.user_id
-             ORDER BY total DESC
-             LIMIT ?3",
-        )
-        .bind(&server.0)
-        .bind(&cutoff)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let uid: String = r.try_get("user_id")?;
-            let total: i64 = r.try_get("total")?;
-            out.push((UserId(uid), total.max(0) as u64));
         }
         Ok(out)
     }

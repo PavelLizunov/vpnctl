@@ -73,6 +73,39 @@
 - Markup coefficients: `markup_bps` = coefficient × 10 000 (basis-point
   precision). 1.07 → `10700`. 1.00 (no markup) → `10000`.
 
+**Positive decimal amounts**
+
+`vpnctl_inventory::positive_decimal_units(value: &str, decimal_places: u8) -> Option<i64>`
+converts a strictly positive, finite decimal to integer units. Trim outer
+whitespace and accept one optional leading `+`. The mantissa contains ASCII
+digits and at most one `.`. Either side may be empty if at least one digit is
+present. An optional `e` or `E` exponent may begin with `+` or `-` and must
+contain one or more ASCII digits representing an `i64`.
+
+Scale by `10^decimal_places` and round once to the nearest unit with ties up.
+A positive value below half a unit returns `Some(0)`. Zero, negative or
+malformed input, an exponent outside `i64`, and a rounded result above
+`i64::MAX` return `None`. Work is linear in the input length and independent
+of the exponent's magnitude, with constant auxiliary space.
+
+Boosty prices and payments use two decimal places. A positive sub-kopeck
+price can still identify a payer. Exchange-rate providers use six decimal
+places after enforcing JSON number syntax and skip rates rounded to zero.
+
+**Calendar billing input**
+
+The optional `amount` field accepts a nonnegative decimal with at most two
+fractional digits. A missing or blank field and explicit zero all mean free
+billing. Trim surrounding whitespace and accept a dot or comma as the decimal
+separator. At least one ASCII digit is required for nonblank input. For
+example, `.5`, `0,50` and `00.50` all store 50 hundredths, and `12.` stores 1200.
+
+Convert the digits exactly to integer hundredths, up to `92233720368547758.07`
+(`i64::MAX` hundredths). Reject malformed values, excess precision (even
+trailing zeros) and overflow with HTTP 400 before changing the billing record
+or recording any initial payments. Metered billing retains its separate
+six-decimal precision.
+
 **Conversion formula:**
 ```
 target_minor = source_minor × rate_micros × markup_bps
@@ -82,12 +115,20 @@ where RATE_SCALE  = 1_000_000
       MARKUP_SCALE = 10_000
 ```
 
-Intermediate arithmetic uses checked `i128` operations. The implemented rule in
+Currency conversion uses checked `i128` operations. The implemented rule in
 `convert_minor` is `(wide + divisor / 2) / divisor`, using Rust integer division
 (truncation toward zero). For nonnegative monetary amounts this is rounding to
-nearest with ties up (half-up), not banker's rounding. This section owns the
-financial rounding contract; `monthly_equivalent` uses the same add-half-then-divide
-rule with the number of months as divisor.
+nearest with ties up (half-up). `monthly_equivalent` applies the same rule
+with 1, 3, 6 or 12 months as the divisor. Widen the amount to `i128` before
+adding half the divisor so the formula holds across the full `i64` range.
+
+For inverse rates, divide `1_000_000 × 1_000_000` by the reverse rate in
+micros. For rates with a shared base, divide `target_micros × 1_000_000` by
+`source_micros`. Use positive inputs and round each ratio once, half-up, with
+`i128` intermediates. A derived rate that rounds to zero or exceeds
+`i64::MAX` is unavailable. Rate lookup and nonzero conversions return `None`
+in that case. An explicit override still takes precedence. A nonpositive
+override makes the rate unavailable.
 
 **Edge cases:**
 | Case | Behaviour |
@@ -114,6 +155,14 @@ marks the subtotal incomplete and lists the affected servers. Switching the
 display currency selects its stored snapshots; it never converts older payments
 at current rates. Both summary paths count all recorded payments independently
 of snapshot availability.
+
+The inventory APIs `server_spend_and_count`, `server_total_spend` and
+`get_fleet_billing_summary` return monetary totals in `i64` hundredths.
+Per-server spend, fleet spend, monthly burn and annual burn must each fit
+that range. A total of `i64::MAX` is valid. If a required total overflows,
+return `SqliteInventoryError::Invalid` with a fixed description of the
+affected total. Never clamp, wrap or return a partial summary. Annual burn
+uses the rounded monthly total multiplied by 12.
 
 ### 2.4 Rust Domain Models (`crates/inventory/src/sqlite/models.rs`)
 
@@ -151,6 +200,7 @@ ServerBillingSummaryItem  // Per-server line in summary
 - `get_fleet_billing_summary(&self) → Result<FleetBillingSummary>`
 
 **Pure functions (no DB):**
+- `positive_decimal_units(value: &str, decimal_places: u8) → Option<i64>`
 - `convert_minor(source_minor, rate_micros, markup_bps) → Option<i64>`
 - `monthly_equivalent(amount_minor, cycle: BillingCycle) → i64`
 
@@ -177,12 +227,37 @@ ServerBillingSummaryItem  // Per-server line in summary
 
 The running [exchange-rate poller](../../daemon/src/exchange_rate_poller.rs) is
 spawned during daemon startup. When `auto_refresh = 1`, it first refreshes after
-30 seconds and then every 12 hours. It fetches EUR-based pairs from Frankfurter,
-falling back to open.er-api.com; each HTTP request has a 20-second timeout.
-Failed refreshes preserve cached rates. Manual rate overrides in settings retain
-precedence over fetched table rows. The web refresh button invokes the same
-refresh function. This section owns the current ingestion contract;
-the superseded pre-implementation proposal is in git history
+30 seconds and then every 12 hours. Manual and scheduled refreshes use the
+same ingestion rules.
+
+- Try Frankfurter first, then open.er-api.com if the first fetch fails or has
+  no usable rates. Each request has a five-second deadline including the body.
+  Both requests together leave five seconds of the admin router's 15-second
+  budget for local work.
+- Require a successful HTTP response and at most 64 KiB of JSON, including
+  streamed bodies. Validate the whole document before writing any rows.
+  Frankfurter must return a list of objects with base `EUR`. The fallback
+  must return an object with `result = success`, `base_code = EUR` and a
+  rates object. Require three ASCII letters per currency code, normalize
+  quotes to uppercase and reject duplicate usable quotes.
+- Require JSON numbers for rates. A string, null, boolean, array or object
+  in a rate field invalidates the whole document. Read the original decimal
+  digits and optional exponent, then round once to the nearest millionth
+  with ties up. For example, `1.0000025` becomes `1_000_003` micros and
+  `5e-7` becomes one micro. Bound work by the document size and the 19
+  digits of an `i64` regardless of exponent magnitude.
+- Skip EUR identity pairs and numeric values that fall outside
+  `1..=i64::MAX` micros after rounding. A number such as `1e400` must
+  leave usable sibling quotes intact. Keep cached rows for missing or skipped pairs.
+  If neither provider supplies a usable document, leave all cached rows and
+  timestamps unchanged. Manual rate overrides retain precedence.
+- `POST /admin/servers/billing/refresh-rates` redirects to the validated return
+  target (303) only after at least one pair was saved. Otherwise return 503
+  with localized guidance about saved rates and how to retry. Diagnostics
+  may identify the provider and failure category but must omit URLs, response
+  content and raw errors.
+
+The superseded pre-implementation proposal is in git history
 (`git show f7745e8:docs/specs/exchange-rate-ingestion.md`).
 
 ## 3. Verification Checklist (Definition of Done)
@@ -202,3 +277,6 @@ the superseded pre-implementation proposal is in git history
 - [x] `cargo test -p vpnctl-inventory --lib "servers::currency"` — 10/10 pass.
 - [ ] Web admin UI controls (future implementation per UI controls contract).
 - [x] Daemon periodic rate fetch (when `auto_refresh = 1`, as specified in §2.7).
+- [ ] Loopback tests cover fallback, invalid and oversized documents, rate
+      bounds, cache preservation and sanitized failures. Handler tests verify
+      safe redirects and localized 503 responses without contacting providers.

@@ -133,14 +133,14 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
     let body = html! {
             div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageSettings)) }
             h1.ed-art-h1 {
-                (crate::i18n::tr(lang, "fleet ", "парк: "))
-                em { (crate::i18n::tr(lang, "controls", "управление")) }
+                (crate::i18n::tr(lang, "fleet ", "Управление "))
+                em { (crate::i18n::tr(lang, "controls", "панелью")) }
             }
             p.ed-art-deck {
                 (crate::i18n::tr(
                     lang,
-                    "Daemon-wide knobs live here. Server / user mutations live on their respective pages.",
-                    "Здесь лежат настройки уровня всего демона. Изменения серверов / пользователей — на их собственных страницах.",
+                    "Configure the admin panel, backups, notifications and system settings here.",
+                    "Здесь можно настроить панель управления, резервное копирование, уведомления и параметры системы.",
                 ))
             }
 
@@ -597,9 +597,9 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                                title=(crate::i18n::tr(
                                    lang,
                                    "Send the fleet digest now: all-clear, or the list of open problems. Also sent daily.",
-                                   "Отправить дайджест по флоту сейчас: всё спокойно или список открытых проблем. Также шлётся раз в сутки.",
+                                   "Отправить сводку о состоянии серверов. В ней видны открытые проблемы, если они есть.",
                                )) {
-                            (icon("send")) (crate::i18n::tr(lang, "send digest now", "отправить дайджест"))
+                            (icon("send")) (crate::i18n::tr(lang, "send digest now", "отправить сводку сейчас"))
                         }
                         span style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin-left: 14px;" {
                             (crate::i18n::tr(
@@ -666,7 +666,7 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
             table.ed-feed style="margin: 8px 0 16px;" {
                 tbody {
                     tr {
-                        td.ed-grid__mut style="width: 160px;" { (crate::i18n::tr(lang, "probe tick", "тик проб")) }
+                        td.ed-grid__mut style="width: 160px;" { (crate::i18n::tr(lang, "Server check interval", "Интервал проверки серверов")) }
                         td { b { (probe_min) " " (crate::i18n::tr(lang, "min", "мин")) } }
                         td.num.ed-grid__mut.ed-grid__sm { "node_probe_poller · VPNCTLD_NODE_PROBE_INTERVAL_SECS" }
                     }
@@ -712,23 +712,11 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
             p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 6px 0 14px;" {
                 (crate::i18n::tr(
                     lang,
-                    "vpnctld auto-generated this Curve25519 keypair on first start. The private half stays in ",
-                    "vpnctld сгенерировал эту Curve25519-пару при первом старте. Приватная половина остаётся в ",
+                    "The panel uses this SSH key to apply settings to your VPN servers. The private key is stored at ",
+                    "Панель использует этот SSH-ключ для применения настроек на VPN-серверах. Закрытый ключ хранится в ",
                 ))
                 span.ed-mono { (deploy_key_path.display().to_string()) }
-                (crate::i18n::tr(
-                    lang,
-                    " — never shown. The public half (below) goes into each VPN node's ",
-                    " — никогда не показывается. Публичная половина (ниже) идёт в ",
-                ))
-                span.ed-mono { "~/.ssh/authorized_keys" }
-                (crate::i18n::tr(lang, ". Once authorised, every ", " каждой VPN-ноды. Когда авторизован, каждый клик "))
-                b { (crate::i18n::tr(lang, "deploy →", "деплой →")) }
-                (crate::i18n::tr(
-                    lang,
-                    " button click pushes configs through vpnctld → ssh subprocess → node, no operator-typed CLI needed.",
-                    " пушит конфиги по пути vpnctld → ssh-подпроцесс → нода, без ручных CLI-команд оператора.",
-                ))
+                "."
             }
             @match deploy_pubkey {
                 Ok(pk) => {
@@ -736,24 +724,14 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                         (pk)
                     }
                     p style="font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--mute); margin: 8px 0 0;" {
-                        (crate::i18n::tr(lang, "Authorise this key on a server via the ", "Авторизуй этот ключ на сервере через "))
+                        (crate::i18n::tr(lang, "To install the key, choose a server from ", "Чтобы установить ключ, выберите сервер на вкладке "))
                         a href="/admin/servers" style="color: var(--ink);" {
-                            b { "/admin/servers" }
+                            (crate::i18n::tr(lang, "Servers", "«Серверы»"))
                         }
-                        (crate::i18n::tr(lang, " list → pick a server → ", " → выбрать сервер → "))
-                        span.ed-mono { (crate::i18n::tr(lang, "«Deploy SSH key — push to this server»", "«Deploy SSH key — push to this server»")) }
-                        (crate::i18n::tr(lang, " section → ", " секция → "))
-                        span.ed-mono { (crate::i18n::tr(lang, "«push deploy key»", "«push deploy key»")) }
                         (crate::i18n::tr(
                             lang,
-                            " button. The daemon handles the SSH dance for you — no manual SSH login or ",
-                            " кнопка. Демон делает SSH-танец сам — без ручного SSH-логина или редактирования ",
-                        ))
-                        span.ed-mono { "authorized_keys" }
-                        (crate::i18n::tr(
-                            lang,
-                            " editing. The pubkey above is shown for diagnostic / out-of-band-paste use only (e.g. you want to authorise the key on something that ISN'T in vpnctl's inventory).",
-                            " вручную. Pubkey выше показан только для диагностики / out-of-band вставки (например если ты хочешь авторизовать ключ на чём-то ВНЕ инвентаря vpnctl).",
+                            " and open its Setup page. To enable key login on a new server, use the public key above in the hosting provider’s console.",
+                            " и откройте его настройки. Для входа на новый сервер по ключу добавьте публичный ключ выше через консоль хостера.",
                         ))
                     }
                 }

@@ -376,6 +376,14 @@ async fn rejected_order_is_saved_and_can_be_closed_after_complete_absence_read_b
             .await
             .unwrap()
     );
+    let mut reconciled = saved.clone();
+    assert!(!reconcile_order(&mut reconciled, &api).await.unwrap());
+    *provider.removal.lock().unwrap() = Removal::Present;
+    assert!(reconcile_order(&mut reconciled, &api).await.unwrap());
+    assert!(reconciled.phase == Phase::Wait);
+    assert_eq!(reconciled.candidate_vps.as_deref(), Some("sv-candidate"));
+    assert!(create_completed(&api, &reconciled).await.is_err());
+
     *provider.removal.lock().unwrap() = Removal::Absent;
     assert!(
         serverspace_order_may_be_abandoned(&saved, &api)

@@ -5,7 +5,7 @@ use super::super::views::{PAGE_SIZE, Query, pager};
 use super::super::{DASHBOARD_PATH, date};
 use super::{AuthorClient, AuthorIssue, Reply, valid_blog, valid_inbox_id, valid_request_id};
 use crate::handlers::admin::helpers::versioned_asset;
-use crate::i18n::{Locale, tr};
+use crate::i18n::{Locale, n_of, noun_for, tr};
 
 #[derive(Deserialize)]
 struct Directory {
@@ -106,6 +106,16 @@ pub(in super::super) async fn page(
     };
     let (directory, selected) = tokio::join!(directory, selected);
     let directory = directory?;
+    let selected = selected.ok().flatten();
+    Ok(render_inbox(&directory, selected.as_ref(), query, lang))
+}
+
+fn render_inbox(
+    directory: &Directory,
+    selected: Option<&Conversation>,
+    query: &Query,
+    lang: Locale,
+) -> Markup {
     let blog = directory
         .blog
         .as_deref()
@@ -115,15 +125,18 @@ pub(in super::super) async fn page(
         .blog
         .as_deref()
         .is_some_and(|requested| requested != blog);
-    let selected = selected.ok().flatten().filter(|thread| {
+    let selected = selected.filter(|thread| {
         !stale_blog
             && thread.blog.as_deref() == Some(blog)
             && query.dialog.as_deref() == Some(thread.dialog.id.as_str())
     });
-    Ok(html! {
+    let status = html! {
+        p.ed-boosty-inbox__status id="boosty-inbox-status" role="status" aria-live="polite" {}
+    };
+    html! {
         script src=(versioned_asset("boosty-inbox.js")) defer {}
         section.ed-boosty-inbox id="boosty-inbox" data-blog=(blog)
-            data-dialog=[selected.as_ref().map(|thread| thread.dialog.id.as_str())] {
+            data-dialog=[selected.map(|thread| thread.dialog.id.as_str())] {
             div.ed-headrow {
                 h2 { (tr(lang, "Conversations", "Переписки")) }
                 div.ed-headrow__actions {
@@ -134,18 +147,54 @@ pub(in super::super) async fn page(
             }
             @if !blog.is_empty() {
                 p.ed-art-deck {
-                    (directory.total) " " (tr(lang, "conversations", "переписок")) " · "
-                    (tr(lang, "Unread", "Непрочитанные")) " "
-                    (directory.summary.unread_messages.map_or_else(|| "—".into(), |n| n.to_string())) " · "
+                    (conversation_count(directory.total, lang)) " · "
+                    @if let Some(count) = directory.summary.unread_messages {
+                        (unread_count(count, lang))
+                    } @else {
+                        (tr(lang, "Unread count unknown", "Число непрочитанных сообщений неизвестно"))
+                    }
+                    " · "
                     (tr(lang, "Updated", "Обновлено")) " " (date(directory.summary.last_synced_at.as_deref()))
                 }
                 @if directory.support.enabled == Some(true) || directory.support.handoff_count.is_some_and(|n| n > 0) {
                     p.ed-detail-meta {
                         @if directory.support.enabled == Some(true) { (tr(lang, "Auto replies enabled", "Автоответы включены")) " · " }
-                        (tr(lang, "Need your reply", "Нужен ваш ответ")) " "
-                        (directory.support.handoff_count.map_or_else(|| "—".into(), |n| n.to_string()))
+                        @match directory.support.handoff_count {
+                            Some(0) => {
+                                (tr(lang, "No conversations need your reply", "Ваш ответ пока не требуется"))
+                            }
+                            Some(count) => {
+                                (conversation_count(count, lang)) " "
+                                (noun_for(
+                                    lang,
+                                    count as u64,
+                                    "needs your reply", "need your reply",
+                                    "ждёт вашего ответа", "ждут вашего ответа", "ждут вашего ответа",
+                                ))
+                            }
+                            None => {
+                                (tr(lang, "Reply queue count unknown", "Число переписок, ожидающих вашего ответа, неизвестно"))
+                            }
+                        }
                     }
                 }
+            }
+            @if selected.is_none() && (stale_blog || query.dialog.is_some()) {
+                p.ed-art-deck {
+                    @if stale_blog {
+                        (tr(lang, "This link points to a different Boosty account.", "Ссылка ведёт к другому аккаунту Boosty."))
+                    } @else {
+                        (tr(lang, "The conversation is unavailable. Refresh the inbox and try again.", "Переписка недоступна. Обновите список и попробуйте снова."))
+                    }
+                }
+                @if !stale_blog && query.before.is_some() && let Some(id) = &query.dialog {
+                    a.ed-abtn href=(format!("{}&blog={blog}&dialog={id}", query.at(query.offset))) {
+                        (tr(lang, "Latest messages", "Последние сообщения"))
+                    }
+                }
+            }
+            @if selected.is_none() {
+                (&status)
             }
             div class=(if selected.is_some() { "ed-boosty-inbox__layout ed-boosty-inbox--selected" } else { "ed-boosty-inbox__layout" }) {
                 aside.ed-boosty-inbox__directory {
@@ -154,7 +203,7 @@ pub(in super::super) async fn page(
                         @for dialog in directory.items.iter().filter(|dialog| valid_inbox_id(&dialog.id)) {
                             li {
                                 a href=(format!("{}&blog={blog}&dialog={}", query.at(query.offset), dialog.id))
-                                    aria-current=[(query.dialog.as_deref() == Some(dialog.id.as_str())).then_some("page")] {
+                                    aria-current=[selected.is_some_and(|thread| thread.dialog.id == dialog.id).then_some("page")] {
                                     span.ed-boosty-inbox__row {
                                         strong { (name(dialog)) }
                                         time { (date(dialog.last_message_at.as_deref())) }
@@ -162,11 +211,13 @@ pub(in super::super) async fn page(
                                     @if let Some(preview) = &dialog.preview {
                                         span.ed-boosty-inbox__preview { (preview) }
                                     }
-                                    @if dialog.needs_owner || dialog.unread_count.is_some_and(|count| count > 0) {
+                                    @let unread = dialog.unread_count.filter(|count| *count > 0);
+                                    @if dialog.needs_owner || unread.is_some() {
                                         small {
-                                            @if dialog.needs_owner { (tr(lang, "Needs your reply", "Нужен ваш ответ")) }
-                                            @if let Some(count) = dialog.unread_count.filter(|count| *count > 0) {
-                                                " " (count) " " (tr(lang, "unread", "непрочитанных"))
+                                            @if dialog.needs_owner { (tr(lang, "Needs your reply", "Ждёт вашего ответа")) }
+                                            @if let Some(count) = unread {
+                                                @if dialog.needs_owner { " · " }
+                                                (unread_count(count, lang))
                                             }
                                         }
                                     }
@@ -182,29 +233,42 @@ pub(in super::super) async fn page(
                     (pager(query, directory.total, lang))
                 }
                 section.ed-boosty-inbox__thread {
-                    @if let Some(thread) = &selected {
+                    @if let Some(thread) = selected {
                         (thread_panel(thread, query, lang))
-                    } @else {
+                        (&status)
+                    } @else if !stale_blog && query.dialog.is_none() {
                         p.ed-art-deck {
-                            @if stale_blog {
-                                (tr(lang, "This link points to a different Boosty account.", "Ссылка ведёт к другому аккаунту Boosty."))
-                            } @else if query.dialog.is_some() {
-                                (tr(lang, "The conversation is unavailable. Refresh the inbox and try again.", "Переписка недоступна. Обновите список и попробуйте снова."))
-                            } @else {
-                                (tr(lang, "Select a conversation to read or reply.", "Выберите переписку, чтобы прочитать её или ответить."))
-                            }
-                        }
-                        @if !stale_blog && query.before.is_some() && let Some(id) = &query.dialog {
-                            a.ed-abtn href=(format!("{}&blog={blog}&dialog={id}", query.at(query.offset))) {
-                                (tr(lang, "Latest messages", "Последние сообщения"))
-                            }
+                            (tr(lang, "Select a conversation to read or reply.", "Выберите переписку, чтобы прочитать её или ответить."))
                         }
                     }
-                    p.ed-boosty-inbox__status id="boosty-inbox-status" role="status" aria-live="polite" {}
                 }
             }
         }
-    })
+    }
+}
+
+fn conversation_count(count: usize, lang: Locale) -> String {
+    n_of(
+        lang,
+        count as u64,
+        "conversation",
+        "conversations",
+        "переписка",
+        "переписки",
+        "переписок",
+    )
+}
+
+fn unread_count(count: usize, lang: Locale) -> String {
+    n_of(
+        lang,
+        count as u64,
+        "unread message",
+        "unread messages",
+        "непрочитанное сообщение",
+        "непрочитанных сообщения",
+        "непрочитанных сообщений",
+    )
 }
 
 fn filters(query: &Query, lang: Locale) -> Markup {
@@ -218,11 +282,11 @@ fn filters(query: &Query, lang: Locale) -> Markup {
             }
             label.ed-boosty-inbox__check {
                 input type="checkbox" name="unread" value="1" checked[query.unread == "1"];
-                (tr(lang, "Unread", "Непрочитанные"))
+                (tr(lang, "With unread messages", "С непрочитанными сообщениями"))
             }
             label.ed-boosty-inbox__check {
                 input type="checkbox" name="handoff" value="1" checked[query.handoff == "1"];
-                (tr(lang, "Needs my reply", "Нужен мой ответ"))
+                (tr(lang, "Waiting for my reply", "Ждут моего ответа"))
             }
             button.ed-abtn type="submit" { (tr(lang, "Search", "Найти")) }
         }
@@ -331,4 +395,135 @@ fn name(dialog: &Dialog) -> &str {
         .as_deref()
         .filter(|name| !name.is_empty())
         .unwrap_or(&dialog.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn directory() -> Directory {
+        serde_json::from_value(json!({
+            "blog": "current",
+            "items": [{"id": "12", "needsOwner": true}],
+            "total": 1,
+            "support": {"enabled": true}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn inbox_counts_agree_with_their_nouns_in_both_languages() {
+        let mut directory = directory();
+        for (count, conversation, unread, waiting) in [
+            (1, "переписка", "непрочитанное сообщение", "ждёт"),
+            (2, "переписки", "непрочитанных сообщения", "ждут"),
+            (4, "переписки", "непрочитанных сообщения", "ждут"),
+            (5, "переписок", "непрочитанных сообщений", "ждут"),
+            (11, "переписок", "непрочитанных сообщений", "ждут"),
+            (12, "переписок", "непрочитанных сообщений", "ждут"),
+            (13, "переписок", "непрочитанных сообщений", "ждут"),
+            (14, "переписок", "непрочитанных сообщений", "ждут"),
+            (21, "переписка", "непрочитанное сообщение", "ждёт"),
+        ] {
+            directory.total = count;
+            directory.summary.unread_messages = Some(count);
+            directory.support.handoff_count = Some(count);
+            directory.items[0].unread_count = Some(count);
+            let ru = render_inbox(&directory, None, &Query::default(), Locale::Ru).into_string();
+            assert!(ru.contains(&format!(
+                "{count} {conversation} · {count} {unread} · Обновлено"
+            )));
+            assert!(ru.contains(&format!("{count} {conversation} {waiting} вашего ответа")));
+            assert!(ru.contains(&format!(
+                "<small>Ждёт вашего ответа · {count} {unread}</small>"
+            )));
+        }
+
+        for (count, conversations, unread, replies) in [
+            (1, "1 conversation", "1 unread message", "needs your reply"),
+            (2, "2 conversations", "2 unread messages", "need your reply"),
+        ] {
+            directory.total = count;
+            directory.summary.unread_messages = Some(count);
+            directory.support.handoff_count = Some(count);
+            directory.items[0].unread_count = Some(count);
+            let en = render_inbox(&directory, None, &Query::default(), Locale::En).into_string();
+            assert!(en.contains(&format!("{conversations} · {unread} · Updated")));
+            assert!(en.contains(&format!("{conversations} {replies}")));
+            assert!(en.contains(&format!("<small>Needs your reply · {unread}</small>")));
+        }
+    }
+
+    #[test]
+    fn inbox_distinguishes_empty_counts_from_unknown_counts() {
+        let mut directory = directory();
+        let unknown = render_inbox(&directory, None, &Query::default(), Locale::Ru).into_string();
+        assert!(unknown.contains("Число непрочитанных сообщений неизвестно"));
+        assert!(unknown.contains("Число переписок, ожидающих вашего ответа, неизвестно"));
+
+        directory.total = 0;
+        directory.summary.unread_messages = Some(0);
+        directory.support.handoff_count = Some(0);
+        directory.items.clear();
+        let empty = render_inbox(&directory, None, &Query::default(), Locale::Ru).into_string();
+        assert!(empty.contains("0 переписок · 0 непрочитанных сообщений"));
+        assert!(empty.contains("Ваш ответ пока не требуется"));
+        assert!(empty.contains("По этим фильтрам переписок нет."));
+    }
+
+    #[test]
+    fn unavailable_thread_message_and_history_recovery_are_outside_mobile_panes() {
+        let directory = directory();
+        let query = Query::from_uri(
+            &"/admin/boosty?view=messages&dialog=12&before=5&unread=1"
+                .parse()
+                .unwrap(),
+        );
+        let render = render_inbox(&directory, None, &query, Locale::En).into_string();
+        let (notice, panes) = render
+            .split_once(r#"<div class="ed-boosty-inbox__layout">"#)
+            .unwrap();
+        assert!(notice.contains("The conversation is unavailable."));
+        assert!(notice.contains(r#"href="/admin/boosty?view=messages&amp;offset=0&amp;unread=1&amp;blog=current&amp;dialog=12">Latest messages</a>"#));
+        assert!(notice.contains(r#"id="boosty-inbox-status" role="status" aria-live="polite""#));
+        assert!(!panes.contains(r#"aria-current="page""#));
+        assert!(!panes.contains(r#"id="boosty-inbox-status""#));
+        assert!(!render.contains(r#"data-dialog="12""#));
+        assert!(!render.contains("boosty-inbox-compose"));
+    }
+
+    #[test]
+    fn stale_inbox_link_shows_the_account_notice_without_opening_a_thread() {
+        let directory = directory();
+        let thread = serde_json::from_value(json!({
+            "blog": "current",
+            "dialog": {"id": "12", "canWrite": true},
+            "messages": []
+        }))
+        .unwrap();
+        for blog in ["previous", "current"] {
+            let query = Query::from_uri(
+                &format!("/admin/boosty?view=messages&dialog=12&before=5&blog={blog}")
+                    .parse()
+                    .unwrap(),
+            );
+            let html = render_inbox(&directory, Some(&thread), &query, Locale::En).into_string();
+            if blog == "previous" {
+                let (notice, _) = html
+                    .split_once(r#"<div class="ed-boosty-inbox__layout">"#)
+                    .unwrap();
+                assert!(notice.contains("This link points to a different Boosty account."));
+                assert!(!notice.contains("Latest messages"));
+                assert!(!html.contains("boosty-inbox-compose"));
+            } else {
+                assert!(
+                    html.contains(r#"class="ed-boosty-inbox__layout ed-boosty-inbox--selected""#)
+                );
+                assert!(html.contains(r#"data-dialog="12""#));
+                assert!(html.contains(r#"aria-current="page""#));
+                assert!(html.contains(r#"id="boosty-inbox-compose""#));
+            }
+        }
+    }
 }

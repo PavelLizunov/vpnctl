@@ -590,6 +590,35 @@ async fn save(
     }
 }
 
+async fn save_with_resource_evidence(
+    inventory: &SqliteInventory,
+    row: &ProviderVpsOrder,
+    mut state: OrderState,
+) -> Result<OrderState, OrderError> {
+    if state.resource_id() != row.provider_vps_id.as_deref() {
+        match save(inventory, row, state.clone()).await {
+            Err(OrderError::Conflict) => {
+                // Preserve the action for read-back even when another order
+                // already owns the returned VPS ID. The CAS also rejects this
+                // fallback if the current order has changed.
+                state
+                    .attempt
+                    .as_mut()
+                    .ok_or(OrderError::InvalidState)?
+                    .ids
+                    .resource_id
+                    .clone_from(&row.provider_vps_id);
+                state.operator_closure_blocked = true;
+                state.resource = None;
+                state.phase = OrderPhase::NeedsReconciliation;
+                state.issue = Some(StepError::ResourceMismatch);
+            }
+            result => return result,
+        }
+    }
+    save(inventory, row, state).await
+}
+
 // Scheduler and Admin can both advance an order. Serialize local side effects
 // while the SQLite CAS decides which process may send the paid request.
 static RUNNING_ORDERS: LazyLock<Mutex<HashSet<String>>> =
@@ -881,7 +910,7 @@ async fn submit(
             state.issue = Some(StepError::ReconciliationRequired);
         }
     }
-    save(inventory, &intent, state).await
+    save_with_resource_evidence(inventory, &intent, state).await
 }
 
 async fn observe(
@@ -915,7 +944,6 @@ async fn read_back(
     provider: &(impl OrderProvider + ?Sized),
     closure: Option<Closure>,
 ) -> Result<OrderState, OrderError> {
-    let prior_ids = state.attempt()?.ids.clone();
     state.provider_polls = state.provider_polls.saturating_add(1);
     state.phase = if state.provider_polls >= MAX_PROVIDER_POLLS
         || state.phase == OrderPhase::NeedsReconciliation
@@ -993,26 +1021,7 @@ async fn read_back(
                 .then_some(StepError::ReconciliationRequired)
         });
     }
-    if state.attempt()?.ids.resource_id != prior_ids.resource_id {
-        match save(inventory, row, state.clone()).await {
-            Err(OrderError::Conflict) => {
-                // A resource already bound to another order cannot be adopted.
-                // The same CAS rejects this fallback if the order itself changed.
-                state
-                    .attempt
-                    .as_mut()
-                    .ok_or(OrderError::InvalidState)?
-                    .ids
-                    .resource_id = prior_ids.resource_id;
-                state.operator_closure_blocked = true;
-                state.resource = None;
-                state.phase = OrderPhase::NeedsReconciliation;
-                state.issue = Some(StepError::ResourceMismatch);
-            }
-            result => return result,
-        }
-    }
-    save(inventory, row, state).await
+    save_with_resource_evidence(inventory, row, state).await
 }
 
 fn inconclusive_read_issue(issue: StepError) -> bool {

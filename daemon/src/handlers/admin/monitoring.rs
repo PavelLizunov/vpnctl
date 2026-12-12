@@ -148,17 +148,17 @@ pub(crate) async fn monitoring(
     let body = html! {
         div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageMonitoring)) }
         div.ed-headrow {
-            h1.ed-sumbar__h { (tr(lang, "Fleet ", "Здоровье ")) em { (tr(lang, "health", "флота")) } }
+            h1.ed-sumbar__h { (tr(lang, "Fleet ", "Состояние ")) em { (tr(lang, "health", "серверов")) } }
             span.ed-tip title=(tr(
                 lang,
-                "node_probe runs on a fixed tick over SSH: service state per kernel, disk/mem/load, log sizes, listening ports. Unknown probes are excluded from uptime denominators.",
-                "node_probe ходит по SSH с фиксированным тиком: состояние сервисов по каждому ядру, диск/память/load, размеры логов, слушающие порты. Неопределённые пробы не входят в знаменатель uptime.",
+                "These checks show whether servers and services respond, along with resource use, log sizes and open ports. Availability is calculated from servers with a known check result.",
+                "Проверки показывают доступность серверов и служб, нагрузку, расход памяти и диска, размеры журналов и открытые порты. Доступность считается по серверам с известным результатом проверки.",
             )) { (icon("info")) }
             span style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                (probeable_total) " " (tr(lang, "nodes", "нод"))
-                " · " (tr(lang, "probe tick ", "тик проб ")) (probe_tick_min) " " (tr(lang, "min", "мин"))
+                (probeable_total) " " (crate::i18n::noun_for(lang, probeable_total as u64, "server", "servers", "сервер", "сервера", "серверов"))
+                " · " (tr(lang, "checks every ", "проверка каждые ")) (probe_tick_min) " " (tr(lang, "min", "мин"))
                 @if let Some(ts) = last_sweep {
-                    " · " (tr(lang, "last sweep ", "последний обход "))
+                    " · " (tr(lang, "last checked ", "последняя проверка "))
                     (humanize_age(now - ts, lang))
                 }
             }
@@ -170,10 +170,10 @@ pub(crate) async fn monitoring(
                            class="ed-abtn ed-abtn--secondary ed-abtn--sm"
                            title=(tr(
                                lang,
-                               "Runs the full probe sweep immediately instead of waiting for the next tick. SSH into every node — takes a few seconds per node; a down node adds its connect timeout.",
-                               "Запускает полный обход проб немедленно, не дожидаясь следующего тика. SSH на каждую ноду — несколько секунд на ноду; упавшая нода добавляет свой connect-timeout.",
+                               "Checks all servers now. Unreachable servers can make the check take longer.",
+                               "Запускает проверку всех серверов сразу. Недоступные серверы могут увеличить время ожидания.",
                            )) {
-                        (icon("activity")) (tr(lang, "probe all now", "опросить все сейчас"))
+                        (icon("activity")) (tr(lang, "check all now", "проверить все сейчас"))
                     }
                 }
             }
@@ -182,18 +182,18 @@ pub(crate) async fn monitoring(
         div.ed-status-strip style="margin-top: 12px;" {
             @if probed_count == 0 {
                 (status_tile_with_warn(
-                    tr(lang, "fleet", "флот"),
-                    tr(lang, "not probed yet", "ещё не опрошен"),
+                    tr(lang, "servers", "серверы"),
+                    tr(lang, "not checked yet", "ещё не проверены"),
                     "var(--mute)",
                     false,
                 ))
             } @else {
                 (status_tile_with_warn(
-                    tr(lang, "fleet", "флот"),
+                    tr(lang, "servers", "серверы"),
                     &if probed_count == probeable_total {
-                        format!("{up_count} / {probeable_total} up")
+                        format!("{up_count} / {probeable_total} {}", tr(lang, "up", "доступны"))
                     } else {
-                        format!("{up_count} / {probed_count} up · {} {}", probeable_total - probed_count, tr(lang, "not probed", "без проверки"))
+                        format!("{up_count} / {probed_count} {} · {} {}", tr(lang, "up", "доступны"), probeable_total - probed_count, tr(lang, "not checked", "без проверки"))
                     },
                     if up_count == probed_count { "var(--green)" } else { "var(--red)" },
                     up_count != probed_count,
@@ -435,7 +435,7 @@ pub(crate) async fn monitoring(
                                 (tr(lang, "× fails", "× сбоя"))
                             }
                             td.num { (probed_count - up_count.min(probed_count)) }
-                            td.ed-grid__mut { (tr(lang, "fleet", "флот")) }
+                            td.ed-grid__mut { (tr(lang, "servers", "серверы")) }
                             td { (state_cell(has_open("server.unreachable"))) }
                         }
                         tr {

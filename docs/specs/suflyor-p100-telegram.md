@@ -110,12 +110,21 @@ handled; every other update is recorded and acknowledged.
   notice, never an approval. Repeated attempts return the final state and
   cannot flip it or decide a newer cycle. The subscriber's bound chat receives
   one confirmation naming the request id.
+- Both Bot API methods require an HTTP 2xx response and JSON `ok: true`.
+  `sendMessage` must return a `result` object with a positive integer
+  `message_id`. If `chat` is present, its numeric `id` must match the
+  intended recipient. A missing or invalid receipt leaves the outbox row
+  unsent and returns HTTP 503 to the webhook caller. `answerCallbackQuery`
+  succeeds only with the Boolean `result: true`. A failed answer also returns
+  503. Replaying the same callback retries the answer without repeating the
+  decision or resending confirmed messages.
 - `update_id` is recorded in `suflyor_p100_telegram_updates`. Replaying the
   same update flushes unsent outbox rows and returns without changing state or
   enqueueing duplicates. `suflyor_p100_telegram_outbox` is unique by
   `(request_id, kind)`; `sent_at`, `attempts`, `last_error` and `lease_until`
-  make failures observable. Delivery is at-least-once: a crash after Telegram
-  accepts a message but before `sent_at` commits can repeat that one message.
+  make failures observable. Delivery is at least once. If Telegram accepts a
+  message but its receipt is lost or invalid, or the sender crashes before
+  `sent_at` commits, a retry can repeat that one message.
   The request-level lease is held for the whole flush; a second concurrent
   handler waits up to five seconds, then returns 503. Each row also has a
   60-second lease. If a sender crashes, its leases expire and the next delayed
@@ -173,9 +182,11 @@ reqwest as `Proxy::all`. When it is unset, the existing
 HTTP proxy variables instead. Ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
 values are ignored so an unrelated host-wide proxy cannot silently receive the
 Bot API URL. An invalid configured proxy disables the bot instead of silently
-falling back to a direct connection. The Bot API URL contains the token, so
-logs and error text never include that URL or the token; only the method name,
-the account/request id, and a redacted Telegram description may be logged.
+falling back to a direct connection. Delivery logs and outbox `last_error`
+use fixed failure categories, the HTTP status when available and a numeric
+Telegram `error_code` in the range 100–599 when supplied. They never include
+request or response content, Telegram descriptions, identifiers supplied by
+the caller, credentials or URLs.
 
 `VPNCTLD_SUFLYOR_P100_TELEGRAM_API_BASE` is optional and exists for a loopback
 mock Telegram server during stand verification. It must be
@@ -230,14 +241,16 @@ assistant and keeps `Authorization`, `X-Vpnctl-Identity` and the trusted
 - [ ] The subscriber gets exactly one decision confirmation naming the request
       id; approval says "connect when P100 is free" and never claims an active
       stream was displaced. Denial/expiry names only that cycle.
-- [ ] A Telegram send failure leaves an unsent outbox row and the webhook
-      returns 503; replaying the update after the mock recovers delivers the
-      row once and marks it sent.
+- [ ] A rejected send, missing or malformed message id, or mismatched chat
+      leaves the same outbox row pending and returns 503. A valid receipt on
+      replay marks it sent and clears the error. Further replays send nothing.
+- [ ] A missing, false or non-Boolean callback result returns 503. A retry
+      with `result: true` succeeds with the original decision and outbox intact.
 - [ ] Two concurrent flushes for one request (barrier) produce one send per
       outbox row, not a duplicate before `sent_at`; the loser waits or gets 503.
       A crashed lease recovers after expiry and a restart resumes pending rows.
-- [ ] Logs, error strings and stored outbox errors contain neither the bot
-      token nor the `api.telegram.org/bot<token>` URL.
+- [ ] Logs and stored errors keep the HTTP status and valid API code while
+      excluding sensitive markers in descriptions, tokens and URLs.
 - [ ] `VPNCTLD_SUFLYOR_P100_TELEGRAM_PROXY`/`VPNCTLD_HTTPS_PROXY` reaches a
       loopback HTTP CONNECT mock and an invalid proxy leaves the bot at 503.
 - [ ] Run on an immutable stand SHA: `cargo fmt --all -- --check`,

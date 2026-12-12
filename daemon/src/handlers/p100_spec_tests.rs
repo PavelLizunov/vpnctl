@@ -8,7 +8,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,7 +26,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use vpnctl_core::{User, UserId};
-use vpnctl_inventory::SqliteInventory;
+use vpnctl_inventory::{SqliteInventory, SuflyorP100OutboxItem, SuflyorP100Request};
 
 use super::p100::P100;
 use super::p100_telegram::P100Runtime;
@@ -335,7 +334,7 @@ struct TelegramCall {
 struct TelegramInner {
     calls: Mutex<Vec<TelegramCall>>,
     delivered: Mutex<Vec<TelegramCall>>,
-    fail_send: AtomicBool,
+    next_reply: Mutex<Option<(&'static str, Reply)>>,
 }
 
 struct MockTelegram {
@@ -349,7 +348,7 @@ impl MockTelegram {
         let inner = Arc::new(TelegramInner {
             calls: Mutex::new(Vec::new()),
             delivered: Mutex::new(Vec::new()),
-            fail_send: AtomicBool::new(false),
+            next_reply: Mutex::new(None),
         });
         let app = Router::new()
             .route("/bot{token}/{method}", post(telegram_api))
@@ -383,8 +382,10 @@ impl MockTelegram {
             .collect()
     }
 
-    fn fail_send(&self, fail: bool) {
-        self.inner.fail_send.store(fail, Ordering::SeqCst);
+    fn reply_once(&self, method: &'static str, reply: Reply) {
+        let mut next = self.inner.next_reply.lock().unwrap();
+        assert!(next.is_none(), "previous Telegram reply was never consumed");
+        *next = Some((method, reply));
     }
 }
 
@@ -403,12 +404,13 @@ async fn telegram_api(
         method: method.clone(),
         payload: payload.clone(),
     });
-    if method == "sendMessage" && inner.fail_send.load(Ordering::SeqCst) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "description": "synthetic delivery failure"})),
-        )
-            .into_response();
+    if let Some((_, reply)) = inner
+        .next_reply
+        .lock()
+        .unwrap()
+        .take_if(|(target, _)| *target == method.as_str())
+    {
+        return json_reply(reply);
     }
     inner.delivered.lock().unwrap().push(TelegramCall {
         method: method.clone(),
@@ -551,6 +553,24 @@ impl Fixture {
 
     async fn webhook(&self, request: Request<Body>) -> Response {
         self.telegram.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn request_and_outbox(
+        &self,
+        user: &User,
+    ) -> (SuflyorP100Request, Vec<SuflyorP100OutboxItem>) {
+        let request = self
+            .inventory
+            .suflyor_p100_request(&user.id.0)
+            .await
+            .unwrap()
+            .unwrap();
+        let rows = self
+            .inventory
+            .suflyor_p100_outbox(&request.id)
+            .await
+            .unwrap();
+        (request, rows)
     }
 
     async fn full(&self, request: Request<Body>) -> Response {
@@ -2143,7 +2163,19 @@ async fn telegram_delivery_failure_is_retried_without_duplicate_messages() {
     let request = request_body(&fixture, &user).await;
     let code = telegram_code(request["telegram_url"].as_str().unwrap());
 
-    fixture.telegram_api.fail_send(true);
+    fixture.telegram_api.reply_once(
+        "sendMessage",
+        Reply {
+            status: StatusCode::BAD_GATEWAY,
+            body: json!({
+                "ok": false,
+                "error_code": 429,
+                "description": format!(
+                    "synthetic-private-text {code} {TELEGRAM_SECRET} https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+                ),
+            }),
+        },
+    );
     let failed = fixture
         .webhook(webhook_request(
             Some(TELEGRAM_SECRET),
@@ -2151,38 +2183,153 @@ async fn telegram_delivery_failure_is_retried_without_duplicate_messages() {
         ))
         .await;
     assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response_json(failed).await, json!({"error": "unavailable"}));
+    let (claimed, pending) = fixture.request_and_outbox(&user).await;
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .iter()
+            .all(|row| row.sent_at.is_none() && row.lease_until.is_none())
+    );
+    assert_eq!(pending[0].attempts, 1);
+    assert_eq!(pending[1].attempts, 0);
+    assert_eq!(
+        pending[0].last_error.as_deref(),
+        Some("Telegram request failed (HTTP 502, API code 429)")
+    );
     assert_eq!(owner_cards(&fixture.telegram_api).len(), 0);
     assert_eq!(chat_messages(&fixture.telegram_api, 555).len(), 0);
 
-    fixture.telegram_api.fail_send(false);
-    assert_eq!(
-        fixture
-            .webhook(webhook_request(
-                Some(TELEGRAM_SECRET),
-                &start_update(50, 555, &code),
-            ))
-            .await
-            .status(),
-        StatusCode::OK
-    );
+    assert_eq!(start_chat(&fixture, 50, 555, &code).await, StatusCode::OK);
     assert_eq!(owner_cards(&fixture.telegram_api).len(), 1);
     assert_eq!(chat_messages(&fixture.telegram_api, 555).len(), 1);
+    let (replayed, sent) = fixture.request_and_outbox(&user).await;
+    assert_eq!(claimed, replayed);
+    assert_eq!(sent.len(), 2);
+    for (before, after) in pending.iter().zip(&sent) {
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.attempts, before.attempts + 1);
+        assert!(after.sent_at.is_some());
+        assert!(after.last_error.is_none() && after.lease_until.is_none());
+    }
 
-    let delivered = fixture.telegram_api.delivered("sendMessage").len();
-    assert_eq!(
+    let calls = fixture.telegram_api.all_calls();
+    assert_eq!(start_chat(&fixture, 50, 555, &code).await, StatusCode::OK);
+    assert_eq!(fixture.telegram_api.all_calls(), calls);
+    assert_eq!(fixture.request_and_outbox(&user).await, (claimed, sent));
+}
+
+#[tokio::test]
+async fn malformed_send_receipts_keep_the_same_decision_notice_pending_until_replay() {
+    let fixture = Fixture::new(StrataConfig::available()).await;
+    let user = fixture.user(1, false).await;
+    let request = request_body(&fixture, &user).await;
+    let code = telegram_code(request["telegram_url"].as_str().unwrap());
+    assert_eq!(start_chat(&fixture, 80, 555, &code).await, StatusCode::OK);
+    let card = owner_cards(&fixture.telegram_api).pop().unwrap();
+    let approve = callback_by(&card, "approve");
+    let invalid = [
+        json!({"ok": true}),
+        json!({"ok": true, "result": false}),
+        json!({"ok": true, "result": true}),
+        json!({"ok": true, "result": {}}),
+        json!({"ok": true, "result": {"message_id": 41, "chat": {"id": 556}}}),
+    ];
+    let mut notice_id = None;
+    for (index, body) in invalid.iter().enumerate() {
         fixture
-            .webhook(webhook_request(
-                Some(TELEGRAM_SECRET),
-                &start_update(50, 555, &code),
-            ))
-            .await
-            .status(),
+            .telegram_api
+            .reply_once("sendMessage", Reply::ok(body.clone()));
+        assert_eq!(
+            send_callback(&fixture, 81, TELEGRAM_OWNER_ID, &approve).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (decision, rows) = fixture.request_and_outbox(&user).await;
+        assert_eq!(decision.state.as_str(), "approved");
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows[..2]
+                .iter()
+                .all(|row| row.sent_at.is_some() && row.attempts == 1)
+        );
+        let notice = &rows[2];
+        assert_eq!(notice.kind, "subscriber_decision");
+        assert_eq!(*notice_id.get_or_insert(notice.id), notice.id);
+        assert_eq!(notice.attempts, index as i64 + 1);
+        assert!(notice.sent_at.is_none() && notice.lease_until.is_none());
+        assert_eq!(
+            notice.last_error.as_deref(),
+            Some("invalid Telegram response (HTTP 200)")
+        );
+    }
+    assert!(
+        fixture
+            .telegram_api
+            .delivered("answerCallbackQuery")
+            .is_empty()
+    );
+    assert_eq!(
+        send_callback(&fixture, 81, TELEGRAM_OWNER_ID, &approve).await,
         StatusCode::OK
     );
-    assert_eq!(
-        fixture.telegram_api.delivered("sendMessage").len(),
-        delivered
+    let (decision, rows) = fixture.request_and_outbox(&user).await;
+    assert_eq!(decision.state.as_str(), "approved");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(Some(rows[2].id), notice_id);
+    assert_eq!(rows[2].attempts, invalid.len() as i64 + 1);
+    assert!(rows[2].sent_at.is_some() && rows[2].last_error.is_none());
+    assert_eq!(chat_messages(&fixture.telegram_api, 555).len(), 2);
+}
+
+#[tokio::test]
+async fn callback_answer_requires_true_and_replay_keeps_the_committed_decision() {
+    let fixture = Fixture::new(StrataConfig::available()).await;
+    let user = fixture.user(1, false).await;
+    let request = request_body(&fixture, &user).await;
+    let code = telegram_code(request["telegram_url"].as_str().unwrap());
+    assert_eq!(start_chat(&fixture, 90, 555, &code).await, StatusCode::OK);
+    let card = owner_cards(&fixture.telegram_api).pop().unwrap();
+    let deny = callback_by(&card, "deny");
+    fixture.telegram_api.reply_once(
+        "answerCallbackQuery",
+        Reply::ok(json!({"ok": true, "result": false})),
     );
+    assert_eq!(
+        send_callback(&fixture, 91, TELEGRAM_OWNER_ID, &deny).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (decision, rows) = fixture.request_and_outbox(&user).await;
+    assert_eq!(decision.state.as_str(), "denied");
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row.sent_at.is_some() && row.attempts == 1)
+    );
+    let committed = (decision, rows);
+    for bad in [
+        json!({"ok": true}),
+        json!({"ok": true, "result": "true"}),
+        json!({"ok": true, "result": {"message_id": 41}}),
+        json!({"ok": false, "result": true, "error_code": 400}),
+    ] {
+        fixture
+            .telegram_api
+            .reply_once("answerCallbackQuery", Reply::ok(bad));
+        assert_eq!(
+            send_callback(&fixture, 91, TELEGRAM_OWNER_ID, &deny).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(fixture.request_and_outbox(&user).await, committed);
+    }
+    assert_eq!(
+        send_callback(&fixture, 91, TELEGRAM_OWNER_ID, &deny).await,
+        StatusCode::OK
+    );
+    assert_eq!(fixture.request_and_outbox(&user).await, committed);
+    assert_eq!(fixture.telegram_api.delivered("sendMessage").len(), 3);
+    let answers = fixture.telegram_api.delivered("answerCallbackQuery");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["callback_query_id"], "callback-91");
 }
 
 #[tokio::test]

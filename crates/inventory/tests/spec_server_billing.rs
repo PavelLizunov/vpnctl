@@ -644,3 +644,123 @@ async fn convert_amount_spot_does_not_inflate_with_markup() {
     );
     assert_eq!(spot.markup_bps, 10_000);
 }
+
+async fn record_eur_payment(inv: &SqliteInventory, sid: &ServerId, amount_minor: i64) {
+    inv.record_server_payment(
+        sid,
+        &vpnctl_inventory::ServerPaymentInput {
+            amount_minor,
+            currency: "EUR".into(),
+            cycle: BillingCycle::Monthly,
+            notes: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn assert_total_overflow<T>(
+    result: Result<T, vpnctl_inventory::SqliteInventoryError>,
+    expected: &str,
+) {
+    assert!(
+        matches!(result, Err(vpnctl_inventory::SqliteInventoryError::Invalid(message)) if message == expected),
+        "expected a bounded error for {expected}"
+    );
+}
+
+#[tokio::test]
+async fn server_payment_totals_accept_i64_max_and_reject_one_more_cent() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let server = srv("payments", "generic");
+    inv.add_server(&server).await.unwrap();
+    record_eur_payment(&inv, &server.id, i64::MAX - 1).await;
+    record_eur_payment(&inv, &server.id, 1).await;
+    assert_eq!(
+        inv.server_spend_and_count(&server.id, "EUR").await.unwrap(),
+        (i64::MAX, 2)
+    );
+    let summary = inv.get_fleet_billing_summary().await.unwrap();
+    assert_eq!(summary.servers[0].total_spend_minor, i64::MAX);
+    assert_eq!(summary.total_spend_minor, i64::MAX);
+
+    record_eur_payment(&inv, &server.id, 1).await;
+    let expected = "server payment total overflow";
+    assert_total_overflow(
+        inv.server_spend_and_count(&server.id, "EUR").await,
+        expected,
+    );
+    assert_total_overflow(inv.server_total_spend(&server.id, "EUR").await, expected);
+    // The fleet query computes this same subtotal with SQLite SUM.
+    assert_total_overflow(inv.get_fleet_billing_summary().await, expected);
+    assert_eq!(
+        inv.server_spend_and_count(&server.id, "USD").await.unwrap(),
+        (0, 3),
+        "unmatched snapshots count as payments without contributing to spend"
+    );
+}
+
+#[tokio::test]
+async fn fleet_spend_rejects_overflow_across_representable_server_totals() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let first = srv("first", "generic");
+    let second = srv("second", "generic");
+    inv.add_server(&first).await.unwrap();
+    inv.add_server(&second).await.unwrap();
+    record_eur_payment(&inv, &first.id, i64::MAX - 1).await;
+    record_eur_payment(&inv, &second.id, 1).await;
+    assert_eq!(
+        inv.get_fleet_billing_summary()
+            .await
+            .unwrap()
+            .total_spend_minor,
+        i64::MAX
+    );
+
+    record_eur_payment(&inv, &second.id, 1).await;
+    assert_eq!(inv.server_total_spend(&second.id, "EUR").await.unwrap(), 2);
+    assert_total_overflow(
+        inv.get_fleet_billing_summary().await,
+        "fleet payment total overflow",
+    );
+}
+
+#[tokio::test]
+async fn fleet_burn_checks_both_monthly_addition_and_annual_multiplication() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let first = srv("first", "generic");
+    let second = srv("second", "generic");
+    inv.add_server(&first).await.unwrap();
+    inv.add_server(&second).await.unwrap();
+    let mut input = ServerBillingInput {
+        due_date: "2026-12-01".into(),
+        billing_cycle: BillingCycle::Monthly,
+        amount_cents: i64::MAX / 12,
+        currency: "EUR".into(),
+        auto_renew: false,
+        billing_url: None,
+        notes: None,
+        initial_payments_count: None,
+    };
+    inv.set_server_billing(&first.id, &input).await.unwrap();
+    let summary = inv.get_fleet_billing_summary().await.unwrap();
+    assert_eq!(summary.monthly_burn_minor, i64::MAX / 12);
+    assert_eq!(summary.annual_burn_minor, (i64::MAX / 12) * 12);
+
+    input.amount_cents = 1;
+    inv.set_server_billing(&second.id, &input).await.unwrap();
+    assert_total_overflow(
+        inv.get_fleet_billing_summary().await,
+        "fleet annual burn overflow",
+    );
+
+    input.amount_cents = i64::MAX;
+    inv.set_server_billing(&first.id, &input).await.unwrap();
+    assert_total_overflow(
+        inv.get_fleet_billing_summary().await,
+        "fleet monthly burn overflow",
+    );
+}

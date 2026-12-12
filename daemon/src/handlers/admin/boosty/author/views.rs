@@ -313,33 +313,7 @@ async fn people(
         let (person, links) = tokio::join!(client.get::<PersonDetail>(&path, &NO_QUERY), bindings);
         let person = person?;
         let links = account_links(links.map_err(|_| AuthorIssue::Unavailable)?);
-        return Ok(html! {
-            p { a href=(View::People.url()) { (tr(lang, "Back to people", "К подписчикам")) } }
-            h2 { (person_name(&person.user)) }
-            p.ed-art-deck { (person_status(&person.user, lang)) " · " (person.user.level.as_deref().unwrap_or("—")) }
-            p { (tr(lang, "VPN accounts", "VPN-аккаунты")) " " (accounts(&links, &person.user.id)) }
-            h3 { (tr(lang, "Subscription history", "История подписки")) }
-            div.ed-grid-wrap {
-                table.ed-grid {
-                    thead { tr {
-                        th { (tr(lang, "Date", "Дата")) }
-                        th { (tr(lang, "Tier", "Тариф")) }
-                        th { (tr(lang, "Status", "Статус")) }
-                    } }
-                    tbody { @for row in &person.history {
-                        tr {
-                            td { (date(Some(&row.observed_at))) }
-                            td { (row.level.as_deref().unwrap_or("—")) }
-                            td { (active_label(row.active, lang)) }
-                        }
-                    } }
-                }
-            }
-            h3 { (tr(lang, "Payments", "Оплаты")) }
-            (records(&person.money, lang))
-            h3 { (View::Events.label(lang)) }
-            (records(&person.events, lang))
-        });
+        return Ok(person_detail(&person, &links, lang));
     }
     let params = query.request();
     let (page, links) = tokio::join!(client.get::<Page<Person>>(&["users"], &params), bindings);
@@ -377,6 +351,52 @@ async fn people(
         }
         (pager(query, page.total, lang))
     })
+}
+
+fn person_detail(
+    person: &PersonDetail,
+    links: &BTreeMap<i64, Vec<vpnctl_core::UserId>>,
+    lang: Locale,
+) -> Markup {
+    html! {
+        p { a href=(View::People.url()) { (tr(lang, "Back to people", "К подписчикам")) } }
+        h2 { (person_name(&person.user)) }
+        p.ed-art-deck { (person_status(&person.user, lang)) " · " (person.user.level.as_deref().unwrap_or("—")) }
+        p { (tr(lang, "VPN accounts", "VPN-аккаунты")) " " (accounts(links, &person.user.id)) }
+        h3 { (tr(lang, "Subscription history", "История подписки")) }
+        @if person.history.is_empty() {
+            p.ed-art-deck { (tr(lang, "No subscription history yet.", "Истории подписки пока нет.")) }
+        } @else {
+            div.ed-grid-wrap {
+                table.ed-grid {
+                    thead { tr {
+                        th { (tr(lang, "Date", "Дата")) }
+                        th { (tr(lang, "Tier", "Тариф")) }
+                        th { (tr(lang, "Status", "Статус")) }
+                    } }
+                    tbody { @for row in &person.history {
+                        tr {
+                            td { (date(Some(&row.observed_at))) }
+                            td { (row.level.as_deref().unwrap_or("—")) }
+                            td { (active_label(row.active, lang)) }
+                        }
+                    } }
+                }
+            }
+        }
+        h3 { (tr(lang, "Payments", "Платежи")) }
+        @if person.money.is_empty() {
+            p.ed-art-deck { (tr(lang, "No payments recorded for this subscriber.", "По этому подписчику платежей пока нет.")) }
+        } @else {
+            (records(&person.money, lang))
+        }
+        h3 { (View::Events.label(lang)) }
+        @if person.events.is_empty() {
+            p.ed-art-deck { (tr(lang, "No events recorded for this subscriber.", "По этому подписчику событий пока нет.")) }
+        } @else {
+            (records(&person.events, lang))
+        }
+    }
 }
 
 fn account_links(rows: Vec<(vpnctl_core::UserId, i64)>) -> BTreeMap<i64, Vec<vpnctl_core::UserId>> {
@@ -516,4 +536,62 @@ pub(super) fn valid_inbox_id(value: &str) -> bool {
         && value.len() <= 40
         && !value.starts_with('0')
         && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn subscriber_detail_explains_empty_sections_in_both_languages() {
+        let person = serde_json::from_value(json!({
+            "user": {"id": "42", "name": "Test subscriber", "present": true},
+            "history": [],
+            "events": [],
+            "money": []
+        }))
+        .unwrap();
+        for (lang, history, payments, events) in [
+            (
+                Locale::En,
+                "No subscription history yet.",
+                "No payments recorded for this subscriber.",
+                "No events recorded for this subscriber.",
+            ),
+            (
+                Locale::Ru,
+                "Истории подписки пока нет.",
+                "По этому подписчику платежей пока нет.",
+                "По этому подписчику событий пока нет.",
+            ),
+        ] {
+            let rendered = person_detail(&person, &BTreeMap::new(), lang).into_string();
+            assert!(rendered.contains(r#"href="/admin/boosty?view=people""#));
+            assert!(rendered.contains("<h2>Test subscriber</h2>"));
+            assert!(rendered.contains(history));
+            assert!(rendered.contains(payments));
+            assert!(rendered.contains(events));
+            assert!(!rendered.contains("<table"));
+        }
+    }
+
+    #[test]
+    fn subscriber_detail_keeps_populated_records_and_vpn_account_links() {
+        let person = serde_json::from_value(json!({
+            "user": {"id": "42", "name": "Test subscriber", "present": true},
+            "history": [{"observedAt": "2026-01-01T00:00:00Z", "level": "Member", "active": true}],
+            "events": [{"source": "events", "title": "Subscription renewed"}],
+            "money": [{"source": "donations", "title": "Test payment", "amountMinor": 1500, "currency": "RUB"}]
+        }))
+        .unwrap();
+        let links = account_links(vec![(vpnctl_core::UserId("test-user".into()), 42)]);
+        let rendered = person_detail(&person, &links, Locale::En).into_string();
+        assert!(rendered.contains(r#"<a href="/admin/users/test-user">test-user</a>"#));
+        assert_eq!(rendered.matches("<table").count(), 3);
+        assert!(rendered.contains("Member"));
+        assert!(rendered.contains("Subscription renewed"));
+        assert!(rendered.contains("Test payment"));
+        assert!(rendered.contains("15.00 RUB"));
+    }
 }

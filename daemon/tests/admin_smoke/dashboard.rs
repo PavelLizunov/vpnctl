@@ -40,7 +40,11 @@ async fn admin_dashboard_counts_match_seeded_inventory() {
     seed(&s.inv, 3, 2, &[(0, 0), (0, 1), (1, 1), (1, 2)]).await;
 
     let app = router(s);
-    let html = fetch_html(app, "/admin/").await;
+    let html = fetch_html(app.clone(), "/admin/").await;
+
+    let russian = fetch_html_with_cookie(app, "/admin/", "vpnctl_lang=ru").await;
+    assert!(russian.contains("VPN <em>одним взглядом</em>"));
+    assert_summary_stat(&russian, "2", "пользователя");
 
     assert_summary_stat(&html, "3", "servers");
     assert_summary_stat(&html, "2", "users");
@@ -1200,6 +1204,63 @@ async fn dashboard_abuse_summary_hidden_when_no_sharing() {
         !html.contains("Likely-shared subscriptions"),
         "abuse-summary must stay hidden when nothing is shared"
     );
+    assert!(!html.contains("Sharing signals are unavailable."));
+}
+
+#[tokio::test]
+async fn dashboard_sharing_distinguishes_unavailable_from_empty_and_can_retry() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 1, &[(0, 0)]).await;
+    let inv = s.inv.clone();
+    let app = router(s);
+    let review_path = "/admin/sharing?q=u0&level=medium&min_score=40";
+    let empty = fetch_html(app.clone(), review_path).await;
+    assert!(empty.contains("Sharing-risk review · 0/0"));
+    assert!(empty.contains("No flagged users match these filters."));
+    assert!(!empty.contains("Sharing signals are unavailable."));
+
+    inv.record_user_ip_concurrency(&[(UserId("u0".into()), 3)])
+        .await
+        .unwrap();
+    let pool =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("inv.db").display()))
+            .await
+            .unwrap();
+    sqlx::query("ALTER TABLE vpn_user_ip_concurrency RENAME TO unavailable_concurrency")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let overview = fetch_html(app.clone(), "/admin/overview").await;
+    assert!(overview.contains(r#"role="status">Sharing signals are unavailable.</p>"#));
+    assert!(overview.contains(r#"href="/admin/overview">Retry loading sharing signals</a>"#));
+    assert!(!overview.contains("Likely-shared subscriptions"));
+
+    let review = fetch_html(app.clone(), review_path).await;
+    let title = review.split_once("Sharing-risk review").unwrap().1;
+    assert!(!title.split_once("</div>").unwrap().0.contains('/'));
+    assert!(review.contains(r#"role="status">Sharing signals are unavailable.</p>"#));
+    assert!(!review.contains("No flagged users match these filters."));
+    assert!(!review.contains("/admin/users/u0/activity#source-ips"));
+    assert!(review.contains(r#"form="sharing-filters">Retry loading sharing signals</button>"#));
+    assert!(review.contains(r#"id="sharing-filters" method="get" action="/admin/sharing""#));
+    assert!(review.contains(r#"name="q" value="u0""#));
+    assert!(review.contains(r#"value="medium" selected"#));
+    assert!(review.contains(r#"name="min_score" min="0" max="100" value="40""#));
+
+    let activity = fetch_html(app.clone(), "/admin/activity").await;
+    assert!(!activity.contains("Sharing signals are unavailable."));
+    assert!(activity.contains("Full server traffic"));
+
+    sqlx::query("ALTER TABLE unavailable_concurrency RENAME TO vpn_user_ip_concurrency")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovered = fetch_html(app, review_path).await;
+    assert!(recovered.contains("Sharing-risk review · 1/1"));
+    assert!(recovered.contains("/admin/users/u0/activity#source-ips"));
+    assert!(!recovered.contains("Sharing signals are unavailable."));
 }
 
 #[tokio::test]
@@ -1234,15 +1295,41 @@ async fn dashboard_abuse_summary_more_flagged_links_to_full_page() {
             .unwrap();
     }
 
-    let html = fetch_html(router(s), "/admin/").await;
+    let app = router(s);
+    let html = fetch_html(app.clone(), "/admin/").await;
     assert!(
         html.contains(r#"href="/admin/sharing""#) && html.contains("+1 more flagged"),
         "overflow must link to the full sharing-risk page: {html}"
     );
-    let (before, availability) = html.split_once(r#"id="fleet-current-path""#).unwrap();
+    let anchor = |id| format!("/admin/users/u{id}/activity#source-ips");
+    assert!(
+        !html.contains(&anchor(6)),
+        "overview should show only the first six tied users"
+    );
+    let review = fetch_html(app, "/admin/sharing").await;
+    for (page, count) in [(html.as_str(), 6), (review.as_str(), 7)] {
+        let positions: Vec<_> = (0..count)
+            .map(|id| page.find(&anchor(id)).unwrap())
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "equal scores must sort by user ID"
+        );
+    }
+    let main = html
+        .split_once("<main ")
+        .unwrap()
+        .1
+        .split_once("</main>")
+        .unwrap()
+        .0;
+    let (before, availability) = main.split_once(r#"id="fleet-current-path""#).unwrap();
     let (_, after) = availability.split_once("</section>").unwrap();
     let has_details = before.contains("<details") || after.contains("<details");
-    assert!(!has_details, "old sharing list");
+    assert!(
+        !has_details,
+        "the old sharing disclosure must stay off the dashboard"
+    );
 }
 
 #[tokio::test]

@@ -69,100 +69,93 @@ pub(crate) fn nav_href(key: &str) -> String {
     }
 }
 
+fn navigation_links(active: &str, lang: crate::i18n::Locale, alerts_unacked: u64) -> Markup {
+    use crate::i18n::t;
+
+    html! {
+        @for it in NAV {
+            @let current = it.key == active;
+            a.on[current] href=(nav_href(it.key)) aria-current=[current.then_some("location")] {
+                (icon(match it.key {
+                    "dashboard" => "layout-dashboard",
+                    "monitoring" => "activity",
+                    "servers" => "server",
+                    "users" => "users",
+                    "audit" => "history",
+                    "alerts" => "bell",
+                    "settings" => "settings-2",
+                    "corp" => "shield",
+                    _ => "link",
+                }))
+                " " (t(lang, it.label_key))
+                @if it.key == "alerts" && alerts_unacked > 0 {
+                    " " span.ct { (alerts_unacked) }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn topbar(active: &str, lang: crate::i18n::Locale, alerts_unacked: u64) -> Markup {
-    use crate::i18n::{K, Locale, t};
+    use crate::i18n::{K, Locale, t, tr};
     let other = match lang {
         Locale::En => Locale::Ru,
         Locale::Ru => Locale::En,
     };
+    let navigation_label = t(lang, K::NavPrimary);
+    let search_label = t(lang, K::NavSearch);
     html! {
-        div.ed-tb {
+        header.ed-tb {
             a.ed-tb__logo href="/admin/" {
                 span.ed-brand { (glyph(20)) }
                 "vpnctl"
             }
-            nav.ed-tb__nav {
-                @for it in NAV {
-                    @let count = if it.key == "alerts" && alerts_unacked > 0 {
-                        Some(alerts_unacked)
-                    } else {
-                        None
-                    };
-                    @if it.key == active {
-                        a.on href=(nav_href(it.key)) {
-                            (icon(match it.key {
-                                "dashboard" => "layout-dashboard",
-                                "monitoring" => "activity",
-                                "servers" => "server",
-                                "users" => "users",
-                                "audit" => "history",
-                                "alerts" => "bell",
-                                "settings" => "settings-2",
-                                "corp" => "shield",
-                                _ => "link",
-                            }))
-                            " " (t(lang, it.label_key))
-                            @if let Some(c) = count { " " span.ct { (c) } }
-                        }
-                    } @else {
-                        a href=(nav_href(it.key)) {
-                            (icon(match it.key {
-                                "dashboard" => "layout-dashboard",
-                                "monitoring" => "activity",
-                                "servers" => "server",
-                                "users" => "users",
-                                "audit" => "history",
-                                "alerts" => "bell",
-                                "settings" => "settings-2",
-                                "corp" => "shield",
-                                _ => "link",
-                            }))
-                            " " (t(lang, it.label_key))
-                            @if let Some(c) = count { " " span.ct { (c) } }
+            nav.ed-tb__nav aria-label=(navigation_label) {
+                (navigation_links(active, lang, alerts_unacked))
+            }
+            details.ed-tb__menu {
+                summary {
+                    (t(lang, K::NavMenu))
+                    @if alerts_unacked > 0 {
+                        " " span.ct {
+                            span.ed-sr-only { (t(lang, K::NavAlerts)) " " }
+                            (alerts_unacked)
                         }
                     }
+                    " " (icon("chevron-down"))
+                }
+                nav.ed-tb__nav aria-label=(navigation_label) {
+                    (navigation_links(active, lang, alerts_unacked))
                 }
             }
-            span.ed-tb__r {
-                form method="get" action="/admin/search" style="display: flex; margin: 0;" {
-                    label.ed-tb__search-label for="tb-search" {
-                        (icon("search"))
-                        span.ed-sr-only { (crate::i18n::tr(lang, "Search", "Поиск")) }
-                    }
+            div.ed-tb__r {
+                form.ed-tb__search-form method="get" action="/admin/search" role="search" {
+                    label.ed-sr-only for="tb-search" { (search_label) }
                     input.ed-tb__search type="search" name="q" id="tb-search"
-                          title=(match lang {
-                              Locale::En => "Fleet-wide search — press / to focus",
-                              Locale::Ru => "Поиск по флоту — нажми / чтобы сфокусировать",
-                          })
-                          placeholder=(match lang {
-                              Locale::En => "search…  /",
-                              Locale::Ru => "поиск…  /",
-                          });
+                          title=(tr(lang, "Press / to focus search", "Нажмите /, чтобы перейти к поиску"))
+                          placeholder=(tr(lang, "search…  /", "поиск…  /"));
+                    button.ed-tb__search-submit type="submit" aria-label=(search_label) {
+                        (icon("search"))
+                    }
                 }
-                span.ed-tb__who {
+                div.ed-tb__who {
                     b { (lang.cookie_value().to_uppercase()) }
-                    "|"
-                    form method="post" action="/admin/tweak/lang" style="display: inline; margin: 0; padding: 0;" {
+                    form method="post" action="/admin/tweak/lang" {
                         input type="hidden" name="value" value=(other.cookie_value()) {}
-                        button type="submit"
-                               title=(match other {
-                                   Locale::En => "Switch admin UI to English",
-                                   Locale::Ru => "Переключить админку на русский",
+                        button type="submit" lang=(other.html_lang())
+                               aria-label=(match other {
+                                   Locale::En => "EN — Switch to English",
+                                   Locale::Ru => "RU — Переключить на русский",
                                }) {
                             (icon("languages")) " " (other.cookie_value().to_uppercase())
                         }
                     }
                     @if let Some(name) = crate::handlers::admin::helpers::operator_name() {
-                        span.ed-tb__host { " · " (t(lang, K::NavOperator)) " " (name) }
+                        span.ed-tb__host { (t(lang, K::NavOperator)) " " (name) }
                     }
-                    " · "
-                    form method="post" action="/admin/logout" style="display: inline; margin: 0; padding: 0;" {
-                        button type="submit"
-                               title=(match lang {
-                                   Locale::En => "Sign out of the admin UI on this device",
-                                   Locale::Ru => "Выйти из админки на этом устройстве",
-                               }) {
-                            (icon("log-out")) " " (match lang { Locale::En => "logout", Locale::Ru => "выйти" })
+                    form method="post" action="/admin/logout" {
+                        button type="submit" {
+                            (icon("log-out")) " " (t(lang, K::NavSignOut))
                         }
                     }
                 }

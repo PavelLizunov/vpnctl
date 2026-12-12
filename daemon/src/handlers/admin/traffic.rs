@@ -5,7 +5,89 @@ use crate::{
     server_traffic::ServerTraffic,
 };
 use maud::{Markup, html};
+use std::collections::BTreeMap;
 use vpnctl_core::ServerId;
+use vpnctl_inventory::VpnStatsRow;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct TrafficBytes {
+    pub upload: u64,
+    pub download: u64,
+}
+
+impl TrafficBytes {
+    pub(super) fn from_row(row: &VpnStatsRow) -> Option<Self> {
+        // Clash emits positive flow counts with zero bytes, independently of Stats.
+        (row.upload_bytes > 0 || row.download_bytes > 0 || row.active_connections == 0).then_some(
+            Self {
+                upload: row.upload_bytes,
+                download: row.download_bytes,
+            },
+        )
+    }
+
+    pub(super) fn add(&mut self, other: Self) {
+        self.upload = self.upload.saturating_add(other.upload);
+        self.download = self.download.saturating_add(other.download);
+    }
+
+    pub(super) fn total(self) -> u64 {
+        self.upload.saturating_add(self.download)
+    }
+
+    pub(super) fn weighted(self, coefficient: f64) -> f64 {
+        (self.upload as f64 + self.download as f64) * coefficient
+    }
+}
+
+// Match SQLite's Neumaier compensated SUM over the per-server charges.
+// Otherwise ten 1-byte servers at 1.1 can truncate to 10 charged bytes.
+#[derive(Default)]
+pub(super) struct ChargedTotal {
+    sum: f64,
+    correction: f64,
+}
+
+impl ChargedTotal {
+    pub(super) fn add(&mut self, charge: f64) {
+        let next = self.sum + charge;
+        self.correction += if self.sum.abs() > charge.abs() {
+            (self.sum - next) + charge
+        } else {
+            (charge - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    pub(super) fn value(&self) -> f64 {
+        // SQLite also discards the correction if an addition overflowed.
+        if self.correction.is_finite() {
+            self.sum + self.correction
+        } else {
+            self.sum
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UserServerTraffic {
+    pub bytes: Option<TrafficBytes>,
+    pub observed_peak: Option<u32>,
+}
+
+pub(super) fn aggregate_user_traffic(rows: &[VpnStatsRow]) -> BTreeMap<String, UserServerTraffic> {
+    let mut totals = BTreeMap::<String, UserServerTraffic>::new();
+    for row in rows {
+        let total = totals.entry(row.server_id.0.clone()).or_default();
+        if let Some(bytes) = TrafficBytes::from_row(row) {
+            total.bytes.get_or_insert_default().add(bytes);
+        }
+        if row.active_connections > 0 {
+            total.observed_peak = total.observed_peak.max(Some(row.active_connections));
+        }
+    }
+    totals
+}
 
 fn date(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)

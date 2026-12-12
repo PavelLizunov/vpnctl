@@ -166,39 +166,77 @@ async fn admin_nav_icons_keep_visible_localized_labels_in_every_theme() {
                 &format!("vpnctl_theme={theme}; vpnctl_lang={lang}"),
             )
             .await;
-            let nav = html
-                .split_once(r#"<nav class="ed-tb__nav">"#)
+            let navs: Vec<_> = html
+                .split(r#"<nav class="ed-tb__nav" "#)
+                .skip(1)
+                .map(|part| part.split_once("</nav>").unwrap().0)
+                .collect();
+            assert_eq!(navs.len(), 2, "desktop and mobile navigation landmarks");
+            let mobile_menu = html
+                .split_once(r#"<details class="ed-tb__menu">"#)
                 .unwrap()
                 .1
-                .split_once("</nav>")
+                .split_once("</details>")
                 .unwrap()
                 .0;
-            let anchors: Vec<_> = nav
-                .split("<a ")
-                .skip(1)
-                .map(|part| part.split_once("</a>").unwrap().0)
-                .collect();
-            assert_eq!(anchors.len(), 9, "all main navigation items remain");
-            for (path, icon, en, ru) in [
-                ("/admin/", "layout-dashboard", "Dashboard", "Дашборд"),
-                ("/admin/monitoring", "activity", "Monitoring", "Мониторинг"),
-                ("/admin/servers", "server", "Servers", "Серверы"),
-                ("/admin/users", "users", "Users", "Пользователи"),
-                ("/admin/audit", "history", "Audit", "Аудит"),
-                ("/admin/alerts", "bell", "Alerts", "Алерты"),
-                ("/admin/settings", "settings-2", "Settings", "Настройки"),
-                ("/admin/boosty", "link", "Boosty", "Boosty"),
-                ("/admin/corp/companies", "shield", "Corp", "Corp"),
-            ] {
-                let anchor = anchors
-                    .iter()
-                    .find(|a| a.contains(&format!("href=\"{path}\"")))
-                    .unwrap_or_else(|| panic!("missing navigation {path}"));
-                assert!(anchor.contains(&format!("/admin/assets/icons.svg#{icon}")));
-                assert!(anchor.contains(r#"aria-hidden="true""#));
-                assert!(anchor.contains(r#"focusable="false""#));
-                let label = if lang == "en" { en } else { ru };
-                assert_eq!(anchor.split_once("</svg>").unwrap().1.trim(), label);
+            let (landmark, menu_label) = if lang == "en" {
+                ("Main navigation", "Menu")
+            } else {
+                ("Основная навигация", "Меню")
+            };
+            assert!(mobile_menu.starts_with(&format!("<summary>{menu_label} ")));
+            assert!(mobile_menu.contains(navs[1]));
+            let switch = html
+                .split_once(r#"action="/admin/tweak/lang""#)
+                .unwrap()
+                .1
+                .split_once("<button ")
+                .unwrap()
+                .1
+                .split_once("</button>")
+                .unwrap()
+                .0;
+            let (code, action) = if lang == "en" {
+                ("RU", "Переключить на русский")
+            } else {
+                ("EN", "Switch to English")
+            };
+            assert_eq!(switch.split_once("</svg>").unwrap().1.trim(), code);
+            assert!(switch.contains(&format!(r#"aria-label="{code} — {action}""#)));
+            for nav in navs {
+                assert!(nav.starts_with(&format!(r#"aria-label="{landmark}">"#)));
+                let anchors: Vec<_> = nav
+                    .split("<a ")
+                    .skip(1)
+                    .map(|part| part.split_once("</a>").unwrap().0)
+                    .collect();
+                assert_eq!(anchors.len(), 9, "all main navigation items remain");
+                for (path, icon, en, ru) in [
+                    ("/admin/", "layout-dashboard", "Dashboard", "Дашборд"),
+                    ("/admin/monitoring", "activity", "Monitoring", "Мониторинг"),
+                    ("/admin/servers", "server", "Servers", "Серверы"),
+                    ("/admin/users", "users", "Users", "Пользователи"),
+                    ("/admin/audit", "history", "Audit", "Аудит"),
+                    ("/admin/alerts", "bell", "Alerts", "Алерты"),
+                    ("/admin/settings", "settings-2", "Settings", "Настройки"),
+                    ("/admin/boosty", "link", "Boosty", "Boosty"),
+                    ("/admin/corp/companies", "shield", "Corp", "Corp"),
+                ] {
+                    let anchor = anchors
+                        .iter()
+                        .find(|a| a.contains(&format!(r#"href="{path}""#)))
+                        .unwrap_or_else(|| panic!("missing navigation {path}"));
+                    assert!(anchor.contains(&format!("/admin/assets/icons.svg#{icon}")));
+                    assert!(anchor.contains(r#"aria-hidden="true""#));
+                    assert!(anchor.contains(r#"focusable="false""#));
+                    assert_eq!(
+                        anchor.contains(r#"aria-current="location""#),
+                        path == "/admin/",
+                        "only the current section is marked active"
+                    );
+                    let label = if lang == "en" { en } else { ru };
+                    assert_eq!(anchor.split_once("</svg>").unwrap().1.trim(), label);
+                }
             }
         }
     }
@@ -327,18 +365,47 @@ async fn v2_topbar_renders_active_pill_search_and_live_alert_count() {
         html.contains(r#"class="ed-tb__logo" href="/admin/""#),
         "wordmark must link to /admin/"
     );
-    assert!(
-        html.contains(r#"<a class="on" href="/admin/monitoring">"#),
-        "active nav item must carry the .on pill"
+    assert_eq!(
+        html.matches(r#"<a class="on" href="/admin/monitoring" aria-current="location">"#)
+            .count(),
+        2,
+        "both active nav items must carry the pill and current-location semantics"
     );
     assert!(
         html.contains(r#"<span class="ct">2</span>"#),
         "ALERTS nav item must show the live unacked count (2)"
     );
     assert!(
+        html.contains(
+            r#"<summary>Menu <span class="ct"><span class="ed-sr-only">Alerts </span>2</span>"#
+        ),
+        "closed mobile menu must display the live alert count with a text label"
+    );
+    assert!(
         html.contains(r#"id="tb-search""#) && html.contains("search…  /"),
         "topbar search input with `/` hint missing"
     );
+    let search = html
+        .split_once(r#"<form class="ed-tb__search-form" "#)
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0;
+    assert!(search.starts_with(r#"method="get" action="/admin/search" role="search">"#));
+    assert!(search.contains(r#"for="tb-search">Search</label>"#));
+    assert!(search.contains(r#"type="search" name="q" id="tb-search""#));
+    assert!(search.contains(r#"type="submit" aria-label="Search""#));
+
+    let logout = html
+        .split_once(r#"<form method="post" action="/admin/logout">"#)
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0;
+    assert!(logout.contains(r#"<button type="submit">"#));
+    assert!(logout.contains("</svg> Sign out</button>"));
 }
 
 #[tokio::test]
@@ -372,6 +439,59 @@ async fn admin_assets_admin_css_served() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(body.len() > 10_000, "css too small: {} bytes", body.len());
     assert!(std::str::from_utf8(&body).unwrap().contains("--paper"));
+}
+
+#[test]
+fn mobile_menu_expands_in_flow_above_the_next_focus_targets() {
+    fn rule<'a>(css: &'a str, selector: &str) -> std::collections::BTreeMap<&'a str, &'a str> {
+        css.split_once(selector)
+            .unwrap_or_else(|| panic!("missing menu rule {selector}"))
+            .1
+            .split_once('}')
+            .unwrap()
+            .0
+            .split(';')
+            .filter_map(|decl| decl.split_once(':'))
+            .map(|(name, value)| (name.trim(), value.trim()))
+            .collect()
+    }
+
+    let css = include_str!("../../../assets/admin.css");
+    let mobile = css
+        .split("@media (max-width: 900px)")
+        .skip(1)
+        .filter_map(|block| block.split_once("\n}"))
+        .map(|(rules, _)| rules)
+        .find(|rules| rules.contains(".ed-tb__menu"))
+        .unwrap();
+    let shell = rule(mobile, ".ed:has(> .ed-tb > .ed-tb__menu[open]) {");
+    assert_eq!(
+        shell.get("height"),
+        Some(&"auto"),
+        "the open menu must let the shell grow on short landscape screens"
+    );
+    assert_eq!(shell.get("min-height"), Some(&"100%"));
+
+    let disclosure = rule(mobile, ".ed-tb__menu {");
+    let expanded = rule(mobile, ".ed-tb__menu[open] {");
+    let nav = rule(mobile, ".ed-tb__menu > .ed-tb__nav {");
+    assert_eq!(disclosure.get("display"), Some(&"block"));
+    assert_eq!(expanded.get("flex-basis"), Some(&"100%"));
+    assert_eq!(nav.get("display"), Some(&"grid"));
+    let base = rule(css, ".ed-tb__menu {");
+    for styles in [&base, &disclosure, &expanded, &nav] {
+        assert!(
+            matches!(
+                styles.get("position").copied(),
+                None | Some("static" | "relative")
+            ),
+            "the disclosure and its links must stay in flow above later tab stops: {styles:?}"
+        );
+        assert!(
+            !matches!(styles.get("overflow").copied(), Some("auto" | "scroll")),
+            "the page should scroll as one unit"
+        );
+    }
 }
 
 #[tokio::test]

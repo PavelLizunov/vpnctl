@@ -502,28 +502,63 @@ async fn admin_server_detail_shows_deploy_button() {
         .await
         .unwrap();
     let app = router(s);
-    let html = fetch_html(app, "/admin/servers/sb").await;
-    assert!(
-        html.contains(r#"action="/admin/servers/sb/deploy""#),
-        "deploy form must POST to /admin/servers/<id>/deploy (noscript fallback)"
-    );
-    assert!(html.contains(">deploy →<"), "submit button label drifted");
-    assert!(
-        html.contains(r#"data-sse-url="/admin/servers/sb/deploy/sse""#),
-        "deploy button must carry the SSE trigger URL"
-    );
-    assert!(
-        html.contains(r#"id="deploy-log""#),
-        "live deploy log pane must be present"
-    );
-    assert!(
-        html.contains(r#"src="/admin/assets/admin.js?v="#),
-        "external admin.js (CSP-safe SSE wiring) must be loaded"
-    );
-    assert!(
-        html.contains("<noscript>"),
-        "synchronous POST deploy must be the <noscript> fallback"
-    );
+    for (cookie, idle, busy, retry) in [
+        (
+            "vpnctl_lang=en",
+            "deploy →",
+            "Applying settings…",
+            "retry deploy",
+        ),
+        (
+            "vpnctl_lang=ru",
+            "Применить настройки",
+            "Применение настроек…",
+            "повторить применение настроек",
+        ),
+    ] {
+        let html = fetch_html_with_cookie(app.clone(), "/admin/servers/sb", cookie).await;
+        let deploy = html
+            .split_once(r#"<button id="deploy-button""#)
+            .expect("live deploy button must be present")
+            .1
+            .split_once("</button>")
+            .unwrap()
+            .0;
+        assert!(
+            deploy.contains(r#"data-sse-url="/admin/servers/sb/deploy/sse""#),
+            "deploy button must carry the SSE trigger URL"
+        );
+        assert!(deploy.contains(r#"data-log="deploy-log""#));
+        assert!(deploy.contains(r#"data-deploy-panel="deployment-status""#));
+        for (state, label) in [("idle", idle), ("busy", busy), ("retry", retry)] {
+            assert!(deploy.contains(&format!(r#"data-label-{state}="{label}""#)));
+        }
+        assert!(
+            deploy.contains(&format!(r#"<span data-icon-label>{idle}</span>"#)),
+            "initial label must match the idle label restored by the script"
+        );
+        let fallback = html
+            .split_once("<noscript>")
+            .expect("synchronous deploy must have a noscript fallback")
+            .1
+            .split_once("</noscript>")
+            .unwrap()
+            .0;
+        assert!(
+            fallback.contains(r#"<form method="post" action="/admin/servers/sb/deploy""#),
+            "noscript deployment must POST to the matching server"
+        );
+        assert!(fallback.contains(r#"<button type="submit""#));
+        assert!(fallback.contains(&format!(r#"<span data-icon-label>{idle}</span>"#)));
+        assert!(
+            html.contains(r#"id="deploy-log""#),
+            "live deploy log pane must be present"
+        );
+        assert!(
+            html.contains(r#"src="/admin/assets/admin.js?v="#),
+            "external admin.js (CSP-safe SSE wiring) must be loaded"
+        );
+    }
 }
 
 #[tokio::test]
@@ -761,7 +796,7 @@ async fn admin_server_deploy_idempotent_re_click_no_dup_keys() {
 }
 
 #[tokio::test]
-async fn admin_server_detail_deploy_caption_describes_ssh_push() {
+async fn admin_server_detail_deploy_caption_describes_applying_settings() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
     let inv = s.inv.clone();
@@ -782,21 +817,31 @@ async fn admin_server_detail_deploy_caption_describes_ssh_push() {
     let app = router(s);
     let html = fetch_html(app, "/admin/servers/deploysrv").await;
 
-    assert!(
-        html.contains("ensure_installed"),
-        "deploy caption must mention ensure_installed (apt-get install side)"
+    let button = html
+        .split_once(r#"<button id="deploy-button""#)
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0;
+    let caption = button
+        .split_once(r#"title=""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(
+        caption,
+        "Applies saved settings and user access, installs required software, and restarts VPN services. Follow the result in the status panel and log.",
+        "deploy button must describe its effects and where to see the result"
     );
-    assert!(
-        html.contains("apply_config"),
-        "deploy caption must mention apply_config (systemctl restart side)"
-    );
+    for internal_name in ["ensure_installed", "apply_config"] {
+        assert!(!caption.contains(internal_name));
+    }
     assert!(
         !html.contains("Mints missing keys for every enabled protocol."),
-        "deploy caption regressed to the old keys-only wording"
-    );
-    assert!(
-        html.contains("Full deploy:") || html.contains("Full deploy "),
-        "deploy button title attribute must lead with 'Full deploy:'"
+        "deploy help must cover the full configuration update"
     );
 }
 

@@ -237,7 +237,9 @@ async fn admin_users_server_filter_shows_empty_and_unavailable_states() {
 
     let html = fetch_html(app, "/admin/users?server=removed%26node").await;
     assert!(html.contains("The selected server is unavailable."));
-    assert!(html.contains("<option value=\"removed&amp;node\" selected disabled>Unavailable server · removed&amp;node</option>"));
+    assert!(html.contains(
+        "<option value=\"removed&amp;node\" selected>Unavailable server · removed&amp;node</option>"
+    ));
     assert!(!html.contains("id=\"users-grid\""));
 }
 
@@ -870,7 +872,7 @@ async fn admin_users_sort_traffic_orders_by_24h_bytes_and_links_traffic_tab() {
     let html = fetch_html(router(s), "/admin/users?sort=traffic-asc&q=a").await;
     let pos_alice = html.find(">alice<").expect("alice rendered");
     let pos_carol = html.find(">carol<").expect("carol rendered");
-    assert!(pos_carol < pos_alice);
+    assert!(pos_alice < pos_carol);
     assert!(!html.contains(">bob<"));
     assert!(html.contains("href=\"/admin/users?sort=traffic&amp;q=a\""));
 }
@@ -1740,4 +1742,69 @@ async fn admin_user_note_does_not_leak_into_public_subscription() {
         !sub.contains(note),
         "operator-only note leaked into the user-facing subscription response"
     );
+}
+
+#[tokio::test]
+async fn traffic_sort_orders_known_zero_and_leaves_missing_last_for_each_direction() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 4, &[(0, 0), (1, 0), (2, 0), (3, 0)]).await;
+    s.inv
+        .record_vpn_stats(
+            &vpnctl_core::ServerId("s0".into()),
+            &[
+                vpnctl_inventory::VpnStatsDelta {
+                    user_id: Some(UserId("u0".into())),
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    active_connections: 3,
+                },
+                vpnctl_inventory::VpnStatsDelta {
+                    user_id: Some(UserId("u1".into())),
+                    upload_bytes: 7,
+                    download_bytes: 0,
+                    active_connections: 0,
+                },
+                vpnctl_inventory::VpnStatsDelta {
+                    user_id: Some(UserId("u3".into())),
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    active_connections: 0,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let app = router(s);
+    for (sort, order) in [
+        ("traffic", ["u1", "u3", "u0", "u2"]),
+        ("traffic-asc", ["u3", "u1", "u0", "u2"]),
+    ] {
+        let html = fetch_html(app.clone(), &format!("/admin/users?server=s0&sort={sort}")).await;
+        let rows = html.split_once("id=\"users-grid\"").unwrap().1;
+        let positions = order.map(|id| rows.find(&format!(">{id}<")).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            rows.contains(r#"href="/admin/users/u3/traffic?vpn_window=24h&amp;vpn_server=s0""#)
+        );
+        assert!(rows.contains(">0 B<"));
+        assert!(!rows.contains("/admin/users/u0/traffic"));
+        assert!(!rows.contains("/admin/users/u2/traffic"));
+    }
+}
+
+#[tokio::test]
+async fn users_russian_search_and_create_copy_does_not_focus_the_search_field() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 1, 1, &[(0, 0)]).await;
+    let html = fetch_html_with_cookie(router(s), "/admin/users?q=U0", "vpnctl_lang=ru").await;
+    assert!(html.contains(r#"for="users-search">Поиск по ID пользователя"#));
+    assert!(html.contains(r#"name="q" value="U0""#));
+    assert!(html.contains("ID нового пользователя"));
+    assert!(html.contains("Создать пользователя"));
+    assert!(html.contains("Проверено 0 из 1"));
+    assert!(html.contains("Открыть пользователя"));
+    assert!(!html.contains("autofocus"));
+    assert!(!html.contains("подстрока user id"));
 }

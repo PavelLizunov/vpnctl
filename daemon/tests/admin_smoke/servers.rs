@@ -17,10 +17,8 @@ async fn admin_servers_empty_state_points_at_wizard() {
     let html = fetch_html(app, "/admin/servers").await;
 
     assert!(html.contains("No servers yet"), "empty-state copy missing");
-    assert!(
-        html.contains("wizard"),
-        "empty-state must point at the web wizard"
-    );
+    let empty = html.split_once("No servers yet. ").unwrap().1;
+    assert!(empty.starts_with(r#"<a href="/admin/servers/new">Start the setup wizard</a>"#));
     assert!(
         !html.contains("vpnctl bootstrap"),
         "empty-state must not instruct a CLI command"
@@ -29,6 +27,49 @@ async fn admin_servers_empty_state_points_at_wizard() {
         !html.contains(r#"class="ed-server""#),
         "server cards must not render on empty inventory"
     );
+}
+
+#[tokio::test]
+async fn admin_servers_registration_shows_setup_prerequisite_below_form() {
+    let dir = TempDir::new().unwrap();
+    let app = router(state(&dir).await);
+    for (lang, help) in [
+        (
+            "en",
+            "After registration, open the server’s Setup tab and install the SSH key. Verify the connection before granting users access.",
+        ),
+        (
+            "ru",
+            "После регистрации откройте вкладку «Настройка» сервера и установите SSH-ключ. Прежде чем выдавать доступ пользователям, проверьте подключение.",
+        ),
+    ] {
+        let html = fetch_html_with_cookie(
+            app.clone(),
+            "/admin/servers",
+            &format!("vpnctl_lang={lang}"),
+        )
+        .await;
+        let (form, below) = html
+            .split_once(r#"action="/admin/servers/quick-add""#)
+            .unwrap()
+            .1
+            .split_once("</form>")
+            .unwrap();
+        assert!(
+            form.split_once('>')
+                .unwrap()
+                .0
+                .contains(r#"aria-describedby="quick-add-help""#)
+        );
+        assert_eq!(html.matches(r#"id="quick-add-help""#).count(), 1);
+        let note = below.split_once("</details>").unwrap().0;
+        assert!(
+            note.contains(&format!(
+                r#"<p class="ed-form-hint" id="quick-add-help">{help}</p>"#
+            )),
+            "{lang} registration help must be visible inside the expanded form disclosure"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1196,6 +1237,48 @@ async fn kernel_quality_release_renders_all_kernel_versions() {
 }
 
 #[tokio::test]
+async fn admin_rental_editors_label_fields_per_server() {
+    let dir = TempDir::new().unwrap();
+    let state = state(&dir).await;
+    seed(&state.inv, 2, 0, &[]).await;
+    let html = fetch_html(router(state), "/admin/servers/billing").await;
+    assert!(html.contains("Choose fixed-term billing if you pay a set price"));
+    assert!(
+        html.contains("Choose metered billing if your hosting provider charges for actual usage")
+    );
+
+    for sid in ["s0", "s1"] {
+        for (field, suffix) in [
+            ("due_date", "due-date"),
+            ("billing_cycle", "cycle"),
+            ("amount", "amount"),
+            ("currency", "currency"),
+            ("initial_payments_count", "past-paid"),
+            ("billing_url", "url"),
+            ("notes", "notes"),
+        ] {
+            let id = format!("rental-{suffix}-{sid}");
+            let for_attr = format!(r#"for="{id}""#);
+            let id_attr = format!(r#"id="{id}""#);
+            assert_eq!(html.matches(for_attr.as_str()).count(), 1);
+            assert_eq!(html.matches(id_attr.as_str()).count(), 1);
+            assert!(html.contains(&format!(r#"name="{field}" id="{id}""#)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_server_grants_names_the_manual_user_id_field() {
+    let dir = TempDir::new().unwrap();
+    let state = state(&dir).await;
+    seed_verified(&state.inv, 1, 1, &[]).await;
+    let html =
+        fetch_html_with_cookie(router(state), "/admin/servers/s0/grants", "vpnctl_lang=ru").await;
+
+    assert!(html.contains(r#"name="user_id" required="required" aria-label="ID пользователя""#));
+}
+
+#[tokio::test]
 async fn admin_servers_billing_page_and_actions() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
@@ -1225,11 +1308,12 @@ async fn admin_servers_billing_page_and_actions() {
     let html = fetch_html(app.clone(), "/admin/servers/billing").await;
     assert!(html.contains("Server rental &amp; payment schedule"));
     let identity = r#"data-server-id="srv-bill-1" data-server-name="Rental &amp; Relay""#;
-    assert_eq!(html.matches(identity).count(), 2);
-    assert_eq!(html.matches(">203.0.113.101</span>").count(), 2);
+    // The missing-costs warning, table, and editor use the same identity.
+    assert_eq!(html.matches(identity).count(), 3);
+    assert_eq!(html.matches(">203.0.113.101</span>").count(), 3);
     assert_eq!(
         html.matches("Name in panel · Rental &amp; Relay").count(),
-        2
+        3
     );
     assert!(!html.contains("ID: srv-bill-1"));
     assert!(!html.contains("generic · 203.0.113.101"));
@@ -1402,6 +1486,8 @@ async fn admin_metered_billing_shows_exact_terms_without_calendar_controls() {
     let billing = fetch_html_with_cookie(app, billing_path, "vpnctl_lang=ru").await;
     assert!(billing.contains("Почасовая оплата"));
     assert!(billing.contains("24.70 ₽"));
+    assert!(billing.contains("Учтено серверов · 1 / 1"));
+    assert!(!billing.contains("missing-rental-costs"));
     let summary = inv.get_fleet_billing_summary().await.unwrap();
     assert_eq!(summary.monthly_burn_minor, 2470);
     assert_eq!(summary.total_spend_minor, 0);
@@ -1595,8 +1681,9 @@ async fn admin_server_billing_boosty_income_and_pl_overview() {
 
     let app = router(s);
     let html_no_boosty = fetch_html(app.clone(), "/admin/servers/billing").await;
-    assert!(html_no_boosty.contains("Connect Boosty on"));
-    assert!(html_no_boosty.contains("/admin/boosty"));
+    assert!(html_no_boosty.contains("No Boosty report yet."));
+    assert!(html_no_boosty.contains(r#"href="/admin/boosty?view=sync""#));
+    assert!(!html_no_boosty.contains("Could not read the saved Boosty report"));
 
     inv.set_boosty_report_and_events(
         &serde_json::json!({
@@ -1609,8 +1696,8 @@ async fn admin_server_billing_boosty_income_and_pl_overview() {
                 "present": true,
                 "status": "active",
                 "subscribed": true,
-                "price": "1000",
-                "payments": "3000",
+                "price": "1000.13",
+                "payments": "3000.27",
                 "level_id": 1,
                 "level_name": "Premium",
                 "level_price": "1000"
@@ -1653,6 +1740,13 @@ async fn admin_server_billing_boosty_income_and_pl_overview() {
     .await
     .unwrap();
 
+    let no_rate = fetch_html(app.clone(), "/admin/servers/billing").await;
+    assert!(no_rate.contains("No rate for RUB"));
+    assert!(no_rate.contains("1000.13 ₽"));
+    assert!(no_rate.contains("3000.27 ₽"));
+    assert!(!no_rate.contains("cost coverage:"));
+    assert!(!no_rate.contains("Incomplete expenses"));
+
     inv.upsert_currency_rate(&vpnctl_inventory::CurrencyRate {
         base_currency: "EUR".into(),
         target_currency: "RUB".into(),
@@ -1666,6 +1760,19 @@ async fn admin_server_billing_boosty_income_and_pl_overview() {
     let html_pl = fetch_html(app.clone(), "/admin/servers/billing").await;
     assert!(html_pl.contains("Financial Balance &amp; P&amp;L"));
     assert!(html_pl.contains("Boosty Income (MRR)"));
+    let pl_header = html_pl
+        .split_once("Financial Balance &amp; P&amp;L")
+        .unwrap()
+        .1
+        .split_once("Boosty Income (MRR)")
+        .unwrap()
+        .0;
+    assert!(pl_header.contains("Last Boosty sync"));
+    assert!(pl_header.contains("<time datetime="));
+    assert!(pl_header.contains("active subscription prices in the saved report"));
+    assert!(pl_header.contains(r#"href="/admin/boosty?view=sync""#));
+    assert!(pl_header.contains(r#"class="ed-fact-grid""#));
+    assert!(!pl_header.contains("grid-template-columns: repeat(3"));
     assert!(html_pl.contains("10.00 €"), "MRR in EUR: {html_pl}");
     assert!(html_pl.contains("5.00 €"), "Spend in EUR: {html_pl}");
     assert!(html_pl.contains("+5.00 €"), "Net margin in EUR: {html_pl}");
@@ -1676,10 +1783,281 @@ async fn admin_server_billing_boosty_income_and_pl_overview() {
             || html_pl.contains("покрытие расходов: 200% (2.0x)"),
         "coverage ratio missing in html: {html_pl}"
     );
+    assert!(html_pl.contains("Cumulative subscriber payments in this report · 30.00 €"));
+    assert!(!html_pl.contains("all-time:"));
+    let ru = fetch_html_with_cookie(app.clone(), "/admin/servers/billing", "vpnctl_lang=ru").await;
+    assert!(ru.contains("Последняя синхронизация Boosty"));
+    assert!(ru.contains("Данные могли устареть."));
+    assert!(ru.contains("Накопленные платежи подписчиков из отчёта · 30.00 €"));
+    assert!(!ru.contains("история блога:"));
+
+    inv.upsert_currency_rate(&vpnctl_inventory::CurrencyRate {
+        base_currency: "RUB".into(),
+        target_currency: "EUR".into(),
+        rate_micros: 2_000_000,
+        source: "test".into(),
+        fetched_at: "2026-10-01T00:00:00Z".into(),
+    })
+    .await
+    .unwrap();
+    inv.set_boosty_last_report(
+        r#"{"subscribers":[{"present":true,"status":"active","price":"92233720368547758.07"}]}"#,
+    )
+    .await
+    .unwrap();
+    let overflow = fetch_html(app.clone(), "/admin/servers/billing").await;
+    assert!(overflow.contains("Income exceeds the conversion limit"));
+    assert!(overflow.contains("92233720368547758.07 ₽"));
+    assert!(!overflow.contains("No rate for RUB"));
+    assert!(overflow.contains("cost coverage unavailable"));
+    assert!(!overflow.contains("cost coverage:"));
+
+    inv.set_boosty_last_report("broken report content")
+        .await
+        .unwrap();
+    let broken = fetch_html(app.clone(), "/admin/servers/billing").await;
+    assert!(broken.contains("Could not read the saved Boosty report"));
+    assert!(broken.contains(r#"href="/admin/boosty?view=sync""#));
+    assert!(!broken.contains("broken report content"));
+    assert!(!broken.contains("No Boosty report yet."));
+    assert!(!broken.contains("Boosty Income (MRR)"));
     assert!(
-        html_pl.contains("all-time:") || html_pl.contains("история блога:"),
-        "all-time label missing in html: {html_pl}"
+        broken.contains("60.00 €"),
+        "annual budget remains available"
     );
+    let ru = fetch_html_with_cookie(app, "/admin/servers/billing", "vpnctl_lang=ru").await;
+    assert!(ru.contains("Не удалось прочитать сохранённый отчёт Boosty"));
+    assert!(ru.contains("Открыть синхронизацию Boosty"));
+}
+
+#[tokio::test]
+async fn billing_keeps_missing_tariffs_distinct_from_unknown_rates_and_free_servers() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    seed(&inv, 2, 0, &[]).await;
+    inv.set_currency_settings(&vpnctl_inventory::CurrencySettingsInput {
+        display_currency: Some("RUB".into()),
+        default_markup_bps: None,
+        markup_overrides: None,
+        rate_overrides: None,
+        auto_refresh: None,
+    })
+    .await
+    .unwrap();
+    inv.set_boosty_last_report(
+        r#"{"subscribers":[{"present":true,"status":"active","price":"23.45"}]}"#,
+    )
+    .await
+    .unwrap();
+    let app = router(s);
+    let path = "/admin/servers/billing";
+
+    let unknown = fetch_html(app.clone(), path).await;
+    let warning = unknown
+        .split_once(r#"id="missing-rental-costs""#)
+        .unwrap()
+        .1
+        .split_once("</ul>")
+        .unwrap()
+        .0;
+    assert!(warning.contains("Set up billing for these servers"));
+    for i in 0..2 {
+        assert!(warning.contains(&format!(
+            r#"href="/admin/servers/s{i}/setup#rental-billing""#
+        )));
+        assert!(warning.contains(&format!("10.0.0.{i}")));
+    }
+    assert!(!unknown.contains("Missing exchange rates"));
+    assert!(unknown.contains("23.45 ₽"));
+    assert!(!unknown.contains("+23.45 ₽"));
+    assert!(unknown.contains("Incomplete expenses"));
+    assert!(unknown.contains("cost coverage unavailable"));
+    assert!(!unknown.contains("zero server expenses"));
+    assert!(!unknown.contains("All payments on schedule"));
+    let costs = unknown
+        .split_once("Server Expenses")
+        .unwrap()
+        .1
+        .split_once("Total Spend (To Date)")
+        .unwrap()
+        .0;
+    assert!(!costs.contains("0.00 ₽"));
+    assert_eq!(costs.matches("Servers included · 0 / 2").count(), 2);
+    let ru = fetch_html_with_cookie(app.clone(), path, "vpnctl_lang=ru").await;
+    assert!(ru.contains("укажите стоимость аренды этих серверов"));
+    assert!(ru.contains("Неполные расходы"));
+    assert!(ru.contains("покрытие расходов недоступно"));
+    assert!(!ru.contains("+23.45 ₽"));
+
+    let mut fixed = vpnctl_inventory::ServerBillingInput {
+        due_date: "2030-10-01".into(),
+        billing_cycle: vpnctl_inventory::BillingCycle::Monthly,
+        amount_cents: 500,
+        currency: "USD".into(),
+        auto_renew: false,
+        billing_url: None,
+        notes: None,
+        initial_payments_count: None,
+    };
+    let s0 = ServerId("s0".into());
+    let s1 = ServerId("s1".into());
+    inv.set_server_billing(&s0, &fixed).await.unwrap();
+    let mixed = fetch_html(app.clone(), path).await;
+    assert!(mixed.contains("Missing exchange rates for: USD"));
+    assert!(!mixed.contains("/admin/servers/s0/setup#rental-billing"));
+    assert!(mixed.contains("/admin/servers/s1/setup#rental-billing"));
+    assert!(mixed.contains("Incomplete expenses"));
+
+    fixed.currency = "RUB".into();
+    inv.set_server_billing(&s0, &fixed).await.unwrap();
+    let partial = fetch_html(app.clone(), path).await;
+    let budget = partial
+        .split_once("Budget (Month / Year)")
+        .unwrap()
+        .1
+        .split_once("Total Spend (To Date)")
+        .unwrap()
+        .0;
+    assert!(budget.contains("Incomplete"));
+    assert!(budget.contains("5.00 ₽"));
+    assert!(budget.contains("60.00 ₽"));
+    assert!(budget.contains("Servers included · 1 / 2"));
+    let expenses = partial
+        .split_once("Server Expenses")
+        .unwrap()
+        .1
+        .split_once("Net Margin (P&amp;L)")
+        .unwrap()
+        .0;
+    assert!(expenses.contains("Incomplete"));
+    assert!(expenses.contains("5.00 ₽"));
+    assert!(partial.contains("cost coverage unavailable"));
+    assert!(!partial.contains("+18.45 ₽"));
+
+    fixed.amount_cents = 0;
+    fixed.currency = "USD".into();
+    inv.set_server_billing(&s1, &fixed).await.unwrap();
+    let complete = fetch_html(app.clone(), path).await;
+    assert!(!complete.contains("missing-rental-costs"));
+    assert!(!complete.contains("Missing exchange rates"));
+    assert!(complete.contains("Servers included · 2 / 2"));
+    assert!(complete.contains("+18.45 ₽"));
+    assert!(complete.contains("cost coverage: 469%"));
+
+    inv.set_server_billing(&s0, &fixed).await.unwrap();
+    let free = fetch_html(app, path).await;
+    assert!(free.contains("zero server expenses"));
+    assert!(free.contains("+23.45 ₽"));
+    assert!(!free.contains("cost coverage:"));
+    assert!(!free.contains("Incomplete expenses"));
+}
+
+#[tokio::test]
+async fn billing_keeps_annual_fleet_and_payment_totals_exact_above_i64() {
+    use vpnctl_inventory::{
+        BillingCycle, CurrencySettingsInput, ServerBillingInput, ServerPaymentInput,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let inv = s.inv.clone();
+    seed(&inv, 2, 0, &[]).await;
+    inv.set_currency_settings(&CurrencySettingsInput {
+        display_currency: Some("RUB".into()),
+        default_markup_bps: None,
+        markup_overrides: None,
+        rate_overrides: None,
+        auto_refresh: None,
+    })
+    .await
+    .unwrap();
+    inv.set_boosty_last_report(
+        r#"{"subscribers":[{"present":true,"status":"active","price":"0.01"}]}"#,
+    )
+    .await
+    .unwrap();
+    let app = router(s);
+    let path = "/admin/servers/billing";
+    let s0 = ServerId("s0".into());
+    let s1 = ServerId("s1".into());
+    let fixed = |amount_cents| ServerBillingInput {
+        due_date: "2030-10-01".into(),
+        billing_cycle: BillingCycle::Monthly,
+        amount_cents,
+        currency: "RUB".into(),
+        auto_renew: false,
+        billing_url: None,
+        notes: None,
+        initial_payments_count: None,
+    };
+    inv.set_server_billing(&s0, &fixed(1_000_000_000_000_000_000))
+        .await
+        .unwrap();
+    inv.set_server_billing(&s1, &fixed(0)).await.unwrap();
+    let annual = fetch_html(app.clone(), path).await;
+    assert!(annual.contains("120000000000000000.00 ₽"));
+    assert!(!annual.contains("92233720368547758.07 ₽"));
+
+    for sid in [&s0, &s1] {
+        inv.set_server_billing(sid, &fixed(i64::MAX)).await.unwrap();
+    }
+    let payment = ServerPaymentInput {
+        amount_minor: i64::MAX,
+        currency: "RUB".into(),
+        cycle: BillingCycle::Monthly,
+        notes: None,
+    };
+    for sid in [&s0, &s0, &s1] {
+        inv.record_server_payment(sid, &payment).await.unwrap();
+    }
+    let html = fetch_html(app.clone(), path).await;
+    let expenses = html
+        .split_once("Server Expenses")
+        .unwrap()
+        .1
+        .split_once("Net Margin (P&amp;L)")
+        .unwrap()
+        .0;
+    assert!(expenses.contains("184467440737095516.14 ₽"));
+    assert!(expenses.contains("Recorded spend · 276701161105643274.21 ₽"));
+    assert!(html.contains("Before conversion · 184467440737095516.14 ₽"));
+    assert!(html.contains("2213609288845146193.68 ₽"));
+    assert!(html.contains("-184467440737095516.13 ₽"));
+    assert!(html.contains("cost coverage: 0% (deficit: 100%)"));
+    assert!(html.contains("<b>184467440737095516.14 ₽</b>"));
+    let spend = html
+        .split_once("Total Spend (To Date)")
+        .unwrap()
+        .1
+        .split_once("Attention status")
+        .unwrap()
+        .0;
+    assert!(spend.contains("276701161105643274.21 ₽"));
+    assert!(spend.contains("3 recorded payments"));
+
+    // The conversion API still returns an i64 per server. An out-of-range
+    // conversion must keep the remaining subtotal out of profit and coverage.
+    inv.upsert_currency_rate(&vpnctl_inventory::CurrencyRate {
+        base_currency: "EUR".into(),
+        target_currency: "RUB".into(),
+        rate_micros: 2_000_000,
+        source: "test".into(),
+        fetched_at: "2026-10-01T00:00:00Z".into(),
+    })
+    .await
+    .unwrap();
+    let mut foreign = fixed(i64::MAX);
+    foreign.currency = "EUR".into();
+    inv.set_server_billing(&s1, &foreign).await.unwrap();
+    let incomplete = fetch_html(app, path).await;
+    assert!(incomplete.contains("Servers included · 1 / 2"));
+    assert!(incomplete.contains("Some rental costs exceed the conversion limit"));
+    assert!(!incomplete.contains("Missing exchange rates for: EUR"));
+    assert!(incomplete.contains("Incomplete expenses"));
+    assert!(incomplete.contains("cost coverage unavailable"));
+    assert!(!incomplete.contains("cost coverage:"));
+    assert!(!incomplete.contains("-92233720368547758.06 ₽"));
 }
 
 #[tokio::test]

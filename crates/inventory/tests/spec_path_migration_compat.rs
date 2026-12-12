@@ -209,6 +209,14 @@ async fn retained_contents(pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)>
 
 async fn expected_upgraded_contents(legacy_pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)> {
     let mut expected = retained_contents(legacy_pool).await;
+    // Migration 88 appends the default marker without changing any legacy field.
+    let (_, daily_rows) = expected
+        .iter_mut()
+        .find(|(table, _)| table == "vpn_user_daily")
+        .unwrap();
+    for row in daily_rows {
+        row.push("0".to_owned());
+    }
     expected.extend(
         [
             "p100_tokens",
@@ -247,6 +255,12 @@ async fn assert_current_migrations(pool: &SqlitePool) {
     assert_eq!(
         audience_migration.description,
         "server subscription audience"
+    );
+    let zero_sample_migration = marker(pool, 88).await;
+    assert!(zero_sample_migration.success);
+    assert_eq!(
+        zero_sample_migration.description,
+        "vpn user daily zero sample"
     );
     let tables = table_names(pool).await;
     for table in [
@@ -336,6 +350,20 @@ impl Fixture {
             .await
             .unwrap();
         }
+        sqlx::query(
+            "INSERT INTO vpn_user_daily
+             (server_id, user_id, date, upload_bytes, download_bytes, active_connections_peak)
+             VALUES (?1, ?2, '2026-01-01', 0, 0, 7),
+                    (?1, ?3, '2026-01-01', 0, 0, 0),
+                    (?1, ?4, '2026-01-01', 42, 9, 3)",
+        )
+        .bind(server_id().0)
+        .bind(USERS[0])
+        .bind(USERS[1])
+        .bind(USERS[2])
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO server_secrets (server_id, key, value)
              VALUES (?1, 'fixture.identity.secret', 'fixture-secret-value')",

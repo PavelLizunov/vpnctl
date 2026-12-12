@@ -6,6 +6,7 @@ use axum::response::Response;
 use maud::{Markup, html};
 
 use super::tabs;
+use super::tabs::activity::LOG_PAGE_SIZE;
 use super::types::{UserDetailQuery, UserTab};
 use crate::AppState;
 use crate::handlers::admin::helpers::{
@@ -16,6 +17,26 @@ use crate::handlers::admin::legacy::{
     mihomo_sub_url, public_base, sub_url, user_online_badge,
 };
 use crate::http_util::path_segment_encode;
+
+async fn activity_log(
+    inv: &vpnctl_inventory::SqliteInventory,
+    uid: &vpnctl_core::UserId,
+    page: i64,
+) -> vpnctl_inventory::sqlite::Result<(Vec<vpnctl_inventory::SubAccessEntry>, u64)> {
+    let offset = page * LOG_PAGE_SIZE;
+    let (mut entries, total) = tokio::try_join!(
+        inv.recent_sub_access_paged(uid, LOG_PAGE_SIZE, offset),
+        inv.sub_access_count_for_user(uid),
+    )?;
+    // The count may have seen the first insert on this page after the page read.
+    // Retry that empty page once, propagating decode and database failures.
+    if entries.is_empty() && total > offset as u64 {
+        entries = inv
+            .recent_sub_access_paged(uid, LOG_PAGE_SIZE, offset)
+            .await?;
+    }
+    Ok((entries, total))
+}
 
 pub(crate) async fn user_detail_render(
     headers: HeaderMap,
@@ -332,33 +353,23 @@ pub(crate) async fn user_detail_render(
         .map(|s| &s.id)
         .collect();
 
-    let last_seen_result = state.inv.user_last_seen(&uid).await;
-    let access_aggregates = if matches!(tab, UserTab::Overview | UserTab::Activity)
-        || !last_seen_result.as_ref().is_ok_and(Option::is_some)
-    {
-        state
-        .inv
-        .sub_access_aggregates_for_user(&uid, 30)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "sub_access_aggregates_for_user failed");
-            vpnctl_inventory::SubAccessAggregates::default()
-        })
+    let last_seen_result = if tab == UserTab::Overview {
+        state.inv.user_last_seen(&uid).await
     } else {
-        vpnctl_inventory::SubAccessAggregates::default()
+        Ok(None)
     };
-
-    let traffic_by_server = if tab == UserTab::Overview {
+    const ACTIVITY_WINDOW_DAYS: u32 = 30;
+    let access_aggregates = if matches!(tab, UserTab::Overview | UserTab::Activity) {
         state
-        .inv
-        .user_traffic_by_server(&uid, 24)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "user_traffic_by_server failed");
-            Vec::new()
-        })
+            .inv
+            .sub_access_aggregates_for_user(&uid, ACTIVITY_WINDOW_DAYS)
+            .await
+            .inspect_err(
+                |error| tracing::warn!(%error, "could not read subscription activity totals"),
+            )
+            .ok()
     } else {
-        Default::default()
+        None
     };
 
     let ua_clusters = if tab == UserTab::Overview {
@@ -370,77 +381,19 @@ pub(crate) async fn user_detail_render(
         Default::default()
     };
 
-    const ORIGINS_WINDOW_DAYS: u32 = 30;
-    const ORIGINS_ASN_LIMIT: u32 = 10;
-    const ORIGINS_IP_LIMIT: u32 = 15;
-    let origins_by_country = if tab == UserTab::Activity {
-        state
-        .inv
-        .sub_access_by_country(&uid, ORIGINS_WINDOW_DAYS)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "sub_access_by_country failed");
-            Vec::new()
-        })
-    } else {
-        Default::default()
-    };
-
-    let origins_by_asn = if tab == UserTab::Activity {
-        state
-        .inv
-        .sub_access_by_asn(&uid, ORIGINS_WINDOW_DAYS, ORIGINS_ASN_LIMIT)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "sub_access_by_asn failed");
-            Vec::new()
-        })
-    } else {
-        Default::default()
-    };
-
-    let origins_by_ip = if tab == UserTab::Activity {
-        state
-        .inv
-        .sub_access_by_ip(&uid, ORIGINS_WINDOW_DAYS, ORIGINS_IP_LIMIT)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "sub_access_by_ip failed");
-            Vec::new()
-        })
-    } else {
-        Default::default()
-    };
-
-    let origins_device_fp = if tab == UserTab::Activity {
-        state
-        .inv
-        .sub_access_device_fingerprint(&uid, ORIGINS_WINDOW_DAYS)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "sub_access_device_fingerprint failed");
-            vpnctl_inventory::SubDeviceFp::default()
-        })
-    } else {
-        Default::default()
-    };
-
-    const SOURCE_IPS_WINDOW_DAYS: u32 = 30;
     const SOURCE_IPS_LIMIT: u32 = 20;
     let source_ips = if tab == UserTab::Activity {
         state
-        .inv
-        .top_source_ips_for_user(&uid, SOURCE_IPS_WINDOW_DAYS, SOURCE_IPS_LIMIT)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "top_source_ips_for_user failed");
-            Vec::new()
-        })
+            .inv
+            .top_source_ips_for_user(&uid, ACTIVITY_WINDOW_DAYS, SOURCE_IPS_LIMIT)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "could not read VPN source IPs"))
+            .ok()
     } else {
-        Default::default()
+        None
     };
 
-    let source_ip_geo = if tab == UserTab::Activity {
+    let source_ip_geo = if let Some(source_ips) = &source_ips {
         let ips: Vec<String> = source_ips.iter().map(|r| r.source_ip.clone()).collect();
         let mut map = state.inv.geo_labels_for_ips(&ips).await.unwrap_or_else(|e| {
             tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "geo_labels_for_ips failed");
@@ -469,61 +422,42 @@ pub(crate) async fn user_detail_render(
     };
 
     let lifecycle = if tab == UserTab::Overview {
-        state.inv.user_lifecycle(&uid).await.unwrap_or_else(|e| {
-        tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "user_lifecycle failed");
-        vpnctl_inventory::UserLifecycle {
-            created_at: chrono::Utc::now(),
-            last_sub_fetch: access_aggregates.last_seen,
-            age_days: 0,
-        }
-    })
+        state
+            .inv
+            .user_lifecycle(&uid)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "could not read user lifecycle"))
+            .ok()
     } else {
-        vpnctl_inventory::UserLifecycle {
-            created_at: chrono::Utc::now(),
-            last_sub_fetch: None,
-            age_days: 0,
-        }
+        None
     };
-
-    let true_last_seen = last_seen_result
-        .unwrap_or_else(|e| {
-            tracing::warn!(target = "vpnctld::admin", user = %uid, error = %e, "user_last_seen failed");
-            access_aggregates.last_seen
-        })
-        .or(access_aggregates.last_seen);
 
     let online_badge = user_online_badge(&state, &uid, &all_servers, &names, lang);
 
-    const LOG_PAGE_SIZE: i64 = 25;
     let log_page = query.log_page();
-    let (recent_log, sharing, log_total, proxy_masked) = if tab == UserTab::Activity {
-        let log = state
-            .inv
-            .recent_sub_access_paged(&uid, LOG_PAGE_SIZE, log_page * LOG_PAGE_SIZE)
+    const IMPOSSIBLE_TRAVEL_HOURS: f64 = 2.0;
+    let (log, sharing, proxy_masked) = if tab == UserTab::Activity {
+        let log = activity_log(&state.inv, &uid, log_page)
             .await
-            .unwrap_or_default();
-        let total = state.inv.sub_access_count_for_user(&uid).await.unwrap_or(0);
-        let sc = state
+            .inspect_err(|error| tracing::warn!(%error, "could not read subscription activity log"))
+            .ok();
+        let sharing = state
             .inv
-            .sharing_signals_all_users(30, 2.0)
+            .sharing_signals_for_user(&uid, ACTIVITY_WINDOW_DAYS, IMPOSSIBLE_TRAVEL_HOURS)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|sig| sig.user_id == uid)
-            .map(|sig| crate::sharing_score::score(&sig));
-        let masked = state
+            .inspect_err(|error| tracing::warn!(%error, "could not read user sharing signals"))
+            .map(|signals| signals.as_ref().map(crate::sharing_score::score));
+        let proxy_masked = state
             .inv
-            .sub_access_proxy_masked_stats(&uid, 30)
+            .sub_access_proxy_masked_stats(&uid, ACTIVITY_WINDOW_DAYS)
             .await
-            .unwrap_or_default();
-        (log, sc, total, masked)
+            .inspect_err(
+                |error| tracing::warn!(%error, "could not read masked subscription activity"),
+            )
+            .ok();
+        (log, sharing, proxy_masked)
     } else {
-        (
-            Vec::new(),
-            None,
-            0,
-            vpnctl_inventory::ProxyMaskedStats::default(),
-        )
+        (None, Ok(None), None)
     };
     let (user_grant_dates, access_protos) = if tab == UserTab::Access {
         let dates: std::collections::HashMap<
@@ -630,11 +564,10 @@ pub(crate) async fn user_detail_render(
                 &app_config_url_str,
                 &sub_token,
                 &sub_url_str,
-                &lifecycle,
-                true_last_seen,
-                &access_aggregates,
+                lifecycle.as_ref(),
+                last_seen_result,
+                access_aggregates.as_ref().unwrap_or(&vpnctl_inventory::SubAccessAggregates::default()),
                 &ua_clusters,
-                &traffic_by_server,
                 &all_servers,
                 &granted_ids,
                 &names,
@@ -687,19 +620,14 @@ pub(crate) async fn user_detail_render(
         UserTab::Activity => {
             (tabs::activity::render_activity_tab(
                 &state,
-                &user,
                 &uid,
-                &proxy_masked,
-                sharing.as_ref(),
-                &access_aggregates,
-                log_total,
+                proxy_masked.as_ref(),
+                sharing.as_ref().map(Option::as_ref),
+                access_aggregates.as_ref(),
+                log.as_ref().map(|(entries, total)| (entries.as_slice(), *total)),
                 log_page,
-                &recent_log,
-                &origins_by_country,
-                &origins_by_asn,
-                &origins_by_ip,
-                &origins_device_fp,
-                &source_ips,
+                ACTIVITY_WINDOW_DAYS,
+                source_ips.as_deref(),
                 &source_ip_geo,
                 lang,
             ).await)
@@ -709,6 +637,7 @@ pub(crate) async fn user_detail_render(
                 &state,
                 &uid,
                 &query,
+                &all_servers,
                 lang,
             ).await)
         }

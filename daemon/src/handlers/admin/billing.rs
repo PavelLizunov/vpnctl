@@ -6,11 +6,14 @@ use axum::response::Response;
 use chrono::{NaiveDate, Utc};
 use maud::{Markup, html};
 
-use super::helpers::{internal_error, operator_server_identity, render_page, theme_accent_lang};
+use super::helpers::{
+    format_msk_iso, internal_error, operator_server_identity, render_page, theme_accent_lang,
+};
 use crate::AppState;
 use crate::handlers::admin::icons::icon;
 use crate::http_util::path_segment_encode;
-use crate::i18n::Locale;
+use crate::i18n::{Locale, tr};
+use vpnctl_boosty_bridge::{BoostyIncomeSummary, SyncReport};
 use vpnctl_inventory::{BillingCycle, ServerBillingItem};
 
 mod metered;
@@ -35,7 +38,7 @@ pub(crate) async fn servers_billing(
         state.inv.boosty_last_report(),
         provider_balances::Balances::fetch(),
     );
-    let boosty_report_opt = boosty_report.ok().flatten();
+    let (boosty_income, boosty_note) = boosty_estimate(boosty_report, lang);
 
     let today = Utc::now().date_naive();
     let display_cur = &settings.display_currency;
@@ -47,23 +50,26 @@ pub(crate) async fn servers_billing(
         .unwrap_or(settings.default_markup_bps);
     let markup_coeff_f64 = markup_bps as f64 / 10_000.0;
 
-    let mut monthly_totals_raw: BTreeMap<String, i64> = BTreeMap::new();
-    let mut missing_rate_currencies = BTreeSet::new();
+    // Individual prices and stored payment snapshots are i64 hundredths.
+    // Widen each one before summing, including before annualizing the fleet.
+    let mut monthly_totals_raw: BTreeMap<String, i128> = BTreeMap::new();
+    let mut missing_tariffs = Vec::new();
+    let mut failed_cost_currencies = BTreeSet::new();
     let mut due_soon_count = 0usize;
     let mut overdue_count = 0usize;
-    let mut configured_count = 0usize;
+    let mut converted_count = 0usize;
     let mut next_due: Option<(&ServerBillingItem, i64, NaiveDate)> = None;
 
-    let mut fleet_monthly_converted_minor: i64 = 0;
-    let mut fleet_total_spend_converted_minor: i64 = 0;
-    let mut total_payments_count: i64 = 0;
+    let mut fleet_monthly_converted_minor = 0_i128;
+    let mut fleet_total_spend_converted_minor = 0_i128;
+    let mut total_payments_count = 0_u64;
     let mut incomplete_spend_servers = BTreeSet::new();
 
     struct ComputedServerItem<'a> {
         item: &'a ServerBillingItem,
         converted_monthly: Option<i64>,
-        total_spend: i64,
-        payment_count: i64,
+        total_spend: i128,
+        payment_count: u64,
         spend_complete: bool,
     }
 
@@ -75,12 +81,12 @@ pub(crate) async fn servers_billing(
             .list_server_payments(&item.server_id)
             .await
             .map_err(|e| internal_error(anyhow::Error::new(e)))?;
-        let pcount = payments.len() as i64;
-        let mut spend = 0i64;
+        let pcount = payments.len() as u64;
+        let mut spend = 0_i128;
         let mut spend_complete = true;
         for payment in &payments {
             match payment.historical_spend_in(display_cur.as_str()) {
-                Some(amount) => spend = spend.saturating_add(amount),
+                Some(amount) => spend += i128::from(amount),
                 None => spend_complete = false,
             }
         }
@@ -88,8 +94,8 @@ pub(crate) async fn servers_billing(
             incomplete_spend_servers.insert(item.server_id.0.clone());
         }
 
-        fleet_total_spend_converted_minor = fleet_total_spend_converted_minor.saturating_add(spend);
-        total_payments_count = total_payments_count.saturating_add(pcount);
+        fleet_total_spend_converted_minor += spend;
+        total_payments_count += pcount;
 
         let mut conv_monthly = None;
 
@@ -104,9 +110,8 @@ pub(crate) async fn servers_billing(
                 .map(|billing| (billing.monthly_estimate_cents(), &billing.currency))
         };
         if let Some((monthly_cents, currency)) = monthly_cost {
-            configured_count += 1;
             let total = monthly_totals_raw.entry(currency.clone()).or_default();
-            *total = total.saturating_add(monthly_cents);
+            *total += i128::from(monthly_cents);
 
             if let Some(conv) = state
                 .inv
@@ -114,12 +119,14 @@ pub(crate) async fn servers_billing(
                 .await
                 .map_err(|e| internal_error(anyhow::Error::new(e)))?
             {
-                fleet_monthly_converted_minor =
-                    fleet_monthly_converted_minor.saturating_add(conv.amount_minor);
+                converted_count += 1;
+                fleet_monthly_converted_minor += i128::from(conv.amount_minor);
                 conv_monthly = Some(conv.amount_minor);
             } else {
-                missing_rate_currencies.insert(currency.clone());
+                failed_cost_currencies.insert(currency.clone());
             }
+        } else {
+            missing_tariffs.push(item);
         }
 
         if let Some(b) = &item.billing
@@ -148,12 +155,44 @@ pub(crate) async fn servers_billing(
         });
     }
 
-    let fleet_annual_converted_minor = fleet_monthly_converted_minor.saturating_mul(12);
-    let fleet_costs_complete = missing_rate_currencies.is_empty();
-
-    let boosty_income = boosty_report_opt
-        .and_then(|(json, _)| serde_json::from_str::<vpnctl_boosty_bridge::SyncReport>(&json).ok())
-        .map(|r| r.income_summary());
+    let fleet_annual_converted_minor = fleet_monthly_converted_minor * 12;
+    let fleet_costs_complete = missing_tariffs.is_empty() && failed_cost_currencies.is_empty();
+    // Conversion returns None for either a missing rate or an amount outside
+    // the conversion range. Check the cause only once per failed currency.
+    let mut missing_rate_currencies = Vec::new();
+    let mut oversized_cost_currencies = Vec::new();
+    for currency in failed_cost_currencies {
+        if state
+            .inv
+            .get_rate(&currency, display_cur)
+            .await
+            .map_err(|e| internal_error(anyhow::Error::new(e)))?
+            .is_some()
+        {
+            oversized_cost_currencies.push(currency);
+        } else {
+            missing_rate_currencies.push(currency);
+        }
+    }
+    let show_costs = fleet_costs_complete || converted_count > 0;
+    let included_servers = html! {
+        (tr(lang, "Servers included", "Учтено серверов")) " · " (converted_count) " / " (items.len())
+    };
+    let monthly_expenses = html! {
+        @if !fleet_costs_complete {
+            span style="color: var(--warm);" {
+                (tr(lang, "Incomplete", "Неполный итог"))
+            }
+            @if converted_count > 0 { " · " }
+        }
+        @if show_costs {
+            (format_amount(fleet_monthly_converted_minor, display_cur))
+            " "
+            span style="font-weight: 400; font-size: 11px; color: var(--mute);" {
+                (tr(lang, "/mo", "/мес"))
+            }
+        }
+    };
 
     let mut boosty_mrr_converted_minor: Option<i64> = None;
     let mut boosty_total_revenue_converted_minor: Option<i64> = None;
@@ -184,16 +223,23 @@ pub(crate) async fn servers_billing(
         }
     }
 
+    let mrr_out_of_range = boosty_income.is_some()
+        && boosty_mrr_converted_minor.is_none()
+        && matches!(state.inv.get_rate("RUB", display_cur).await, Ok(Some(_)));
+    let mrr_conversion_issue = if mrr_out_of_range {
+        tr(
+            lang,
+            "Income exceeds the conversion limit",
+            "Доход превышает предел пересчёта",
+        )
+    } else {
+        tr(lang, "No rate for RUB", "Нет курса к RUB")
+    };
     let complete_mrr = boosty_mrr_converted_minor.filter(|_| fleet_costs_complete);
-    let net_monthly_margin_minor: Option<i64> =
-        complete_mrr.map(|mrr| mrr.saturating_sub(fleet_monthly_converted_minor));
-    let coverage_ratio_f64: Option<f64> = complete_mrr.and_then(|mrr| {
-        if fleet_monthly_converted_minor > 0 {
-            Some((mrr as f64) / (fleet_monthly_converted_minor as f64))
-        } else {
-            None
-        }
-    });
+    let net_monthly_margin_minor =
+        complete_mrr.map(|mrr| i128::from(mrr) - fleet_monthly_converted_minor);
+    let coverage =
+        complete_mrr.and_then(|mrr| cost_coverage(mrr, fleet_monthly_converted_minor, lang));
 
     let body = html! {
         div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageServers)) }
@@ -280,17 +326,45 @@ pub(crate) async fn servers_billing(
             }
         }
 
-        @if !fleet_costs_complete {
+        @if !missing_tariffs.is_empty() {
+            div.ed-alert.ed-alert--warn #missing-rental-costs role="alert" style="margin: 12px 0 16px; overflow-wrap: anywhere;" {
+                (tr(lang,
+                    "Incomplete totals. Set up billing for these servers to calculate profit and cost coverage.",
+                    "Неполные итоги. Чтобы рассчитать прибыль и покрытие расходов, укажите стоимость аренды этих серверов.",
+                ))
+                ul {
+                    @for item in &missing_tariffs {
+                        li {
+                            a href=(format!("/admin/servers/{}/setup#rental-billing", path_segment_encode(&item.server_id.0))) {
+                                (billing_server_identity(item, lang))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        @if !missing_rate_currencies.is_empty() {
             div.ed-alert.ed-alert--warn role="alert" style="margin: 12px 0 16px;" {
                 (crate::i18n::tr(lang,
                     "Incomplete totals. Missing exchange rates for: ",
                     "Неполные итоги. Нет курсов для валют: ",
                 ))
-                (missing_rate_currencies.iter().cloned().collect::<Vec<_>>().join(", "))
+                (missing_rate_currencies.join(", "))
                 (crate::i18n::tr(lang,
                     ". Profit and cost coverage are unavailable.",
                     ". Прибыль и покрытие расходов недоступны.",
                 ))
+            }
+        }
+
+        @if !oversized_cost_currencies.is_empty() {
+            div.ed-alert.ed-alert--warn role="alert" style="margin: 12px 0 16px;" {
+                (tr(lang,
+                    "Some rental costs exceed the conversion limit. Check the amounts or change the display currency.",
+                    "Часть расходов на аренду превышает предел пересчёта. Проверьте суммы или смените валюту сводки.",
+                ))
+                " · " (oversized_cost_currencies.join(", "))
             }
         }
 
@@ -322,7 +396,8 @@ pub(crate) async fn servers_billing(
                 )) { (icon("info")) }
             }
 
-            div.ed-fact-grid style="margin: 10px 0 20px; grid-template-columns: repeat(3, minmax(0, 1fr));" {
+            (boosty_note)
+            div.ed-fact-grid style="margin: 10px 0 20px; overflow-wrap: anywhere;" {
                 div.ed-fact {
                     div style="font-family: var(--mono); font-size: 10px; color: var(--mute); letter-spacing: 0.08em; text-transform: uppercase;" {
                         (crate::i18n::tr(lang, "Boosty Income (MRR)", "Доход Boosty (MRR)"))
@@ -337,19 +412,22 @@ pub(crate) async fn servers_billing(
                                 }
                             }
                             None => {
+                                (format_amount(inc.mrr_rub_cents, "RUB"))
+                                " · "
                                 span style="color: var(--mute); font-style: italic; font-weight: 400;" {
-                                    (crate::i18n::tr(lang, "No rate for RUB", "Нет курса к RUB"))
+                                    (mrr_conversion_issue)
                                 }
                             }
                         }
                     }
                     div style="margin-top: 4px; font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                        (inc.active_payers) " " (crate::i18n::tr(lang, "payers", "плательщиков"))
+                        (tr(lang, "Paying subscribers", "Платящие подписчики")) " · " (inc.active_payers)
                         " · "
-                        @if let Some(rev) = boosty_total_revenue_converted_minor {
-                            (crate::i18n::tr(lang, "all-time: ", "история блога: ")) (format_amount(rev, display_cur))
-                        } @else {
-                            (crate::i18n::tr(lang, "all-time: ", "история блога: ")) (format!("{:.0} ₽", inc.total_revenue_rub_cents as f64 / 100.0))
+                        (tr(lang, "Cumulative subscriber payments in this report", "Накопленные платежи подписчиков из отчёта"))
+                        " · "
+                        @match boosty_total_revenue_converted_minor {
+                            Some(rev) => (format_amount(rev, display_cur)),
+                            None => (format_amount(inc.total_revenue_rub_cents, "RUB")),
                         }
                     }
                 }
@@ -359,30 +437,17 @@ pub(crate) async fn servers_billing(
                         (crate::i18n::tr(lang, "Server Expenses", "Расходы на серверы"))
                     }
                     div style="margin-top: 6px; font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--ink);" {
-                        @if !fleet_costs_complete {
-                            span style="color: var(--warm);" {
-                                (crate::i18n::tr(lang, "Incomplete", "Неполный итог"))
-                            }
-                        } @else if fleet_monthly_converted_minor > 0 {
-                            (format_amount(fleet_monthly_converted_minor, display_cur))
-                            " "
-                            span style="font-weight: 400; font-size: 11px; color: var(--mute);" {
-                                (crate::i18n::tr(lang, "/mo", "/мес"))
-                            }
-                        } @else {
-                            span style="color: var(--mute); font-style: italic; font-weight: 400;" {
-                                "0.00 " (currency_symbol(display_cur))
-                            }
-                        }
+                        (monthly_expenses)
                     }
                     div style="margin-top: 4px; font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                        (configured_count) " " (crate::i18n::tr(lang, "servers", "серверов"))
-                        " · "
-                        (crate::i18n::tr(lang, "total spend: ", "всего расход: "))
-                        (format_amount(fleet_total_spend_converted_minor, display_cur))
-                        @if !incomplete_spend_servers.is_empty() {
-                            " · " span style="color: var(--warm);" {
-                                (crate::i18n::tr(lang, "Incomplete", "Неполный итог"))
+                        (included_servers)
+                        @if total_payments_count > 0 {
+                            " · " (tr(lang, "Recorded spend", "Учтённые выплаты")) " · "
+                            (format_amount(fleet_total_spend_converted_minor, display_cur))
+                            @if !incomplete_spend_servers.is_empty() {
+                                " · " span style="color: var(--warm);" {
+                                    (tr(lang, "Incomplete", "Неполный итог"))
+                                }
                             }
                         }
                     }
@@ -405,7 +470,7 @@ pub(crate) async fn servers_billing(
                             }
                             Some(net) if net < 0 => {
                                 span style="color: var(--warm);" {
-                                    "-" (format_amount(net.saturating_abs(), display_cur))
+                                    (format_amount(net, display_cur))
                                 }
                                 " "
                                 span style="font-weight: 400; font-size: 11px; color: var(--mute);" {
@@ -426,39 +491,20 @@ pub(crate) async fn servers_billing(
                                     @if !fleet_costs_complete {
                                         (crate::i18n::tr(lang, "Incomplete expenses", "Неполные расходы"))
                                     } @else {
-                                        (crate::i18n::tr(lang, "No rate for RUB", "Нет курса к RUB"))
+                                        (mrr_conversion_issue)
                                     }
                                 }
                             }
                         }
                     }
                     div style="margin-top: 4px; font-family: var(--mono); font-size: 11px; color: var(--mute);" {
-                        @match coverage_ratio_f64 {
-                            Some(ratio) if ratio >= 1.0 => {
-                                (format!("{}: {:.0}% ({:.1}×)",
-                                    crate::i18n::tr(lang, "cost coverage", "покрытие расходов"),
-                                    ratio * 100.0,
-                                    ratio
-                                ))
-                            }
-                            Some(ratio) if ratio > 0.0 => {
-                                @let cov = (ratio * 100.0).floor();
-                                @let def = (100.0 - cov).max(1.0);
-                                (format!("{}: {:.0}% ({}: {:.0}%)",
-                                    crate::i18n::tr(lang, "cost coverage", "покрытие расходов"),
-                                    cov,
-                                    crate::i18n::tr(lang, "deficit", "дефицит"),
-                                    def
-                                ))
-                            }
-                            Some(_) => {
-                                (crate::i18n::tr(lang, "cost coverage: 0%", "покрытие расходов: 0%"))
-                            }
+                        @match &coverage {
+                            Some(text) => (text),
                             None => {
-                                @if !fleet_costs_complete {
+                                @if !fleet_costs_complete || mrr_out_of_range {
                                     (crate::i18n::tr(lang, "cost coverage unavailable", "покрытие расходов недоступно"))
                                 } @else if fleet_monthly_converted_minor == 0 {
-                                    (crate::i18n::tr(lang, "zero server expenses", "серверы не тарифицированы"))
+                                    (tr(lang, "zero server expenses", "нулевые расходы на серверы"))
                                 } @else {
                                     (crate::i18n::tr(lang, "awaiting exchange rate", "ожидает курса валюты"))
                                 }
@@ -468,16 +514,12 @@ pub(crate) async fn servers_billing(
                 }
             }
         } @else {
-            div style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin: 0 0 16px 4px;" {
-                (crate::i18n::tr(lang, "Tip: Connect Boosty on ", "Подсказка: Подключите Boosty на "))
-                a href="/admin/boosty" style="color: var(--ink); text-decoration: underline;" { "/admin/boosty" }
-                (crate::i18n::tr(lang, " to see income and P&L net margin here.", " для отображения доходов и чистой прибыли."))
-            }
+            (boosty_note)
         }
 
         div.ed-rule style="margin: 12px 0 16px;" {}
 
-        div.ed-fact-grid style="margin: 14px 0 20px;" {
+        div.ed-fact-grid style="margin: 14px 0 20px; overflow-wrap: anywhere;" {
             div.ed-fact {
                 div style="font-family: var(--mono); font-size: 10px; color: var(--mute); letter-spacing: 0.08em; text-transform: uppercase;" {
                     (crate::i18n::tr(lang, "Next payment", "Ближайший платёж"))
@@ -512,45 +554,26 @@ pub(crate) async fn servers_billing(
                     }
                 }
                 div style="margin-top: 6px; font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--ink);" {
-                    @if !fleet_costs_complete {
-                        span style="color: var(--warm);" {
-                            (crate::i18n::tr(lang, "Incomplete", "Неполный итог"))
-                        }
-                    } @else if fleet_monthly_converted_minor > 0 {
-                        (format_amount(fleet_monthly_converted_minor, display_cur))
-                        " "
-                        span style="font-weight: 400; font-size: 11px; color: var(--mute);" {
-                            (crate::i18n::tr(lang, "/mo · ", "/мес · "))
-                        }
+                    (monthly_expenses)
+                    @if show_costs {
+                        " · "
                         (format_amount(fleet_annual_converted_minor, display_cur))
                         " "
                         span style="font-weight: 400; font-size: 11px; color: var(--mute);" {
                             (crate::i18n::tr(lang, "/yr", "/год"))
                         }
-                    } @else if !monthly_totals_raw.is_empty() {
-                        @let totals_str = monthly_totals_raw
-                            .iter()
-                            .map(|(curr, cents)| format_amount(*cents, curr))
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        (totals_str)
-                    } @else {
-                        span style="color: var(--mute); font-style: italic; font-weight: 400;" {
-                            "0.00 " (currency_symbol(display_cur))
-                        }
                     }
                 }
                 div style="margin-top: 4px; font-family: var(--mono); font-size: 11px; color: var(--mute);" {
+                    (included_servers)
                     @if !monthly_totals_raw.is_empty() {
-                        (crate::i18n::tr(lang, "raw: ", "исходно: "))
+                        " · " (tr(lang, "Before conversion", "До пересчёта")) " · "
                         @let raw_list = monthly_totals_raw
                             .iter()
                             .map(|(c, a)| format_amount(*a, c))
                             .collect::<Vec<_>>()
                             .join(" + ");
                         (raw_list)
-                    } @else {
-                        (configured_count) " / " (items.len()) " " (crate::i18n::tr(lang, "servers configured", "серверов настроено"))
                     }
                 }
             }
@@ -564,7 +587,7 @@ pub(crate) async fn servers_billing(
                         (format_amount(fleet_total_spend_converted_minor, display_cur))
                     } @else {
                         span style="color: var(--mute); font-style: italic; font-weight: 400;" {
-                            "0.00 " (currency_symbol(display_cur))
+                            (format_amount(0, display_cur))
                         }
                     }
                 }
@@ -596,6 +619,10 @@ pub(crate) async fn servers_billing(
                         span style="color: var(--warm);" {
                             (icon("clock")) " "
                             (due_soon_count) " " (crate::i18n::tr(lang, "due within 7 days", "к оплате до 7 дней"))
+                        }
+                    } @else if !missing_tariffs.is_empty() {
+                        a href="#missing-rental-costs" style="color: var(--warm);" {
+                            (tr(lang, "Missing rental costs", "Не указана стоимость аренды"))
                         }
                     } @else {
                         span style="color: var(--green);" {
@@ -690,7 +717,7 @@ pub(crate) async fn servers_billing(
                                     } @else if item.metered_billing.is_some() && comp.payment_count == 0 {
                                         span.ed-grid__mut { "—" }
                                     } @else {
-                                        span.ed-grid__mut { "0 " (currency_symbol(display_cur)) }
+                                        span.ed-grid__mut { (format_amount(0, display_cur)) }
                                     }
                                     @if !comp.spend_complete {
                                         " · " span style="color: var(--warm);" {
@@ -756,7 +783,10 @@ pub(crate) async fn servers_billing(
                                     td.ed-grid__mut { "—" }
                                     td.ed-grid__mut { "—" }
                                     td style="text-align: right;" {
-                                        span.ed-grid__mut { (crate::i18n::tr(lang, "see edit form below", "см. форму ниже")) }
+                                        a.ed-abtn.ed-abtn--secondary.ed-abtn--sm
+                                            href=(format!("/admin/servers/{sid_enc}/setup#rental-billing")) {
+                                            (tr(lang, "Set up billing", "Настроить оплату"))
+                                        }
                                     }
                                 }
                             }
@@ -774,8 +804,8 @@ pub(crate) async fn servers_billing(
             p style="font-family: var(--serif); font-size: 13px; color: var(--mute); margin: 6px 0 16px;" {
                 (crate::i18n::tr(
                     lang,
-                    "Select a server to edit its rental terms or set up billing.",
-                    "Выберите сервер, чтобы настроить оплату или изменить условия аренды.",
+                    "Select a server. Choose fixed-term billing if you pay a set price for a month or another period. Choose metered billing if your hosting provider charges for actual usage.",
+                    "Выберите сервер. Если хостер берёт фиксированную сумму за месяц или другой срок, выберите оплату за период. Если счёт зависит от фактического использования, выберите оплату по потреблению.",
                 ))
             }
 
@@ -822,7 +852,7 @@ pub(crate) async fn servers_billing(
                             }
                         } @else {
                             span style="color: var(--warm); font-weight: 400;" {
-                                (crate::i18n::tr(lang, "Not configured — click to add", "Не настроено — кликни для ввода"))
+                                (crate::i18n::tr(lang, "Set up billing", "Настроить оплату"))
                             }
                         }
                     }
@@ -843,19 +873,19 @@ pub(crate) async fn servers_billing(
 
                                     div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;" {
                                         div style="flex: 0 0 140px;" {
-                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                            label for=(format!("rental-due-date-{sid_enc}")) style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Due date", "Дата оплаты"))
                                             }
-                                            input type="date" name="due_date" required aria-label=(crate::i18n::tr(lang, "Due date", "Дата оплаты"))
+                                            input type="date" name="due_date" id=(format!("rental-due-date-{sid_enc}")) required
                                                    value=(b_opt.map(|b| b.due_date.as_str()).unwrap_or(""))
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
                                         }
 
                                         div style="flex: 0 0 130px;" {
-                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                            label for=(format!("rental-cycle-{sid_enc}")) style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Billing cycle", "Период"))
                                             }
-                                            select name="billing_cycle" aria-label=(crate::i18n::tr(lang, "Billing cycle", "Период")) style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {
+                                            select name="billing_cycle" id=(format!("rental-cycle-{sid_enc}")) style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {
                                                 @let cur_cycle = b_opt.map(|b| b.billing_cycle).unwrap_or(BillingCycle::Monthly);
                                                 option value="monthly" selected[cur_cycle == BillingCycle::Monthly] { (crate::i18n::tr(lang, "Monthly", "1 месяц")) }
                                                 option value="quarterly" selected[cur_cycle == BillingCycle::Quarterly] { (crate::i18n::tr(lang, "Quarterly (3 mo)", "3 месяца")) }
@@ -865,29 +895,29 @@ pub(crate) async fn servers_billing(
                                         }
 
                                         div style="flex: 0 0 95px;" {
-                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                            label for=(format!("rental-amount-{sid_enc}")) style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Amount", "Стоимость"))
                                             }
-                                            input type="text" name="amount" placeholder="0.00"
-                                                   value=(b_opt.map(|b| format!("{:.2}", b.amount_cents as f64 / 100.0)).unwrap_or_default())
+                                            input type="text" name="amount" id=(format!("rental-amount-{sid_enc}")) placeholder="0.00"
+                                                   value=(b_opt.map(|b| format_hundredths(b.amount_cents)).unwrap_or_default())
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-align: right;" {}
                                         }
 
                                         div style="flex: 0 0 80px;" {
-                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                            label for=(format!("rental-currency-{sid_enc}")) style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Currency", "Валюта"))
                                             }
-                                            input list="currency_list" name="currency" maxlength="8" aria-label=(crate::i18n::tr(lang, "Currency", "Валюта"))
+                                            input list="currency_list" name="currency" id=(format!("rental-currency-{sid_enc}")) maxlength="8"
                                                    value=(b_opt.map(|b| b.currency.as_str()).unwrap_or("EUR"))
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-transform: uppercase; text-align: center;" {}
                                         }
 
                                         div style="flex: 0 0 110px;" {
-                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;"
+                                            label for=(format!("rental-past-paid-{sid_enc}")) style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;"
                                                   title=(crate::i18n::tr(lang, "Past cycles already paid (history record)", "Сколько циклов было оплачено ранее (запись в историю)")) {
                                                 (crate::i18n::tr(lang, "Past paid", "Оплачено ранее"))
                                             }
-                                            input type="number" min="0" max="120" name="initial_payments_count" placeholder="0"
+                                            input type="number" min="0" max="120" name="initial_payments_count" id=(format!("rental-past-paid-{sid_enc}")) placeholder="0"
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); text-align: right;" {}
                                         }
 
@@ -902,19 +932,19 @@ pub(crate) async fn servers_billing(
 
                                     div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;" {
                                         div style="flex: 1.2 1 240px;" {
-                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                            label for=(format!("rental-url-{sid_enc}")) style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Hoster portal URL", "Ссылка на кабинет хостера"))
                                             }
-                                            input type="url" name="billing_url" placeholder="https://..."
+                                            input type="url" name="billing_url" id=(format!("rental-url-{sid_enc}")) placeholder="https://..."
                                                    value=(b_opt.and_then(|b| b.billing_url.as_deref()).unwrap_or(""))
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
                                         }
 
                                         div style="flex: 1 1 200px;" {
-                                            label style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
+                                            label for=(format!("rental-notes-{sid_enc}")) style="display: block; color: var(--mute); margin-bottom: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;" {
                                                 (crate::i18n::tr(lang, "Notes / contract", "Заметки / договор"))
                                             }
-                                            input type="text" name="notes" placeholder=(crate::i18n::tr(lang, "Account, card, contract...", "Аккаунт, карта, заметка..."))
+                                            input type="text" name="notes" id=(format!("rental-notes-{sid_enc}")) placeholder=(crate::i18n::tr(lang, "Account, card, contract...", "Аккаунт, карта, заметка..."))
                                                    value=(b_opt.and_then(|b| b.notes.as_deref()).unwrap_or(""))
                                                    style="width: 100%; box-sizing: border-box; height: 32px; padding: 5px 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink);" {}
                                         }
@@ -972,6 +1002,67 @@ fn billing_server_identity(item: &ServerBillingItem, lang: Locale) -> Markup {
     )
 }
 
+fn snapshot_income(json: &str) -> Option<BoostyIncomeSummary> {
+    // Parse the typed report directly so duplicate fields are rejected.
+    if !json.trim_start().starts_with('{') {
+        return None;
+    }
+    let report: SyncReport = serde_json::from_str(json).ok()?;
+    if report.subscribers.is_empty() {
+        // Older reports can default a missing list to empty. Only an explicit
+        // empty list can establish zero income for an empty roster.
+        let saved: serde_json::Value = serde_json::from_str(json).ok()?;
+        saved.get("subscribers")?.as_array()?;
+    }
+    Some(report.income_summary())
+}
+
+fn boosty_estimate(
+    report: Result<Option<(String, String)>, vpnctl_inventory::SqliteInventoryError>,
+    lang: Locale,
+) -> (Option<BoostyIncomeSummary>, Markup) {
+    let missing = matches!(&report, Ok(None));
+    let (income, synced_at) = match report {
+        Ok(Some((json, timestamp))) => (
+            snapshot_income(&json),
+            chrono::DateTime::parse_from_rfc3339(&timestamp).ok(),
+        ),
+        _ => (None, None),
+    };
+    let unreadable = !missing && income.is_none();
+    let note = html! {
+        p class=(if unreadable { "ed-alert ed-alert--warn" } else { "ed-form-hint" })
+          role=[unreadable.then_some("alert")] style="overflow-wrap: anywhere;" {
+            @if let Some(at) = synced_at {
+                (tr(lang, "Last Boosty sync", "Последняя синхронизация Boosty"))
+                " · " time datetime=(at.to_rfc3339()) { (format_msk_iso(at.to_utc())) } ". "
+            } @else if income.is_some() {
+                (tr(lang, "Last Boosty sync time unavailable. ", "Время последней синхронизации Boosty неизвестно. "))
+            }
+            @if missing {
+                (tr(lang,
+                    "No Boosty report yet. Sync subscriptions to estimate monthly income.",
+                    "Отчёта Boosty пока нет. Синхронизируйте подписки для оценки месячного дохода.",
+                ))
+            } @else if unreadable {
+                (tr(lang,
+                    "Could not read the saved Boosty report. Sync subscriptions again to update the estimate.",
+                    "Не удалось прочитать сохранённый отчёт Boosty. Повторите синхронизацию подписок, чтобы обновить оценку.",
+                ))
+            } @else {
+                (tr(lang,
+                    "Monthly income is estimated from active subscription prices in the saved report. The data may be out of date.",
+                    "Месячный доход оценён по ценам активных подписок из сохранённого отчёта. Данные могли устареть.",
+                ))
+            }
+            " " a href="/admin/boosty?view=sync" {
+                (tr(lang, "Open Boosty sync", "Открыть синхронизацию Boosty"))
+            }
+        }
+    };
+    (income, note)
+}
+
 fn currency_symbol(code: &str) -> &'static str {
     match code {
         "EUR" => "€",
@@ -986,12 +1077,44 @@ fn currency_symbol(code: &str) -> &'static str {
     }
 }
 
-fn format_amount(cents: i64, currency: &str) -> String {
+pub(crate) fn format_hundredths(cents: impl Into<i128>) -> String {
+    let cents = cents.into();
+    let sign = if cents < 0 { "-" } else { "" };
+    let magnitude = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", magnitude / 100, magnitude % 100)
+}
+
+fn format_amount(cents: impl Into<i128>, currency: &str) -> String {
     let sym = currency_symbol(currency);
-    if sym.is_empty() {
-        format!("{:.2} {}", cents as f64 / 100.0, currency)
+    let unit = if sym.is_empty() { currency } else { sym };
+    format!("{} {unit}", format_hundredths(cents))
+}
+
+fn cost_coverage(mrr: i64, expenses: i128, lang: Locale) -> Option<String> {
+    if expenses <= 0 {
+        return None;
+    }
+    let label = tr(lang, "cost coverage", "покрытие расходов");
+    let income = i128::from(mrr);
+    if income >= expenses {
+        // Both arguments fit i64 in this branch. Round each display value once.
+        let percent = (income * 100 + expenses / 2) / expenses;
+        let tenths = (income * 10 + expenses / 2) / expenses;
+        Some(format!(
+            "{label}: {percent}% ({}.{}×)",
+            tenths / 10,
+            tenths % 10
+        ))
+    } else if income > 0 {
+        // Floor below break-even so even a one-cent shortfall stays visible.
+        let percent = income * 100 / expenses;
+        let deficit = tr(lang, "deficit", "дефицит");
+        Some(format!(
+            "{label}: {percent}% ({deficit}: {}%)",
+            100 - percent
+        ))
     } else {
-        format!("{:.2} {}", cents as f64 / 100.0, sym)
+        Some(format!("{label}: 0%"))
     }
 }
 
@@ -1057,5 +1180,84 @@ mod tests {
         assert_eq!(format_amount(12_345, "EUR"), "123.45 €");
         assert_eq!(format_amount(12_345, "JPY"), "123.45 JPY");
         assert_eq!(format_amount(12_345, "KRW"), "123.45 KRW");
+        assert_eq!(format_amount(0, "KGS"), "0.00 KGS");
+        assert_eq!(format_amount(-1, "USD"), "-0.01 $");
+        assert_eq!(format_amount(-107, "CHF"), "-1.07 CHF");
+        assert_eq!(format_amount(i64::MIN, "RUB"), "-92233720368547758.08 ₽");
+        assert_eq!(format_amount(i64::MAX, "JPY"), "92233720368547758.07 JPY");
+        assert_eq!(
+            format_hundredths(i128::MIN),
+            "-1701411834604692317316873037158841057.28"
+        );
+    }
+
+    #[test]
+    fn coverage_keeps_a_one_cent_shortfall_visible_at_large_amounts() {
+        let max = i128::from(i64::MAX);
+        assert_eq!(
+            cost_coverage(i64::MAX, max + 1, Locale::En).as_deref(),
+            Some("cost coverage: 99% (deficit: 1%)")
+        );
+        assert_eq!(
+            cost_coverage(i64::MAX, max * 2, Locale::Ru).as_deref(),
+            Some("покрытие расходов: 50% (дефицит: 50%)")
+        );
+        assert_eq!(
+            cost_coverage(i64::MAX, 1, Locale::En).as_deref(),
+            Some("cost coverage: 922337203685477580700% (9223372036854775807.0×)")
+        );
+        assert_eq!(cost_coverage(100, 0, Locale::En), None);
+    }
+
+    #[test]
+    fn boosty_requires_an_explicit_subscriber_list_even_for_zero_income() {
+        for json in [
+            "{}",
+            "[]",
+            r#"{"subscribers":null}"#,
+            r#"{"subscribers":[],"subscribers":[]}"#,
+            r#"{"subscribers":[{"price":false}]}"#,
+        ] {
+            assert_eq!(snapshot_income(json), None);
+        }
+        assert_eq!(
+            snapshot_income(r#"{"subscribers":[]}"#),
+            Some(BoostyIncomeSummary::default())
+        );
+    }
+
+    #[test]
+    fn boosty_read_failure_is_sanitized_and_distinct_from_no_report() {
+        let failure = vpnctl_inventory::SqliteInventoryError::Invalid("internal detail".into());
+        let (income, warning) = boosty_estimate(Err(failure), Locale::En);
+        assert!(income.is_none());
+        assert!(warning.0.contains("Could not read the saved Boosty report"));
+        assert!(!warning.0.contains("internal detail"));
+        assert!(warning.0.contains(r#"href="/admin/boosty?view=sync""#));
+        let (income, missing) = boosty_estimate(Ok(None), Locale::Ru);
+        assert!(income.is_none());
+        assert!(missing.0.contains("Отчёта Boosty пока нет"));
+        assert!(!missing.0.contains("Не удалось прочитать"));
+    }
+
+    #[test]
+    fn boosty_note_dates_the_saved_estimate_and_links_to_sync() {
+        let saved = (
+            r#"{"subscribers":[]}"#.into(),
+            "2024-01-02T03:04:05Z".into(),
+        );
+        let (income, note) = boosty_estimate(Ok(Some(saved)), Locale::En);
+        assert_eq!(income, Some(BoostyIncomeSummary::default()));
+        assert!(note.0.contains(r#"<time datetime="2024-01-02T03:04:05"#));
+        assert!(note.0.contains("The data may be out of date."));
+        assert!(note.0.contains(r#"href="/admin/boosty?view=sync""#));
+
+        let saved = (r#"{"subscribers":[]}"#.into(), "invalid timestamp".into());
+        let (_, note) = boosty_estimate(Ok(Some(saved)), Locale::Ru);
+        assert!(
+            note.0
+                .contains("Время последней синхронизации Boosty неизвестно.")
+        );
+        assert!(!note.0.contains("invalid timestamp"));
     }
 }

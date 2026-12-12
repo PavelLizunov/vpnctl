@@ -59,10 +59,13 @@ change stops ordering. The existing ServersCamp modes retain their contracts.
 - Clouding creates a server asynchronously. Commit the order intent before
   the single POST. Reconcile by the unique attempt name and matching flavor,
   image and disk, or by the exact server ID in the response. The API does not
-  document idempotent order replay. An unresolved result stays visible in
-  Admin for read-back and explicit reconciliation. Release the old VPS
-  only after candidate verification and confirm removal through provider
-  read-back. Keep provider request and audit data free of raw tokens.
+  document idempotent order replay. After 24 hours an operator can close an
+  unresolved order by entering the exact attempt name and confirming in the
+  original account or with support that no pending request can produce a VPS.
+  vpnctl checks the complete provider list for that attempt again before
+  closing it. Release the old VPS after candidate verification and confirm
+  removal through provider read-back. Keep provider request and audit data free
+  of raw tokens.
 - Install from the approved image using the RSA bootstrap public key and the
   source's public firewall settings. On the pinned candidate, use the RSA
   key to install the existing controller deploy public key, verify deploy-key

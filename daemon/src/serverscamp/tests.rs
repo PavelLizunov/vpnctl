@@ -51,8 +51,12 @@ struct ServersCampFixture {
     orders: Mutex<Vec<(String, Value)>>,
     details: Mutex<HashMap<String, Value>>,
     deletions: Mutex<Vec<String>>,
+    monthly_eur: Mutex<f64>,
+    paid_balance: Mutex<f64>,
+    stock: Mutex<&'static str>,
     visible_after_order: bool,
     create_status: Option<StatusCode>,
+    delete_status: Mutex<Option<StatusCode>>,
 }
 
 async fn provider_detail(
@@ -67,7 +71,11 @@ async fn provider_delete(
     Path(id): Path<String>,
 ) -> StatusCode {
     provider.deletions.lock().unwrap().push(id);
-    StatusCode::NO_CONTENT
+    provider
+        .delete_status
+        .lock()
+        .unwrap()
+        .unwrap_or(StatusCode::NO_CONTENT)
 }
 
 async fn provider_list(State(provider): State<Arc<ServersCampFixture>>) -> Json<Value> {
@@ -91,6 +99,45 @@ async fn provider_list(State(provider): State<Arc<ServersCampFixture>>) -> Json<
         json!([])
     };
     Json(json!({"items": items}))
+}
+
+async fn provider_plans(State(provider): State<Arc<ServersCampFixture>>) -> Json<Value> {
+    Json(json!([{
+        "id": "fixture-plan",
+        "price_monthly": *provider.monthly_eur.lock().unwrap(),
+    }]))
+}
+
+async fn provider_stock(State(provider): State<Arc<ServersCampFixture>>) -> Json<Value> {
+    Json(json!({"items": {"fixture-plan": *provider.stock.lock().unwrap()}}))
+}
+
+async fn provider_summary(State(provider): State<Arc<ServersCampFixture>>) -> Json<Value> {
+    Json(json!({"paid_balance_eur": *provider.paid_balance.lock().unwrap()}))
+}
+
+fn serverscamp_source(job: &Job) -> Value {
+    json!({
+        "vps_uuid": SOURCE,
+        "name": "fixture-source",
+        "plan_id": job.plan,
+        "image": job.image,
+        "status": "running",
+        "ipv4": job.source.address,
+    })
+}
+
+fn record_original_dns(job: &mut Job) {
+    job.ws_domain = Some("edge.example.test".into());
+    job.suspended_record = Some(
+        serde_json::from_value(json!({
+            "id": "00000000000000000000000000000001",
+            "ip": job.source.address,
+            "ttl": 60,
+            "tags": [],
+        }))
+        .unwrap(),
+    );
 }
 
 async fn provider_create(
@@ -122,10 +169,20 @@ async fn fixture_provider_with(
     let provider = Arc::new(ServersCampFixture {
         visible_after_order,
         create_status,
+        monthly_eur: Mutex::new(1.50),
+        paid_balance: Mutex::new(10.0),
+        stock: Mutex::new("in"),
         ..Default::default()
     });
     let router = Router::new()
         .route("/vps", get(provider_list).post(provider_create))
+        .route("/vps/plans", get(provider_plans))
+        .route(
+            "/vps/images",
+            get(|| async { Json(json!([{"id": "fixture-image"}])) }),
+        )
+        .route("/vps/stock", get(provider_stock))
+        .route("/vps/summary", get(provider_summary))
         .route("/vps/{id}", get(provider_detail).delete(provider_delete))
         .with_state(Arc::clone(&provider));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -137,6 +194,7 @@ async fn fixture_provider_with(
 pub(super) fn queued_job() -> Job {
     let mut job = Job {
         automatic_route: None,
+        automatic_ports: Vec::new(),
         source_jump: None,
         source: Server {
             id: ServerId("fixture-edge".into()),
@@ -168,6 +226,7 @@ pub(super) fn queued_job() -> Job {
         bootstrap_key_fingerprint: None,
         name: String::new(),
         create_key: String::new(),
+        approved_purchase_key: None,
         first_request: None,
         wait_until: 0,
         candidate_vps: None,
@@ -183,6 +242,7 @@ pub(super) fn queued_job() -> Job {
         ssh_key: Some(SshKeyId::ServersCamp(42)),
         phase: Phase::Create,
         error: None,
+        restore_error: None,
         quota_blocked: false,
         ws_domain: None,
         dns_intent: false,
@@ -204,6 +264,13 @@ async fn lost_order_response_reconciles_after_restart_or_replays_identical_reque
         let path = dir.path().join("inventory.db");
         let inv = SqliteInventory::open(&path).await.unwrap();
         let mut job = queued_job();
+        job.first_request = None;
+        let source = serverscamp_source(&job);
+        provider
+            .details
+            .lock()
+            .unwrap()
+            .insert(SOURCE.into(), source.clone());
         let id = job.source.id.clone();
         inv.add_server(&job.source).await.unwrap();
         let mut row = ServersCampJob {
@@ -225,6 +292,32 @@ async fn lost_order_response_reconciles_after_restart_or_replays_identical_reque
         assert!(resumed.candidate_vps.is_none());
         assert_eq!(job.create_key, resumed.create_key);
         let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
+        *provider.monthly_eur.lock().unwrap() = 2.50;
+        if !visible_after_order {
+            let error = create(&state, &mut row, &mut resumed, &api)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("price changed"));
+            *provider.monthly_eur.lock().unwrap() = 1.50;
+
+            let mut unrelated = source.clone();
+            unrelated["image"] = json!("other-image");
+            provider
+                .details
+                .lock()
+                .unwrap()
+                .insert(SOURCE.into(), unrelated);
+            let error = create(&state, &mut row, &mut resumed, &api)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("confirm the original VPS"));
+            assert_eq!(provider.orders.lock().unwrap().len(), 1);
+            provider
+                .details
+                .lock()
+                .unwrap()
+                .insert(SOURCE.into(), source);
+        }
         create(&state, &mut row, &mut resumed, &api).await.unwrap();
         let persisted = decode(&state.inv.serverscamp_job(&id).await.unwrap().unwrap()).unwrap();
         assert!(persisted.phase == Phase::Wait);
@@ -291,6 +384,7 @@ async fn check_resumed_legacy_attempt(visible_after_order: bool) {
     let response = web::submit(
         State(state.clone()),
         Path(job.source.id.0.clone()),
+        HeaderMap::new(),
         format!("action=resume&attempt={legacy_key}"),
     )
     .await;
@@ -330,6 +424,10 @@ async fn check_resumed_legacy_attempt(visible_after_order: bool) {
         assert_eq!(reset.create_key, legacy_key);
         assert_eq!(reset.name, legacy_name);
         assert!(reset.first_request.is_some());
+        let mut reopened = reset.clone();
+        let error = reconcile_order(&mut reopened, &api).await.unwrap_err();
+        assert!(error.to_string().contains("truncated attempt name"));
+        assert!(reopened.candidate_vps.is_none());
     } else {
         result.unwrap();
         assert_ne!(reset.create_key, legacy_key);
@@ -340,29 +438,302 @@ async fn check_resumed_legacy_attempt(visible_after_order: bool) {
     writer.abort();
 }
 
+#[test]
+fn websocket_rollback_protects_an_intact_original_and_refuses_unrelated_dns() {
+    let original = Ipv4Addr::new(192, 0, 2, 10);
+    let candidate = Ipv4Addr::new(192, 0, 2, 11);
+    let unrelated = Ipv4Addr::new(192, 0, 2, 12);
+    assert!(original_dns_intact(Some(original), original, candidate, false).unwrap());
+    assert!(original_dns_intact(Some(original), original, candidate, true).is_err());
+    for delete_first in [false, true] {
+        assert!(!original_dns_intact(Some(candidate), original, candidate, delete_first).unwrap());
+        assert!(!original_dns_intact(None, original, candidate, delete_first).unwrap());
+        assert!(original_dns_intact(Some(unrelated), original, candidate, delete_first).is_err());
+    }
+}
+
+#[tokio::test]
+async fn legacy_automatic_jobs_without_saved_ports_cancel_before_the_first_provider_intent() {
+    let (api, provider) = fixture_provider(false).await;
+    for phase in [Phase::Preflight, Phase::Create, Phase::DeleteSource] {
+        let dir = tempdir().unwrap();
+        let mut job = queued_job();
+        job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+        job.phase = phase;
+        job.delete_first = phase != Phase::Create;
+        job.first_request = None;
+        let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+        if phase == Phase::DeleteSource {
+            row = persist(&state, &row, &job, true).await.unwrap();
+        }
+        assert!(!row.data.contains("automatic_ports"));
+        let mut resumed = decode(&row).unwrap();
+        advance(&state, &mut row, &mut resumed, &api).await.unwrap();
+        let saved = state
+            .inv
+            .serverscamp_job(&job.source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let cancelled = decode(&saved).unwrap();
+        assert!(cancelled.phase == Phase::Cancelled && !saved.active && !saved.held);
+        assert!(cancelled.first_request.is_none() && !cancelled.source_delete_intent);
+        assert!(cancelled.error.unwrap().contains("Fresh outage checks"));
+        assert!(provider.orders.lock().unwrap().is_empty());
+        assert!(provider.deletions.lock().unwrap().is_empty());
+        writer.abort();
+    }
+}
+
+#[tokio::test]
+async fn tick_releases_a_paused_legacy_start_for_fresh_outage_checks() {
+    let dir = tempdir().unwrap();
+    let mut job = queued_job();
+    job.source.id = ServerId("fixture-legacy-auto-start".into());
+    job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+    job.first_request = None;
+    job.error = Some("Previous pre-order check failed.".into());
+    let (state, _, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    tick(&state).await.unwrap();
+    let stored = state
+        .inv
+        .serverscamp_job(&job.source.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = decode(&stored).unwrap();
+    assert!(!stored.active && !stored.held && saved.phase == Phase::Cancelled);
+    assert!(saved.error.unwrap().contains("Fresh outage checks"));
+    writer.abort();
+}
+
+#[tokio::test]
+async fn legacy_automatic_order_can_still_reconcile_a_committed_attempt_without_ports() {
+    let (api, provider) = fixture_provider(true).await;
+    let dir = tempdir().unwrap();
+    let mut job = queued_job();
+    job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+    provider
+        .orders
+        .lock()
+        .unwrap()
+        .push((job.create_key.clone(), json!({"name": job.name})));
+    let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    let mut resumed = decode(&row).unwrap();
+    advance(&state, &mut row, &mut resumed, &api).await.unwrap();
+    let stored = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let saved = decode(&stored).unwrap();
+    assert!(saved.phase == Phase::Wait && saved.first_request == job.first_request);
+    assert_eq!(saved.candidate_vps.as_deref(), Some(CANDIDATE));
+    assert_eq!(provider.orders.lock().unwrap().len(), 1);
+    writer.abort();
+}
+
 #[tokio::test]
 async fn automatic_one_slot_order_uses_confirmed_removal_instead_of_rechecking_the_old_vps() {
     let (api, provider) = fixture_provider(false).await;
     let dir = tempdir().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
-        .await
-        .unwrap();
     let mut job = queued_job();
+    job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+    job.automatic_ports = vec![443, 8443];
+    job.delete_first = true;
+    job.source_delete_intent = true;
+    job.first_request = None;
+    job.phase = Phase::DeleteSource;
+    let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    let mut row = persist(&state, &row, &job, true).await.unwrap();
+    assert!(
+        delete_source(&state, &mut row, &api, &mut job)
+            .await
+            .unwrap()
+    );
+    assert!(provider.deletions.lock().unwrap().is_empty());
+    job.phase = Phase::Create;
+    row = persist(&state, &row, &job, true).await.unwrap();
+    create(&state, &mut row, &mut job, &api).await.unwrap();
+    assert_eq!(provider.orders.lock().unwrap().len(), 1);
+    assert!(job.phase == Phase::Create && job.first_request.is_some());
+
+    // Reproduce a persisted order from before automatic_ports was recorded.
+    // The provider still has no listing, so only the original key may replay.
+    let mut legacy = decode(&row).unwrap();
+    legacy.automatic_ports.clear();
+    row = persist(&state, &row, &legacy, true).await.unwrap();
+    let mut resumed = decode(&row).unwrap();
+    assert!(resumed.automatic_ports.is_empty() && !resumed.needs_purchase_approval());
+    create(&state, &mut row, &mut resumed, &api).await.unwrap();
+    let orders = provider.orders.lock().unwrap();
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[0].0, job.create_key);
+    assert_eq!(orders[0], orders[1]);
+    assert!(resumed.phase == Phase::Wait && resumed.source_delete_intent && row.held);
+    writer.abort();
+}
+
+#[tokio::test]
+async fn missing_ports_after_removal_require_a_deliberate_order_for_the_saved_attempt() {
+    let (api, provider) = fixture_provider(true).await;
+    let dir = tempdir().unwrap();
+    let mut job = queued_job();
+    job.source.id = ServerId("fixture-held-approval".into());
     job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
     job.delete_first = true;
     job.source_delete_intent = true;
-    inv.add_server(&job.source).await.unwrap();
-    let mut row = ServersCampJob {
-        server_id: job.source.id.clone(),
-        data: serde_json::to_string(&job).unwrap(),
-        active: true,
-        held: true,
-    };
-    assert!(inv.save_serverscamp_job(&row, None).await.unwrap());
-    let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
-    create(&state, &mut row, &mut job, &api).await.unwrap();
+    job.first_request = None;
+    job.phase = Phase::DeleteSource;
+    let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    let mut row = persist(&state, &row, &job, true).await.unwrap();
+    assert!(
+        delete_source(&state, &mut row, &api, &mut job)
+            .await
+            .unwrap()
+    );
+    assert!(provider.deletions.lock().unwrap().is_empty());
+    job.phase = Phase::Create;
+    row = persist(&state, &row, &job, true).await.unwrap();
+    assert!(!row.data.contains("automatic_ports") && !row.data.contains("approved_purchase_key"));
+
+    // Reload the legacy row, then run the same checks as the order worker.
+    let mut resumed = decode(&row).unwrap();
+    advance(&state, &mut row, &mut resumed, &api).await.unwrap();
+    tick(&state).await.unwrap();
+    let paused = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let saved = decode(&paused).unwrap();
+    assert!(paused.held && saved.source_delete_intent && saved.phase == Phase::Create);
+    assert!(saved.first_request.is_none() && saved.needs_purchase_approval());
+    assert_eq!(saved.error.as_deref(), Some(PURCHASE_APPROVAL_REQUIRED));
+    assert!(provider.orders.lock().unwrap().is_empty());
+
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", "vpnctl_lang=ru".parse().unwrap());
+    let response = web::view(State(state.clone()), Path(job.source.id.0.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    let page = std::str::from_utf8(&bytes).unwrap();
+    assert!(page.contains("Подтвердить платную замену"));
+    assert!(page.contains("Я разрешаю один платный заказ") && page.contains("€1.50"));
+    assert!(!page.contains(PURCHASE_APPROVAL_REQUIRED));
+    assert!(!page.contains("value=\"resume\"") && !page.contains("value=\"cancel\""));
+    let (_, form) = page.split_once("value=\"authorize-held-order\"").unwrap();
+    let (form, _) = form.split_once("</form>").unwrap();
+    assert!(form.contains(&job.create_key) && form.contains(&job.name));
+    assert!(
+        form.contains("type=\"checkbox\" name=\"resolution\" value=\"approve-purchase\" required")
+    );
+    assert!(!form.contains(" checked"));
+    let (_, fingerprint) = form
+        .split_once("name=\"plan_fingerprint\" value=\"")
+        .unwrap();
+    let (fingerprint, _) = fingerprint.split_once('"').unwrap();
+    let base = format!(
+        "action=authorize-held-order&attempt={}&attempt_name={}&plan_fingerprint={fingerprint}",
+        job.create_key, job.name,
+    );
+    let approval = format!("{base}&resolution=approve-purchase");
+    for body in [
+        format!("action=resume&attempt={}", job.create_key),
+        base.clone(),
+        format!("{base}&resolution=retry-expired"),
+        format!("{approval}&%72esolution=close-expired"),
+        format!("{approval}&resolution=approve-purchase"),
+        approval.replace(&job.create_key, "stale-attempt"),
+        approval.replace(&job.name, "different-name"),
+        approval.replace(fingerprint, "stale-quote"),
+    ] {
+        let response = web::submit(
+            State(state.clone()),
+            Path(job.source.id.0.clone()),
+            HeaderMap::new(),
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let unchanged = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    assert!(unchanged.held && unchanged.data == paused.data);
+    assert!(provider.orders.lock().unwrap().is_empty());
+
+    for expected in [StatusCode::SEE_OTHER, StatusCode::BAD_REQUEST] {
+        let response = web::submit(
+            State(state.clone()),
+            Path(job.source.id.0.clone()),
+            HeaderMap::new(),
+            approval.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), expected);
+    }
+    let mut approved = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let mut order = decode(&approved).unwrap();
+    assert!(approved.held && order.error.is_none() && order.first_request.is_none());
+    assert_eq!(
+        order.approved_purchase_key.as_deref(),
+        Some(job.create_key.as_str())
+    );
+    assert!(order.automatic_route.is_some() && order.automatic_ports.is_empty());
+    assert!(provider.orders.lock().unwrap().is_empty());
+    let mut different = order.clone();
+    reset_order(&mut different);
+    assert!(different.approved_purchase_key.is_none());
+    different
+        .approved_purchase_key
+        .clone_from(&order.approved_purchase_key);
+    assert!(different.needs_purchase_approval());
+
+    // Approval does not waive the live price, availability or binding checks.
+    *provider.monthly_eur.lock().unwrap() = 2.50;
+    let error = create(&state, &mut approved, &mut order, &api)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("price changed"));
+    *provider.monthly_eur.lock().unwrap() = 1.50;
+    *provider.stock.lock().unwrap() = "out";
+    let error = create(&state, &mut approved, &mut order, &api)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("out of stock"));
+    *provider.stock.lock().unwrap() = "in";
+    *provider.paid_balance.lock().unwrap() = 0.50;
+    let error = create(&state, &mut approved, &mut order, &api)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("enough balance"));
+    *provider.paid_balance.lock().unwrap() = 10.0;
+    let mut wrong_account = order.clone();
+    wrong_account.credential_id = "previous-fixture-credential".into();
+    let error = create(&state, &mut approved, &mut wrong_account, &api)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("provider credential changed"));
+    let mut drifted = order.clone();
+    drifted.source.address = "192.0.2.12".into();
+    let error = create(&state, &mut approved, &mut drifted, &api)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("original SSH endpoint changed"));
+    assert!(provider.orders.lock().unwrap().is_empty());
+    assert!(approved.held && order.first_request.is_none());
+
+    create(&state, &mut approved, &mut order, &api)
+        .await
+        .unwrap();
+    assert!(order.first_request.is_some() && order.approved_purchase_key.is_none());
     assert_eq!(provider.orders.lock().unwrap().len(), 1);
-    assert!(job.phase == Phase::Create);
+    // The provider accepted the request but its reply was lost. Reconcile
+    // from the saved order intent even though the old port set is unavailable.
+    let mut restarted = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let mut pending = decode(&restarted).unwrap();
+    create(&state, &mut restarted, &mut pending, &api)
+        .await
+        .unwrap();
+    assert!(pending.phase == Phase::Wait && restarted.held);
+    assert_eq!(pending.candidate_vps.as_deref(), Some(CANDIDATE));
+    let orders = provider.orders.lock().unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].0, job.create_key);
+    assert_eq!(orders[0].1["name"], job.name);
     writer.abort();
 }
 
@@ -373,6 +744,7 @@ async fn automatic_one_slot_stops_at_preflight_and_before_deletion_without_traff
         let dir = tempdir().unwrap();
         let mut job = queued_job();
         job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+        job.automatic_ports = vec![443];
         job.delete_first = true;
         job.first_request = None;
         job.phase = phase;
@@ -413,6 +785,282 @@ async fn automatic_one_slot_stops_at_preflight_and_before_deletion_without_traff
 }
 
 #[tokio::test]
+async fn automatic_first_delete_rechecks_provider_before_saving_the_intent() {
+    for (case, reason) in [
+        ("price", Some("price changed")),
+        ("stock", Some("out of stock")),
+        ("balance", Some("enough balance")),
+        ("identity", Some("source identity changed")),
+        ("stopped", Some("no longer running")),
+        ("revision", None),
+        ("current", None),
+        ("ambiguous", None),
+    ] {
+        let dir = tempdir().unwrap();
+        let (api, provider) = fixture_provider(false).await;
+        let mut job = queued_job();
+        job.phase = Phase::DeleteSource;
+        job.delete_first = true;
+        job.first_request = None;
+        job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
+        job.automatic_ports = vec![443];
+        if case == "price" {
+            record_original_dns(&mut job);
+        }
+        let mut source = serverscamp_source(&job);
+        provider
+            .details
+            .lock()
+            .unwrap()
+            .insert(SOURCE.into(), source.clone());
+        let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+        let mut row = persist(&state, &row, &job, true).await.unwrap();
+        let mut revision = state
+            .inv
+            .deploy_input_revision(&job.source.id)
+            .await
+            .unwrap();
+        check_source_ready_to_delete(&api, &job).await.unwrap();
+
+        // Change the wire response after the early check and before the final
+        // gate reached by the worker after probing the outage and dependents.
+        match case {
+            "price" => *provider.monthly_eur.lock().unwrap() = 2.50,
+            "stock" => *provider.stock.lock().unwrap() = "out",
+            "balance" => *provider.paid_balance.lock().unwrap() = 0.50,
+            "identity" => source["ipv4"] = json!("192.0.2.99"),
+            "stopped" => source["status"] = json!("stopped"),
+            "revision" => revision = "stale revision".into(),
+            "ambiguous" => {
+                *provider.delete_status.lock().unwrap() = Some(StatusCode::GATEWAY_TIMEOUT)
+            }
+            _ => {}
+        }
+        provider
+            .details
+            .lock()
+            .unwrap()
+            .insert(SOURCE.into(), source);
+        let result =
+            begin_source_deletion(&state, &mut row, &api, &mut job, &revision, vec![]).await;
+        if case == "ambiguous" {
+            assert!(result.unwrap_err().to_string().contains("HTTP 504"));
+            assert!(
+                begin_source_deletion(&state, &mut row, &api, &mut job, &revision, vec![])
+                    .await
+                    .is_err()
+            );
+        } else {
+            result.unwrap();
+        }
+        let saved_row = state
+            .inv
+            .serverscamp_job(&job.source.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = decode(&saved_row).unwrap();
+        if reason.is_some() || case == "revision" {
+            assert!(provider.deletions.lock().unwrap().is_empty(), "{case}");
+            if let Some(reason) = reason {
+                assert!(
+                    saved
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains(reason)),
+                    "{case}"
+                );
+            }
+            assert!(!saved.source_delete_intent, "{case}");
+            if case == "price" {
+                assert!(saved.phase == Phase::RestoreDns && saved_row.held);
+            } else {
+                assert!(saved.phase == Phase::Cancelled && !saved_row.held);
+            }
+        } else {
+            assert_eq!(*provider.deletions.lock().unwrap(), [SOURCE], "{case}");
+            assert!(saved.source_delete_intent && saved_row.held);
+            assert!(saved.phase == Phase::DeleteSource);
+        }
+        writer.abort();
+    }
+}
+
+#[tokio::test]
+async fn manual_quote_drift_after_dns_suspension_only_restores_before_deletion_intent() {
+    for concurrent_intent in [false, true] {
+        let dir = tempdir().unwrap();
+        let (api, provider) = fixture_provider(false).await;
+        let mut job = queued_job();
+        job.phase = Phase::DeleteSource;
+        job.delete_first = true;
+        job.first_request = None;
+        record_original_dns(&mut job);
+        provider
+            .details
+            .lock()
+            .unwrap()
+            .insert(SOURCE.into(), serverscamp_source(&job));
+        let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+        let mut row = persist(&state, &row, &job, true).await.unwrap();
+        let revision = state
+            .inv
+            .deploy_input_revision(&job.source.id)
+            .await
+            .unwrap();
+        check_source_ready_to_delete(&api, &job).await.unwrap();
+
+        // The final provider check runs after DNS withdrawal. A different
+        // worker may have committed deletion since we loaded this row.
+        if concurrent_intent {
+            let mut committed = job.clone();
+            committed.source_delete_intent = true;
+            save(&state, &row, &committed, true).await.unwrap();
+        }
+        *provider.monthly_eur.lock().unwrap() = 2.50;
+        let result =
+            begin_source_deletion(&state, &mut row, &api, &mut job, &revision, vec![]).await;
+        let mut stored = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+        let mut saved = decode(&stored).unwrap();
+        assert!(stored.held);
+        if concurrent_intent {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("changed by another operation")
+            );
+            assert!(saved.source_delete_intent && saved.phase == Phase::DeleteSource);
+            assert!(saved.error.is_none());
+            let error = delete_source(&state, &mut stored, &api, &mut saved)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("price changed"));
+            assert!(saved.source_delete_intent && saved.phase == Phase::DeleteSource);
+            assert!(
+                cancel_before_provider_mutation(&state, &stored, &mut saved)
+                    .await
+                    .is_err()
+            );
+        } else {
+            result.unwrap();
+            assert!(!saved.source_delete_intent && saved.phase == Phase::RestoreDns);
+            assert!(saved.error.unwrap().contains("price changed"));
+            assert!(saved.suspended_record.is_some());
+        }
+        assert!(provider.deletions.lock().unwrap().is_empty());
+        assert!(provider.orders.lock().unwrap().is_empty());
+        writer.abort();
+    }
+}
+
+#[tokio::test]
+async fn tick_recovers_a_paused_manual_dns_withdrawal_and_retries_despite_the_saved_error() {
+    let dir = tempdir().unwrap();
+    let mut job = queued_job();
+    job.source.id = ServerId("fixture-manual-dns-retry".into());
+    // Force a deterministic failure before any credential or network access.
+    job.source.hoster = "unsupported-fixture".into();
+    job.phase = Phase::DeleteSource;
+    job.delete_first = true;
+    job.first_request = None;
+    job.error = Some("The VPS price changed.".into());
+    record_original_dns(&mut job);
+    let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    save(&state, &row, &job, true).await.unwrap();
+    tick(&state).await.unwrap();
+    let row = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let restore = decode(&row).unwrap();
+    assert!(row.held && restore.phase == Phase::RestoreDns && restore.restore_error.is_none());
+    tick(&state).await.unwrap();
+    let row = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+    let retried = decode(&row).unwrap();
+    assert!(row.held && retried.phase == Phase::RestoreDns && !retried.source_delete_intent);
+    assert_eq!(retried.error, job.error);
+    assert!(
+        retried
+            .restore_error
+            .unwrap()
+            .contains("provider is unsupported")
+    );
+    writer.abort();
+}
+
+#[tokio::test]
+async fn resumed_manual_one_slot_delete_rechecks_the_quote_only_before_a_write() {
+    let dir = tempdir().unwrap();
+    let (api, provider) = fixture_provider(false).await;
+    let mut job = queued_job();
+    job.phase = Phase::DeleteSource;
+    job.delete_first = true;
+    job.source_delete_intent = true;
+    job.first_request = None;
+    let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    let mut row = persist(&state, &row, &job, true).await.unwrap();
+
+    for (status, price, stock, expected, writes) in [
+        (Some("running"), 2.50, "in", Err("price changed"), 0),
+        (Some("running"), 1.50, "out", Err("out of stock"), 0),
+        (Some("running"), 1.50, "in", Ok(false), 1),
+        (Some("stopped"), 1.50, "in", Ok(false), 1),
+        (Some("unpaid"), 1.50, "in", Err("One-slot deletion"), 0),
+        (Some("deleting"), 2.50, "out", Ok(false), 0),
+        (None, 2.50, "out", Ok(true), 0),
+    ] {
+        provider.deletions.lock().unwrap().clear();
+        *provider.monthly_eur.lock().unwrap() = price;
+        *provider.stock.lock().unwrap() = stock;
+        {
+            let mut details = provider.details.lock().unwrap();
+            if let Some(status) = status {
+                let mut source = serverscamp_source(&job);
+                source["status"] = json!(status);
+                details.insert(SOURCE.into(), source);
+            } else {
+                details.remove(SOURCE);
+            }
+        }
+        let mut resumed = decode(&row).unwrap();
+        let result = delete_source(&state, &mut row, &api, &mut resumed).await;
+        match expected {
+            Ok(removed) => assert_eq!(result.unwrap(), removed, "{status:?}"),
+            Err(message) => assert!(
+                result.unwrap_err().to_string().contains(message),
+                "{status:?}"
+            ),
+        }
+        let deletions = provider.deletions.lock().unwrap();
+        assert_eq!(deletions.len(), writes, "{status:?}");
+        assert!(deletions.iter().all(|id| id.as_str() == SOURCE));
+        assert!(row.held && decode(&row).unwrap().source_delete_intent);
+    }
+    writer.abort();
+}
+
+#[tokio::test]
+async fn serverscamp_parallel_retirement_does_not_need_a_purchase_quote() {
+    let dir = tempdir().unwrap();
+    let (api, provider) = fixture_provider(false).await;
+    let mut job = queued_job();
+    job.phase = Phase::Retire;
+    *provider.monthly_eur.lock().unwrap() = 2.50;
+    *provider.stock.lock().unwrap() = "out";
+    provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(SOURCE.into(), serverscamp_source(&job));
+    let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    assert!(
+        !delete_source(&state, &mut row, &api, &mut job)
+            .await
+            .unwrap()
+    );
+    assert_eq!(*provider.deletions.lock().unwrap(), [SOURCE]);
+    writer.abort();
+}
+
+#[tokio::test]
 async fn expired_order_requires_reconciliation_before_a_new_paid_request() {
     let (api, provider) = fixture_provider(false).await;
     let dir = tempdir().unwrap();
@@ -443,6 +1091,131 @@ async fn expired_order_requires_reconciliation_before_a_new_paid_request() {
             .held
     );
     writer.abort();
+}
+
+#[tokio::test]
+async fn expired_order_actions_require_the_exact_attempt_and_absence_confirmation() {
+    for held in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut job = queued_job();
+        job.source.id = ServerId("fixture-expired-resolution".into());
+        job.first_request = Some(Utc::now().timestamp() - CREATE_WINDOW - 1);
+        job.error = Some("Fixture needs reconciliation.".into());
+        job.delete_first = held;
+        job.source_delete_intent = held;
+        job.quota_blocked = true;
+        let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+        let row = persist(&state, &row, &job, held).await.unwrap();
+        let attempt = format!("attempt={}", job.create_key);
+        let name = format!("attempt_name={}", job.name);
+        let confirmation = format!("{attempt}&{name}&confirmed_absent=1");
+        let resolve = format!("action=resolve-expired&{confirmation}");
+        let mut cases = vec![
+            (resolve.clone(), "Choose an action"),
+            (format!("{resolve}&resolution=unknown"), "Choose an action"),
+            (
+                format!("{resolve}&resolution=retry-expired&resolution=close-expired"),
+                "Choose an action",
+            ),
+            (
+                format!("{resolve}&resolution=retry-expired&%72esolution=close-expired"),
+                "Choose an action",
+            ),
+            (
+                format!("action=retry-expired&{confirmation}"),
+                "Choose a replacement action",
+            ),
+            (
+                format!(
+                    "action=resolve-expired&attempt=stale&{name}&confirmed_absent=1&resolution=retry-expired"
+                ),
+                "attempt changed",
+            ),
+            (
+                format!(
+                    "action=resolve-expired&{attempt}&attempt_name=wrong&confirmed_absent=1&resolution=retry-expired"
+                ),
+                "exact saved order attempt name",
+            ),
+            (
+                format!("action=resolve-expired&{attempt}&{name}&resolution=retry-expired"),
+                "Confirm that the VPS is absent",
+            ),
+            (format!("action=one-slot&{attempt}"), "unavailable"),
+            (format!("action=resume&{attempt}"), "unavailable"),
+            (format!("action=cancel&{attempt}"), "unavailable"),
+        ];
+        if held {
+            cases.push((
+                format!("{resolve}&resolution=close-expired"),
+                "Choose an action",
+            ));
+        }
+        for (body, message) in cases {
+            let response = web::submit(
+                State(state.clone()),
+                Path(job.source.id.0.clone()),
+                HeaderMap::new(),
+                body,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let text = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&text).unwrap().contains(message),
+                "{message}"
+            );
+        }
+        let saved = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+        assert_eq!(saved.data, row.data);
+        assert_eq!(saved.held, held);
+        writer.abort();
+    }
+}
+
+#[tokio::test]
+async fn absence_errors_use_the_request_language_for_each_provider() {
+    for (provider, action) in [
+        ("serverscamp", "resolve-expired"),
+        ("clouding", "abandon-clouding"),
+        ("serverspace", "abandon-serverspace"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut job = queued_job();
+        job.source.id = ServerId(format!("fixture-{provider}-absence"));
+        job.source.hoster = provider.into();
+        job.first_request = Some(Utc::now().timestamp() - CREATE_WINDOW - 1);
+        let (state, row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", "vpnctl_lang=ru".parse().unwrap());
+        let response = web::submit(
+            State(state.clone()),
+            Path(job.source.id.0.clone()),
+            headers,
+            format!("action={action}&attempt={}", job.create_key),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&text).unwrap();
+        assert!(text.contains("Подтвердите отсутствие VPS"));
+        assert!(!text.contains("Serverspace"));
+        assert_eq!(
+            state
+                .inv
+                .active_serverscamp_job()
+                .await
+                .unwrap()
+                .unwrap()
+                .data,
+            row.data
+        );
+        writer.abort();
+    }
 }
 
 #[tokio::test]
@@ -484,16 +1257,7 @@ async fn recovered_one_slot_job_restores_dns_only_before_committing_deletion() {
     inv.add_server(&job.source).await.unwrap();
     job.first_request = None;
     job.automatic_route = Some(Ipv4Addr::new(198, 51, 100, 2));
-    job.ws_domain = Some("edge.example.test".into());
-    job.suspended_record = Some(
-        serde_json::from_value(json!({
-            "id": "00000000000000000000000000000001",
-            "ip": job.source.address,
-            "ttl": 60,
-            "tags": [],
-        }))
-        .unwrap(),
-    );
+    record_original_dns(&mut job);
     assert!(cancellation_phase(&job) == Phase::Cancelled);
     job.delete_first = true;
     job.phase = Phase::DeleteSource;
@@ -536,8 +1300,8 @@ async fn serverscamp_discard_checks_live_and_recorded_ipv4_ownership_and_require
     let mut job = queued_job();
     record_candidate(&mut job, CANDIDATE.into());
     let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
-    let owned_ip = Ipv4Addr::new(192, 0, 2, 11);
-    let free_ip = Ipv4Addr::new(192, 0, 2, 12);
+    let owned_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let free_ip = Ipv4Addr::new(93, 184, 216, 35);
     let mut other = job.source.clone();
     other.id = ServerId("other-node".into());
     other.address = owned_ip.to_string();
@@ -823,6 +1587,7 @@ async fn resume_clouding_removal(
     let response = web::submit(
         State(state.clone()),
         Path(job.source.id.0.clone()),
+        HeaderMap::new(),
         format!("action=resume&attempt={}", job.create_key),
     )
     .await;
@@ -913,6 +1678,12 @@ async fn clouding_lost_response_and_delayed_listing_do_not_repeat_paid_post_afte
     assert_eq!(job.first_request, Some(first_request));
 
     let mut listed = clouding_server(&job, CLOUDING_CANDIDATE, "192.0.2.11");
+    let mut unnamed = clouding_server(&job, CLOUDING_SOURCE, &job.source.address);
+    unnamed["name"] = json!("");
+    provider.lock().unwrap().list = vec![unnamed];
+    let error = create(&state, &mut row, &mut job, &api).await.unwrap_err();
+    assert!(error.to_string().contains("names of all listed VPS"));
+    assert!(job.candidate_vps.is_none());
     listed["volumeSizeGb"] = json!(10);
     provider.lock().unwrap().list = vec![listed.clone()];
     assert!(create(&state, &mut row, &mut job, &api).await.is_err());
@@ -1019,12 +1790,21 @@ async fn clouding_accepted_order_waits_for_detail_and_rejects_wrong_action_or_ca
             .contains("candidate settings changed")
     );
     candidate["publicPorts"][0]["firewalls"][0]["id"] = json!("fixtureFirewall");
+    provider.lock().unwrap().candidate = Some(candidate.clone());
+    assert!(
+        wait_for_candidate(&state, &row, &mut job, &api)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires a public IPv4")
+    );
+    candidate["publicPorts"][0]["ipAddress"] = json!("93.184.216.35");
     provider.lock().unwrap().candidate = Some(candidate);
     wait_for_candidate(&state, &row, &mut job, &api)
         .await
         .unwrap();
     assert!(job.phase == Phase::Stage);
-    assert_eq!(job.candidate_ip, Some(Ipv4Addr::new(192, 0, 2, 11)));
+    assert_eq!(job.candidate_ip, Some(Ipv4Addr::new(93, 184, 216, 35)));
     assert_eq!(provider.lock().unwrap().orders.len(), 1);
     writer.abort();
 }
@@ -1502,6 +2282,7 @@ async fn clouding_automatic_start_cancels_if_the_outage_cannot_be_confirmed() {
     let dir = tempdir().unwrap();
     let mut job = clouding_job();
     job.automatic_route = Some(Ipv4Addr::new(192, 0, 2, 10));
+    job.automatic_ports = vec![443];
     let (api, provider) = clouding_fixture(CloudingFixture::default()).await;
     let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
     state
