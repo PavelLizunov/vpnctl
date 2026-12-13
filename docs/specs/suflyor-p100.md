@@ -94,8 +94,9 @@ The body is capped at 256 KiB. Allowed top-level model parameters are
 `reasoning_effort`, `response_format`, `seed`, `service_tier`, `stop`,
 `stream_options`, `temperature`, `tool_choice`, `tools`, `top_logprobs`,
 `top_p`, `verbosity` and `web_search_options`. `messages` must be a non-empty
-array, `model` must match the configured model (missing is filled in), and
-`stream` must be a boolean. Both `max_tokens` and `max_completion_tokens` are
+array and `stream` must be a boolean. In pinned mode, the request's `model`
+must match the configured model when present. In active mode, the gateway
+fills in the selected model. Both `max_tokens` and `max_completion_tokens` are
 accepted, normalized to one `max_tokens` value (the smaller if both are
 present), reject zero/non-integers, and are clamped to 4096; if neither is
 present the default is 2048. `n` is accepted only as an integer and forced to
@@ -201,6 +202,31 @@ env variable. Probe timeout is 2 seconds; upstream connect timeout is 5 seconds.
 The server always calls `/health`, `/slots`, `/v1/models` and
 `/v1/chat/completions`; it never calls `/v1/slots` (that route returns 404 on
 the live P100).
+
+### Follow the running model
+
+To share a switchable P100 through Suflyor, configure the direct HTTP addresses
+of its model workers as a space-separated list. Leave `VPNCTLD_P100_LLAMA_URL`
+and `VPNCTLD_P100_MODEL` unset in this mode. Setting both modes disables routing.
+
+```sh
+VPNCTLD_P100_ACTIVE_LLAMA_URLS="http://127.0.0.1:18090 http://127.0.0.1:18091"
+```
+
+- Probe the workers directly. A status request must never start or replace a
+  model. Use direct worker listeners behind a private connection.
+- Status, connect and `/v1/models` report the uniquely identified loaded
+  model. Use a valid `/health` model ID or a single distinct `/v1/models` ID.
+  Multiple active workers or ambiguous identification produce `unknown`.
+  When every worker is offline or unloaded, status reports `offline`. The
+  model listing can report the selected model while its slot state is unknown.
+- Admission still allows one stream. Before sending a chat, check availability
+  again and dispatch to the selected worker. Replace a valid cached model ID in
+  the client body with the live model in this mode. Keep the existing account
+  authorization, token and pinned-mode behavior.
+- Verify a switch between two test workers, including status, connect, model
+  listing and chat with an existing token. Verify that two healthy workers or
+  zero loaded workers do not receive a chat request.
 
 Public ingress must route the `/api/v1/suflyor/p100/` prefix to vpnctld,
 preserve `Authorization`, `X-Vpnctl-Identity` and the trusted `X-Real-IP`, keep

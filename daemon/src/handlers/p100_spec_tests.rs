@@ -80,7 +80,7 @@ struct ChatRecord {
 }
 
 struct StrataInner {
-    health: Reply,
+    health: Mutex<Reply>,
     slots: Reply,
     models: Reply,
     chat: ChatMode,
@@ -204,7 +204,7 @@ impl StrataConfig {
 impl MockStrata {
     async fn start(config: StrataConfig) -> Self {
         let inner = Arc::new(StrataInner {
-            health: config.health,
+            health: Mutex::new(config.health),
             slots: config.slots,
             models: config.models,
             chat: config.chat,
@@ -229,6 +229,14 @@ impl MockStrata {
 
     fn base(&self) -> &str {
         &self.base
+    }
+
+    fn set_loaded(&self, model: &str, loaded: bool) {
+        *self.inner.health.lock().unwrap() = Reply::ok(json!({
+            "status": "ok",
+            "model": model,
+            "loaded": loaded,
+        }));
     }
 
     fn calls(&self) -> Vec<String> {
@@ -260,7 +268,7 @@ impl Drop for MockStrata {
 
 async fn strata_health(State(inner): State<Arc<StrataInner>>) -> Response {
     inner.calls.lock().unwrap().push("GET /health".to_owned());
-    json_reply(inner.health.clone())
+    json_reply(inner.health.lock().unwrap().clone())
 }
 
 async fn strata_slots(State(inner): State<Arc<StrataInner>>) -> Response {
@@ -461,6 +469,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(strata: StrataConfig) -> Self {
+        Self::with_p100(strata, |upstream| P100::for_tests(upstream.base(), MODEL)).await
+    }
+
+    async fn with_p100(
+        strata: StrataConfig,
+        make_p100: impl FnOnce(&MockStrata) -> Arc<P100>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let inventory = SqliteInventory::open(&directory.path().join("inventory.db"))
             .await
@@ -470,7 +485,7 @@ impl Fixture {
         let runtime = test_runtime(&telegram_api);
         let (mut state, writer) =
             crate::app::make_app_state_for_tests(inventory.clone(), test_registry());
-        let p100 = P100::for_tests(strata.base(), MODEL);
+        let p100 = make_p100(&strata);
         state.p100 = Arc::clone(&p100);
         let gateway = super::p100::router(state.clone());
         let telegram =
@@ -966,6 +981,86 @@ async fn status_reports_honest_capacity_for_each_upstream_signal() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn active_mode_follows_the_loaded_worker_using_the_same_client_token() {
+    const OTHER_MODEL: &str = "synthetic-second-model";
+    let other = MockStrata::start(StrataConfig::unloaded()).await;
+    let fixture = Fixture::with_p100(StrataConfig::available(), |upstream| {
+        let duplicate = format!("{}/", upstream.base());
+        P100::follow_active_for_tests(&[upstream.base(), &duplicate, other.base()])
+    })
+    .await;
+    let user = fixture.user(1, false).await;
+    let [(identity, credential), _] = credentials(&user);
+    let token = fixture.connect(identity, credential).await;
+    assert_eq!(status_body(&fixture, &user).await["model"], MODEL);
+    assert!(other.chat_calls().is_empty());
+
+    other.set_loaded(OTHER_MODEL, true);
+    let ambiguous = status_body(&fixture, &user).await;
+    assert_eq!(ambiguous["state"], "unknown");
+    assert_eq!(ambiguous["model"], "");
+    let mut invalid = chat_body(false);
+    invalid["backend"] = json!("synthetic-forbidden-backend");
+    let response = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(invalid),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let chat = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(chat_body(false)),
+        ))
+        .await;
+    assert_eq!(chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fixture.strata.chat_calls().is_empty());
+    assert!(other.chat_calls().is_empty());
+
+    fixture.strata.set_loaded(MODEL, false);
+    let status = status_body(&fixture, &user).await;
+    assert_eq!(status["state"], "available");
+    assert_eq!(status["model"], OTHER_MODEL);
+    let connect = fixture
+        .gateway(p100_request(CONNECT_PATH, identity, credential))
+        .await;
+    assert_eq!(connect.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(connect).await,
+        json!({"model": OTHER_MODEL, "access_token": token})
+    );
+    let models = fixture
+        .gateway(token_request(Method::GET, MODELS_PATH, &token, None))
+        .await;
+    assert_eq!(models.status(), StatusCode::OK);
+    assert_eq!(response_json(models).await["data"][0]["id"], OTHER_MODEL);
+    let chat = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(chat_body(false)),
+        ))
+        .await;
+    assert_eq!(chat.status(), StatusCode::OK);
+    assert_eq!(response_json(chat).await["model"], OTHER_MODEL);
+    assert!(fixture.strata.chat_calls().is_empty());
+    let sent = other.chat_calls();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["model"], OTHER_MODEL);
+
+    other.set_loaded(OTHER_MODEL, false);
+    let offline = status_body(&fixture, &user).await;
+    assert_eq!(offline["state"], "offline");
+    assert_eq!(offline["model"], "");
 }
 
 #[tokio::test]

@@ -32,6 +32,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 const URL_ENV: &str = "VPNCTLD_P100_LLAMA_URL";
+const ACTIVE_URLS_ENV: &str = "VPNCTLD_P100_ACTIVE_LLAMA_URLS";
 const MODEL_ENV: &str = "VPNCTLD_P100_MODEL";
 const KEY_FILE_ENV: &str = "VPNCTLD_P100_LLAMA_KEY_FILE";
 
@@ -277,10 +278,10 @@ async fn models(State(state): State<AppState>, request: Request) -> Response {
     {
         return openai_error(&error);
     }
-    let model = state.p100.model();
-    if model.is_empty() {
-        return openai_error(&P100Error::Offline);
-    }
+    let model = match state.p100.model().await {
+        Ok(model) => model,
+        Err(error) => return openai_error(&error),
+    };
     Json(ModelList {
         object: "list",
         data: vec![ModelCard {
