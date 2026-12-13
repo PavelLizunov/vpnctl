@@ -1003,7 +1003,7 @@ async fn active_mode_follows_the_loaded_worker_using_the_same_client_token() {
     assert_eq!(ambiguous["state"], "unknown");
     assert_eq!(ambiguous["model"], "");
     let mut invalid = chat_body(false);
-    invalid["upstream"] = json!("synthetic-forbidden-upstream");
+    invalid["backend"] = json!("synthetic-forbidden-backend");
     let response = fixture
         .gateway(token_request(
             Method::POST,

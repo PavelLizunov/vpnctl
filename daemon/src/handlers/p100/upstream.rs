@@ -229,20 +229,9 @@ impl P100 {
         if self.upstreams.is_empty() && self.pinned_model.is_none() {
             return Err(P100Error::Offline);
         }
-        let mut prepared = prepare_chat(body, self.pinned_model.as_deref())?;
+        let prepared = parse_chat(body, self.pinned_model.as_deref())?;
         let (admission, upstream, model) = self.admit().await?;
-        prepared
-            .body
-            .insert("model".to_owned(), Value::String(model.clone()));
-        if requires_reasoning_disabled(&model) {
-            prepared.body.insert(
-                "chat_template_kwargs".to_owned(),
-                json!({"enable_thinking": false}),
-            );
-            prepared
-                .body
-                .insert("reasoning_budget_tokens".to_owned(), json!(0));
-        }
+        let prepared = prepared.for_model(&model);
         let payload = serde_json::to_vec(&prepared.body).map_err(|_| P100Error::Invalid)?;
         let response = upstream.post("v1/chat/completions")?.body(payload);
         let response = tokio::time::timeout(self.timeouts.headers, response.send())
@@ -617,9 +606,25 @@ struct ModelEntry {
     id: String,
 }
 
-struct PreparedChat {
-    body: Map<String, Value>,
-    stream: bool,
+pub(super) struct PreparedChat {
+    pub(super) body: Map<String, Value>,
+    pub(super) stream: bool,
+}
+
+impl PreparedChat {
+    fn for_model(mut self, model: &str) -> Self {
+        self.body
+            .insert("model".to_owned(), Value::String(model.to_owned()));
+        if requires_reasoning_disabled(model) {
+            self.body.insert(
+                "chat_template_kwargs".to_owned(),
+                json!({"enable_thinking": false}),
+            );
+            self.body
+                .insert("reasoning_budget_tokens".to_owned(), json!(0));
+        }
+        self
+    }
 }
 
 const ALLOWED_FIELDS: &[&str] = &[
@@ -664,7 +669,12 @@ const FORBIDDEN_FIELDS: &[&str] = &[
     "url",
 ];
 
-fn prepare_chat(body: Value, pinned_model: Option<&str>) -> Result<PreparedChat, P100Error> {
+#[cfg(test)]
+pub(super) fn prepare_chat(body: Value, model: &str) -> Result<PreparedChat, P100Error> {
+    Ok(parse_chat(body, Some(model))?.for_model(model))
+}
+
+fn parse_chat(body: Value, pinned_model: Option<&str>) -> Result<PreparedChat, P100Error> {
     let Value::Object(mut object) = body else {
         return Err(P100Error::Invalid);
     };
