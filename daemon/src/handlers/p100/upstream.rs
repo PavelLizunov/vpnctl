@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,9 +9,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
-use super::{KEY_FILE_ENV, MODEL_ENV, P100Error, URL_ENV};
+use super::{ACTIVE_URLS_ENV, KEY_FILE_ENV, MODEL_ENV, P100Error, URL_ENV};
 use serde::Serialize;
 
 pub(super) const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 2048;
@@ -86,8 +88,8 @@ pub(super) enum ChatOutcome {
 }
 
 pub(crate) struct P100 {
-    upstream: Option<Upstream>,
-    model: Option<String>,
+    upstreams: Vec<Upstream>,
+    pinned_model: Option<String>,
     admission: Arc<Semaphore>,
     timeouts: Timeouts,
 }
@@ -95,8 +97,8 @@ pub(crate) struct P100 {
 impl std::fmt::Debug for P100 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("P100")
-            .field("configured", &self.upstream.is_some())
-            .field("model", &self.model)
+            .field("upstream_count", &self.upstreams.len())
+            .field("pinned_model", &self.pinned_model)
             .field("available_permits", &self.admission.available_permits())
             .finish()
     }
@@ -105,69 +107,90 @@ impl std::fmt::Debug for P100 {
 impl P100 {
     pub(crate) fn from_env() -> Arc<Self> {
         let url = env_nonempty(URL_ENV);
-        let model = env_nonempty(MODEL_ENV);
+        let active_urls = env_nonempty(ACTIVE_URLS_ENV);
+        let pinned_model = env_nonempty(MODEL_ENV);
         let key_path = env_nonempty(KEY_FILE_ENV);
-        if url.is_none() && model.is_none() && key_path.is_none() {
+        if url.is_none() && active_urls.is_none() && pinned_model.is_none() && key_path.is_none() {
             return Self::disabled();
         }
-        let Some(url) = url else {
-            tracing::warn!("P100 is disabled: {} is missing", URL_ENV);
-            return Arc::new(Self {
-                upstream: None,
-                model,
-                admission: Arc::new(Semaphore::new(1)),
-                timeouts: Timeouts::default(),
-            });
-        };
-        let Some(model) = model else {
-            tracing::warn!("P100 is disabled: {} is missing", MODEL_ENV);
-            return Self::disabled();
+        let urls: Vec<&str> = match (
+            active_urls.as_deref(),
+            url.as_deref(),
+            pinned_model.as_deref(),
+        ) {
+            (Some(urls), None, None) => urls.split_ascii_whitespace().collect(),
+            (Some(_), _, _) => {
+                tracing::warn!(
+                    "P100 is disabled: {} conflicts with the pinned upstream settings",
+                    ACTIVE_URLS_ENV
+                );
+                return Self::new(Vec::new(), pinned_model, Timeouts::default());
+            }
+            (None, Some(url), Some(model)) if is_valid_model(model) => vec![url],
+            (None, None, _) => {
+                tracing::warn!("P100 is disabled: {} is missing", URL_ENV);
+                return Self::new(Vec::new(), pinned_model, Timeouts::default());
+            }
+            (None, Some(_), _) => {
+                tracing::warn!("P100 is disabled: {} is missing or invalid", MODEL_ENV);
+                return Self::new(Vec::new(), pinned_model, Timeouts::default());
+            }
         };
         let key = match key_path {
-            Some(path) => match std::fs::read_to_string(&path) {
+            Some(path) => match std::fs::read_to_string(path) {
                 Ok(key) => Some(Zeroizing::new(key)),
                 Err(_) => {
                     tracing::warn!("P100 is disabled: {} is unreadable", KEY_FILE_ENV);
-                    return Arc::new(Self {
-                        upstream: None,
-                        model: Some(model),
-                        admission: Arc::new(Semaphore::new(1)),
-                        timeouts: Timeouts::default(),
-                    });
+                    return Self::new(Vec::new(), pinned_model, Timeouts::default());
                 }
             },
             None => None,
         };
-        match Upstream::new(&url, &model, key.as_ref().map(|key| key.as_str().trim())) {
-            Ok(upstream) => Arc::new(Self {
-                upstream: Some(upstream),
-                model: Some(model),
-                admission: Arc::new(Semaphore::new(1)),
-                timeouts: Timeouts::default(),
-            }),
+        let authorization = key.as_ref().map(|key| key.as_str().trim());
+        match urls
+            .into_iter()
+            .map(|url| Upstream::new(url, authorization))
+            .collect::<anyhow::Result<Vec<_>>>()
+        {
+            Ok(upstreams) => Self::new(upstreams, pinned_model, Timeouts::default()),
             Err(_) => {
                 tracing::warn!("P100 is disabled: upstream settings are invalid");
-                Arc::new(Self {
-                    upstream: None,
-                    model: Some(model),
-                    admission: Arc::new(Semaphore::new(1)),
-                    timeouts: Timeouts::default(),
-                })
+                Self::new(Vec::new(), pinned_model, Timeouts::default())
             }
         }
     }
 
-    pub(crate) fn disabled() -> Arc<Self> {
+    fn new(
+        mut upstreams: Vec<Upstream>,
+        pinned_model: Option<String>,
+        timeouts: Timeouts,
+    ) -> Arc<Self> {
+        let mut urls = HashSet::new();
+        upstreams.retain(|upstream| urls.insert(upstream.base.clone()));
         Arc::new(Self {
-            upstream: None,
-            model: None,
+            upstreams,
+            pinned_model,
             admission: Arc::new(Semaphore::new(1)),
-            timeouts: Timeouts::default(),
+            timeouts,
         })
     }
 
-    pub(super) fn model(&self) -> String {
-        self.model.clone().unwrap_or_default()
+    pub(crate) fn disabled() -> Arc<Self> {
+        Self::new(Vec::new(), None, Timeouts::default())
+    }
+
+    pub(super) async fn model(&self) -> Result<String, P100Error> {
+        if let Some(model) = &self.pinned_model {
+            return Ok(model.clone());
+        }
+        let (capacity, upstream) = self.probe().await;
+        if upstream.is_some() {
+            return Ok(capacity.model);
+        }
+        match capacity.state {
+            CapacityState::Offline => Err(P100Error::Offline),
+            _ => Err(P100Error::Unknown),
+        }
     }
 
     pub(super) fn sse_idle_timeout(&self) -> Duration {
@@ -176,35 +199,50 @@ impl P100 {
 
     /// Combine the live upstream slot signal with the local admission slot.
     pub(super) async fn capacity(&self) -> Capacity {
-        let mut capacity = self.probe().await;
+        let (mut capacity, _) = self.probe().await;
         if capacity.state == CapacityState::Available && self.admission.available_permits() == 0 {
             capacity.state = CapacityState::Busy;
         }
         capacity
     }
 
-    /// Atomically reserve the single local slot, then confirm the upstream slot
-    /// is freshly idle. The permit is released on error and returned on success.
-    async fn admit(&self) -> Result<Admission, P100Error> {
-        if self.upstream.is_none() {
+    /// Hold the single admission permit while rechecking which upstream is ready.
+    async fn admit(&self) -> Result<(Admission, &Upstream, String), P100Error> {
+        if self.upstreams.is_empty() {
             return Err(P100Error::Offline);
         }
         let permit = Arc::clone(&self.admission)
             .try_acquire_owned()
             .map_err(|_| P100Error::Busy)?;
-        let capacity = self.probe().await;
-        match capacity.state {
-            CapacityState::Available => Ok(Admission { _permit: permit }),
-            CapacityState::Busy => Err(P100Error::Busy),
-            CapacityState::Offline => Err(P100Error::Offline),
-            CapacityState::Unknown => Err(P100Error::Unknown),
+        let (capacity, upstream) = self.probe().await;
+        match (capacity.state, upstream) {
+            (CapacityState::Available, Some(upstream)) => {
+                Ok((Admission { _permit: permit }, upstream, capacity.model))
+            }
+            (CapacityState::Busy, _) => Err(P100Error::Busy),
+            (CapacityState::Offline, _) => Err(P100Error::Offline),
+            _ => Err(P100Error::Unknown),
         }
     }
 
     pub(super) async fn chat(&self, body: Value) -> Result<ChatOutcome, P100Error> {
-        let prepared = prepare_chat(body, &self.model())?;
-        let admission = self.admit().await?;
-        let upstream = self.upstream.as_ref().ok_or(P100Error::Offline)?;
+        if self.upstreams.is_empty() && self.pinned_model.is_none() {
+            return Err(P100Error::Offline);
+        }
+        let mut prepared = prepare_chat(body, self.pinned_model.as_deref())?;
+        let (admission, upstream, model) = self.admit().await?;
+        prepared
+            .body
+            .insert("model".to_owned(), Value::String(model.clone()));
+        if requires_reasoning_disabled(&model) {
+            prepared.body.insert(
+                "chat_template_kwargs".to_owned(),
+                json!({"enable_thinking": false}),
+            );
+            prepared
+                .body
+                .insert("reasoning_budget_tokens".to_owned(), json!(0));
+        }
         let payload = serde_json::to_vec(&prepared.body).map_err(|_| P100Error::Invalid)?;
         let response = upstream.post("v1/chat/completions")?.body(payload);
         let response = tokio::time::timeout(self.timeouts.headers, response.send())
@@ -239,7 +277,7 @@ impl P100 {
                 serde_json::from_slice(&bytes).map_err(|_| P100Error::Upstream)?;
             match &mut value {
                 Value::Object(map) => {
-                    map.insert("model".to_owned(), Value::String(self.model()));
+                    map.insert("model".to_owned(), Value::String(model));
                 }
                 _ => return Err(P100Error::Upstream),
             }
@@ -248,105 +286,50 @@ impl P100 {
         }
     }
 
-    async fn probe(&self) -> Capacity {
-        let expected = self.model();
-        let Some(upstream) = &self.upstream else {
-            return Capacity {
-                state: CapacityState::Offline,
-                model: expected,
-            };
-        };
-        let (health, slots) = tokio::join!(upstream.health(), upstream.slots());
-        let health = match health {
-            Ok(health) => health,
-            Err(FetchError::Invalid) => {
-                return Capacity {
-                    state: CapacityState::Unknown,
-                    model: expected,
-                };
-            }
-            Err(FetchError::Transport | FetchError::Status) => {
-                return Capacity {
-                    state: CapacityState::Offline,
-                    model: expected,
-                };
-            }
-        };
-        let observed = health
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| is_valid_model(model))
-            .map(str::to_owned);
-        match health.status.as_deref() {
-            Some("ok") => {}
-            Some(_) => {
-                return Capacity {
-                    state: CapacityState::Offline,
-                    model: observed.unwrap_or(expected),
-                };
-            }
-            None => {
-                return Capacity {
-                    state: CapacityState::Unknown,
-                    model: observed.unwrap_or(expected),
-                };
-            }
+    async fn probe(&self) -> (Capacity, Option<&Upstream>) {
+        if let (Some(expected), [upstream]) =
+            (self.pinned_model.as_deref(), self.upstreams.as_slice())
+        {
+            return (upstream.probe(Some(expected)).await, Some(upstream));
         }
-        if health.loaded == Some(false) {
-            return Capacity {
-                state: CapacityState::Offline,
-                model: observed.unwrap_or(expected),
-            };
+        let mut probes = JoinSet::new();
+        for (index, upstream) in self.upstreams.iter().cloned().enumerate() {
+            probes.spawn(async move { (index, upstream.probe(None).await) });
         }
-        let model = match observed {
-            Some(model) => model,
-            None => match upstream.models().await {
-                Ok(Some(model)) => model,
-                Ok(None) | Err(_) => {
-                    return Capacity {
+        let mut active = None;
+        while let Some(result) = probes.join_next().await {
+            let Ok((index, capacity)) = result else {
+                return (
+                    Capacity {
                         state: CapacityState::Unknown,
-                        model: expected,
-                    };
-                }
-            },
-        };
-        if model != upstream.model {
-            return Capacity {
-                state: CapacityState::Offline,
-                model,
+                        model: String::new(),
+                    },
+                    None,
+                );
             };
-        }
-        let slots = match slots {
-            Ok(slots) if !slots.is_empty() => slots,
-            Ok(_) | Err(_) => {
-                return Capacity {
-                    state: CapacityState::Unknown,
-                    model,
-                };
+            if capacity.state == CapacityState::Offline {
+                continue;
             }
-        };
-        let mut processing = false;
-        for slot in slots {
-            match slot.is_processing {
-                Some(true) => processing = true,
-                Some(false) => {}
-                None => {
-                    return Capacity {
+            if active.is_some() || capacity.model.is_empty() {
+                return (
+                    Capacity {
                         state: CapacityState::Unknown,
-                        model,
-                    };
-                }
+                        model: String::new(),
+                    },
+                    None,
+                );
             }
+            active = Some((capacity, self.upstreams.get(index)));
         }
-        Capacity {
-            state: if processing {
-                CapacityState::Busy
-            } else {
-                CapacityState::Available
-            },
-            model,
-        }
+        active.unwrap_or_else(|| {
+            (
+                Capacity {
+                    state: CapacityState::Offline,
+                    model: self.pinned_model.clone().unwrap_or_default(),
+                },
+                None,
+            )
+        })
     }
 }
 
@@ -361,24 +344,23 @@ fn is_valid_model(model: &str) -> bool {
     !model.is_empty() && model.len() <= 128 && model.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+#[derive(Clone)]
 struct Upstream {
     base: Url,
     client: Client,
-    model: String,
     authorization: Option<HeaderValue>,
 }
 
 impl std::fmt::Debug for Upstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Upstream")
-            .field("model", &self.model)
             .field("authorized", &self.authorization.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Upstream {
-    fn new(raw: &str, model: &str, key: Option<&str>) -> anyhow::Result<Self> {
+    fn new(raw: &str, key: Option<&str>) -> anyhow::Result<Self> {
         let mut base = Url::parse(raw)?;
         anyhow::ensure!(
             matches!(base.scheme(), "http" | "https")
@@ -393,7 +375,6 @@ impl Upstream {
         if base.path().is_empty() {
             base.set_path("/");
         }
-        anyhow::ensure!(is_valid_model(model), "invalid P100 model");
         let authorization = match key {
             Some(key) => {
                 anyhow::ensure!(
@@ -416,7 +397,6 @@ impl Upstream {
         Ok(Self {
             base,
             client,
-            model: model.to_owned(),
             authorization,
         })
     }
@@ -453,6 +433,106 @@ impl Upstream {
         Ok(request)
     }
 
+    async fn probe(&self, expected: Option<&str>) -> Capacity {
+        let (health, slots) = tokio::join!(self.health(), self.slots());
+        let health = match health {
+            Ok(health) => health,
+            Err(FetchError::Invalid) => {
+                return Capacity {
+                    state: CapacityState::Unknown,
+                    model: expected.unwrap_or_default().to_owned(),
+                };
+            }
+            Err(FetchError::Transport | FetchError::Status) => {
+                return Capacity {
+                    state: CapacityState::Offline,
+                    model: expected.unwrap_or_default().to_owned(),
+                };
+            }
+        };
+        let observed = health
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| is_valid_model(model))
+            .map(str::to_owned);
+        match health.status.as_deref() {
+            Some("ok") => {}
+            Some(_) => {
+                return Capacity {
+                    state: CapacityState::Offline,
+                    model: expected
+                        .map(|expected| observed.unwrap_or_else(|| expected.to_owned()))
+                        .unwrap_or_default(),
+                };
+            }
+            None => {
+                return Capacity {
+                    state: CapacityState::Unknown,
+                    model: expected
+                        .map(|expected| observed.unwrap_or_else(|| expected.to_owned()))
+                        .unwrap_or_default(),
+                };
+            }
+        }
+        if health.loaded == Some(false) {
+            return Capacity {
+                state: CapacityState::Offline,
+                model: expected
+                    .map(|expected| observed.unwrap_or_else(|| expected.to_owned()))
+                    .unwrap_or_default(),
+            };
+        }
+        let model = match observed {
+            Some(model) => model,
+            None => match self.models(expected).await {
+                Ok(Some(model)) => model,
+                Ok(None) | Err(_) => {
+                    return Capacity {
+                        state: CapacityState::Unknown,
+                        model: expected.unwrap_or_default().to_owned(),
+                    };
+                }
+            },
+        };
+        if expected.is_some_and(|expected| model != expected) {
+            return Capacity {
+                state: CapacityState::Offline,
+                model,
+            };
+        }
+        let slots = match slots {
+            Ok(slots) if !slots.is_empty() => slots,
+            Ok(_) | Err(_) => {
+                return Capacity {
+                    state: CapacityState::Unknown,
+                    model,
+                };
+            }
+        };
+        let mut processing = false;
+        for slot in slots {
+            match slot.is_processing {
+                Some(true) => processing = true,
+                Some(false) => {}
+                None => {
+                    return Capacity {
+                        state: CapacityState::Unknown,
+                        model,
+                    };
+                }
+            }
+        }
+        Capacity {
+            state: if processing {
+                CapacityState::Busy
+            } else {
+                CapacityState::Available
+            },
+            model,
+        }
+    }
+
     async fn health(&self) -> Result<HealthPayload, FetchError> {
         self.fetch_json("health").await
     }
@@ -461,7 +541,7 @@ impl Upstream {
         self.fetch_json("slots").await
     }
 
-    async fn models(&self) -> Result<Option<String>, FetchError> {
+    async fn models(&self, expected: Option<&str>) -> Result<Option<String>, FetchError> {
         let payload: ModelsPayload = self.fetch_json("v1/models").await?;
         let mut fallback = None;
         for entry in payload.data {
@@ -469,8 +549,11 @@ impl Upstream {
             if !is_valid_model(model) {
                 continue;
             }
-            if model == self.model.as_str() {
+            if Some(model) == expected {
                 return Ok(Some(model.to_owned()));
+            }
+            if expected.is_none() && fallback.as_deref().is_some_and(|first| first != model) {
+                return Ok(None);
             }
             if fallback.is_none() {
                 fallback = Some(model.to_owned());
@@ -534,9 +617,9 @@ struct ModelEntry {
     id: String,
 }
 
-pub(super) struct PreparedChat {
-    pub(super) body: Value,
-    pub(super) stream: bool,
+struct PreparedChat {
+    body: Map<String, Value>,
+    stream: bool,
 }
 
 const ALLOWED_FIELDS: &[&str] = &[
@@ -581,10 +664,7 @@ const FORBIDDEN_FIELDS: &[&str] = &[
     "url",
 ];
 
-pub(super) fn prepare_chat(body: Value, expected_model: &str) -> Result<PreparedChat, P100Error> {
-    if expected_model.is_empty() {
-        return Err(P100Error::Offline);
-    }
+fn prepare_chat(body: Value, pinned_model: Option<&str>) -> Result<PreparedChat, P100Error> {
     let Value::Object(mut object) = body else {
         return Err(P100Error::Invalid);
     };
@@ -603,8 +683,10 @@ pub(super) fn prepare_chat(body: Value, expected_model: &str) -> Result<Prepared
     }
     if let Some(value) = object.remove("model") {
         let model = value.as_str().ok_or(P100Error::Invalid)?;
-        if model != expected_model {
-            return Err(P100Error::ModelNotAvailable);
+        match pinned_model {
+            Some(expected) if model != expected => return Err(P100Error::ModelNotAvailable),
+            None if !is_valid_model(model) => return Err(P100Error::Invalid),
+            _ => {}
         }
     }
     let stream = match object.remove("stream") {
@@ -634,7 +716,6 @@ pub(super) fn prepare_chat(body: Value, expected_model: &str) -> Result<Prepared
             prepared.insert((*field).to_owned(), value);
         }
     }
-    prepared.insert("model".to_owned(), Value::String(expected_model.to_owned()));
     prepared.insert("messages".to_owned(), messages);
     prepared.insert("stream".to_owned(), Value::Bool(stream));
     prepared.insert(
@@ -644,15 +725,8 @@ pub(super) fn prepare_chat(body: Value, expected_model: &str) -> Result<Prepared
     if force_n_one {
         prepared.insert("n".to_owned(), json!(1));
     }
-    if requires_reasoning_disabled(expected_model) {
-        prepared.insert(
-            "chat_template_kwargs".to_owned(),
-            json!({"enable_thinking": false}),
-        );
-        prepared.insert("reasoning_budget_tokens".to_owned(), json!(0));
-    }
     Ok(PreparedChat {
-        body: Value::Object(prepared),
+        body: prepared,
         stream,
     })
 }
@@ -722,17 +796,27 @@ impl P100 {
         nonstream: Duration,
         sse_idle: Duration,
     ) -> Arc<Self> {
-        match Upstream::new(base, model, None) {
-            Ok(upstream) => Arc::new(Self {
-                upstream: Some(upstream),
-                model: Some(model.to_owned()),
-                admission: Arc::new(Semaphore::new(1)),
-                timeouts: Timeouts {
+        match Upstream::new(base, None) {
+            Ok(upstream) => Self::new(
+                vec![upstream],
+                Some(model.to_owned()),
+                Timeouts {
                     headers,
                     nonstream,
                     sse_idle,
                 },
-            }),
+            ),
+            Err(_) => Self::disabled(),
+        }
+    }
+
+    pub(crate) fn follow_active_for_tests(urls: &[&str]) -> Arc<Self> {
+        let upstreams = urls
+            .iter()
+            .map(|url| Upstream::new(url, None))
+            .collect::<anyhow::Result<Vec<_>>>();
+        match upstreams {
+            Ok(upstreams) => Self::new(upstreams, None, Timeouts::default()),
             Err(_) => Self::disabled(),
         }
     }
