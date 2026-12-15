@@ -913,3 +913,197 @@ async fn omitted_target_name_collision_keeps_direct_subscription_byte_equal() {
         );
     }
 }
+
+const TEST_IPV6: &str = "2abc:abcd:1234::5";
+
+async fn ipv6_revision(state: &AppState) -> String {
+    let (status, page) = get_sub_at(state.clone(), "/admin/servers/s5/setup", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = String::from_utf8(page).unwrap();
+    page.split_once("action=\"/admin/servers/s5/direct-ipv6\"")
+        .unwrap()
+        .1
+        .split_once("name=\"revision\" value=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .to_owned()
+}
+
+async fn save_ipv6(state: &AppState, revision: &str, address: &str) -> StatusCode {
+    let request = Request::post("/admin/servers/s5/direct-ipv6")
+        .header("host", "localhost")
+        .header("origin", "http://localhost")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("revision={revision}&address={address}")))
+        .unwrap();
+    router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn direct_ipv6_changes_only_the_eligible_reality_profile_byte_equal() {
+    for format in ["", "?format=sing-box", "?format=mihomo"] {
+        let dir = TempDir::new().unwrap();
+        let (state, token, _writer) = seed(&dir, true).await;
+        let sid = ServerId("s5".into());
+        state
+            .inv
+            .set_server_auto_suppress(&sid, true)
+            .await
+            .unwrap();
+        state.inv.set_server_suppressed(&sid, true).await.unwrap();
+        let path = format!("/sub/{token}{format}");
+        let fetch = async || {
+            let (status, body) = get_sub_at(state.clone(), &path, None).await;
+            assert_eq!(status, StatusCode::OK);
+            body
+        };
+        let before = fetch().await;
+        let legacy = get_sub(state.clone(), &token, Some("v2rayN/6.62")).await;
+        let deploy = state.inv.deploy_input_revision(&sid).await.unwrap();
+        let old = ipv6_revision(&state).await;
+        assert_eq!(
+            save_ipv6(&state, &old, TEST_IPV6).await,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(save_ipv6(&state, &old, "").await, StatusCode::CONFLICT);
+        let current = ipv6_revision(&state).await;
+        assert_eq!(
+            save_ipv6(&state, &current, TEST_IPV6).await,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            state
+                .inv
+                .recent_audit(20)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|e| e.action == "server.direct_ipv6.set")
+                .count(),
+            1
+        );
+        assert_eq!(state.inv.deploy_input_revision(&sid).await.unwrap(), deploy);
+        assert_eq!(
+            get_sub(state.clone(), &token, Some("v2rayN/6.62")).await,
+            legacy
+        );
+        let after = fetch().await;
+        let name = "S5 IPv6 VLESS ~alice";
+        if format == "?format=mihomo" {
+            let mut expected: Value =
+                serde_saphyr::from_str(std::str::from_utf8(&before).unwrap()).unwrap();
+            let mut direct = expected["proxies"][1].clone();
+            assert_eq!(
+                direct
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("dialer-proxy")
+                    .unwrap(),
+                "Iceland VLESS ~alice"
+            );
+            direct["server"] = TEST_IPV6.into();
+            direct["name"] = name.into();
+            expected["proxies"].as_array_mut().unwrap().push(direct);
+            expected["proxy-groups"][0]["proxies"]
+                .as_array_mut()
+                .unwrap()
+                .push(name.into());
+            let actual: Value =
+                serde_saphyr::from_str(std::str::from_utf8(&after).unwrap()).unwrap();
+            assert_eq!(actual, expected);
+        } else {
+            let mut expected: Value = serde_json::from_slice(&before).unwrap();
+            let mut direct = expected["outbounds"][2].clone();
+            assert_eq!(
+                direct.as_object_mut().unwrap().remove("detour").unwrap(),
+                "Iceland VLESS ~alice"
+            );
+            direct["server"] = TEST_IPV6.into();
+            direct["tag"] = name.into();
+            expected["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .insert(3, direct);
+            expected["outbounds"][0]["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .push(name.into());
+            assert_eq!(after, serde_json::to_vec(&expected).unwrap());
+        }
+        assert_eq!(save_ipv6(&state, &current, "").await, StatusCode::SEE_OTHER);
+        assert_eq!(fetch().await, before);
+    }
+}
+
+#[tokio::test]
+async fn direct_ipv6_rejects_invalid_addresses_and_never_bypasses_entry_or_visibility() {
+    let dir = TempDir::new().unwrap();
+    let (state, token, _writer) = seed(&dir, true).await;
+    let revision = ipv6_revision(&state).await;
+    for bad in [
+        "::",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "2001:db8::5",
+        "2002::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "192.0.2.3",
+        "bad",
+        "2abc::1&%61ddress=",
+    ] {
+        assert_eq!(
+            save_ipv6(&state, &revision, bad).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        save_ipv6(&state, &revision, TEST_IPV6).await,
+        StatusCode::SEE_OTHER
+    );
+    let sid = ServerId("s5".into());
+    let entry = ServerId("is".into());
+    let pid = ProtocolId("vless+reality".into());
+    let assert_omitted = async || {
+        let (status, body) = get_sub(state.clone(), &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8(body).unwrap();
+        assert!(!text.contains(TEST_IPV6) && !text.contains("198.51.100.50"));
+    };
+    state
+        .inv
+        .set_server_protocol_hidden(&sid, &pid, true)
+        .await
+        .unwrap();
+    assert_omitted().await;
+    state
+        .inv
+        .set_server_protocol_hidden(&sid, &pid, false)
+        .await
+        .unwrap();
+    state
+        .inv
+        .revoke(&UserId("alice".into()), &entry)
+        .await
+        .unwrap();
+    assert_omitted().await;
+    state
+        .inv
+        .set_client_detour_via_as("test", &sid, None)
+        .await
+        .unwrap();
+    state
+        .inv
+        .set_client_detour_via_as("test", &sid, Some(&entry))
+        .await
+        .unwrap();
+    assert_eq!(ipv6_revision(&state).await, revision);
+}

@@ -5,6 +5,7 @@ mod audit;
 mod base;
 mod boosty;
 mod corp;
+pub mod direct_ipv6;
 mod health;
 mod models;
 mod p100;

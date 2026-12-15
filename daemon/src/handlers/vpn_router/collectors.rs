@@ -61,6 +61,15 @@ fn vless_reality_keys(input: &SubscriptionServer) -> Option<(&str, &str)> {
 }
 
 fn vless_base_uri(input: &SubscriptionServer, client_name: &str) -> Option<String> {
+    vless_uri_at(input, client_name, &input.server.address, "")
+}
+
+fn vless_uri_at(
+    input: &SubscriptionServer,
+    client_name: &str,
+    address: &str,
+    suffix: &str,
+) -> Option<String> {
     let (pbk, sid) = vless_reality_keys(input)?;
     let server = &input.server;
     let secrets = &input.secrets;
@@ -72,14 +81,14 @@ fn vless_base_uri(input: &SubscriptionServer, client_name: &str) -> Option<Strin
     let port: u16 = vpnctl_protocols::reality_listen_port(secrets);
     let server_display = server_display_label(&server.id.0, input.display_name.as_deref());
     Some(render_vless_uri(
-        &server.address,
+        address,
         port,
         sni,
         fp,
         pbk,
         sid,
         &input.client_uuid,
-        &server_display,
+        &format!("{server_display}{suffix}"),
         client_name,
     ))
 }
@@ -102,6 +111,7 @@ pub(super) fn collect_vless_uris_with_entries(
         server_id: vpnctl_core::ServerId,
         detour_via: Option<vpnctl_core::ServerId>,
         base_uri: String,
+        alternate: Option<String>,
     }
 
     let mut rendered: Vec<RenderedServer> = Vec::with_capacity(inputs.len());
@@ -113,6 +123,12 @@ pub(super) fn collect_vless_uris_with_entries(
             server_id: input.server.id.clone(),
             detour_via: input.detour_via.clone(),
             base_uri,
+            alternate: vpnctl_inventory::sqlite::direct_ipv6::alternate(
+                &input.server,
+                input.detour_via.as_ref(),
+                &input.secrets,
+            )
+            .and_then(|ip| vless_uri_at(input, client_name, &ip.to_string(), " IPv6")),
         });
     }
 
@@ -155,6 +171,15 @@ pub(super) fn collect_vless_uris_with_entries(
         .collect();
     valid_entries.extend(extra_entries.intersection(&direct_entry_ids).cloned());
 
+    // Keep names unambiguous for clients that resolve chains by display label.
+    let mut labels: HashSet<String> = rendered
+        .iter()
+        .filter_map(|r| {
+            r.base_uri
+                .split_once('#')
+                .map(|(_, label)| label.to_owned())
+        })
+        .collect();
     let mut uris = Vec::with_capacity(rendered.len());
     for item in rendered {
         if let Some(entry_id) = &item.detour_via {
@@ -166,6 +191,12 @@ pub(super) fn collect_vless_uris_with_entries(
             let uri_with_outbound = add_query_param(&item.base_uri, "outbound", &outbound_enc);
             let final_uri = add_query_param(&uri_with_outbound, "detour", &detour_enc);
             uris.push(final_uri);
+            if let Some(uri) = item.alternate
+                && let Some((_, label)) = uri.split_once('#')
+                && labels.insert(label.to_owned())
+            {
+                uris.push(uri);
+            }
         } else if valid_entries.contains(&item.server_id) {
             let outbound_enc = utf8_percent_encode(&item.server_id.0, NINITUX_QUOTE).to_string();
             let final_uri = add_query_param(&item.base_uri, "outbound", &outbound_enc);

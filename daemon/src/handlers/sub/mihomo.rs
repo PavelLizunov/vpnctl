@@ -25,6 +25,7 @@ struct ProxyGroup {
 struct CandidateProxy {
     tag: String,
     detour: Option<String>,
+    direct_ipv6: Option<(String, String)>,
     val: Value,
 }
 
@@ -142,6 +143,12 @@ pub(super) async fn render_mihomo(
                     candidates.push(CandidateProxy {
                         tag: tag.to_string(),
                         detour: detour.map(str::to_string),
+                        direct_ipv6: outbound.get("direct_ipv6").and_then(|pair| {
+                            Some((
+                                pair.get(0)?.as_str()?.to_owned(),
+                                pair.get(1)?.as_str()?.to_owned(),
+                            ))
+                        }),
                         val: Value::Object(map),
                     });
                 }
@@ -222,6 +229,7 @@ pub(super) async fn render_mihomo(
 
                     candidates.push(CandidateProxy {
                         tag: tag.to_string(),
+                        direct_ipv6: None,
                         detour: detour.map(str::to_string),
                         val: Value::Object(map),
                     });
@@ -247,6 +255,13 @@ pub(super) async fn render_mihomo(
                     }
                     proxy_names.push(candidate.tag.clone());
                     final_proxies.push(proxy_val);
+                    if let Some((ip, name)) = &candidate.direct_ipv6 {
+                        let mut direct = candidate.val.clone();
+                        direct["name"] = json!(name);
+                        direct["server"] = json!(ip);
+                        proxy_names.push(name.clone());
+                        final_proxies.push(direct);
+                    }
                 } else {
                     tracing::debug!(
                         target = "vpnctld::sub",

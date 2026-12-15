@@ -291,7 +291,13 @@ impl SqliteInventory {
             .execute(&mut *tx)
             .await?;
 
+        let cleared = sqlx::query("DELETE FROM server_secrets WHERE server_id = ?1 AND key = ?2")
+            .bind(&server.0)
+            .bind(crate::sqlite::direct_ipv6::KEY)
+            .execute(&mut *tx)
+            .await?;
         let payload = serde_json::json!({
+            "direct_ipv6_cleared": cleared.rows_affected() != 0,
             "old": current_detour_id.as_ref().map(|id| &id.0),
             "new": upstream.map(|id| &id.0),
         });

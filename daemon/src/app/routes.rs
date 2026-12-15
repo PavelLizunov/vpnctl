@@ -317,6 +317,10 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
             post(admin::server_set_client_detour_via),
         )
         .route(
+            "/admin/servers/{id}/direct-ipv6",
+            post(admin::server_set_direct_ipv6),
+        )
+        .route(
             "/admin/servers/{id}/desktop-subscription",
             post(admin::server_set_desktop_subscription),
         )
