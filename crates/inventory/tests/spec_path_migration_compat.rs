@@ -209,6 +209,14 @@ async fn retained_contents(pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)>
 
 async fn expected_upgraded_contents(legacy_pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)> {
     let mut expected = retained_contents(legacy_pool).await;
+    // Migration 89 preserves existing accounts and their VPN eligibility.
+    let (_, users) = expected
+        .iter_mut()
+        .find(|(table, _)| table == "users")
+        .unwrap();
+    for row in users {
+        row.push("'vpn'".to_owned());
+    }
     // Migration 88 appends the default marker without changing any legacy field.
     let (_, daily_rows) = expected
         .iter_mut()
@@ -256,6 +264,9 @@ async fn assert_current_migrations(pool: &SqlitePool) {
         audience_migration.description,
         "server subscription audience"
     );
+    let access_plan = marker(pool, 89).await;
+    assert!(access_plan.success);
+    assert_eq!(access_plan.description, "user access plan");
     let zero_sample_migration = marker(pool, 88).await;
     assert!(zero_sample_migration.success);
     assert_eq!(

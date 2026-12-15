@@ -700,3 +700,214 @@ async fn bulk_no_op_results_do_not_write_mutation_audit() {
         );
     }
 }
+
+fn plan_post(path: &str, form: &'static str) -> Request<Body> {
+    crate::common::add_same_origin(Request::builder().method("POST").uri(path))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn ai_only_blocked_on_creation_manual_and_bulk_grants() {
+    use vpnctl_inventory::sqlite::AccessPlan;
+    let dir = TempDir::new().unwrap();
+    let st = state(&dir).await;
+    seed_verified(&st.inv, 1, 1, &[]).await;
+    let app = router(st.clone());
+    let sid = ServerId("s0".into());
+    let uid = UserId("helper".into());
+    for form in [
+        "id=helper&access_plan=ai&grant_all=1&admin_note=VPN",
+        "id=combo&access_plan=vpn_ai&admin_note=AI",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(plan_post("/admin/users", form))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    assert_eq!(
+        st.inv.user_access_plan(&uid).await.unwrap(),
+        Some(AccessPlan::Ai)
+    );
+    assert_eq!(
+        st.inv
+            .user_access_plan(&UserId("combo".into()))
+            .await
+            .unwrap(),
+        Some(AccessPlan::VpnAi)
+    );
+    assert!(st.inv.servers_for_user(&uid).await.unwrap().is_empty());
+    st.inv.set_user_admin_note(&uid, "", "test").await.unwrap();
+    assert!(st.inv.grant(&uid, &sid).await.is_err());
+    for path in [
+        "/admin/users/helper/grants/s0",
+        "/admin/servers/s0/grants/helper",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(plan_post(path, ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for _ in 0..2 {
+        let resp = app
+            .clone()
+            .oneshot(plan_post("/admin/servers/s0/grants/_grant-all", ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("AI only skipped: 1.")
+        );
+    }
+    let mut ids: Vec<_> = st
+        .inv
+        .users_for_server(&sid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.id.0)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["combo", "u0"]);
+    assert!(
+        st.inv
+            .subscription_servers_for_client(&uid, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let audit = st.inv.recent_audit(40).await.unwrap();
+    let bulk: Vec<_> = audit
+        .iter()
+        .filter(|e| e.action == "server.grants.bulk_grant")
+        .collect();
+    assert_eq!(bulk.len(), 1);
+    assert_eq!(bulk[0].payload.as_ref().unwrap()["skipped_ai"], 1);
+    for path in [
+        "/admin/users/helper/overview",
+        "/admin/users/helper/access",
+        "/admin/users/helper/delivery",
+        "/admin/servers/s0/grants",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(
+            !text.contains("/grants/_grant-all")
+                && !text.contains("/grants/helper")
+                && !text.contains("/helper/grants/s0")
+        );
+    }
+}
+
+#[tokio::test]
+async fn access_plan_requires_explicit_revoke_and_preserves_identity() {
+    use vpnctl_inventory::sqlite::AccessPlan;
+    let dir = TempDir::new().unwrap();
+    let st = state(&dir).await;
+    seed_verified(&st.inv, 1, 1, &[(0, 0)]).await;
+    let app = router(st.clone());
+    let uid = UserId("u0".into());
+    let before = st.inv.get_user(&uid).await.unwrap().unwrap();
+    assert_eq!(
+        st.inv.user_access_plan(&uid).await.unwrap(),
+        Some(AccessPlan::Vpn)
+    );
+    let path = "/admin/users/u0/access-plan";
+    for form in ["access_plan=ai", "access_plan=wrong", ""] {
+        assert_eq!(
+            app.clone()
+                .oneshot(plan_post(path, form))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(plan_post("/admin/users", "id=badplan&access_plan=unknown"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        st.inv
+            .get_user(&UserId("badplan".into()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        st.inv
+            .revoke_audited(&uid, &ServerId("s0".into()), "test", "test")
+            .await
+            .unwrap()
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            app.clone()
+                .oneshot(plan_post(path, "access_plan=ai"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(
+        st.inv
+            .recent_audit(20)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.action == "user.access_plan.set")
+            .count(),
+        1
+    );
+    let after = st.inv.get_user(&uid).await.unwrap().unwrap();
+    assert!(
+        before.uuid == after.uuid
+            && before.sub_token == after.sub_token
+            && before.vpn_router_device_id == after.vpn_router_device_id
+            && !after.disabled
+    );
+    assert_eq!(
+        st.inv.user_access_plan(&uid).await.unwrap(),
+        Some(AccessPlan::Ai)
+    );
+    assert!(
+        st.inv
+            .set_user_access_plan(&uid, AccessPlan::VpnAi, "test")
+            .await
+            .unwrap()
+    );
+    assert!(st.inv.servers_for_user(&uid).await.unwrap().is_empty());
+    assert!(
+        st.inv
+            .grant_audited(&uid, &ServerId("s0".into()), "test", "test")
+            .await
+            .unwrap()
+    );
+}

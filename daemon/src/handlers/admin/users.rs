@@ -28,6 +28,7 @@ pub(crate) fn mask_secret(s: &str) -> String {
 struct UserListRow<'a> {
     user: &'a vpnctl_core::User,
     grants_count: usize,
+    ai_only: bool,
     created_at: Option<chrono::DateTime<chrono::Utc>>,
     last_activity: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -81,7 +82,9 @@ fn user_row(
     html! {
         tr class=(if live_conns > 0 { "on-green" } else { "" }) {
             td.ed-grid__mut { (format!("{:02}", idx + 1)) }
-            td { a.ed-grid__id href=(detail_href) { (u.id.0) } }
+            td { a.ed-grid__id href=(detail_href) { (u.id.0) }
+                @if row.ai_only { " " span.ed-grid__mut { (tr(lang,"AI only","Только AI")) } }
+            }
             td { (presence.badge(&u.id, lang)) }
             (date_cell(row.created_at))
             (date_cell(row.last_activity))
@@ -126,10 +129,11 @@ pub(crate) async fn users(
 ) -> Result<Markup, Response> {
     let (theme, accent, lang) = theme_accent_lang(&headers);
 
-    let (user_rows, grants_map, fleet_servers) = tokio::try_join!(
+    let (user_rows, grants_map, fleet_servers, ai_only) = tokio::try_join!(
         state.inv.users_list_with_activity(),
         state.inv.servers_count_per_user(),
         state.inv.list_fleet_servers(),
+        state.inv.ai_only_users(),
     )
     .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let server_filter = query.server.as_deref().filter(|id| !id.is_empty());
@@ -211,6 +215,7 @@ pub(crate) async fn users(
         })
         .map(|entry| UserListRow {
             user: &entry.user,
+            ai_only: ai_only.contains(&entry.user.id),
             grants_count: usize::try_from(grants_map.get(&entry.user.id).copied().unwrap_or(0))
                 .unwrap_or(0),
             created_at: entry.created_at,
@@ -379,6 +384,7 @@ pub(crate) async fn users(
                           "2-32 символа: a-z 0-9 . _ -; начинаются и заканчиваются на a-z 0-9; без двойных точек. Пробелы превращаются в дефисы; верхний регистр в нижний; остальные символы отбрасываются по мере набора.",
                       ))
                       style="width: 150px;";
+                (super::plan_picker(vpnctl_inventory::sqlite::AccessPlan::Vpn, lang))
                 label style="display: flex; align-items: center; gap: 4px;"
                       title=(crate::i18n::tr(
                           lang,
@@ -386,7 +392,7 @@ pub(crate) async fn users(
                           "Дать доступ к VPN-серверам, на которых недавно проверено подключение для развёртывания. Снимите отметку, чтобы создать пользователя без доступа к серверам.",
                       )) {
                     input type="checkbox" name="grant_all" value="1" checked="checked" style="margin: 0;";
-                    (crate::i18n::tr(lang, "grant all ready servers", "Открыть доступ на проверенных серверах"))
+                    (crate::i18n::tr(lang, "grant all ready servers for VPN plans", "Открыть проверенные серверы для тарифов с VPN"))
                 }
                 @if !fleet_servers.is_empty() {
                     span.ed-grid__mut style="font-size: 10px; line-height: 1.35; max-width: 230px;"

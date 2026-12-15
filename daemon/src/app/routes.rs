@@ -626,6 +626,10 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
             "/admin/servers/{id}/traffic-limit",
             post(admin::server_set_traffic_limit),
         )
+        .route(
+            "/admin/users/{id}/access-plan",
+            post(admin::user_set_access_plan),
+        )
         .route("/admin/logout", post(admin::logout))
         .route(
             "/admin/{*unmatched}",

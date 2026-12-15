@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::plan::AccessPlan;
 use crate::sqlite::base::{SqliteInventory, map_unique};
 use crate::sqlite::models::{Result, SqliteInventoryError};
 use sha2::{Digest, Sha256};
@@ -41,6 +42,10 @@ impl SqliteInventory {
     }
 
     pub async fn add_user_with_admin_note(&self, u: &User, note: &str) -> Result<()> {
+        self.add_user_with_plan(u, note, AccessPlan::Vpn).await
+    }
+
+    pub async fn add_user_with_plan(&self, u: &User, note: &str, plan: AccessPlan) -> Result<()> {
         let note = normalize_admin_note(note)?;
         let token = match u.sub_token.as_deref() {
             Some(t) if !t.is_empty() => t.to_string(),
@@ -49,8 +54,8 @@ impl SqliteInventory {
         let disabled_i: i64 = if u.disabled { 1 } else { 0 };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let res = sqlx::query(
-            "INSERT INTO users (id, uuid, tuic_password, wireguard_pubkey, wireguard_private, sub_token, vpn_router_device_id, disabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO users (id, uuid, tuic_password, wireguard_pubkey, wireguard_private, sub_token, vpn_router_device_id, disabled, access_plan)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(&u.id.0)
         .bind(&u.uuid)
@@ -60,9 +65,20 @@ impl SqliteInventory {
         .bind(&token)
         .bind(u.vpn_router_device_id.as_deref())
         .bind(disabled_i)
+        .bind(plan.as_str())
         .execute(&mut *tx)
         .await;
         map_unique(res, format!("user {}", u.id.0))?;
+        if plan != AccessPlan::Vpn {
+            sqlx::query(
+                "INSERT INTO audit_log (actor,action,target,payload)
+                VALUES ('admin','user.access_plan.set',?1,json_object('to',?2))",
+            )
+            .bind(&u.id.0)
+            .bind(plan.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
         if !note.is_empty() {
             sqlx::query("INSERT INTO user_admin_notes (user_id, note) VALUES (?1, ?2)")
                 .bind(&u.id.0)
