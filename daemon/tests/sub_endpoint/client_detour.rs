@@ -917,9 +917,14 @@ async fn omitted_target_name_collision_keeps_direct_subscription_byte_equal() {
 const TEST_IPV6: &str = "2abc:abcd:1234::5";
 
 async fn ipv6_revision(state: &AppState) -> String {
-    let (status, page) = get_sub_at(state.clone(), "/admin/servers/s5/setup", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let page = String::from_utf8(page).unwrap();
+    let request = Request::get("/admin/servers/s5/setup")
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = std::str::from_utf8(&body).unwrap();
     page.split_once("action=\"/admin/servers/s5/direct-ipv6\"")
         .unwrap()
         .1
