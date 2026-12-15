@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 654 (414 prod / 240 test)
-- **Total Rust LOC:** 283,812 (153,946 prod / 129,866 test)
+- **Tracked Rust Files:** 656 (415 prod / 241 test)
+- **Total Rust LOC:** 284,202 (154,197 prod / 130,005 test)
 - **Database Migrations:** 89
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 173
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 174
 
 ## Workspace Crates & Targets
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 23,953 (74) | 36,061 (81) | **60,014** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 23,979 (74) | 36,061 (81) | **60,040** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,300 (244) | 78,282 (117) | **179,582** |
-| **Total** | | | | **153,946 (414)** | **129,866 (240)** | **283,812** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,525 (245) | 78,421 (118) | **179,946** |
+| **Total** | | | | **154,197 (415)** | **130,005 (241)** | **284,202** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -150,7 +150,7 @@
 | `0088` | vpn user daily zero sample | `crates/inventory/migrations/0088_vpn_user_daily_zero_sample.sql` | 5 |
 | `0089` | user access plan | `crates/inventory/migrations/0089_user_access_plan.sql` | 21 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (173)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (174)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -262,6 +262,7 @@
 | `POST` | `/admin/servers/{id}/vlessgrpc-config` | `admin::server_set_vlessgrpc_config` |
 | `POST` | `/admin/servers/{id}/vlessws-config` | `admin::server_set_vlessws_config` |
 | `POST` | `/admin/servers/{id}/vmess-config` | `admin::server_set_vmess_config` |
+| `POST` | `/admin/servers/{id}/vpn-check` | `admin::vpn_check::save` |
 | `POST` | `/admin/servers/{sid}/grants/{uid}` | `admin::server_grant_user` |
 | `POST` | `/admin/servers/{sid}/grants/{uid}/revoke` | `admin::server_revoke_user` |
 | `POST` | `/admin/servers/{sid}/protocols/{pid}/hide` | `admin::server_protocol_hide` |

@@ -27,6 +27,7 @@ pub(crate) mod user_access;
 pub(crate) mod user_actions;
 pub(crate) mod user_detail;
 pub(crate) mod users;
+pub(crate) mod vpn_check;
 
 pub(crate) use alerts::*;
 pub(crate) use audit::*;

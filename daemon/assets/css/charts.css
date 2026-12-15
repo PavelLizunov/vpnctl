@@ -278,3 +278,26 @@
   .ed-availability__row { grid-template-columns: minmax(0, 1fr); }
   .ed-availability__status { display: inline-flex; margin-inline-end: 10px; }
 }
+
+/* Manual transfer evidence stays distinct from automatic port checks. */
+.ed-vpn-report {
+  --result: var(--ink);
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 2px;
+  min-width: 0;
+  max-width: 36rem;
+  margin-block: 4px 6px;
+  padding-inline-start: 9px;
+  border-inline-start: 3px solid var(--result);
+  color: var(--soft);
+  font: 13px/1.35 var(--sans);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.ed-vpn-report b { color: var(--result); }
+.ed-vpn-report time { font-size: 11px; font-variant-numeric: tabular-nums; }
+.ed-vpn-report[data-vpn-check="direct"] { --result: var(--green); }
+.ed-vpn-report:is([data-vpn-check="partial"], [data-vpn-check="ipv6"]) { --result: var(--warm); }
+.ed-vpn-report:is([data-vpn-check="relay"], [data-vpn-check="failed"]) { --result: var(--red); }
+.ed-vpn-report[data-stale="true"] { --result: var(--soft); }
