@@ -71,7 +71,11 @@ async fn assert_audit_change(
 
 async fn connect(dir: &TempDir) -> SqlitePool {
     let path = dir.path().join("inv.db");
-    SqlitePool::connect(&format!("sqlite://{}", path.display()))
+    // Keep fixture DDL on one connection. SQLite can otherwise prepare a
+    // repeated CREATE against a schema cached before another connection's DROP.
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap()
 }

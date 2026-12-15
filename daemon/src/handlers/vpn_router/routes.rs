@@ -235,6 +235,7 @@ pub(crate) async fn get_config(
             &pid,
             label_tag,
             *require_secret,
+            has_detour_cap,
         ));
     }
 
@@ -248,6 +249,7 @@ pub(crate) async fn get_config(
             &xhttp_pid,
             "XHTTP",
             Some("vlessxhttp.path"),
+            false,
         ));
     }
 
@@ -260,6 +262,7 @@ pub(crate) async fn get_config(
             &dnstt,
             "DNSTT",
             Some("observed.dnstt.applied"),
+            false,
         ));
     }
 
@@ -281,6 +284,7 @@ pub(crate) async fn get_config(
                 &vpnctl_core::ProtocolId(id.into()),
                 label,
                 None,
+                false,
             ));
         }
     }

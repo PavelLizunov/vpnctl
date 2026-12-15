@@ -579,6 +579,16 @@ pub(crate) async fn server_set_direct_ipv6(
     let (Some(revision), Some(raw)) = (fields.get("revision"), fields.get("address")) else {
         return bad_request("missing IPv6 address or revision");
     };
+    use vpnctl_inventory::sqlite::direct_ipv6::Profile;
+    let profile = match fields.get("protocol").map(|value| value.as_ref()) {
+        None | Some("vless+reality") => Profile::Reality,
+        Some("vless+grpc") => Profile::Grpc,
+        _ => return bad_request("unknown IPv6 profile"),
+    };
+    let anchor = match profile {
+        Profile::Reality => "direct-ipv6",
+        Profile::Grpc => "direct-ipv6-grpc",
+    };
     let address = if raw.is_empty() {
         None
     } else if let Ok(ip) = raw.trim().parse()
@@ -594,11 +604,11 @@ pub(crate) async fn server_set_direct_ipv6(
     };
     match state
         .inv
-        .set_direct_ipv6(&ServerId(id.clone()), revision, address)
+        .set_direct_ipv6(&ServerId(id.clone()), profile, revision, address)
         .await
     {
         Ok(true) => Redirect::to(&format!(
-            "/admin/servers/{}/setup#direct-ipv6",
+            "/admin/servers/{}/setup#{anchor}",
             path_segment_encode(&id)
         ))
         .into_response(),

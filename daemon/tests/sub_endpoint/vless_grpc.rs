@@ -236,3 +236,111 @@ async fn protocol_denial_removes_grpc_from_the_inbound_and_issued_subscription()
         );
     }
 }
+
+#[tokio::test]
+async fn direct_grpc_ipv6_preserves_tls_service_name_and_other_profiles_byte_equal() {
+    use base64::Engine;
+    let dir = TempDir::new().unwrap();
+    let (state, token) = seed(&dir).await;
+    let sid = ServerId("srv".into());
+    let device = "a92b915032b48a2ed45ef72f4171e5f4";
+    state
+        .inv
+        .set_vpn_router_device_id(&UserId("alice".into()), device)
+        .await
+        .unwrap();
+    let sub = format!("/sub/{token}?format=sing-box");
+    let app_profiles = async || {
+        let req = Request::get(format!("/api/v1/app/config/{device}"))
+            .header("user-agent", "VPNRouter/2.51.3")
+            .header("X-VPNRouter-Capabilities", "detour-v1")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(doc["config"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let original = app_profiles().await;
+    let before = fetch(&state, &sub, "sing-box/1.14").await;
+    let page = router(state.clone())
+        .oneshot(
+            Request::get("/admin/servers/srv/setup")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let bytes = page.into_body().collect().await.unwrap().to_bytes();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    let form = html.split_once("id=\"direct-ipv6-grpc\"").unwrap().1;
+    let revision = form
+        .split_once("name=\"revision\" value=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let post = async |protocol: &str| {
+        let req = Request::post("/admin/servers/srv/direct-ipv6")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "protocol={protocol}&revision={revision}&address=2abc:abcd:1234::7"
+            )))
+            .unwrap();
+        router(state.clone()).oneshot(req).await.unwrap().status()
+    };
+    assert_eq!(post("vless%2Breality").await, StatusCode::CONFLICT);
+    assert_eq!(post("vless%2Bgrpc").await, StatusCode::SEE_OTHER);
+    let mut expected: Value = serde_json::from_str(&before).unwrap();
+    let outs = expected["outbounds"].as_array_mut().unwrap();
+    let i = outs
+        .iter()
+        .position(|o| o["transport"]["type"] == "grpc")
+        .unwrap();
+    let mut alt = outs[i].clone();
+    let name = alt["tag"]
+        .as_str()
+        .unwrap()
+        .replace(" VLESS gRPC ", " IPv6 VLESS gRPC ");
+    alt["server"] = "2abc:abcd:1234::7".into();
+    alt["tag"] = name.clone().into();
+    outs.insert(i + 1, alt);
+    outs[0]["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .insert(i, name.into());
+    assert_eq!(
+        fetch(&state, &sub, "sing-box/1.14").await,
+        expected.to_string()
+    );
+    let grpc = original
+        .lines()
+        .find(|line| line.contains("type=grpc"))
+        .unwrap();
+    let ipv6 = grpc
+        .replace("@fixture.example.com:", "@[2abc:abcd:1234::7]:")
+        .replace("%20gRPC%20", "%20IPv6%20gRPC%20");
+    assert!(ipv6.contains("IPv6") && ipv6.contains("sni=fixture.example.com"));
+    assert_eq!(
+        app_profiles().await,
+        original.replace(grpc, &format!("{grpc}\n{ipv6}"))
+    );
+    state
+        .inv
+        .set_server_protocol_hidden(&sid, &ProtocolId("vless+grpc".into()), true)
+        .await
+        .unwrap();
+    assert!(!fetch(&state, &sub, "sing-box/1.14").await.contains("2abc:"));
+    assert!(!app_profiles().await.contains("2abc:"));
+}

@@ -1257,11 +1257,13 @@ pub(super) async fn server_detail_render(
             (server_detail_fingerprint_section(&server, lang))
             (server_detail_routing_policy_section(&server, server_role, &routing_candidates, &names, routing_error.as_deref(), lang))
             (server_detail_client_detour_section(&server, client_detour_via.as_ref(), &client_detour_candidates, &names, lang))
-            @if let Some(entry) = &client_detour_via {
-                @let visible = hidden_map.get(&vpnctl_core::ProtocolId("vless+reality".into())) == Some(&false);
-                (server_detail_direct_ipv6_section(&server, entry, &server_secrets, visible, lang))
-            }
             @if server_role == vpnctl_inventory::ServerRole::VpnExit {
+                @for profile in [vpnctl_inventory::sqlite::direct_ipv6::Profile::Reality, vpnctl_inventory::sqlite::direct_ipv6::Profile::Grpc] {
+                    @if client_detour_via.is_none() || profile == vpnctl_inventory::sqlite::direct_ipv6::Profile::Reality {
+                        @let visible = hidden_map.get(&vpnctl_core::ProtocolId(profile.protocol().into())) == Some(&false);
+                        (server_detail_direct_ipv6_section(&server, client_detour_via.as_ref(), profile, &server_secrets, visible, lang))
+                    }
+                }
                 @if let Some(audience) = &subscription_audience {
                     (server_detail_subscription_audience_section(&server, audience, &users, lang))
                 }
