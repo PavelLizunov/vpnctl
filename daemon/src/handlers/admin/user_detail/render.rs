@@ -60,6 +60,12 @@ pub(crate) async fn user_detail_render(
     let Some(user) = user else {
         return Err(user_not_found(&user_id_str));
     };
+    let plan = state
+        .inv
+        .user_access_plan(&uid)
+        .await
+        .map_err(|e| internal_error(e.into()))?
+        .ok_or_else(|| user_not_found(&user_id_str))?;
     let admin_note = if tab == UserTab::Overview {
         state
             .inv
@@ -569,6 +575,11 @@ pub(crate) async fn user_detail_render(
     (detail_tabs(&tab_base, tab.slug(), &[("overview", crate::i18n::tr(lang, "Overview", "Обзор")), ("delivery", crate::i18n::tr(lang, "Delivery", "Выдача")), ("access", access_tab_label.as_str()), ("activity", crate::i18n::tr(lang, "Activity", "Активность")), ("traffic", crate::i18n::tr(lang, "Traffic", "Трафик"))], lang))
     @match tab {
         UserTab::Overview => {
+            form #user-access-plan.ed-inbar method="post" action=(format!("{tab_base}/access-plan")) {
+                (crate::handlers::admin::plan_picker(plan,lang))
+                button.ed-abtn.ed-abtn--secondary.ed-abtn--sm type="submit" { (crate::i18n::tr(lang,"Save plan","Сохранить тариф")) }
+                span.ed-grid__mut { (crate::i18n::tr(lang,"AI only blocks all VPN grants. This setting does not change AI access.","«Только AI» запрещает выдачу VPN. Настройка не меняет доступ к ИИ.")) }
+            }
             (tabs::overview::render_admin_note(&tab_base, &admin_note, lang))
             (tabs::overview::render_overview_tab(
                 &state,
@@ -581,11 +592,14 @@ pub(crate) async fn user_detail_render(
                 last_seen_result,
                 access_aggregates.as_ref().unwrap_or(&vpnctl_inventory::SubAccessAggregates::default()),
                 &ua_clusters,
-                &all_servers,
+                if plan == vpnctl_inventory::sqlite::AccessPlan::Ai { &[] } else { &all_servers },
                 &granted_ids,
                 &names,
                 lang,
             ).await)
+        }
+        UserTab::Delivery | UserTab::Access if plan == vpnctl_inventory::sqlite::AccessPlan::Ai => {
+            p { (crate::i18n::tr(lang,"AI only. VPN access is disabled for this plan.","Только AI. На этом тарифе доступ к VPN закрыт.")) }
         }
         UserTab::Delivery => {
             (tabs::delivery::render_delivery_tab(

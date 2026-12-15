@@ -98,6 +98,15 @@ pub(super) async fn server_detail_render(
     } else {
         Vec::new()
     };
+    let ai_only = if tab == ServerTab::Grants {
+        state
+            .inv
+            .ai_only_users()
+            .await
+            .map_err(|e| internal_error(e.into()))?
+    } else {
+        HashSet::new()
+    };
     let granted_user_ids: HashSet<vpnctl_core::UserId> =
         users.iter().map(|u| u.id.clone()).collect();
 
@@ -875,6 +884,11 @@ pub(super) async fn server_detail_render(
                     }
                 }
             }
+            @if !ai_only.is_empty() {
+                p.ed-grid__mut {
+                    (crate::i18n::tr(lang,"Excluded from VPN grants (AI only) — ", "Пропускаем при выдаче VPN по тарифу «Только AI» — ")) (ai_only.len())
+                }
+            }
             @if !pending_users.is_empty() {
                 div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; border: 1px solid var(--warm); border-left-width: 3px; background: color-mix(in oklab, var(--warm) 9%, var(--paper)); padding: 9px 12px; margin: 10px 0;" {
                     span style="font-family: var(--mono); font-size: 11px; color: var(--warm);" {
@@ -904,7 +918,7 @@ pub(super) async fn server_detail_render(
             }
         } @else {
             @let sid_enc_b = path_segment_encode(&server.id.0);
-            @let ungranted = all_users.iter().filter(|u| !granted_user_ids.contains(&u.id)).collect::<Vec<_>>();
+            @let ungranted = all_users.iter().filter(|u| !u.disabled && !ai_only.contains(&u.id) && !granted_user_ids.contains(&u.id)).collect::<Vec<_>>();
             @let granted_count = granted_user_ids.len();
             @if !grant_ready {
                 div style="border: 1px solid var(--warm); border-left-width: 3px; background: color-mix(in oklab, var(--warm) 8%, var(--paper)); padding: 9px 12px; margin: 0 0 10px; font-family: var(--serif); font-size: 12px; line-height: 1.55; color: var(--ink);" {
@@ -958,11 +972,11 @@ pub(super) async fn server_detail_render(
                             button type="submit"
                                    title=(crate::i18n::tr(
                                        lang,
-                                       "Grant access to all users who do not have access to this server yet.",
-                                       "Выдать доступ всем пользователям, у которых его ещё нет.",
+                                       "Grant to active VPN and VPN + AI accounts without access.",
+                                       "Выдать доступ активным пользователям с тарифами VPN и VPN + AI.",
                                    ))
                                    class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
-                                (icon("plus")) (crate::i18n::tr(lang, "grant all ", "выдать всем "))
+                                (icon("plus")) (crate::i18n::tr(lang, "grant all VPN plans ", "Выдать всем с тарифом VPN "))
                                 "(" (ungranted.len()) ")"
                             }
                         }

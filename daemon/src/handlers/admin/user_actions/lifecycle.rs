@@ -10,6 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
+use vpnctl_inventory::sqlite::AccessPlan;
 
 pub(crate) async fn user_set_traffic_limit(
     State(state): State<AppState>,
@@ -138,6 +139,50 @@ pub(crate) async fn user_set_note(
     }
 }
 
+pub(crate) fn plan_picker(plan: AccessPlan, lang: crate::i18n::Locale) -> Markup {
+    let tr = crate::i18n::tr;
+    html! {
+        label.ed-inbar__label {
+            (tr(lang, "Plan", "Тариф")) " "
+            select name="access_plan" {
+                option value="vpn" selected[plan == AccessPlan::Vpn] { "VPN" }
+                option value="vpn_ai" selected[plan == AccessPlan::VpnAi] { "VPN + AI" }
+                option value="ai" selected[plan == AccessPlan::Ai] { (tr(lang,"AI only", "Только AI")) }
+            }
+        }
+    }
+}
+
+pub(crate) async fn user_set_access_plan(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: String,
+) -> Response {
+    let lang = theme_accent_lang(&headers).2;
+    let Ok(plan) = AccessPlan::parse(&form_field(&body, "access_plan").unwrap_or_default()) else {
+        return bad_request(crate::i18n::tr(lang, "Unknown plan", "Неизвестный тариф"));
+    };
+    match state
+        .inv
+        .set_user_access_plan(&vpnctl_core::UserId(id.clone()), plan, "admin")
+        .await
+    {
+        Ok(true) => Redirect::to(&format!(
+            "/admin/users/{}/overview#user-access-plan",
+            path_segment_encode(&id)
+        ))
+        .into_response(),
+        Ok(false) => user_not_found(&id),
+        Err(vpnctl_inventory::SqliteInventoryError::Invalid(_)) => bad_request(crate::i18n::tr(
+            lang,
+            "Revoke all VPN grants on the Access tab and verify deployment before selecting AI only.",
+            "Сначала отзовите VPN на вкладке «Доступ» и проверьте применение на серверах. Затем выберите «Только AI».",
+        )),
+        Err(error) => internal_error(error.into()),
+    }
+}
+
 pub(crate) async fn user_create(
     headers: HeaderMap,
     State(state): State<AppState>,
@@ -175,7 +220,15 @@ pub(crate) async fn user_create(
     };
 
     let note = form_field(&body, "admin_note").unwrap_or_default();
-    if let Err(e) = state.inv.add_user_with_admin_note(&user, &note).await {
+    let Ok(plan) = AccessPlan::parse(form_field(&body, "access_plan").as_deref().unwrap_or("vpn"))
+    else {
+        return bad_request(crate::i18n::tr(
+            theme_accent_lang(&headers).2,
+            "Unknown plan",
+            "Неизвестный тариф",
+        ));
+    };
+    if let Err(e) = state.inv.add_user_with_plan(&user, &note, plan).await {
         return match e {
             vpnctl_inventory::SqliteInventoryError::AlreadyExists(what) => {
                 bad_request(&format!("{what} already exists — pick a different id"))
@@ -210,7 +263,7 @@ pub(crate) async fn user_create(
     }
 
     let grant_all = form_field(&body, "grant_all").as_deref() == Some("1");
-    if grant_all {
+    if grant_all && plan != AccessPlan::Ai {
         match state.inv.list_fleet_servers().await {
             Ok(servers) => {
                 let mut granted: u32 = 0;

@@ -144,9 +144,13 @@ pub(crate) async fn server_grant_all_users(
             Ok(v) => v.into_iter().map(|u| u.id).collect(),
             Err(e) => return internal_error(anyhow::Error::new(e)),
         };
+    let ai_only = match state.inv.ai_only_users().await {
+        Ok(ids) => ids,
+        Err(e) => return internal_error(e.into()),
+    };
     let needs_grant = users
         .iter()
-        .any(|u| !u.disabled && !already_granted.contains(&u.id));
+        .any(|u| !u.disabled && !ai_only.contains(&u.id) && !already_granted.contains(&u.id));
     if needs_grant {
         let readiness = grant_targets::read(&state, &server).await;
         if !readiness.is_eligible() {
@@ -158,9 +162,14 @@ pub(crate) async fn server_grant_all_users(
     let mut failed: u32 = 0;
     let mut failures = Vec::new();
     let mut skipped_disabled: u32 = 0;
+    let mut skipped_ai: u32 = 0;
     for u in &users {
         if u.disabled {
             skipped_disabled += 1;
+            continue;
+        }
+        if ai_only.contains(&u.id) {
+            skipped_ai += 1;
             continue;
         }
         if already_granted.contains(&u.id) {
@@ -199,6 +208,7 @@ pub(crate) async fn server_grant_all_users(
                     "already_granted": already,
                     "failed": failed,
                     "skipped_disabled": skipped_disabled,
+                    "skipped_ai": skipped_ai,
                     "total_users": users.len(),
                 })),
             )
@@ -229,12 +239,20 @@ pub(crate) async fn server_grant_all_users(
         );
     }
     let lang = crate::i18n::Locale::from_request(&headers);
+    let ai_summary = if skipped_ai == 0 {
+        String::new()
+    } else {
+        format!(
+            " {} {skipped_ai}.",
+            crate::i18n::tr(lang, "AI only skipped:", "Пропущено «Только AI»:")
+        )
+    };
     bulk_grants_result(
         &state,
         &headers,
         &server_id_str,
         &format!(
-            "{} {granted}; {} {already}; {} {skipped_disabled}; {} {failed}.",
+            "{} {granted}; {} {already}; {} {skipped_disabled}; {} {failed}.{ai_summary}",
             crate::i18n::tr(lang, "Granted:", "Выдано:"),
             crate::i18n::tr(lang, "already granted:", "уже выдано:"),
             crate::i18n::tr(lang, "disabled users skipped:", "отключённых пропущено:"),

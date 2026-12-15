@@ -105,15 +105,20 @@ impl SqliteInventory {
             return Ok(false);
         }
 
-        let user_uuid: String = sqlx::query("SELECT uuid FROM users WHERE id = ?1")
-            .bind(&user.0)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(|r| r.try_get::<String, _>("uuid"))
-            .transpose()?
-            .ok_or_else(|| {
-                SqliteInventoryError::Invalid(format!("no such user {}; cannot grant", user.0))
-            })?;
+        let (user_uuid, plan): (String, String) =
+            sqlx::query_as("SELECT uuid, access_plan FROM users WHERE id = ?1")
+                .bind(&user.0)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| {
+                    SqliteInventoryError::Invalid(format!("no such user {}; cannot grant", user.0))
+                })?;
+
+        if super::plan::AccessPlan::parse(&plan)? == super::plan::AccessPlan::Ai {
+            return Err(SqliteInventoryError::Invalid(
+                "AI-only accounts cannot receive VPN grants".into(),
+            ));
+        }
 
         if let Some((other, other_disabled)) =
             find_effective_uuid_conflict(&mut *tx, &server.0, &user_uuid, &user.0).await?

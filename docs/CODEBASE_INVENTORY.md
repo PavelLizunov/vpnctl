@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 653 (413 prod / 240 test)
-- **Total Rust LOC:** 283,361 (153,717 prod / 129,644 test)
-- **Database Migrations:** 88
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 172
+- **Tracked Rust Files:** 654 (414 prod / 240 test)
+- **Total Rust LOC:** 283,812 (153,946 prod / 129,866 test)
+- **Database Migrations:** 89
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 173
 
 ## Workspace Crates & Targets
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 23,833 (73) | 36,050 (81) | **59,883** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 23,953 (74) | 36,061 (81) | **60,014** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,191 (244) | 78,071 (117) | **179,262** |
-| **Total** | | | | **153,717 (413)** | **129,644 (240)** | **283,361** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,300 (244) | 78,282 (117) | **179,582** |
+| **Total** | | | | **153,946 (414)** | **129,866 (240)** | **283,812** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -56,7 +56,7 @@
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
 | `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 
-## Database Migrations (88)
+## Database Migrations (89)
 
 | Version | Migration Name | File | Lines |
 |---|---|---|---|
@@ -148,8 +148,9 @@
 | `0086` | server metered billing | `crates/inventory/migrations/0086_server_metered_billing.sql` | 14 |
 | `0087` | server subscription audience | `crates/inventory/migrations/0087_server_subscription_audience.sql` | 6 |
 | `0088` | vpn user daily zero sample | `crates/inventory/migrations/0088_vpn_user_daily_zero_sample.sql` | 5 |
+| `0089` | user access plan | `crates/inventory/migrations/0089_user_access_plan.sql` | 21 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (172)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (173)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -289,6 +290,7 @@
 | `GET` | `/admin/users/{id}` | `admin::user_detail` |
 | `GET` | `/admin/users/{id}/` | `admin::user_detail` |
 | `GET` | `/admin/users/{id}/access` | `admin::user_detail_access` |
+| `POST` | `/admin/users/{id}/access-plan` | `admin::user_set_access_plan` |
 | `GET` | `/admin/users/{id}/access.csv` | `admin::user_access_csv` |
 | `GET` | `/admin/users/{id}/activity` | `admin::user_detail_activity` |
 | `GET` | `/admin/users/{id}/amneziawg/{version}/conf/{server_id}` | `admin::user_amneziawg_conf_download` |
