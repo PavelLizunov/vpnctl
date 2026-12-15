@@ -254,6 +254,11 @@ pub(super) async fn server_detail_render(
         .latest_protocol_assurance_for_server(&sid)
         .await
         .unwrap_or_default();
+    let vpn_check = if tab == ServerTab::Status {
+        crate::handlers::admin::vpn_check::load(&state, &server).await
+    } else {
+        None
+    };
     let path_current = crate::handlers::admin::path_availability::with_observations(
         &server,
         &state.registry,
@@ -767,6 +772,7 @@ pub(super) async fn server_detail_render(
         }
 
         @if tab == ServerTab::Status {
+            (crate::handlers::admin::vpn_check::editor(&server, vpn_check.as_ref(), lang))
             (crate::handlers::admin::ssh_access::detail_section(&server, ssh_access.as_ref(), ssh_checking, lang))
             (crate::handlers::admin::path_availability::detail_section(Some(&path_current), path_incidents.as_deref(), !assurance_rows.is_empty(), dnstt_check_server, lang))
             div.ed-detail-grid {

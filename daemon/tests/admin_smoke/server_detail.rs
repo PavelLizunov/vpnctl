@@ -20,3 +20,5 @@ mod subscription_audience;
 mod turnrelay_settings;
 #[path = "server_detail/user_bandwidth.rs"]
 mod user_bandwidth;
+#[path = "server_detail/vpn_check.rs"]
+mod vpn_check;

@@ -297,6 +297,10 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
             get(crate::serverscamp::web::view).post(crate::serverscamp::web::submit),
         )
         .route(
+            "/admin/servers/{id}/vpn-check",
+            post(admin::vpn_check::save),
+        )
+        .route(
             "/admin/servers/{id}/ssh-check",
             post(admin::ssh_access::recheck),
         )

@@ -23,6 +23,7 @@ pub(super) struct Availability {
     has_tcp: bool,
     tcp: Option<ServicePathState>,
     udp: Option<UdpAvailability>,
+    report: Option<super::vpn_check::Report>,
 }
 
 struct UdpAvailability {
@@ -97,6 +98,7 @@ fn observations(
     now: DateTime<Utc>,
 ) -> Availability {
     Availability {
+        report: None,
         has_tcp: transports.has_tcp,
         tcp,
         udp: (!transports.udp_only.is_empty())
@@ -172,8 +174,11 @@ pub(super) async fn load(
                 Vec::new()
             })
     };
-    let (tcp, assurance) = tokio::join!(tcp, assurance);
-    observations(&transports, server, tcp, &assurance, now)
+    let (tcp, assurance, report) =
+        tokio::join!(tcp, assurance, super::vpn_check::load(state, server));
+    let mut result = observations(&transports, server, tcp, &assurance, now);
+    result.report = report;
+    result
 }
 
 fn tcp_status(observation: Option<&Availability>) -> Option<Status> {
@@ -278,6 +283,7 @@ fn udp_coverage(udp: &UdpAvailability, lang: Locale) -> Markup {
 
 pub(super) fn status_badge(observation: Option<&Availability>, lang: Locale) -> Markup {
     html! {
+        (super::vpn_check::badge(observation.and_then(|o| o.report.as_ref()), lang))
         @if let Some(status) = tcp_status(observation) {
             @let (code, label, color) = status_label(status, lang);
             span data-path-transport="tcp" data-path-status=(code) style=(format!("color: {color};")) { (label) }
@@ -439,6 +445,7 @@ pub(super) fn fleet_summary(
                                 }
                             }
                             (fleet_observations(paths.get(&server.id), lang))
+                            (super::vpn_check::badge(paths.get(&server.id).and_then(|o| o.report.as_ref()), lang))
                         }
                     }
                 }

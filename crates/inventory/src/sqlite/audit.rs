@@ -212,4 +212,30 @@ impl SqliteInventory {
         .await?;
         rows.into_iter().map(row_to_audit_entry).collect()
     }
+
+    /// Append one operator observation only if the endpoint and last report
+    /// are still the ones the operator saw. SQLite serializes the whole statement.
+    pub async fn record_vpn_check(
+        &self,
+        server: &vpnctl_core::Server,
+        previous: i64,
+        payload: &serde_json::Value,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO audit_log(actor, action, target, payload)
+             SELECT 'admin', 'server.vpn_check', s.id, ?1 FROM servers s
+             WHERE s.id = ?2 AND s.address = ?3
+               AND s.trusted_host_fingerprint IS ?4
+               AND COALESCE((SELECT MAX(id) FROM audit_log
+                             WHERE action = 'server.vpn_check' AND target = s.id), 0) = ?5",
+        )
+        .bind(payload.to_string())
+        .bind(&server.id.0)
+        .bind(&server.address)
+        .bind(&server.trusted_host_fingerprint)
+        .bind(previous)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
 }
