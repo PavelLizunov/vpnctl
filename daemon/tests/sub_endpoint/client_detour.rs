@@ -951,6 +951,42 @@ async fn save_ipv6(state: &AppState, revision: &str, address: &str) -> StatusCod
         .status()
 }
 
+fn assert_ipv6_addition(format: &str, before: &[u8], after: &[u8], chained: bool) {
+    let name = "S5 IPv6 VLESS ~alice";
+    if format == "?format=mihomo" {
+        let mut expected: Value =
+            serde_saphyr::from_str(std::str::from_utf8(before).unwrap()).unwrap();
+        let mut direct = expected["proxies"][1].clone();
+        let route = direct.as_object_mut().unwrap().remove("dialer-proxy");
+        assert_eq!(route, chained.then(|| Value::from("Iceland VLESS ~alice")));
+        direct["server"] = TEST_IPV6.into();
+        direct["name"] = name.into();
+        expected["proxies"].as_array_mut().unwrap().push(direct);
+        expected["proxy-groups"][0]["proxies"]
+            .as_array_mut()
+            .unwrap()
+            .push(name.into());
+        let actual: Value = serde_saphyr::from_str(std::str::from_utf8(after).unwrap()).unwrap();
+        assert_eq!(actual, expected);
+    } else {
+        let mut expected: Value = serde_json::from_slice(before).unwrap();
+        let mut direct = expected["outbounds"][2].clone();
+        let route = direct.as_object_mut().unwrap().remove("detour");
+        assert_eq!(route, chained.then(|| Value::from("Iceland VLESS ~alice")));
+        direct["server"] = TEST_IPV6.into();
+        direct["tag"] = name.into();
+        expected["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .insert(3, direct);
+        expected["outbounds"][0]["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(name.into());
+        assert_eq!(after, serde_json::to_vec(&expected).unwrap());
+    }
+}
+
 #[tokio::test]
 async fn direct_ipv6_changes_only_the_eligible_reality_profile_byte_equal() {
     for format in ["", "?format=sing-box", "?format=mihomo"] {
@@ -1000,48 +1036,7 @@ async fn direct_ipv6_changes_only_the_eligible_reality_profile_byte_equal() {
             legacy
         );
         let after = fetch().await;
-        let name = "S5 IPv6 VLESS ~alice";
-        if format == "?format=mihomo" {
-            let mut expected: Value =
-                serde_saphyr::from_str(std::str::from_utf8(&before).unwrap()).unwrap();
-            let mut direct = expected["proxies"][1].clone();
-            assert_eq!(
-                direct
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("dialer-proxy")
-                    .unwrap(),
-                "Iceland VLESS ~alice"
-            );
-            direct["server"] = TEST_IPV6.into();
-            direct["name"] = name.into();
-            expected["proxies"].as_array_mut().unwrap().push(direct);
-            expected["proxy-groups"][0]["proxies"]
-                .as_array_mut()
-                .unwrap()
-                .push(name.into());
-            let actual: Value =
-                serde_saphyr::from_str(std::str::from_utf8(&after).unwrap()).unwrap();
-            assert_eq!(actual, expected);
-        } else {
-            let mut expected: Value = serde_json::from_slice(&before).unwrap();
-            let mut direct = expected["outbounds"][2].clone();
-            assert_eq!(
-                direct.as_object_mut().unwrap().remove("detour").unwrap(),
-                "Iceland VLESS ~alice"
-            );
-            direct["server"] = TEST_IPV6.into();
-            direct["tag"] = name.into();
-            expected["outbounds"]
-                .as_array_mut()
-                .unwrap()
-                .insert(3, direct);
-            expected["outbounds"][0]["outbounds"]
-                .as_array_mut()
-                .unwrap()
-                .push(name.into());
-            assert_eq!(after, serde_json::to_vec(&expected).unwrap());
-        }
+        assert_ipv6_addition(format, &before, &after, true);
         assert_eq!(save_ipv6(&state, &current, "").await, StatusCode::SEE_OTHER);
         assert_eq!(fetch().await, before);
     }
@@ -1111,4 +1106,54 @@ async fn direct_ipv6_rejects_invalid_addresses_and_never_bypasses_entry_or_visib
         .await
         .unwrap();
     assert_eq!(ipv6_revision(&state).await, revision);
+}
+
+#[tokio::test]
+async fn direct_ipv6_keeps_default_and_removes_alternate_when_a_chain_is_added() {
+    for format in ["", "?format=sing-box", "?format=mihomo"] {
+        let dir = TempDir::new().unwrap();
+        let (state, token, _writer) = seed(&dir, true).await;
+        let sid = ServerId("s5".into());
+        let entry = ServerId("is".into());
+        let chain_revision = ipv6_revision(&state).await;
+        state
+            .inv
+            .set_client_detour_via_as("test", &sid, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            save_ipv6(&state, &chain_revision, TEST_IPV6).await,
+            StatusCode::CONFLICT
+        );
+        let path = format!("/sub/{token}{format}");
+        let fetch = async || {
+            let (status, body) = get_sub_at(state.clone(), &path, None).await;
+            assert_eq!(status, StatusCode::OK);
+            body
+        };
+        let before = fetch().await;
+        let direct_revision = ipv6_revision(&state).await;
+        assert_eq!(
+            save_ipv6(&state, &direct_revision, TEST_IPV6).await,
+            StatusCode::SEE_OTHER
+        );
+        let after = fetch().await;
+        assert_ipv6_addition(format, &before, &after, false);
+        state
+            .inv
+            .set_client_detour_via_as("test", &sid, Some(&entry))
+            .await
+            .unwrap();
+        assert_eq!(ipv6_revision(&state).await, chain_revision);
+        assert_eq!(
+            save_ipv6(&state, &direct_revision, TEST_IPV6).await,
+            StatusCode::CONFLICT
+        );
+        state
+            .inv
+            .set_client_detour_via_as("test", &sid, None)
+            .await
+            .unwrap();
+        assert_eq!(before, fetch().await);
+    }
 }

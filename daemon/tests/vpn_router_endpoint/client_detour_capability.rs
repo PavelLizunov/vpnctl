@@ -10,6 +10,7 @@ use tower::ServiceExt;
 
 use vpnctl_core::{ProtocolId, ServerId, UserId};
 use vpnctl_inventory::ServiceQualitySample;
+use vpnctl_inventory::sqlite::direct_ipv6::Profile;
 use vpnctld::router;
 
 use super::common::{TEST_DEVICE_ID, seed_state};
@@ -626,14 +627,15 @@ async fn direct_ipv6_adds_one_bracketed_uri_only_with_an_eligible_chain_byte_equ
         .replace("&outbound=de&detour=is#", "#")
         .replace("%20VLESS%20", "%20IPv6%20VLESS%20");
     assert!(direct.contains("IPv6"));
-    let revision = vpnctl_inventory::sqlite::direct_ipv6::revision(
+    let revision = Profile::Reality.revision(
         &inv.get_server(&target).await.unwrap().unwrap(),
-        &entry,
+        Some(&entry),
         &inv.list_server_secrets(&target).await.unwrap(),
     );
     assert!(
         inv.set_direct_ipv6(
             &target,
+            Profile::Reality,
             &revision,
             Some("2abc:abcd:1234::5".parse().unwrap())
         )
@@ -648,5 +650,54 @@ async fn direct_ipv6_adds_one_bracketed_uri_only_with_an_eligible_chain_byte_equ
     inv.revoke(&UserId("tester-1".into()), &entry)
         .await
         .unwrap();
+    assert!(fetch(Some("detour-v1")).await.is_empty());
+}
+
+#[tokio::test]
+async fn direct_entry_alternate_preserves_the_original_chain_and_legacy_bytes() {
+    let dir = TempDir::new().unwrap();
+    let state = seed_state(&dir).await;
+    let inv = &state.inv;
+    let target = ServerId("de".into());
+    let entry = ServerId("is".into());
+    inv.set_client_detour_via_as("test", &target, Some(&entry))
+        .await
+        .unwrap();
+    let path = format!("/api/v1/app/config/{TEST_DEVICE_ID}");
+    let fetch = async |capability| {
+        let (status, body, _) =
+            get_with_headers(router(state.clone()), &path, "VPNRouter/2.51", capability).await;
+        assert_eq!(status, StatusCode::OK);
+        decode_config_lines(&body)
+    };
+    let legacy = fetch(None).await;
+    let mut expected = fetch(Some("detour-v1")).await;
+    assert_eq!(expected.len(), 2);
+    assert!(expected[0].contains("&detour=is#"));
+    assert!(expected[1].contains("&outbound=is#"));
+    let direct = expected[1]
+        .replace("@is.example.com:", "@[2abc:abcd:1234::6]:")
+        .replace("&outbound=is#", "#")
+        .replace("Iceland%20VLESS", "Iceland%20IPv6%20VLESS");
+    expected.push(direct);
+    let revision = Profile::Reality.revision(
+        &inv.get_server(&entry).await.unwrap().unwrap(),
+        None,
+        &inv.list_server_secrets(&entry).await.unwrap(),
+    );
+    assert!(
+        inv.set_direct_ipv6(
+            &entry,
+            Profile::Reality,
+            &revision,
+            Some("2abc:abcd:1234::6".parse().unwrap())
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(fetch(Some("detour-v1")).await, expected);
+    assert_eq!(fetch(None).await, legacy);
+    inv.set_server_auto_suppress(&entry, true).await.unwrap();
+    inv.set_server_suppressed(&entry, true).await.unwrap();
     assert!(fetch(Some("detour-v1")).await.is_empty());
 }

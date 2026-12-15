@@ -246,41 +246,26 @@ pub(super) async fn render_mihomo(
     let mut proxy_names: Vec<String> = Vec::new();
 
     for candidate in &candidates {
+        let mut proxy = candidate.val.clone();
         if let Some(upstream_name) = &candidate.detour {
-            if let Some(upstream) = candidate_map.get(upstream_name.as_str()) {
-                if upstream_name != &candidate.tag && upstream.detour.is_none() {
-                    let mut proxy_val = candidate.val.clone();
-                    if let Some(obj) = proxy_val.as_object_mut() {
-                        obj.insert("dialer-proxy".to_string(), json!(upstream_name));
-                    }
-                    proxy_names.push(candidate.tag.clone());
-                    final_proxies.push(proxy_val);
-                    if let Some((ip, name)) = &candidate.direct_ipv6 {
-                        let mut direct = candidate.val.clone();
-                        direct["name"] = json!(name);
-                        direct["server"] = json!(ip);
-                        proxy_names.push(name.clone());
-                        final_proxies.push(direct);
-                    }
-                } else {
-                    tracing::debug!(
-                        target = "vpnctld::sub",
-                        tag = %candidate.tag,
-                        upstream = %upstream_name,
-                        "chained target upstream invalid (self or has own detour); omitting target"
-                    );
-                }
-            } else {
-                tracing::debug!(
-                    target = "vpnctld::sub",
-                    tag = %candidate.tag,
-                    upstream = %upstream_name,
-                    "chained target upstream not found among proxies; omitting target"
-                );
+            let Some(upstream) = candidate_map.get(upstream_name.as_str()) else {
+                tracing::debug!(target = "vpnctld::sub", tag = %candidate.tag, "missing upstream, omitting target");
+                continue;
+            };
+            if upstream_name == &candidate.tag || upstream.detour.is_some() {
+                tracing::debug!(target = "vpnctld::sub", tag = %candidate.tag, "invalid upstream, omitting target");
+                continue;
             }
-        } else {
-            proxy_names.push(candidate.tag.clone());
-            final_proxies.push(candidate.val.clone());
+            proxy["dialer-proxy"] = json!(upstream_name);
+        }
+        proxy_names.push(candidate.tag.clone());
+        final_proxies.push(proxy);
+        if let Some((ip, name)) = &candidate.direct_ipv6 {
+            let mut direct = candidate.val.clone();
+            direct["name"] = json!(name);
+            direct["server"] = json!(ip);
+            proxy_names.push(name.clone());
+            final_proxies.push(direct);
         }
     }
 

@@ -171,6 +171,7 @@ fn collect_choices(
                     &id,
                     label,
                     required_secret,
+                    false,
                 )
             };
             for link in links {

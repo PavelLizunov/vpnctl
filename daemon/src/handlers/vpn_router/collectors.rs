@@ -123,12 +123,9 @@ pub(super) fn collect_vless_uris_with_entries(
             server_id: input.server.id.clone(),
             detour_via: input.detour_via.clone(),
             base_uri,
-            alternate: vpnctl_inventory::sqlite::direct_ipv6::alternate(
-                &input.server,
-                input.detour_via.as_ref(),
-                &input.secrets,
-            )
-            .and_then(|ip| vless_uri_at(input, client_name, &ip.to_string(), " IPv6")),
+            alternate: vpnctl_inventory::sqlite::direct_ipv6::Profile::Reality
+                .alternate(&input.server, input.detour_via.as_ref(), &input.secrets)
+                .and_then(|ip| vless_uri_at(input, client_name, &ip.to_string(), " IPv6")),
         });
     }
 
@@ -191,18 +188,18 @@ pub(super) fn collect_vless_uris_with_entries(
             let uri_with_outbound = add_query_param(&item.base_uri, "outbound", &outbound_enc);
             let final_uri = add_query_param(&uri_with_outbound, "detour", &detour_enc);
             uris.push(final_uri);
-            if let Some(uri) = item.alternate
-                && let Some((_, label)) = uri.split_once('#')
-                && labels.insert(label.to_owned())
-            {
-                uris.push(uri);
-            }
         } else if valid_entries.contains(&item.server_id) {
             let outbound_enc = utf8_percent_encode(&item.server_id.0, NINITUX_QUOTE).to_string();
             let final_uri = add_query_param(&item.base_uri, "outbound", &outbound_enc);
             uris.push(final_uri);
         } else {
             uris.push(item.base_uri);
+        }
+        if let Some(uri) = item.alternate
+            && let Some((_, label)) = uri.split_once('#')
+            && labels.insert(label.to_owned())
+        {
+            uris.push(uri);
         }
     }
 
@@ -295,12 +292,24 @@ pub(crate) fn collect_extra_protocol_uris(
     pid: &vpnctl_core::ProtocolId,
     label_tag: &str,
     require_secret: Option<&str>,
+    allow_ipv6: bool,
 ) -> Vec<String> {
     let Some(proto) = state.registry.protocol(pid) else {
         return Vec::new();
     };
 
     let mut uris: Vec<String> = Vec::new();
+    let mut labels = HashSet::new();
+    if allow_ipv6 && pid.0 == "vless+grpc" {
+        labels.extend(
+            inputs
+                .iter()
+                .filter(|input| input.visible.contains(pid))
+                .map(|input| {
+                    server_display_label(&input.server.id.0, input.display_name.as_deref())
+                }),
+        );
+    }
     for input in inputs {
         let server = &input.server;
         let visible = &input.visible;
@@ -321,6 +330,21 @@ pub(crate) fn collect_extra_protocol_uris(
                 let fragment = format!("{label} {label_tag} ~{}", user.id.0);
                 let encoded = utf8_percent_encode(&fragment, NINITUX_QUOTE).to_string();
                 uris.push(relabel_uri_fragment(&link, &encoded));
+                if allow_ipv6
+                    && pid.0 == "vless+grpc"
+                    && let Some(ip) = vpnctl_inventory::sqlite::direct_ipv6::Profile::Grpc
+                        .alternate(server, None, secrets)
+                    && let Some((prefix, authority)) = link.split_once('@')
+                    && let Some((_, tail)) = authority.split_once(':')
+                    && labels.insert(format!("{label} IPv6"))
+                {
+                    // Only the dial address changes. Preserve the validated domain
+                    // in SNI and the original service name and ALPN bytes.
+                    let direct = format!("{prefix}@[{ip}]:{tail}");
+                    let name = format!("{label} IPv6 {label_tag} ~{}", user.id.0);
+                    let encoded = utf8_percent_encode(&name, NINITUX_QUOTE).to_string();
+                    uris.push(relabel_uri_fragment(&direct, &encoded));
+                }
             }
             Err(vpnctl_core::CoreError::ShareLinkUnavailable(_)) => continue,
             Err(e) => {

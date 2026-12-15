@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use vpnctl_core::{RenderCtx, ServerId, User, UserId};
+use vpnctl_inventory::sqlite::direct_ipv6::Profile;
 
 use super::handler::{SubError, supports_core_version, ua_product_version};
 use crate::app::AppState;
@@ -103,9 +104,7 @@ async fn render_singbox_with(
             .list_server_secrets(&server.id)
             .await
             .map_err(|e| SubError::Internal(format!("inventory: {e}")))?;
-        let alternate =
-            vpnctl_inventory::sqlite::direct_ipv6::alternate(server, detour.as_ref(), &secrets);
-        detours.insert(server.id.clone(), detour);
+        detours.insert(server.id.clone(), detour.clone());
         let ctx = RenderCtx::new(server, &secrets);
 
         let per_server_user = state
@@ -197,9 +196,18 @@ async fn render_singbox_with(
                             obj.insert("fingerprint".into(), json!(pin));
                         }
                     }
-                    let ipv6 = alternate
-                        .filter(|_| pid.0 == "vless+reality")
-                        .map(|ip| (ip, format!("{server_display} IPv6 VLESS ~{}", user.id.0)));
+                    let ipv6 = match pid.0.as_str() {
+                        "vless+reality" => Some(Profile::Reality),
+                        "vless+grpc" => Some(Profile::Grpc),
+                        _ => None,
+                    }
+                    .and_then(|profile| profile.alternate(server, detour.as_ref(), &secrets))
+                    .map(|ip| {
+                        (
+                            ip,
+                            format!("{server_display} IPv6 {proto_display} ~{}", user.id.0),
+                        )
+                    });
                     rendered.push((server.id.clone(), value, tag, ipv6));
                 }
                 Err(e) => {
@@ -300,25 +308,27 @@ async fn render_singbox_with(
                 );
                 continue;
             };
-            if let Some((ip, name)) = ipv6
-                && used_tags.insert(name.clone())
-            {
-                if matches!(compatibility, Compatibility::Mihomo) {
-                    // Convert only after Mihomo has accepted the original chain.
-                    obj.insert("direct_ipv6".into(), json!([ip, name]));
-                } else {
-                    let mut direct = obj.clone();
-                    direct.insert("server".into(), json!(ip));
-                    direct.insert("tag".into(), json!(name));
-                    obj.insert("detour".into(), json!(entry_tag));
-                    outbounds.push(value);
-                    tags.push(tag);
-                    outbounds.push(Value::Object(direct));
-                    tags.push(name);
-                    continue;
-                }
-            }
             obj.insert("detour".into(), json!(entry_tag));
+        }
+        // An alternate never participates in entry selection. First finish
+        // validating and tagging the ordinary route, including its detour.
+        if let Some((ip, name)) = ipv6
+            && let Some(obj) = value.as_object_mut()
+            && used_tags.insert(name.clone())
+        {
+            if matches!(compatibility, Compatibility::Mihomo) {
+                obj.insert("direct_ipv6".into(), json!([ip, name]));
+            } else {
+                let mut direct = obj.clone();
+                direct.remove("detour");
+                direct.insert("server".into(), json!(ip));
+                direct.insert("tag".into(), json!(name));
+                outbounds.push(value);
+                tags.push(tag);
+                outbounds.push(Value::Object(direct));
+                tags.push(name);
+                continue;
+            }
         }
         outbounds.push(value);
         tags.push(tag);

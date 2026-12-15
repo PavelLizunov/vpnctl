@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 657 (416 prod / 241 test)
-- **Total Rust LOC:** 284,764 (154,506 prod / 130,258 test)
+- **Total Rust LOC:** 285,074 (154,612 prod / 130,462 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 175
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 24,111 (75) | 36,061 (81) | **60,172** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 24,174 (75) | 36,061 (81) | **60,235** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,702 (245) | 78,674 (118) | **180,376** |
-| **Total** | | | | **154,506 (416)** | **130,258 (241)** | **284,764** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,745 (245) | 78,878 (118) | **180,623** |
+| **Total** | | | | **154,612 (416)** | **130,462 (241)** | **285,074** |
 
 ## Largest Rust Modules (Top 25)
 
