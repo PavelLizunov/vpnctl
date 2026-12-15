@@ -512,3 +512,51 @@ pub(crate) use super::config_protocols::*;
 
 pub(crate) use super::protocol_grid::*;
 pub(crate) use super::protocols_section::server_detail_protocols_section;
+
+pub(super) fn server_detail_direct_ipv6_section(
+    server: &vpnctl_core::Server,
+    entry: &vpnctl_core::ServerId,
+    secrets: &std::collections::HashMap<String, String>,
+    visible: bool,
+    lang: crate::i18n::Locale,
+) -> Markup {
+    use crate::i18n::tr;
+    use vpnctl_inventory::sqlite::direct_ipv6::{alternate, revision};
+    let current = alternate(server, Some(entry), secrets);
+    let sid = path_segment_encode(&server.id.0);
+    let action = format!("/admin/servers/{sid}/direct-ipv6");
+    let version = revision(server, entry, secrets);
+    html! {
+        @if visible || current.is_some() {
+            section.ed-card id="direct-ipv6" style="margin: 16px 0;" {
+                h3 { (tr(lang, "Direct IPv6 · VLESS + REALITY", "Напрямую по IPv6 · VLESS + REALITY")) }
+                p.ed-form-hint id="direct-ipv6-help" {
+                    (tr(lang,
+                        "Use a tested public address. Compatible clients get a second profile alongside the entry route. Changing the entry removes this option.",
+                        "Укажите проверенный публичный адрес. В совместимых приложениях рядом с маршрутом через входной сервер появится второй профиль. При смене входного сервера он исчезнет."))
+                }
+                @if visible {
+                    form.ed-form method="post" action=(action) {
+                        input type="hidden" name="revision" value=(version);
+                        div.ed-form-row.ed-form-row--inline.ed-form-row--grow {
+                            label.ed-form-label for="ipv6-address" { (tr(lang, "IPv6 address", "Адрес IPv6")) }
+                            input.ed-field id="ipv6-address" name="address" maxlength="45" required
+                                aria-describedby="direct-ipv6-help" spellcheck="false" autocomplete="off"
+                                value=(current.map(|ip| ip.to_string()).unwrap_or_default());
+                            button.ed-btn-primary type="submit" { (tr(lang, "Save IPv6", "Сохранить IPv6")) }
+                        }
+                    }
+                } @else {
+                    p.ed-muted { (tr(lang, "VLESS + REALITY is unavailable. The profile is hidden.", "VLESS + REALITY недоступен. Профиль скрыт.")) }
+                }
+                @if current.is_some() {
+                    form.ed-form method="post" action=(action) {
+                        input type="hidden" name="revision" value=(version);
+                        input type="hidden" name="address" value="";
+                        button.ed-abtn.ed-abtn--secondary type="submit" { (tr(lang, "Remove IPv6 profile", "Убрать профиль IPv6")) }
+                    }
+                }
+            }
+        }
+    }
+}

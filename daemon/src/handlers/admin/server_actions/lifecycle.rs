@@ -561,3 +561,55 @@ async fn remove_server(inv: &SqliteInventory, server: Server) -> DeleteOutcome {
     }
     DeleteOutcome::Removed
 }
+
+pub(crate) async fn server_set_direct_ipv6(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    use crate::i18n::tr;
+    let (_, _, lang) = theme_accent_lang(&headers);
+    let mut fields = HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(body.as_bytes()) {
+        if fields.insert(key, value).is_some() {
+            return bad_request("duplicate IPv6 field");
+        }
+    }
+    let (Some(revision), Some(raw)) = (fields.get("revision"), fields.get("address")) else {
+        return bad_request("missing IPv6 address or revision");
+    };
+    let address = if raw.is_empty() {
+        None
+    } else if let Ok(ip) = raw.trim().parse()
+        && vpnctl_inventory::sqlite::direct_ipv6::public_address(ip)
+    {
+        Some(ip)
+    } else {
+        return bad_request(tr(
+            lang,
+            "Enter a public IPv6 address without brackets or port.",
+            "Введите публичный IPv6-адрес без скобок и порта.",
+        ));
+    };
+    match state
+        .inv
+        .set_direct_ipv6(&ServerId(id.clone()), revision, address)
+        .await
+    {
+        Ok(true) => Redirect::to(&format!(
+            "/admin/servers/{}/setup#direct-ipv6",
+            path_segment_encode(&id)
+        ))
+        .into_response(),
+        Ok(false) => error_resp(
+            StatusCode::CONFLICT,
+            tr(
+                lang,
+                "Server settings changed. Reload the page.",
+                "Настройки сервера изменились. Обновите страницу.",
+            ),
+        ),
+        Err(error) => internal_error(error.into()),
+    }
+}

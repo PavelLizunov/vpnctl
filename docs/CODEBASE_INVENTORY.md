@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 656 (415 prod / 241 test)
-- **Total Rust LOC:** 284,202 (154,197 prod / 130,005 test)
+- **Tracked Rust Files:** 657 (416 prod / 241 test)
+- **Total Rust LOC:** 284,764 (154,506 prod / 130,258 test)
 - **Database Migrations:** 89
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 174
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 175
 
 ## Workspace Crates & Targets
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 23,979 (74) | 36,061 (81) | **60,040** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 24,111 (75) | 36,061 (81) | **60,172** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,525 (245) | 78,421 (118) | **179,946** |
-| **Total** | | | | **154,197 (415)** | **130,005 (241)** | **284,202** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,702 (245) | 78,674 (118) | **180,376** |
+| **Total** | | | | **154,506 (416)** | **130,258 (241)** | **284,764** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -150,7 +150,7 @@
 | `0088` | vpn user daily zero sample | `crates/inventory/migrations/0088_vpn_user_daily_zero_sample.sql` | 5 |
 | `0089` | user access plan | `crates/inventory/migrations/0089_user_access_plan.sql` | 21 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (174)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (175)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -219,6 +219,7 @@
 | `POST` | `/admin/servers/{id}/deploy` | `admin::server_deploy` |
 | `GET` | `/admin/servers/{id}/deploy/sse` | `admin::server_deploy_sse` |
 | `POST` | `/admin/servers/{id}/desktop-subscription` | `admin::server_set_desktop_subscription` |
+| `POST` | `/admin/servers/{id}/direct-ipv6` | `admin::server_set_direct_ipv6` |
 | `POST` | `/admin/servers/{id}/display-name` | `admin::server_set_display_name` |
 | `GET` | `/admin/servers/{id}/dnstt-check/sse` | `admin::dnstt_check` |
 | `POST` | `/admin/servers/{id}/dnstt-config` | `admin::server_set_dnstt_config` |

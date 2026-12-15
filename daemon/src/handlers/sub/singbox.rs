@@ -78,7 +78,7 @@ async fn render_singbox_with(
         .await
         .map_err(|e| SubError::Internal(format!("inventory: {e}")))?;
 
-    let mut rendered: Vec<(ServerId, Value, String)> = Vec::new();
+    let mut rendered = Vec::new();
     let mut detours: std::collections::HashMap<ServerId, Option<ServerId>> =
         std::collections::HashMap::new();
 
@@ -97,13 +97,15 @@ async fn render_singbox_with(
         {
             continue;
         }
-        detours.insert(server.id.clone(), detour);
 
         let secrets = state
             .inv
             .list_server_secrets(&server.id)
             .await
             .map_err(|e| SubError::Internal(format!("inventory: {e}")))?;
+        let alternate =
+            vpnctl_inventory::sqlite::direct_ipv6::alternate(server, detour.as_ref(), &secrets);
+        detours.insert(server.id.clone(), detour);
         let ctx = RenderCtx::new(server, &secrets);
 
         let per_server_user = state
@@ -195,7 +197,10 @@ async fn render_singbox_with(
                             obj.insert("fingerprint".into(), json!(pin));
                         }
                     }
-                    rendered.push((server.id.clone(), value, tag));
+                    let ipv6 = alternate
+                        .filter(|_| pid.0 == "vless+reality")
+                        .map(|ip| (ip, format!("{server_display} IPv6 VLESS ~{}", user.id.0)));
+                    rendered.push((server.id.clone(), value, tag, ipv6));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -212,11 +217,11 @@ async fn render_singbox_with(
 
     let rendered_servers: std::collections::HashSet<ServerId> = rendered
         .iter()
-        .map(|(server_id, _, _)| server_id.clone())
+        .map(|(server_id, _, _, _)| server_id.clone())
         .collect();
     let mut seen_tags = std::collections::HashSet::new();
     let mut duplicate_tags = std::collections::HashSet::new();
-    for (server_id, value, tag) in &rendered {
+    for (server_id, value, tag, _) in &rendered {
         if let Some(Some(entry_id)) = detours.get(server_id)
             && (!rendered_servers.contains(entry_id) || !value.is_object())
         {
@@ -228,9 +233,9 @@ async fn render_singbox_with(
     }
     // Reserve every original tag so disambiguation cannot rename a unique tag.
     let mut used_tags: std::collections::HashSet<String> =
-        rendered.iter().map(|(_, _, tag)| tag.clone()).collect();
+        rendered.iter().map(|(_, _, tag, _)| tag.clone()).collect();
     // Subscription servers are ordered by ID; retain that order in the output.
-    for (server_id, value, tag) in &mut rendered {
+    for (server_id, value, tag, _) in &mut rendered {
         if !duplicate_tags.contains(tag.as_str()) {
             continue;
         }
@@ -250,7 +255,7 @@ async fn render_singbox_with(
         std::collections::HashMap::new();
     let mut first_udp_tag_by_server: std::collections::HashMap<ServerId, String> =
         std::collections::HashMap::new();
-    for (server_id, value, tag) in &rendered {
+    for (server_id, value, tag, _) in &rendered {
         if !value.is_object() || !matches!(detours.get(server_id), Some(None)) {
             continue;
         }
@@ -266,7 +271,7 @@ async fn render_singbox_with(
 
     let mut outbounds: Vec<Value> = Vec::with_capacity(rendered.len());
     let mut tags: Vec<String> = Vec::with_capacity(rendered.len());
-    for (server_id, mut value, tag) in rendered {
+    for (server_id, mut value, tag, ipv6) in rendered {
         if let Some(Some(entry_id)) = detours.get(&server_id) {
             let entry_tags = if matches!(
                 value.get("type").and_then(Value::as_str),
@@ -295,6 +300,24 @@ async fn render_singbox_with(
                 );
                 continue;
             };
+            if let Some((ip, name)) = ipv6
+                && used_tags.insert(name.clone())
+            {
+                if matches!(compatibility, Compatibility::Mihomo) {
+                    // Convert only after Mihomo has accepted the original chain.
+                    obj.insert("direct_ipv6".into(), json!([ip, name]));
+                } else {
+                    let mut direct = obj.clone();
+                    direct.insert("server".into(), json!(ip));
+                    direct.insert("tag".into(), json!(name));
+                    obj.insert("detour".into(), json!(entry_tag));
+                    outbounds.push(value);
+                    tags.push(tag);
+                    outbounds.push(Value::Object(direct));
+                    tags.push(name);
+                    continue;
+                }
+            }
             obj.insert("detour".into(), json!(entry_tag));
         }
         outbounds.push(value);

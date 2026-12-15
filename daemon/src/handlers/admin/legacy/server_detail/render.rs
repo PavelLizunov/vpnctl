@@ -301,7 +301,7 @@ pub(super) async fn server_detail_render(
         (None, None)
     };
 
-    let hidden_map = if tab == ServerTab::Protocols {
+    let hidden_map = if matches!(tab, ServerTab::Protocols | ServerTab::Setup) {
         state
             .inv
             .list_server_protocols_with_hidden(&sid)
@@ -1257,6 +1257,10 @@ pub(super) async fn server_detail_render(
             (server_detail_fingerprint_section(&server, lang))
             (server_detail_routing_policy_section(&server, server_role, &routing_candidates, &names, routing_error.as_deref(), lang))
             (server_detail_client_detour_section(&server, client_detour_via.as_ref(), &client_detour_candidates, &names, lang))
+            @if let Some(entry) = &client_detour_via {
+                @let visible = hidden_map.get(&vpnctl_core::ProtocolId("vless+reality".into())) == Some(&false);
+                (server_detail_direct_ipv6_section(&server, entry, &server_secrets, visible, lang))
+            }
             @if server_role == vpnctl_inventory::ServerRole::VpnExit {
                 @if let Some(audience) = &subscription_audience {
                     (server_detail_subscription_audience_section(&server, audience, &users, lang))

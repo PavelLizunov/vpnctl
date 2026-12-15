@@ -596,3 +596,57 @@ async fn vmess_capability_uses_existing_subscription_and_visible_vless_hop() {
         .unwrap();
     assert!(profiles(&fetch("VPNRouter/2.51", opts).await).is_empty());
 }
+
+#[tokio::test]
+async fn direct_ipv6_adds_one_bracketed_uri_only_with_an_eligible_chain_byte_equal() {
+    let dir = TempDir::new().unwrap();
+    let state = seed_state(&dir).await;
+    let inv = &state.inv;
+    let target = ServerId("de".into());
+    let entry = ServerId("is".into());
+    inv.set_client_detour_via_as("test", &target, Some(&entry))
+        .await
+        .unwrap();
+    let path = format!("/api/v1/app/config/{TEST_DEVICE_ID}");
+    let fetch = async |capability| {
+        let (status, body, _) =
+            get_with_headers(router(state.clone()), &path, "VPNRouter/1.0", capability).await;
+        assert_eq!(status, StatusCode::OK);
+        config_blob(&body)
+    };
+    let legacy = fetch(None).await;
+    let before = fetch(Some("detour-v1")).await;
+    let original = String::from_utf8(BASE64_STANDARD.decode(before).unwrap()).unwrap();
+    let (chained, rest) = original.split_once('\n').unwrap();
+    assert!(
+        chained.contains("@de.example.com:443?") && chained.contains("&outbound=de&detour=is#")
+    );
+    let direct = chained
+        .replace("@de.example.com:", "@[2abc:abcd:1234::5]:")
+        .replace("&outbound=de&detour=is#", "#")
+        .replace("%20VLESS%20", "%20IPv6%20VLESS%20");
+    assert!(direct.contains("IPv6"));
+    let revision = vpnctl_inventory::sqlite::direct_ipv6::revision(
+        &inv.get_server(&target).await.unwrap().unwrap(),
+        &entry,
+        &inv.list_server_secrets(&target).await.unwrap(),
+    );
+    assert!(
+        inv.set_direct_ipv6(
+            &target,
+            &revision,
+            Some("2abc:abcd:1234::5".parse().unwrap())
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        fetch(Some("detour-v1")).await,
+        BASE64_STANDARD.encode(format!("{chained}\n{direct}\n{rest}"))
+    );
+    assert_eq!(fetch(None).await, legacy);
+    inv.revoke(&UserId("tester-1".into()), &entry)
+        .await
+        .unwrap();
+    assert!(fetch(Some("detour-v1")).await.is_empty());
+}
