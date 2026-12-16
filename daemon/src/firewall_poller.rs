@@ -23,7 +23,9 @@ pub(crate) fn spawn_poller(
     deploy_key: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+        // Run after the health and route checks, away from the minute boundary.
+        let start = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut tick = tokio::time::interval_at(start, SWEEP_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut observations = HashMap::new();
         loop {
@@ -89,6 +91,7 @@ async fn sweep_node(
     }
 
     let ssh = SubprocessSshTransport::new(&server.address, &server.ssh_user, deploy_key.to_owned())
+        .with_monitoring_cache()
         .port(server.ssh_port)
         .trusted_fingerprint(server.trusted_host_fingerprint.clone())
         .with_jump(jump);

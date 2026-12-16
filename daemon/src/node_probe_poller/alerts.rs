@@ -41,10 +41,20 @@ pub async fn dispatch_alerts(
                 ProbeOutcome::SshFailed(msg) => msg.as_str(),
                 _ => "unknown",
             };
+            let ssh_jump = match &server.jump_via {
+                Some(id) => inv.get_server(id).await.ok().flatten().map(|hop| {
+                    crate::handlers::admin::helpers::operator_server_title(
+                        &hop.address,
+                        &hop.hoster,
+                    )
+                }),
+                None => None,
+            };
             let payload_val = serde_json::json!({
                 "consecutive_failures": consecutive_failures,
                 "threshold": threshold,
                 "last_ssh_error": reason,
+                "ssh_jump": ssh_jump,
                 "ssh_user": server.ssh_user,
                 "ssh_port": server.ssh_port,
                 "ip": server.address,
@@ -52,7 +62,7 @@ pub async fn dispatch_alerts(
             let payload = payload_val.to_string();
 
             let summary = format!(
-                "{consecutive_failures} consecutive SSH probes failed — host may be down, key revoked, or sshd port changed"
+                "{consecutive_failures} consecutive SSH probes failed. VPN traffic may still be flowing."
             );
             match inv
                 .insert_alert_if_no_unacked(
@@ -855,7 +865,7 @@ mod tests {
         )
         .await;
         let operator_title = "Demo &amp; Host · 192.0.2.9";
-        assert!(original.contains(&format!("<b>Node unreachable — {operator_title}</b>")));
+        assert!(original.contains(&format!("<b>SSH monitoring failed — {operator_title}</b>")));
         assert_eq!(original.matches("Name in panel · Previous name").count(), 1);
         assert!(!original.contains("demo-node"));
         assert!(!original.contains("0.00"));
@@ -869,8 +879,8 @@ mod tests {
             now,
         )
         .await;
-        assert!(missing.contains("<b>Node unreachable — 192.0.2.8</b>"));
-        assert!(missing.contains("<code>192.0.2.8</code> is not responding"));
+        assert!(missing.contains("<b>SSH monitoring failed — 192.0.2.8</b>"));
+        assert!(missing.contains("<code>192.0.2.8</code> over SSH"));
         assert!(!missing.contains("missing-node"));
         assert!(!missing.contains("Name in panel"));
 
@@ -967,7 +977,7 @@ mod tests {
             now,
         )
         .await;
-        assert!(recovery.contains("Node reachable again"));
+        assert!(recovery.contains("SSH monitoring restored"));
         let titles = digest_titles(&inv, &crate::geoip::GeoLookup::disabled(), Locale::En)
             .await
             .unwrap();

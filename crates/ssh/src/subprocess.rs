@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -102,6 +102,14 @@ impl SubprocessSshTransport {
             timeout: default_ssh_timeout(),
             host_keys: Arc::new(HostKeyCache::default()),
         }
+    }
+
+    /// Share verified public host keys across periodic monitoring operations.
+    /// Every SSH connection still authenticates and checks its pinned key.
+    pub fn with_monitoring_cache(mut self) -> Self {
+        static KEYS: LazyLock<SharedHostKeyCache> = LazyLock::new(Default::default);
+        self.host_keys = Arc::clone(&KEYS);
+        self
     }
 
     pub fn port(mut self, p: u16) -> Self {
@@ -360,7 +368,7 @@ impl HostKeyProbe for SystemHostKeyProbe {
 }
 
 /// Raw host key for one pin: reused when the same identity was already matched
-/// in this operation, otherwise read once and retained.
+/// in the selected cache, otherwise read once and retained.
 ///
 /// A cached entry only replaces the unauthenticated probe that selects the raw
 /// key behind the pin. OpenSSH still has to be presented that exact key, so a
@@ -368,21 +376,17 @@ impl HostKeyProbe for SystemHostKeyProbe {
 /// keys do not contain the pin is never cached and fails closed.
 fn pinned_raw_key(
     cache: &HostKeyCache,
-    key: HostKeyCacheKey,
+    key: &HostKeyCacheKey,
     expected: &str,
     mismatch: impl FnOnce() -> CoreError,
     probe: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<String> {
-    if let Some(raw_key) = cache.get(&key) {
-        return Ok(raw_key);
-    }
-    let scan = probe()?;
-    let fingerprints = run_keyscan_fingerprints(&scan)?;
-    let raw_key =
+    cache.get_or_probe(key, || {
+        let scan = probe()?;
+        let fingerprints = run_keyscan_fingerprints(&scan)?;
         select_matching_raw_key(&String::from_utf8_lossy(&scan), &fingerprints, expected)?
-            .ok_or_else(mismatch)?;
-    cache.insert(key, raw_key.clone());
-    Ok(raw_key)
+            .ok_or_else(mismatch)
+    })
 }
 
 fn prepare_pinned_direct(transport: &SubprocessSshTransport) -> Result<PreparedJump> {
@@ -409,7 +413,7 @@ fn prepare_pinned_direct_with(
     let identity_path = identity_path_for_config(&transport.key_path)?;
     let key = pinned_raw_key(
         &transport.host_keys,
-        HostKeyCacheKey::direct(&transport.host, transport.port, &expected),
+        &HostKeyCacheKey::direct(&transport.host, transport.port, &expected),
         &expected,
         || {
             CoreError::Transport(format!(
@@ -507,7 +511,7 @@ fn prepare_pinned_jump_with(
 
     let jump_key = pinned_raw_key(
         &transport.host_keys,
-        HostKeyCacheKey::direct(&route.host, route.port, &route.jump_fingerprint),
+        &HostKeyCacheKey::direct(&route.host, route.port, &route.jump_fingerprint),
         &route.jump_fingerprint,
         || {
             CoreError::Transport(format!(
@@ -529,7 +533,7 @@ fn prepare_pinned_jump_with(
 
     let target_key = pinned_raw_key(
         &transport.host_keys,
-        HostKeyCacheKey::through_jump(
+        &HostKeyCacheKey::through_jump(
             &transport.host,
             transport.port,
             &route.target_fingerprint,
@@ -1724,6 +1728,79 @@ mod tests {
             assert!(staged_known_hosts(&prepared).contains(&key_blob(&key)));
         }
         assert_eq!(probe.direct_calls(), 1);
+    }
+
+    #[test]
+    fn monitoring_shares_cold_jump_and_direct_probes_across_independent_pollers() {
+        let dir = TempDir::new().unwrap();
+        let (jump_fingerprint, jump_key) = fixture_host_key(dir.path(), "gateway");
+        let (target_fingerprint, target_key) = fixture_host_key(dir.path(), "node");
+        let route = PinnedJumpRoute {
+            jump_fingerprint,
+            target_fingerprint,
+            ..route()
+        };
+        let probe = FixtureProbe::default();
+        probe.serve(
+            &route.host,
+            route.port,
+            &scan_line(&route.host, route.port, &jump_key),
+        );
+        probe.serve_via_jump(
+            "203.0.113.7",
+            2222,
+            &scan_line("203.0.113.7", 2222, &target_key),
+        );
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let route = route.clone();
+                let (probe, barrier) = (&probe, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let prepared = if index % 2 == 0 {
+                        let direct =
+                            pinned_transport(&route.host, route.port, &route.jump_fingerprint)
+                                .with_monitoring_cache();
+                        prepare_pinned_direct_with(&direct, probe).unwrap()
+                    } else {
+                        let via = make_transport()
+                            .with_jump(Some(route))
+                            .with_monitoring_cache();
+                        prepare_pinned_jump_with(&via, probe).unwrap()
+                    };
+                    let config = std::fs::read_to_string(&prepared.config).unwrap();
+                    assert!(config.contains("StrictHostKeyChecking yes"));
+                });
+            }
+        });
+        assert_eq!(probe.direct_calls(), 1);
+        assert_eq!(probe.jump_calls(), 1);
+        let isolated = pinned_transport(&route.host, route.port, &route.jump_fingerprint);
+        prepare_pinned_direct_with(&isolated, &probe).unwrap();
+        assert_eq!(probe.direct_calls(), 2, "ordinary operations stay isolated");
+    }
+
+    #[test]
+    fn monitoring_retries_a_failed_probe_and_rejects_a_changed_pin() {
+        let dir = TempDir::new().unwrap();
+        let (pin, key) = fixture_host_key(dir.path(), "verified");
+        let (other, _) = fixture_host_key(dir.path(), "different");
+        let probe = FixtureProbe::default();
+        let check = |fingerprint: &str| {
+            let transport =
+                pinned_transport("monitor.example", 22, fingerprint).with_monitoring_cache();
+            prepare_pinned_direct_with(&transport, &probe)
+        };
+        assert!(check(&pin).is_err());
+        probe.serve(
+            "monitor.example",
+            22,
+            &scan_line("monitor.example", 22, &key),
+        );
+        assert!(check(&pin).is_ok());
+        assert!(check(&other).is_err());
+        assert_eq!(probe.direct_calls(), 3);
     }
 
     #[test]

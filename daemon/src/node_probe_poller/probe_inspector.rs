@@ -62,6 +62,7 @@ pub(crate) async fn probe_one_server_with_registry(
         server.ssh_user.clone(),
         key_path,
     )
+    .with_monitoring_cache()
     .port(server.ssh_port)
     .trusted_fingerprint(server.trusted_host_fingerprint.clone())
     .with_jump(jump);
