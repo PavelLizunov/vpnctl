@@ -56,7 +56,15 @@ pub async fn check_fingerprint_drift(
                 break;
             }
         }
-        let observed = match decide_drift(pinned, &attempts) {
+        let mut decision = decide_drift(pinned, &attempts);
+        // A partial reply may contain only the secondary RSA key. Never
+        // trust that key. Require a new login with the original pin.
+        if matches!(decision, DriftDecision::Drift { .. })
+            && crate::ssh_access::confirm_direct_pin(server).await
+        {
+            decision = DriftDecision::Matched;
+        }
+        let mut observed = match decision {
             DriftDecision::Matched => {
                 match inv.ack_open_alerts(&kind, Some(&server.id)).await {
                     Ok(0) => {}
@@ -82,8 +90,9 @@ pub async fn check_fingerprint_drift(
             DriftDecision::Inconclusive => continue,
             DriftDecision::Drift { observed } => observed,
         };
+        observed.sort_unstable();
         let summary = format!(
-            "host fingerprint for {} differs from pinned value — either legitimate SSH key rotation OR active MITM",
+            "Could not verify the pinned SSH host key for {} after repeated checks",
             server.id.0
         );
         let payload = serde_json::json!({

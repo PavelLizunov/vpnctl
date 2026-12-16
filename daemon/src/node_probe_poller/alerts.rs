@@ -4,7 +4,7 @@ use vpnctl_inventory::SqliteInventory;
 use super::{FailState, ProbeOutcome, UnreachableTransition};
 use crate::alert_text::server_context::{ServerContext, TELEGRAM_GEO};
 use crate::alert_text::{self, is_panel_only, row_payload, row_subject};
-use crate::i18n::Locale;
+use crate::i18n::{Locale, tr};
 
 pub async fn dispatch_alerts(
     inv: &SqliteInventory,
@@ -237,6 +237,16 @@ async fn telegram_alert_text(
             let context = ServerContext::load(inv, &TELEGRAM_GEO, id).await;
             let title = context.event_title(payload, loc);
             let mut alert = alert_text::render_alert(kind, severity, &title, payload, loc);
+            if kind == "server.unreachable" && severity == "warning" {
+                alert.body.push_str(tr(loc,
+                    " No VPN bytes were recorded in the previous 15 minutes. The panel may have lost access to the counters.",
+                    " За последние 15 минут панель не видела трафика VPN. Возможно, она потеряла доступ к счётчикам.",
+                ));
+                alert.action = Some(tr(loc,
+                    "Check the server in the provider console and test the VPN from another network before restarting anything.",
+                    "Проверь состояние сервера у хостера и попробуй подключиться к VPN из другой сети.",
+                ).into());
+            }
             let details = context.telegram_details(&title, loc);
             if !details.is_empty() {
                 alert.body = format!("{details}\n\n{}", alert.body);
@@ -460,6 +470,11 @@ pub(crate) async fn recover_alert(
     server_id: &ServerId,
     fallback_alert_id: Option<i64>,
 ) {
+    // Quiet incidents may never have had an opening message.
+    let edit_only = matches!(
+        resolves_kind,
+        "server.unreachable" | "server.quality.degraded"
+    ) || resolves_kind.starts_with("protocol.assurance.failed.");
     let subject = AlertSubject::Server(server_id);
     let message_id = match inv
         .latest_alert_message_id(resolves_kind, Some(server_id))
@@ -471,13 +486,16 @@ pub(crate) async fn recover_alert(
                 target = "vpnctld::alert_sink",
                 resolves = %resolves_kind,
                 error = %e,
-                "latest_alert_message_id failed; sending a fresh recovery message"
+                "latest_alert_message_id failed"
             );
             None
         }
     };
 
     let Some(mid) = message_id else {
+        if edit_only {
+            return;
+        }
         push_alert(
             inv,
             recovery_kind,
@@ -521,10 +539,12 @@ pub(crate) async fn recover_alert(
                 target = "vpnctld::alert_sink",
                 kind = %recovery_kind,
                 error = %e,
-                "edit-on-recover via {} failed; sending a fresh recovery message",
+                "edit-on-recover via {} failed",
                 sink_name
             );
-            let _ = sink.send_text(&recovery_kind, "info", &text, true).await;
+            if !edit_only {
+                let _ = sink.send_text(&recovery_kind, "info", &text, true).await;
+            }
         } else {
             tracing::info!(
                 target = "vpnctld::alert_sink",
@@ -536,6 +556,64 @@ pub(crate) async fn recover_alert(
     });
 }
 
+fn monitoring_label(alert: &vpnctl_inventory::AdminAlert, loc: Locale) -> Option<String> {
+    if alert.severity != "warning" {
+        return None;
+    }
+    match alert.kind.as_str() {
+        "server.unreachable" => Some(tr(loc, "SSH management", "управление по SSH").into()),
+        "server.quality.degraded" => Some(tr(loc, "connection quality", "качество связи").into()),
+        kind if kind.starts_with("server.path.unavailable.") => {
+            Some(tr(loc, "TCP access", "доступ по TCP").into())
+        }
+        kind if kind.starts_with("protocol.assurance.failed.") => {
+            let payload = row_payload(alert);
+            if payload["stage"] == "external_path"
+                && payload["failure_code"] == "tcp_connect_failed"
+            {
+                kind.strip_prefix("protocol.assurance.failed.")
+                    .map(alert_text::esc)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn traffic_note(inv: &SqliteInventory, id: &ServerId, loc: Locale) -> &'static str {
+    let now = chrono::Utc::now();
+    let mut seen = false;
+    if let Ok(rows) = inv.recent_vpn_stats_for_server(id, 1).await {
+        for row in rows {
+            if row.ts > now || row.ts < now - chrono::Duration::minutes(15) {
+                continue;
+            }
+            seen = true;
+            if row.upload_bytes > 0 || row.download_bytes > 0 {
+                return tr(
+                    loc,
+                    "VPN traffic recorded in the last 15 min. No restart suggested.",
+                    "За 15 минут был трафик VPN. По этим проверкам перезагрузка не нужна.",
+                );
+            }
+        }
+    }
+    if seen {
+        tr(
+            loc,
+            "No VPN traffic recorded in 15 min. Test from another network.",
+            "За 15 минут трафика не видно. Проверь подключение из другой сети.",
+        )
+    } else {
+        tr(
+            loc,
+            "No recent samples. Check monitoring before assuming an outage.",
+            "Свежих замеров нет. Сначала проверь связь панели с сервером.",
+        )
+    }
+}
+
 async fn digest_titles(
     inv: &SqliteInventory,
     geo: &crate::geoip::GeoLookup,
@@ -545,33 +623,68 @@ async fn digest_titles(
     let contexts =
         ServerContext::load_many(inv, geo, alerts.iter().filter_map(|a| a.server_id.as_ref()))
             .await;
-    Ok(alerts
-        .into_iter()
-        .map(|a| {
-            let context = a.server_id.as_ref().and_then(|id| contexts.get(id));
-            let payload = row_payload(&a);
-            let title = a.server_id.as_ref().map(|id| {
-                context.map_or_else(
-                    || crate::handlers::admin::helpers::operator_server_reference(id, loc),
-                    |ctx| ctx.event_title(&payload, loc),
-                )
-            });
-            let subject = title.as_deref().unwrap_or_else(|| row_subject(&a.kind));
-            let rendered = alert_text::render_alert(&a.kind, &a.severity, subject, &payload, loc);
-            let mut line = format!("{} {}", rendered.icon, rendered.title);
-            if let Some(context) = context {
-                let details = context.telegram_details(subject, loc);
-                if !details.is_empty() {
-                    line.push_str(" · ");
-                    line.push_str(&details);
-                }
+    let mut titles = Vec::new();
+    let mut groups =
+        std::collections::HashMap::<ServerId, std::collections::BTreeSet<String>>::new();
+    let mut order = Vec::new();
+    for a in &alerts {
+        if let Some(id) = &a.server_id
+            && let Some(label) = monitoring_label(a, loc)
+        {
+            let labels = groups.entry(id.clone()).or_default();
+            if labels.is_empty() {
+                order.push(id);
             }
-            line
-        })
-        .collect())
+            labels.insert(label);
+            continue;
+        }
+        let context = a.server_id.as_ref().and_then(|id| contexts.get(id));
+        let payload = row_payload(a);
+        let title = a.server_id.as_ref().map(|id| {
+            context.map_or_else(
+                || crate::handlers::admin::helpers::operator_server_reference(id, loc),
+                |ctx| ctx.event_title(&payload, loc),
+            )
+        });
+        let subject = title.as_deref().unwrap_or_else(|| row_subject(&a.kind));
+        let rendered = alert_text::render_alert(&a.kind, &a.severity, subject, &payload, loc);
+        let mut line = format!("{} {}", rendered.icon, rendered.title);
+        if let Some(context) = context {
+            append_details(&mut line, context, subject, loc);
+        }
+        titles.push(line);
+    }
+    for id in order {
+        let title = contexts.get(id).map_or_else(
+            || crate::handlers::admin::helpers::operator_server_reference(id, loc),
+            |ctx| ctx.operator_title(loc),
+        );
+        let mut line = format!("ℹ️ {}", alert_text::esc(&title));
+        if let Some(ctx) = contexts.get(id) {
+            append_details(&mut line, ctx, &title, loc);
+        }
+        let labels = groups
+            .remove(id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let scope = tr(loc, "Panel checks", "Сбои проверок из сети панели");
+        let note = traffic_note(inv, id, loc).await;
+        titles.push(format!("{line}\n  {scope} · {labels}. {note}"));
+    }
+    Ok(titles)
 }
 
-pub(crate) async fn send_digest(inv: &SqliteInventory) -> anyhow::Result<bool> {
+fn append_details(line: &mut String, context: &ServerContext, title: &str, loc: Locale) {
+    let details = context.telegram_details(title, loc);
+    if !details.is_empty() {
+        line.push_str(" · ");
+        line.push_str(&details);
+    }
+}
+
+pub(crate) async fn send_digest(inv: &SqliteInventory, manual: bool) -> anyhow::Result<bool> {
     let Some(sink) = build_alert_sink(inv).await? else {
         return Ok(false);
     };
@@ -580,6 +693,9 @@ pub(crate) async fn send_digest(inv: &SqliteInventory) -> anyhow::Result<bool> {
         None => Locale::En,
     };
     let titles = digest_titles(inv, &TELEGRAM_GEO, loc).await?;
+    if !manual && titles.is_empty() {
+        return Ok(false);
+    }
     let servers = inv.list_servers().await?.len();
     let time_local =
         crate::handlers::admin::format_local_with_pattern(chrono::Utc::now(), "%d.%m %H:%M");
@@ -950,6 +1066,20 @@ mod tests {
         .await
         .unwrap();
 
+        for kind in [
+            "server.path.unavailable.42",
+            "protocol.assurance.failed.example",
+        ] {
+            inv.insert_alert(
+                kind,
+                Some(&id),
+                "warning",
+                "network",
+                Some(r#"{"stage":"external_path","failure_code":"tcp_connect_failed"}"#),
+            )
+            .await
+            .unwrap();
+        }
         let sink = RecordingSink::default();
         retry_alert_deliveries_with_sink(&inv, Some(&sink), now + chrono::Duration::minutes(10))
             .await
@@ -986,6 +1116,28 @@ mod tests {
             .iter()
             .find(|line| line.contains(operator_title))
             .unwrap();
+        assert!(digest.contains("No recent samples"));
+        assert!(digest.contains("TCP access") && digest.contains("example"));
+        assert!(retry.contains("No VPN bytes were recorded"));
+        inv.record_vpn_stats(
+            &id,
+            &[vpnctl_inventory::VpnStatsDelta {
+                user_id: None,
+                upload_bytes: 100,
+                download_bytes: 200,
+                active_connections: 1,
+            }],
+        )
+        .await
+        .unwrap();
+        let ru = digest_titles(&inv, &crate::geoip::GeoLookup::disabled(), Locale::Ru)
+            .await
+            .unwrap();
+        assert_eq!(ru.len(), 3);
+        assert_eq!(ru.iter().filter(|s| s.contains(operator_title)).count(), 1);
+        let summary = ru.iter().find(|s| s.contains(operator_title)).unwrap();
+        assert!(summary.contains("За 15 минут был трафик VPN"));
+        assert!(summary.contains("управление по SSH") && summary.contains("доступ по TCP"));
         for rendered in [retry, &recovery, digest] {
             assert!(rendered.contains(operator_title));
             assert!(rendered.contains("Name in panel · Current &lt;node&gt;"));

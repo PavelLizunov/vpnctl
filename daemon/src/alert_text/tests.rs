@@ -473,6 +473,23 @@ fn digest_all_clear_vs_problems() {
 }
 
 #[test]
+fn network_summary_is_not_a_red_outage_count() {
+    let text = render_digest_html(Locale::Ru, 2, &["ℹ️ Example".into()], "now");
+    assert!(text.contains("Сводка vpnctl") && text.contains("ℹ️ Example"));
+    assert!(!text.contains("🔴"));
+    let alert = render_alert(
+        "server.fingerprint.drift:node",
+        "warning",
+        "Example",
+        &json!({"observed_keys":["private-detail"]}),
+        Locale::Ru,
+    );
+    assert!(alert.body.contains("не смогла подтвердить"));
+    assert!(!alert.body.contains("private-detail"));
+    assert!(alert.action.unwrap().contains("не подтверждай замену"));
+}
+
+#[test]
 fn digest_ru_declines_problem_and_server_counts() {
     let title = "🟠 <b>test</b>".to_string();
     for (n, expected) in [

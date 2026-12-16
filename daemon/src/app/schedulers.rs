@@ -71,7 +71,7 @@ pub(crate) fn spawn_digest_scheduler(inv: SqliteInventory) -> tokio::task::JoinH
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Err(e) = crate::node_probe_poller::send_digest(&inv).await {
+                    if let Err(e) = crate::node_probe_poller::send_digest(&inv, false).await {
                         tracing::warn!(target = "vpnctld::alert_sink", error = %e, "digest push failed");
                     }
                 }

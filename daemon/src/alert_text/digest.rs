@@ -40,11 +40,18 @@ pub fn render_digest_html(
             "открытые проблемы",
             "открытых проблем",
         );
-        m.push_str(&pick(
-            loc,
-            format!("🔴 <b>vpnctl digest — {n} {problems}</b>"),
-            format!("🔴 <b>Дайджест vpnctl — {n} {problems}</b>"),
-        ));
+        if open_titles.iter().any(|line| line.starts_with('ℹ')) {
+            m.push_str(match loc {
+                Locale::En => "📋 <b>vpnctl summary · alerts and network checks</b>",
+                Locale::Ru => "📋 <b>Сводка vpnctl · события и проверки сети</b>",
+            });
+        } else {
+            m.push_str(&pick(
+                loc,
+                format!("🔴 <b>vpnctl digest — {n} {problems}</b>"),
+                format!("🔴 <b>Дайджест vpnctl — {n} {problems}</b>"),
+            ));
+        }
         m.push_str("\n\n");
         for line in open_titles {
             m.push_str("• ");
