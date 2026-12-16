@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 657 (416 prod / 241 test)
-- **Total Rust LOC:** 285,410 (154,830 prod / 130,580 test)
+- **Total Rust LOC:** 285,460 (154,829 prod / 130,631 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 175
 
@@ -23,15 +23,15 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,848 (245) | 78,992 (118) | **180,840** |
-| **Total** | | | | **154,830 (416)** | **130,580 (241)** | **285,410** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,847 (245) | 79,043 (118) | **180,890** |
+| **Total** | | | | **154,829 (416)** | **130,631 (241)** | **285,460** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
 | `daemon/tests/admin_smoke/settings_integrations.rs` | 4,627 | `daemon` | Test |
-| `daemon/src/handlers/p100_spec_tests.rs` | 2,584 | `daemon` | Test |
+| `daemon/src/handlers/p100_spec_tests.rs` | 2,635 | `daemon` | Test |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
 | `crates/inventory/tests/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,456 | `daemon` | Prod |
@@ -47,7 +47,7 @@
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/src/serverscamp/web.rs` | 1,757 | `daemon` | Prod |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
-| `daemon/src/handlers/p100_telegram.rs` | 1,675 | `daemon` | Prod |
+| `daemon/src/handlers/p100_telegram.rs` | 1,674 | `daemon` | Prod |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/dashboard.rs` | 1,648 | `daemon` | Test |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,634 | `daemon` | Test |

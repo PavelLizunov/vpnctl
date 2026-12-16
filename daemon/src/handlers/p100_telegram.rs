@@ -964,21 +964,19 @@ async fn flush_outbox_locked(
     api: &TelegramApi,
     request_id: &str,
 ) -> Result<(), P100Error> {
-    loop {
-        let Some(item) = inventory
+    // Only this request's lease holder drains the queue, but another /start can
+    // still append a notice. Check for work first: a notice appended after an
+    // empty check belongs to the next flush, not a failed delivery in this one.
+    while inventory
+        .suflyor_p100_has_pending_outbox(request_id)
+        .await
+        .map_err(|_| P100Error::Unavailable)?
+    {
+        let item = inventory
             .suflyor_p100_claim_outbox(request_id, Utc::now(), OUTBOX_LEASE_SECONDS)
             .await
             .map_err(|_| P100Error::Unavailable)?
-        else {
-            if inventory
-                .suflyor_p100_has_pending_outbox(request_id)
-                .await
-                .map_err(|_| P100Error::Unavailable)?
-            {
-                return Err(P100Error::Unavailable);
-            }
-            return Ok(());
-        };
+            .ok_or(P100Error::Unavailable)?;
         match api.send_message(item.chat_id, &item.payload).await {
             Ok(()) => {
                 inventory
@@ -999,6 +997,7 @@ async fn flush_outbox_locked(
             }
         }
     }
+    Ok(())
 }
 
 async fn send_direct(runtime: &P100Runtime, chat_id: i64, text: &str) -> Result<(), P100Error> {

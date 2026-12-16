@@ -127,7 +127,11 @@ handled; every other update is recorded and acknowledged.
   `sent_at` commits, a retry can repeat that one message.
   The request-level lease is held for the whole flush; a second concurrent
   handler waits up to five seconds, then returns 503. Each row also has a
-  60-second lease. If a sender crashes, its leases expire and the next delayed
+  60-second lease. When a flush observes an empty queue, a concurrent
+  `/start` that appends a notice takes responsibility for flushing it.
+  That append alone must not cause a 503. A pending notice held by an
+  interrupted sender still requires a retry.
+  If a sender crashes, its leases expire and the next delayed
   Telegram retry resumes; a stale release cannot clear a successor's lease.
 
 ### Configuration

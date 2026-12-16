@@ -2531,6 +2531,49 @@ async fn callback_answer_requires_true_and_replay_keeps_the_committed_decision()
 }
 
 #[tokio::test]
+async fn start_replay_retries_a_leased_notice_only_after_release() {
+    let fixture = Fixture::new(StrataConfig::available()).await;
+    let user = fixture.user(1, false).await;
+    let request = request_body(&fixture, &user).await;
+    let code = telegram_code(request["telegram_url"].as_str().unwrap());
+    assert_eq!(start_chat(&fixture, 60, 555, &code).await, StatusCode::OK);
+
+    // Leave just the refusal for the second chat pending, then simulate an
+    // interrupted sender whose row lease outlives the request lease.
+    fixture
+        .telegram_api
+        .reply_once("sendMessage", Reply::ok(json!({"ok": false})));
+    assert_eq!(
+        start_chat(&fixture, 61, 556, &code).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (claimed, _) = fixture.request_and_outbox(&user).await;
+    let held = fixture
+        .inventory
+        .suflyor_p100_claim_outbox(&claimed.id, chrono::Utc::now(), 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.chat_id, 556);
+    let calls = fixture.telegram_api.all_calls();
+    assert_eq!(
+        start_chat(&fixture, 61, 556, &code).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.telegram_api.all_calls(), calls);
+
+    fixture
+        .inventory
+        .suflyor_p100_mark_outbox_failed(held.id, chrono::Utc::now(), "synthetic interruption")
+        .await
+        .unwrap();
+    assert_eq!(start_chat(&fixture, 61, 556, &code).await, StatusCode::OK);
+    assert_eq!(fixture.telegram_api.all_calls(), calls + 1);
+    assert_eq!(chat_messages(&fixture.telegram_api, 556).len(), 1);
+    assert_eq!(owner_cards(&fixture.telegram_api).len(), 1);
+}
+
+#[tokio::test]
 async fn concurrent_start_updates_bind_one_chat_and_produce_one_owner_card() {
     let fixture = Fixture::new(StrataConfig::available()).await;
     let user = fixture.user(1, false).await;
@@ -2554,13 +2597,21 @@ async fn concurrent_start_updates_bind_one_chat_and_produce_one_owner_card() {
     assert_eq!(second.status(), StatusCode::OK);
     let cards = owner_cards(&fixture.telegram_api);
     assert_eq!(cards.len(), 1, "{cards:?}");
-    let first_ack = chat_messages(&fixture.telegram_api, 555).len();
-    let second_ack = chat_messages(&fixture.telegram_api, 556).len();
-    assert_eq!(
-        first_ack + second_ack,
-        2,
-        "one acknowledgement and one refusal"
+    assert_eq!(chat_messages(&fixture.telegram_api, 555).len(), 1);
+    assert_eq!(chat_messages(&fixture.telegram_api, 556).len(), 1);
+    for (update_id, chat_id) in [(60, 555), (61, 556)] {
+        assert_eq!(
+            start_chat(&fixture, update_id, chat_id, &code).await,
+            StatusCode::OK
+        );
+    }
+    let (_, rows) = fixture.request_and_outbox(&user).await;
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row.sent_at.is_some() && row.attempts == 1 && row.lease_until.is_none())
     );
+    assert_eq!(fixture.telegram_api.delivered("sendMessage").len(), 3);
     assert_eq!(
         status_body(&fixture, &user).await["request_state"],
         "pending"
