@@ -290,12 +290,12 @@ async fn mock_chat(State(state): State<MockState>) -> Response {
 
 async fn wait_available(p100: &P100) {
     for _ in 0..100 {
-        if p100.admission_available_for_tests() == 1 {
+        if p100.active_streams_for_tests() == 0 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(p100.admission_available_for_tests(), 1);
+    assert_eq!(p100.active_streams_for_tests(), 0);
 }
 
 #[tokio::test]
@@ -312,7 +312,7 @@ async fn response_header_timeout_returns_504_and_releases_admission() {
         .chat(json!({"messages": messages(), "stream": false}))
         .await;
     assert!(matches!(result, Err(super::P100Error::Timeout)));
-    assert_eq!(p100.admission_available_for_tests(), 1);
+    assert_eq!(p100.active_streams_for_tests(), 0);
     assert!(
         mock.chats() <= 1,
         "a headers timeout must not retry inference"
@@ -337,7 +337,7 @@ async fn nonstream_body_timeout_returns_504_and_releases_admission() {
         .chat(json!({"messages": messages(), "stream": false}))
         .await;
     assert!(matches!(result, Err(super::P100Error::Timeout)));
-    assert_eq!(p100.admission_available_for_tests(), 1);
+    assert_eq!(p100.active_streams_for_tests(), 0);
     assert_eq!(mock.chats(), 1, "a timeout must not retry inference");
 }
 
@@ -400,7 +400,7 @@ async fn sse_backpressure_releases_admission_while_the_client_keeps_the_body_ope
         panic!("expected a stream");
     };
     let body = super::stream_response(response, admission, p100.sse_idle_timeout()).into_body();
-    assert_eq!(p100.admission_available_for_tests(), 0);
+    assert_eq!(p100.active_streams_for_tests(), 1);
     wait_available(&p100).await;
 
     assert!(

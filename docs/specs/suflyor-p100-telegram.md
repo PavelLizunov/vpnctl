@@ -33,7 +33,7 @@
   not by chat title, username or message content.
 - P100 compute is a separate gateway. It never requires a prior Telegram
   request: an active subscription with a free slot connects immediately. The
-  request state is informational; only a busy slot returns 409 and suggests a
+  request state is informational; only exhausted capacity returns 409 and suggests a
   voluntary request. Active work is never preempted for an approved request.
 
 ## 2. Interface / Data Contract

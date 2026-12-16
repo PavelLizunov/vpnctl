@@ -10,7 +10,7 @@
   uses only the stable `p100_v1_…` token issued by connect.
 - Access is never pre-approved through Telegram. An active subscription with a
   free slot gets a token immediately, even when `request_state` is `none`.
-  A busy slot returns 409 and suggests a voluntary Telegram request. `pending`
+  A full worker returns 409 and suggests a voluntary Telegram request. `pending`
   and `denied` are informational and never preempt active work.
 - Entitlement is the current inventory account resolved by
   `authorized_account`: an existing, enabled user with a personally or
@@ -26,7 +26,8 @@
   (`is_processing`) and the OpenAI `/v1/models` model must agree. Missing
   signals are reported as `unknown` or `offline`, never optimistically as
   `available`.
-- One P100 stream at a time. Admission is atomic and held until the non-stream
+- Up to four shared P100 streams, bounded by the active worker’s slot count.
+  Admission is atomic and held until the non-stream
   response finishes, the SSE stream ends, or the client disconnects. There is
   no preemption and no queue jump for an approved request.
 - Upstream traffic uses only server-side settings. Client bodies are rebuilt
@@ -57,14 +58,14 @@ model (or the configured model when offline). `request_state` is
 `POST /api/v1/suflyor/p100/connect`:
 
 - `available` → 200 `{"model":"…","access_token":"p100_v1_…"}`.
-- Busy upstream, busy local admission, or an actively processing slot → 409
+- No idle upstream slot or no remaining gateway capacity → 409
   `p100_busy` with `Retry-After: 5`.
 - `offline`/`unknown` or a missing/invalid upstream configuration → 503
   `p100_offline` / `p100_unknown`.
 - A valid subscription that has not connected before gets a token on the first
   available check. Repeated connect returns the same token. Connect never
   requires a particular `request_state`: no request, pending or denied all
-  succeed when the subscription is active and the slot is free. `request_state`
+  succeed when the subscription is active and a slot is free. `request_state`
   is displayed by status only.
 
 The token is 51 bytes: `p100_v1_` plus a 43-character URL-safe random suffix.
@@ -122,7 +123,7 @@ configured model. `stream: true` requires the upstream to answer
 is released when the upstream ends, errors, or the client drops the body.
 
 Upstream waits are bounded: response headers 30 seconds, a non-stream body 120
-seconds, and an SSE gap 60 seconds. A timeout releases the single admission
+seconds, and an SSE gap 60 seconds. A timeout releases its own admission
 permit, ends the body, and is never retried as another inference. A timed-out
 SSE stream receives one terminal `upstream_timeout` SSE data event before the
 body closes.
@@ -142,15 +143,16 @@ Errors use the OpenAI envelope
 | Health model missing and `/v1/models` empty/invalid | `unknown` |
 | Health model differs from `VPNCTLD_P100_MODEL` | `offline` |
 | `/slots` transport error, non-200, empty array, missing/non-bool `is_processing` | `unknown` |
-| Any slot `is_processing: true` | `busy` |
-| All slots idle and local admission free | `available` |
-| All slots idle but local admission occupied | `busy` |
+| All slots processing or gateway at its limit | `busy` |
+| At least one idle slot and remaining gateway capacity | `available` |
 
-The local admission permit is a single `tokio::sync::Semaphore` permit. Connect
-does not reserve it; chat acquires it with `try_acquire`, then forces a fresh
-upstream probe. A failed probe releases the permit. This is why an approved
-request cannot displace a running stream: it either sees the slot free or gets
-409.
+The gateway admits up to four requests across all subscribers. A worker
+reporting fewer slots lowers that limit. Status and connect do not reserve
+capacity. Each chat probes again and atomically claims one place. Concurrent
+claims against the same snapshot share its idle count. A stream already
+reflected in the worker’s count must not be charged twice. Other clients can
+still take a slot between the probe and dispatch. Strata schedules the actual
+slots and can queue a racing request. No request preempts a running stream.
 
 ### Telegram composition
 
@@ -220,7 +222,7 @@ VPNCTLD_P100_ACTIVE_LLAMA_URLS="http://127.0.0.1:18090 http://127.0.0.1:18091"
   Multiple active workers or ambiguous identification produce `unknown`.
   When every worker is offline or unloaded, status reports `offline`. The
   model listing can report the selected model while its slot state is unknown.
-- Admission still allows one stream. Before sending a chat, check availability
+- Use the same shared four-stream limit. Before sending a chat, check availability
   again and dispatch to the selected worker. Replace a valid cached model ID in
   the client body with the live model in this mode. Keep the existing account
   authorization, token and pinned-mode behavior.
@@ -256,8 +258,10 @@ assistant, NINA or VPNRouter buckets.
       while still VPN-enabled.
 - [ ] Active subscription + idle slot connects immediately with
       `request_state: none`; no approval row is required.
-- [ ] Busy slot or held local admission returns 409; an approved/pending request
+- [ ] Exhausted upstream or gateway capacity returns 409; an approved/pending request
       never displaces the running stream.
+- [ ] Four streams can run together. A fifth gets 409. Cancelling one allows
+      one replacement. Three busy upstream slots leave one opening on a four-slot worker.
 - [ ] A stable token survives a client restart, is accepted by `/v1/models` and
       `/v1/chat/completions`, and is rejected on every non-P100 route.
 - [ ] A disabled or `boosty_lapsed_since` account is refused on the next
@@ -291,9 +295,9 @@ assistant, NINA or VPNRouter buckets.
   `state.p100`.
 - `P100::for_tests_with_timeouts(base, model, headers, nonstream, sse_idle)`
   provides the controlled timeout seam used by the short timeout tests.
-- `P100::hold_admission_for_tests() -> Admission` occupies the local slot
-  without touching the mock; `P100::admission_available_for_tests() -> usize`
-  observes release after the guard or a dropped SSE body.
+- `P100::hold_admission_for_tests() -> Admission` occupies one local slot
+  without touching the mock; `P100::active_streams_for_tests() -> usize`
+  counts active reservations including SSE streams until cancellation or end.
 - `crate::handlers::p100::router(state)` returns the full P100 router (including
   the merged Telegram router).
 - Inventory seeding: `add_user`, `issue_p100_token`, `p100_token_for_user`,
