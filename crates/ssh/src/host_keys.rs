@@ -148,12 +148,12 @@ impl HostKeyCache {
     /// exact route and pin wait on the same cell.
     pub(crate) fn get_or_probe(
         &self,
-        key: HostKeyCacheKey,
+        key: &HostKeyCacheKey,
         probe: impl FnOnce() -> Result<String>,
     ) -> Result<String> {
         let pending = {
             let mut state = self.lock();
-            if let Some(raw) = self.fresh_key(&mut state, &key) {
+            if let Some(raw) = self.fresh_key(&mut state, key) {
                 return Ok(raw);
             }
             Arc::clone(state.pending.entry(key.clone()).or_default())
@@ -167,7 +167,7 @@ impl HostKeyCache {
                 if let Ok(raw) = &result {
                     self.insert(key.clone(), raw.clone());
                 }
-                self.lock().pending.remove(&key);
+                self.lock().pending.remove(key);
                 result
             })
             .clone()

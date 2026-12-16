@@ -376,7 +376,7 @@ impl HostKeyProbe for SystemHostKeyProbe {
 /// keys do not contain the pin is never cached and fails closed.
 fn pinned_raw_key(
     cache: &HostKeyCache,
-    key: HostKeyCacheKey,
+    key: &HostKeyCacheKey,
     expected: &str,
     mismatch: impl FnOnce() -> CoreError,
     probe: impl FnOnce() -> Result<Vec<u8>>,
@@ -413,7 +413,7 @@ fn prepare_pinned_direct_with(
     let identity_path = identity_path_for_config(&transport.key_path)?;
     let key = pinned_raw_key(
         &transport.host_keys,
-        HostKeyCacheKey::direct(&transport.host, transport.port, &expected),
+        &HostKeyCacheKey::direct(&transport.host, transport.port, &expected),
         &expected,
         || {
             CoreError::Transport(format!(
@@ -511,7 +511,7 @@ fn prepare_pinned_jump_with(
 
     let jump_key = pinned_raw_key(
         &transport.host_keys,
-        HostKeyCacheKey::direct(&route.host, route.port, &route.jump_fingerprint),
+        &HostKeyCacheKey::direct(&route.host, route.port, &route.jump_fingerprint),
         &route.jump_fingerprint,
         || {
             CoreError::Transport(format!(
@@ -533,7 +533,7 @@ fn prepare_pinned_jump_with(
 
     let target_key = pinned_raw_key(
         &transport.host_keys,
-        HostKeyCacheKey::through_jump(
+        &HostKeyCacheKey::through_jump(
             &transport.host,
             transport.port,
             &route.target_fingerprint,
