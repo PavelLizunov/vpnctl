@@ -1,4 +1,4 @@
-//! Per-operation reuse of host keys that were already verified against an
+//! Bounded reuse of host keys that were already verified against an
 //! inventory pin.
 //!
 //! The pinned subprocess path asks `ssh-keyscan` for the raw host key matching
@@ -17,12 +17,12 @@
 //! pin an arbitrarily old observation.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Longest reuse window for one verified observation. One maintenance
-/// operation normally finishes well inside it; afterwards the raw key is
-/// re-read before it seeds another `known_hosts`.
+use vpnctl_core::{CoreError, Result};
+
+/// Maximum age since verification. Cache hits never extend this window.
 pub(crate) const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(900);
 
 const CACHE_CAPACITY: usize = 128;
@@ -94,8 +94,11 @@ struct CachedKey {
     observed: Instant,
 }
 
+type PendingProbe = OnceLock<std::result::Result<String, String>>;
+
 #[derive(Debug, Default)]
 struct CacheState {
+    pending: HashMap<HostKeyCacheKey, Arc<PendingProbe>>,
     entries: HashMap<HostKeyCacheKey, CachedKey>,
 }
 
@@ -140,10 +143,45 @@ impl HostKeyCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Deduplicate a cold lookup without holding the map lock during I/O.
+    /// The SSH subprocess runs on a blocking worker. Only waiters for this
+    /// exact route and pin wait on the same cell.
+    pub(crate) fn get_or_probe(
+        &self,
+        key: HostKeyCacheKey,
+        probe: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        let pending = {
+            let mut state = self.lock();
+            if let Some(raw) = self.fresh_key(&mut state, &key) {
+                return Ok(raw);
+            }
+            Arc::clone(state.pending.entry(key.clone()).or_default())
+        };
+        pending
+            .get_or_init(|| {
+                let result = probe().map_err(|error| match error {
+                    CoreError::Transport(message) => message,
+                    other => other.to_string(),
+                });
+                if let Ok(raw) = &result {
+                    self.insert(key.clone(), raw.clone());
+                }
+                self.lock().pending.remove(&key);
+                result
+            })
+            .clone()
+            .map_err(CoreError::Transport)
+    }
+
+    #[cfg(test)]
+    fn get(&self, key: &HostKeyCacheKey) -> Option<String> {
+        self.fresh_key(&mut self.lock(), key)
+    }
+
     /// Raw key that the same probe already returned for this exact identity.
     /// Expired entries are dropped so a later lookup has to probe again.
-    pub(crate) fn get(&self, key: &HostKeyCacheKey) -> Option<String> {
-        let mut state = self.lock();
+    fn fresh_key(&self, state: &mut CacheState, key: &HostKeyCacheKey) -> Option<String> {
         let fresh = state
             .entries
             .get(key)
@@ -155,7 +193,7 @@ impl HostKeyCache {
         fresh
     }
 
-    pub(crate) fn insert(&self, key: HostKeyCacheKey, raw_key: String) {
+    fn insert(&self, key: HostKeyCacheKey, raw_key: String) {
         let mut state = self.lock();
         if !state.entries.contains_key(&key) && state.entries.len() >= self.capacity {
             let oldest = state

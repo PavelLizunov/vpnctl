@@ -221,7 +221,9 @@ async fn admin_alerts_renders_unreachable_kind_row() {
         "feed must render the kind: {html:?}"
     );
     assert!(
-        html.contains("Node unreachable") && html.contains("probes failed in a row"),
+        html.contains("SSH monitoring failed")
+            && html.contains("Failed checks in a row — 3")
+            && html.contains("VPN traffic may still be flowing"),
         "feed must render the localized title + body (not the stored English summary): {html:?}"
     );
 }
@@ -617,9 +619,18 @@ async fn monitoring_acknowledgment_icon_does_not_claim_recovery() {
         )
         .await
         .unwrap();
+    let app = router(s.clone());
+    let before = fetch_html_with_cookie(app.clone(), "/admin/monitoring", "vpnctl_lang=en").await;
+    let ssh_row = before
+        .split("<tr")
+        .find(|row| row.contains(">SSH monitoring<"))
+        .unwrap();
+    assert!(ssh_row.contains(r#"<td class="num">1</td>"#), "{ssh_row}");
     s.inv.ack_alert(id).await.unwrap();
-    let app = router(s);
-    for (lang, expected) in [("en", "Acknowledged"), ("ru", "Принят")] {
+    for (lang, expected, message) in [
+        ("en", "Acknowledged", "VPN traffic may still be flowing"),
+        ("ru", "Принят", "VPN может продолжать работать"),
+    ] {
         let html = fetch_html_with_cookie(
             app.clone(),
             "/admin/monitoring",
@@ -628,7 +639,7 @@ async fn monitoring_acknowledgment_icon_does_not_claim_recovery() {
         .await;
         let row = html
             .split("<tr")
-            .find(|row| row.contains("still unreachable fixture"))
+            .find(|row| row.contains(message))
             .unwrap()
             .split("</tr>")
             .next()

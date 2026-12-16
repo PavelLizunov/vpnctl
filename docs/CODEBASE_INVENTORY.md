@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 657 (416 prod / 241 test)
-- **Total Rust LOC:** 285,078 (154,612 prod / 130,466 test)
+- **Total Rust LOC:** 285,267 (154,790 prod / 130,477 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 175
 
@@ -22,9 +22,9 @@
 | `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 24,174 (75) | 36,065 (81) | **60,239** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
-| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,591 (6) | 1,191 (5) | **4,782** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,745 (245) | 78,878 (118) | **180,623** |
-| **Total** | | | | **154,612 (416)** | **130,466 (241)** | **285,078** |
+| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 101,808 (245) | 78,889 (118) | **180,697** |
+| **Total** | | | | **154,790 (416)** | **130,477 (241)** | **285,267** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -40,8 +40,8 @@
 | `daemon/src/serverscamp.rs` | 2,199 | `daemon` | Prod |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
 | `crates/kernels/src/sing_box/tests.rs` | 2,046 | `crates/kernels` | Prod |
+| `crates/ssh/src/subprocess.rs` | 1,942 | `crates/ssh` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
-| `crates/ssh/src/subprocess.rs` | 1,865 | `crates/ssh` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,856 | `crates/kernels` | Prod |
 | `daemon/tests/admin_smoke/users.rs` | 1,814 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
@@ -50,7 +50,7 @@
 | `daemon/src/handlers/p100_telegram.rs` | 1,675 | `daemon` | Prod |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/dashboard.rs` | 1,648 | `daemon` | Test |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,623 | `daemon` | Test |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,634 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |

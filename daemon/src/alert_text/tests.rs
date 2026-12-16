@@ -172,10 +172,29 @@ fn unreachable_ru_is_pretty_and_actionable() {
         Locale::Ru,
     );
     assert_eq!(r.icon, "🟠");
-    assert!(r.title.contains("Нода недоступна") && r.title.contains("Нидерланды"));
-    assert!(r.body.contains("194.87.222.111") && r.body.contains("3 проверок"));
-    assert!(r.action.as_ref().unwrap().contains("хостер"));
+    assert!(r.title.contains("Сбой проверки по SSH") && r.title.contains("Нидерланды"));
+    assert!(r.body.contains("194.87.222.111") && r.body.contains("подряд — 3"));
+    assert!(r.body.contains("VPN может продолжать работать"));
+    assert!(r.action.as_ref().unwrap().contains("трафике VPN"));
     assert!(!r.action.as_ref().unwrap().to_lowercase().contains("ssh "));
+}
+
+#[test]
+fn ssh_alert_identifies_the_management_route_without_exposing_raw_errors() {
+    let payload =
+        json!({"ip":"192.0.2.8","ssh_jump":"gateway<&>","last_ssh_error":"private detail"});
+    for (lang, hop) in [(Locale::Ru, "через"), (Locale::En, "via")] {
+        let alert = render_alert("server.unreachable", "warning", "test", &payload, lang);
+        assert!(
+            alert
+                .body
+                .contains(&format!("{hop} <code>gateway&lt;&amp;&gt;</code>"))
+        );
+        let text = to_telegram_html(&alert, lang, "now", false);
+        for forbidden in ["private detail", "reboot", "ребут", "null-route"] {
+            assert!(!text.contains(forbidden));
+        }
+    }
 }
 
 #[test]
@@ -378,7 +397,11 @@ fn unreachable_info_severity_renders_recovery_not_down() {
         Locale::Ru,
     );
     assert_eq!(up.icon, "🟢");
-    assert!(up.title.contains("снова доступна"), "got: {}", up.title);
+    assert!(
+        up.title.contains("Проверки по SSH восстановлены"),
+        "got: {}",
+        up.title
+    );
     assert!(up.action.is_none(), "recovery has no what-to-do line");
     assert!(is_silent("info"), "recovery push is silent");
     let down = render_alert(
@@ -389,10 +412,14 @@ fn unreachable_info_severity_renders_recovery_not_down() {
         Locale::Ru,
     );
     assert_eq!(down.icon, "🟠");
-    assert!(down.title.contains("недоступна"), "got: {}", down.title);
+    assert!(
+        down.title.contains("Сбой проверки по SSH"),
+        "got: {}",
+        down.title
+    );
     let up_en = render_alert("server.unreachable", "info", "NL", &json!({}), Locale::En);
     assert!(
-        up_en.title.contains("reachable again"),
+        up_en.title.contains("SSH monitoring restored"),
         "got: {}",
         up_en.title
     );
