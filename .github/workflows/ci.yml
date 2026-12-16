@@ -201,8 +201,12 @@ jobs:
           tool: just
       - name: musl build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools cmake qemu-user
+          # These packages come from Ubuntu. Unrelated runner feeds can return 403 during update.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          [[ -s "$ubuntu_sources" ]] || ubuntu_sources=/etc/apt/sources.list
+          apt_opts=(-o Dir::Etc::sourcelist="$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends musl-tools cmake qemu-user
       - name: canonical release build
         env:
           VPNCTL_BUILD_SHA: ${{ env.VPNCTL_CI_SOURCE_SHA }}

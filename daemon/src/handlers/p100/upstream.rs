@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode, header};
@@ -8,7 +9,6 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
@@ -17,6 +17,7 @@ use serde::Serialize;
 
 pub(super) const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 2048;
 pub(super) const MAX_OUTPUT_TOKENS: u64 = 4096;
+const MAX_STREAMS: usize = 4;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_BODY_LIMIT: usize = 256 * 1024;
@@ -62,13 +63,40 @@ pub(super) enum CapacityState {
 pub(super) struct Capacity {
     pub(super) state: CapacityState,
     pub(super) model: String,
+    slots: usize,
+    idle: usize,
+}
+
+impl Capacity {
+    fn closed(state: CapacityState, model: String) -> Self {
+        Self {
+            state,
+            model,
+            slots: 0,
+            idle: 0,
+        }
+    }
+
+    // A stream already running here can also appear in /slots. Do not charge
+    // it twice. Claims concurrent with this probe share its observed openings.
+    fn limit(&self, active_before_probe: usize) -> usize {
+        self.slots
+            .min(MAX_STREAMS)
+            .min(active_before_probe + self.idle)
+    }
 }
 
 /// Held for the whole non-streaming read or moved into the SSE forwarding task
 /// for streaming responses. Dropping it (including client disconnect) releases
-/// the single P100 admission slot.
+/// one P100 admission slot.
 pub(crate) struct Admission {
-    _permit: OwnedSemaphorePermit,
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for Admission {
@@ -90,7 +118,7 @@ pub(super) enum ChatOutcome {
 pub(crate) struct P100 {
     upstreams: Vec<Upstream>,
     pinned_model: Option<String>,
-    admission: Arc<Semaphore>,
+    active: Arc<AtomicUsize>,
     timeouts: Timeouts,
 }
 
@@ -99,7 +127,7 @@ impl std::fmt::Debug for P100 {
         f.debug_struct("P100")
             .field("upstream_count", &self.upstreams.len())
             .field("pinned_model", &self.pinned_model)
-            .field("available_permits", &self.admission.available_permits())
+            .field("active", &self.active.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -170,7 +198,7 @@ impl P100 {
         Arc::new(Self {
             upstreams,
             pinned_model,
-            admission: Arc::new(Semaphore::new(1)),
+            active: Arc::new(AtomicUsize::new(0)),
             timeouts,
         })
     }
@@ -197,27 +225,51 @@ impl P100 {
         self.timeouts.sse_idle
     }
 
-    /// Combine the live upstream slot signal with the local admission slot.
     pub(super) async fn capacity(&self) -> Capacity {
+        let before = self.active.load(Ordering::Relaxed);
         let (mut capacity, _) = self.probe().await;
-        if capacity.state == CapacityState::Available && self.admission.available_permits() == 0 {
+        if capacity.state == CapacityState::Available
+            && self.active.load(Ordering::Relaxed) >= capacity.limit(before)
+        {
             capacity.state = CapacityState::Busy;
         }
         capacity
     }
 
-    /// Hold the single admission permit while rechecking which upstream is ready.
+    fn reserve(&self, limit: usize) -> Result<Admission, P100Error> {
+        // Only this counter is shared. No lock is held over an HTTP exchange.
+        let mut used = self.active.load(Ordering::Relaxed);
+        while used < limit {
+            match self.active.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(Admission {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(current) => used = current,
+            }
+        }
+        Err(P100Error::Busy)
+    }
+
     async fn admit(&self) -> Result<(Admission, &Upstream, String), P100Error> {
         if self.upstreams.is_empty() {
             return Err(P100Error::Offline);
         }
-        let permit = Arc::clone(&self.admission)
-            .try_acquire_owned()
-            .map_err(|_| P100Error::Busy)?;
+        let before = self.active.load(Ordering::Relaxed);
+        if before >= MAX_STREAMS {
+            return Err(P100Error::Busy);
+        }
         let (capacity, upstream) = self.probe().await;
         match (capacity.state, upstream) {
             (CapacityState::Available, Some(upstream)) => {
-                Ok((Admission { _permit: permit }, upstream, capacity.model))
+                let admission = self.reserve(capacity.limit(before))?;
+                Ok((admission, upstream, capacity.model))
             }
             (CapacityState::Busy, _) => Err(P100Error::Busy),
             (CapacityState::Offline, _) => Err(P100Error::Offline),
@@ -289,10 +341,7 @@ impl P100 {
         while let Some(result) = probes.join_next().await {
             let Ok((index, capacity)) = result else {
                 return (
-                    Capacity {
-                        state: CapacityState::Unknown,
-                        model: String::new(),
-                    },
+                    Capacity::closed(CapacityState::Unknown, String::new()),
                     None,
                 );
             };
@@ -301,10 +350,7 @@ impl P100 {
             }
             if active.is_some() || capacity.model.is_empty() {
                 return (
-                    Capacity {
-                        state: CapacityState::Unknown,
-                        model: String::new(),
-                    },
+                    Capacity::closed(CapacityState::Unknown, String::new()),
                     None,
                 );
             }
@@ -312,10 +358,10 @@ impl P100 {
         }
         active.unwrap_or_else(|| {
             (
-                Capacity {
-                    state: CapacityState::Offline,
-                    model: self.pinned_model.clone().unwrap_or_default(),
-                },
+                Capacity::closed(
+                    CapacityState::Offline,
+                    self.pinned_model.clone().unwrap_or_default(),
+                ),
                 None,
             )
         })
@@ -427,16 +473,16 @@ impl Upstream {
         let health = match health {
             Ok(health) => health,
             Err(FetchError::Invalid) => {
-                return Capacity {
-                    state: CapacityState::Unknown,
-                    model: expected.unwrap_or_default().to_owned(),
-                };
+                return Capacity::closed(
+                    CapacityState::Unknown,
+                    expected.unwrap_or_default().to_owned(),
+                );
             }
             Err(FetchError::Transport | FetchError::Status) => {
-                return Capacity {
-                    state: CapacityState::Offline,
-                    model: expected.unwrap_or_default().to_owned(),
-                };
+                return Capacity::closed(
+                    CapacityState::Offline,
+                    expected.unwrap_or_default().to_owned(),
+                );
             }
         };
         let observed = health
@@ -448,72 +494,66 @@ impl Upstream {
         match health.status.as_deref() {
             Some("ok") => {}
             Some(_) => {
-                return Capacity {
-                    state: CapacityState::Offline,
-                    model: expected
+                return Capacity::closed(
+                    CapacityState::Offline,
+                    expected
                         .map(|expected| observed.unwrap_or_else(|| expected.to_owned()))
                         .unwrap_or_default(),
-                };
+                );
             }
             None => {
-                return Capacity {
-                    state: CapacityState::Unknown,
-                    model: expected
+                return Capacity::closed(
+                    CapacityState::Unknown,
+                    expected
                         .map(|expected| observed.unwrap_or_else(|| expected.to_owned()))
                         .unwrap_or_default(),
-                };
+                );
             }
         }
         if health.loaded == Some(false) {
-            return Capacity {
-                state: CapacityState::Offline,
-                model: expected
+            return Capacity::closed(
+                CapacityState::Offline,
+                expected
                     .map(|expected| observed.unwrap_or_else(|| expected.to_owned()))
                     .unwrap_or_default(),
-            };
+            );
         }
         let model = match observed {
             Some(model) => model,
             None => match self.models(expected).await {
                 Ok(Some(model)) => model,
                 Ok(None) | Err(_) => {
-                    return Capacity {
-                        state: CapacityState::Unknown,
-                        model: expected.unwrap_or_default().to_owned(),
-                    };
+                    return Capacity::closed(
+                        CapacityState::Unknown,
+                        expected.unwrap_or_default().to_owned(),
+                    );
                 }
             },
         };
         if expected.is_some_and(|expected| model != expected) {
-            return Capacity {
-                state: CapacityState::Offline,
-                model,
-            };
+            return Capacity::closed(CapacityState::Offline, model);
         }
         let slots = match slots {
             Ok(slots) if !slots.is_empty() => slots,
             Ok(_) | Err(_) => {
-                return Capacity {
-                    state: CapacityState::Unknown,
-                    model,
-                };
+                return Capacity::closed(CapacityState::Unknown, model);
             }
         };
-        let mut processing = false;
+        let total = slots.len();
+        let mut idle = 0;
         for slot in slots {
             match slot.is_processing {
-                Some(true) => processing = true,
-                Some(false) => {}
+                Some(true) => {}
+                Some(false) => idle += 1,
                 None => {
-                    return Capacity {
-                        state: CapacityState::Unknown,
-                        model,
-                    };
+                    return Capacity::closed(CapacityState::Unknown, model);
                 }
             }
         }
         Capacity {
-            state: if processing {
+            slots: total,
+            idle,
+            state: if idle == 0 {
                 CapacityState::Busy
             } else {
                 CapacityState::Available
@@ -835,15 +875,15 @@ impl P100 {
     #[allow(dead_code)]
     pub(crate) async fn hold_admission_for_tests(&self) -> Admission {
         loop {
-            if let Ok(permit) = Arc::clone(&self.admission).try_acquire_owned() {
-                return Admission { _permit: permit };
+            if let Ok(admission) = self.reserve(1) {
+                return admission;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
     #[allow(dead_code)]
-    pub(crate) fn admission_available_for_tests(&self) -> usize {
-        self.admission.available_permits()
+    pub(crate) fn active_streams_for_tests(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
     }
 }

@@ -82,6 +82,7 @@ struct ChatRecord {
 struct StrataInner {
     health: Mutex<Reply>,
     slots: Reply,
+    slot_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     models: Reply,
     chat: ChatMode,
     calls: Mutex<Vec<String>>,
@@ -206,6 +207,7 @@ impl MockStrata {
         let inner = Arc::new(StrataInner {
             health: Mutex::new(config.health),
             slots: config.slots,
+            slot_barrier: Mutex::new(None),
             models: config.models,
             chat: config.chat,
             calls: Mutex::new(Vec::new()),
@@ -273,6 +275,12 @@ async fn strata_health(State(inner): State<Arc<StrataInner>>) -> Response {
 
 async fn strata_slots(State(inner): State<Arc<StrataInner>>) -> Response {
     inner.calls.lock().unwrap().push("GET /slots".to_owned());
+    let barrier = inner.slot_barrier.lock().unwrap().clone();
+    if let Some(barrier) = barrier {
+        tokio::time::timeout(Duration::from_secs(2), barrier.wait())
+            .await
+            .unwrap();
+    }
     json_reply(inner.slots.clone())
 }
 
@@ -910,13 +918,13 @@ async fn first_frame(body: &mut Body) -> Bytes {
 
 async fn wait_for_admission(fixture: &Fixture, expected: usize) {
     for _ in 0..100 {
-        if fixture.p100.admission_available_for_tests() == expected {
+        if fixture.p100.active_streams_for_tests() == expected {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
-        fixture.p100.admission_available_for_tests(),
+        fixture.p100.active_streams_for_tests(),
         expected,
         "P100 admission slot did not settle"
     );
@@ -1664,7 +1672,7 @@ async fn streaming_forwards_the_first_sse_chunk_before_the_upstream_finishes() {
     let token = fixture
         .connect("subscription", user.sub_token.as_deref().unwrap())
         .await;
-    assert_eq!(fixture.p100.admission_available_for_tests(), 1);
+    assert_eq!(fixture.p100.active_streams_for_tests(), 0);
 
     let response = fixture
         .gateway(token_request(
@@ -1685,7 +1693,7 @@ async fn streaming_forwards_the_first_sse_chunk_before_the_upstream_finishes() {
         response.headers()["x-accel-buffering"].to_str().unwrap(),
         "no"
     );
-    assert_eq!(fixture.p100.admission_available_for_tests(), 0);
+    assert_eq!(fixture.p100.active_streams_for_tests(), 1);
     let calls = fixture.strata.chat_calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1["stream"], true);
@@ -1704,7 +1712,7 @@ async fn streaming_forwards_the_first_sse_chunk_before_the_upstream_finishes() {
     let rest = String::from_utf8(rest.to_vec()).unwrap();
     assert!(rest.contains("LATE"), "{rest}");
     assert!(rest.contains("[DONE]"), "{rest}");
-    wait_for_admission(&fixture, 1).await;
+    wait_for_admission(&fixture, 0).await;
     let status = status_body(&fixture, &user).await;
     assert_eq!(status["state"], "available");
 }
@@ -1746,7 +1754,7 @@ async fn stalled_chat_upload_times_out_before_upstream_admission() {
         response_json(response).await["error"]["code"],
         "request_timeout"
     );
-    assert_eq!(fixture.p100.admission_available_for_tests(), 1);
+    assert_eq!(fixture.p100.active_streams_for_tests(), 0);
     assert!(fixture.strata.chat_calls().is_empty());
 }
 
@@ -1790,7 +1798,7 @@ async fn one_admission_slot_is_shared_atomically_and_released_on_cancel() {
         "one upstream slot must be admitted exactly once"
     );
     assert_eq!(fixture.strata.chat_calls().len(), 1);
-    assert_eq!(fixture.p100.admission_available_for_tests(), 0);
+    assert_eq!(fixture.p100.active_streams_for_tests(), 1);
     assert_eq!(status_body(&fixture, &first_user).await["state"], "busy");
     assert_eq!(
         fixture
@@ -1810,7 +1818,7 @@ async fn one_admission_slot_is_shared_atomically_and_released_on_cancel() {
         second
     };
     drop(ok);
-    wait_for_admission(&fixture, 1).await;
+    wait_for_admission(&fixture, 0).await;
     assert_eq!(
         status_body(&fixture, &first_user).await["state"],
         "available"
@@ -1829,11 +1837,106 @@ async fn one_admission_slot_is_shared_atomically_and_released_on_cancel() {
 }
 
 #[tokio::test]
+async fn four_streams_share_one_model_and_cancelling_one_reopens_one_place() {
+    for slots in [4, 8] {
+        let mut config = StrataConfig::streaming();
+        config.slots = Reply::ok(json!(vec![json!({"is_processing":false}); slots]));
+        let fixture = Fixture::new(config).await;
+        let user = fixture.user(1, false).await;
+        let token = fixture
+            .connect("subscription", user.sub_token.as_deref().unwrap())
+            .await;
+        let send = || {
+            fixture.gateway(token_request(
+                Method::POST,
+                CHAT_PATH,
+                &token,
+                Some(chat_body(true)),
+            ))
+        };
+        let (a, b, c, d, e) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(send(), send(), send(), send(), send())
+        })
+        .await
+        .expect("parallel chat admission did not settle");
+        let mut replies = [a, b, c, d, e];
+        replies.sort_by_key(|r| r.status().as_u16());
+        let [a, b, c, d, e] = replies;
+        assert_eq!(e.status(), StatusCode::CONFLICT);
+        for reply in [&a, &b, &c, &d] {
+            assert_eq!(reply.status(), StatusCode::OK);
+        }
+        assert_eq!(fixture.strata.chat_calls().len(), 4);
+        assert_eq!(status_body(&fixture, &user).await["state"], "busy");
+        drop(d);
+        wait_for_admission(&fixture, 3).await;
+        assert_eq!(status_body(&fixture, &user).await["state"], "available");
+        let replacement = send().await;
+        assert_eq!(replacement.status(), StatusCode::OK);
+        assert_eq!(send().await.status(), StatusCode::CONFLICT);
+        assert_eq!(fixture.strata.chat_calls().len(), 5);
+        drop((a, b, c, replacement));
+        wait_for_admission(&fixture, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn three_external_chats_leave_one_opening_for_competing_users() {
+    let mut config = StrataConfig::streaming();
+    config.slots = Reply::ok(json!([
+        {"id":0,"is_processing":true},{"id":1,"is_processing":false},
+        {"id":2,"is_processing":true},{"id":3,"is_processing":true}
+    ]));
+    let fixture = Fixture::new(config).await;
+    let first = fixture.user(1, false).await;
+    let second = fixture.user(2, false).await;
+    assert_eq!(status_body(&fixture, &first).await["state"], "available");
+    let t1 = fixture
+        .connect("subscription", first.sub_token.as_deref().unwrap())
+        .await;
+    let t2 = fixture
+        .connect("subscription", second.sub_token.as_deref().unwrap())
+        .await;
+    // Force both users to observe the same last opening before either claims it.
+    *fixture.strata.inner.slot_barrier.lock().unwrap() =
+        Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let (a, b) = tokio::join!(
+        fixture.gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &t1,
+            Some(chat_body(true))
+        )),
+        fixture.gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &t2,
+            Some(chat_body(true))
+        ))
+    );
+    let mut codes = [a.status(), b.status()];
+    codes.sort_by_key(|s| s.as_u16());
+    assert_eq!(codes, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(fixture.strata.chat_calls().len(), 1);
+    drop((a, b));
+    wait_for_admission(&fixture, 0).await;
+}
+
+#[tokio::test]
+async fn every_slot_must_have_a_valid_signal_even_if_one_is_idle() {
+    let mut config = StrataConfig::available();
+    config.slots = Reply::ok(json!([{"is_processing":false},{"id":1}]));
+    let fixture = Fixture::new(config).await;
+    let user = fixture.user(1, false).await;
+    assert_eq!(status_body(&fixture, &user).await["state"], "unknown");
+}
+
+#[tokio::test]
 async fn held_local_admission_reports_busy_and_does_not_preempt() {
     let fixture = Fixture::new(StrataConfig::available()).await;
     let user = fixture.user(1, false).await;
     let hold = fixture.p100.hold_admission_for_tests().await;
-    assert_eq!(fixture.p100.admission_available_for_tests(), 0);
+    assert_eq!(fixture.p100.active_streams_for_tests(), 1);
     assert_eq!(status_body(&fixture, &user).await["state"], "busy");
     let response = fixture
         .gateway(p100_request(
@@ -1845,7 +1948,7 @@ async fn held_local_admission_reports_busy_and_does_not_preempt() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(response.headers()["retry-after"].to_str().unwrap(), "5");
     drop(hold);
-    wait_for_admission(&fixture, 1).await;
+    wait_for_admission(&fixture, 0).await;
     assert_eq!(status_body(&fixture, &user).await["state"], "available");
     assert_eq!(
         fixture
@@ -1906,7 +2009,7 @@ async fn connect_ignores_request_state_but_approval_never_preempts_active_work()
         .await;
     assert_eq!(busy.status(), StatusCode::CONFLICT);
     drop(hold);
-    wait_for_admission(&fixture, 1).await;
+    wait_for_admission(&fixture, 0).await;
     let after = fixture
         .gateway(p100_request(
             CONNECT_PATH,
@@ -2428,6 +2531,49 @@ async fn callback_answer_requires_true_and_replay_keeps_the_committed_decision()
 }
 
 #[tokio::test]
+async fn start_replay_retries_a_leased_notice_only_after_release() {
+    let fixture = Fixture::new(StrataConfig::available()).await;
+    let user = fixture.user(1, false).await;
+    let request = request_body(&fixture, &user).await;
+    let code = telegram_code(request["telegram_url"].as_str().unwrap());
+    assert_eq!(start_chat(&fixture, 60, 555, &code).await, StatusCode::OK);
+
+    // Leave just the refusal for the second chat pending, then simulate an
+    // interrupted sender whose row lease outlives the request lease.
+    fixture
+        .telegram_api
+        .reply_once("sendMessage", Reply::ok(json!({"ok": false})));
+    assert_eq!(
+        start_chat(&fixture, 61, 556, &code).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (claimed, _) = fixture.request_and_outbox(&user).await;
+    let held = fixture
+        .inventory
+        .suflyor_p100_claim_outbox(&claimed.id, chrono::Utc::now(), 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.chat_id, 556);
+    let calls = fixture.telegram_api.all_calls();
+    assert_eq!(
+        start_chat(&fixture, 61, 556, &code).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.telegram_api.all_calls(), calls);
+
+    fixture
+        .inventory
+        .suflyor_p100_mark_outbox_failed(held.id, chrono::Utc::now(), "synthetic interruption")
+        .await
+        .unwrap();
+    assert_eq!(start_chat(&fixture, 61, 556, &code).await, StatusCode::OK);
+    assert_eq!(fixture.telegram_api.all_calls(), calls + 1);
+    assert_eq!(chat_messages(&fixture.telegram_api, 556).len(), 1);
+    assert_eq!(owner_cards(&fixture.telegram_api).len(), 1);
+}
+
+#[tokio::test]
 async fn concurrent_start_updates_bind_one_chat_and_produce_one_owner_card() {
     let fixture = Fixture::new(StrataConfig::available()).await;
     let user = fixture.user(1, false).await;
@@ -2451,13 +2597,21 @@ async fn concurrent_start_updates_bind_one_chat_and_produce_one_owner_card() {
     assert_eq!(second.status(), StatusCode::OK);
     let cards = owner_cards(&fixture.telegram_api);
     assert_eq!(cards.len(), 1, "{cards:?}");
-    let first_ack = chat_messages(&fixture.telegram_api, 555).len();
-    let second_ack = chat_messages(&fixture.telegram_api, 556).len();
-    assert_eq!(
-        first_ack + second_ack,
-        2,
-        "one acknowledgement and one refusal"
+    assert_eq!(chat_messages(&fixture.telegram_api, 555).len(), 1);
+    assert_eq!(chat_messages(&fixture.telegram_api, 556).len(), 1);
+    for (update_id, chat_id) in [(60, 555), (61, 556)] {
+        assert_eq!(
+            start_chat(&fixture, update_id, chat_id, &code).await,
+            StatusCode::OK
+        );
+    }
+    let (_, rows) = fixture.request_and_outbox(&user).await;
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row.sent_at.is_some() && row.attempts == 1 && row.lease_until.is_none())
     );
+    assert_eq!(fixture.telegram_api.delivered("sendMessage").len(), 3);
     assert_eq!(
         status_body(&fixture, &user).await["request_state"],
         "pending"
