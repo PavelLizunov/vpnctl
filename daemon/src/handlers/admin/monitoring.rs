@@ -74,6 +74,11 @@ pub(crate) async fn monitoring(
         .filter(|(k, _, _)| k.starts_with("sub_access."))
         .map(|(_, _, n)| *n)
         .sum();
+    let open_ssh: u64 = alerts_by_kind
+        .iter()
+        .filter(|(kind, _, _)| kind == "server.unreachable")
+        .map(|(_, _, n)| *n)
+        .sum();
     let open_node = open_total.saturating_sub(open_sub_access);
     let worst_mem: Option<(u8, &str)> = latest
         .iter()
@@ -429,14 +434,14 @@ pub(crate) async fn monitoring(
                             td { (state_cell(has_open("server.singbox.log.too_big"))) }
                         }
                         tr {
-                            td { "unreachable" }
+                            td { (tr(lang, "SSH monitoring", "Проверки по SSH")) }
                             td.num {
                                 (crate::node_probe_poller::DEFAULT_UNREACHABLE_THRESHOLD)
                                 (tr(lang, "× fails", "× сбоя"))
                             }
-                            td.num { (probed_count - up_count.min(probed_count)) }
-                            td.ed-grid__mut { (tr(lang, "servers", "серверы")) }
-                            td { (state_cell(has_open("server.unreachable"))) }
+                            td.num { (open_ssh) }
+                            td.ed-grid__mut { (tr(lang, "open alerts", "открытых алертов")) }
+                            td { (state_cell(open_ssh > 0)) }
                         }
                         tr {
                             td { "version_drift" }
@@ -458,12 +463,12 @@ pub(crate) async fn monitoring(
             }
             div {
                 div.ed-art-eyebrow {
-                    (tr(lang, "Probe failures · 7d", "Сбои проб · 7д"))
+                    (tr(lang, "SSH check failures · 7d", "Сбои проверок по SSH за 7 дней"))
                     " · " (probe_failures.len()) " " (tr(lang, "events", "событий"))
                 }
                 @if probe_failures.is_empty() {
                     p.ed-grid__mut style="font-family: var(--serif); font-style: italic; font-size: 12px;" {
-                        (tr(lang, "No probe failures in the last 7 days.", "За последние 7 дней сбоев проб не было."))
+                        (tr(lang, "No SSH alerts in the last 7 days.", "За последние 7 дней предупреждений о сбоях SSH не было."))
                     }
                 } @else {
                     table.ed-feed style="margin-top: 8px;" {
@@ -477,7 +482,10 @@ pub(crate) async fn monitoring(
                                             None => span.ed-grid__mut { "—" },
                                         }
                                     }
-                                    td.ed-grid__mut.ed-grid__sm { (a.summary) }
+                                    @let alert = crate::alert_text::render_alert(
+                                        &a.kind, &a.severity, "", &crate::alert_text::row_payload(a), lang,
+                                    );
+                                    td.ed-grid__mut.ed-grid__sm { (crate::alert_text::to_plain(&alert.body)) }
                                     td.num {
                                         @if a.acked_at.is_some() { span style="color: var(--green);" { (status("check", lang, "Acknowledged", "Принят")) } }
                                         @else { span style="color: var(--warm);" { (status("triangle-alert", lang, "Warning", "Предупреждение")) } }

@@ -7,7 +7,7 @@ use super::{FailState, dispatch_alerts, probe_one_server_with_registry};
 const DEFAULT_INTERVAL_SECS: u64 = 10 * 60;
 
 pub fn spawn_node_probe_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<()> {
-    use tokio::time::{MissedTickBehavior, interval};
+    use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
     let interval_secs = crate::config::parse_positive_secs(
         "VPNCTLD_NODE_PROBE_INTERVAL_SECS",
@@ -26,9 +26,11 @@ pub fn spawn_node_probe_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<
                 return;
             }
         };
-        let mut tick = interval(Duration::from_secs(interval_secs));
+        // Start half a minute before the usual traffic collection boundary.
+        let period = Duration::from_secs(interval_secs);
+        let first = period - (period / 2).min(Duration::from_secs(30));
+        let mut tick = interval_at(Instant::now() + first, period);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        tick.tick().await;
 
         let mut fail_state = FailState::new();
 

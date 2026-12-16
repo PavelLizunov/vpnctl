@@ -100,7 +100,10 @@ pub(crate) fn start_check(inv: SqliteInventory, server: Server) {
 
 pub(crate) fn spawn_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(interval_secs()));
+        // Leave the start of each minute to the traffic collectors.
+        let period = Duration::from_secs(interval_secs());
+        let offset = (period / 2).min(Duration::from_secs(15));
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + offset, period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -143,6 +146,7 @@ fn transport_for_route(
     };
     Ok(
         crate::ssh_subprocess::SubprocessSshTransport::new(&target.address, &target.ssh_user, key)
+            .with_monitoring_cache()
             .port(target.ssh_port)
             .trusted_fingerprint(target.trusted_host_fingerprint.clone())
             .with_jump(hop)

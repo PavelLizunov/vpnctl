@@ -167,30 +167,36 @@ pub fn render_alert(
         "server.unreachable" if severity == "info" => (
             pick(
                 loc,
-                format!("Node reachable again — {subj}"),
-                format!("Нода снова доступна — {subj}"),
+                format!("SSH monitoring restored — {subj}"),
+                format!("Проверки по SSH восстановлены — {subj}"),
             ),
             pick(
                 loc,
-                format!("{subj} is responding again — SSH probes succeed."),
-                format!("{subj} снова отвечает — SSH-проверки проходят."),
+                format!("The panel can check {subj} over SSH again."),
+                format!("Панель снова получает данные с {subj} по SSH."),
             ),
             None,
         ),
         "server.unreachable" => {
             let n = u(payload, "consecutive_failures").unwrap_or(3);
-            let ip = ps(payload, "ip");
-            let ipc = ip
+            let target = ps(payload, "ip")
                 .map(code)
                 .unwrap_or_else(|| pick(loc, "the server".into(), "сервер".into()));
+            let route = match ps(payload, "ssh_jump").filter(|hop| !hop.is_empty()) {
+                Some(hop) => {
+                    let via = code(hop);
+                    pick(loc, format!("{target} via {via}"), format!("{target} через {via}"))
+                }
+                None => target,
+            };
             (
-                pick(loc, format!("Node unreachable — {subj}"), format!("Нода недоступна — {subj}")),
+                pick(loc, format!("SSH monitoring failed — {subj}"), format!("Сбой проверки по SSH — {subj}")),
                 pick(loc,
-                    format!("{ipc} is not responding: {n} probes failed in a row. Likely causes: the VPS is down · the hoster null-routed it · the SSH port changed."),
-                    format!("{ipc} не отвечает: {n} проверок подряд не прошли. Вероятно: упал VPS · null-route у хостера · сменился SSH-порт.")),
+                    format!("The panel could not reach {route} over SSH. Failed checks in a row — {n}. VPN traffic may still be flowing."),
+                    format!("Панель не смогла проверить {route} по SSH. Сбоев подряд — {n}. VPN может продолжать работать.")),
                 Some(pick(loc,
-                    "Check the hoster panel (running? null-routed? suspended?) and reboot the node.".into(),
-                    "Проверь панель хостера (запущен? null-route? suspended?) и ребутни ноду.".into())),
+                    "Check the SSH route and recent VPN traffic on the server page.".into(),
+                    "В карточке сервера проверь маршрут управления и свежие данные о трафике VPN.".into())),
             )
         }
         "server.fail2ban.down" => (
