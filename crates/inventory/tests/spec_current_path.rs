@@ -730,35 +730,33 @@ async fn unknown_prior_success_uses_the_first_failure_as_the_snapshot_cutoff() {
 }
 
 #[tokio::test]
-async fn recovery_event_delivery_survives_restart_and_is_reserved_once() {
+async fn quiet_path_recovery_is_retained_without_a_standalone_push() {
     let (_dir, inv) = fixture().await;
     record(&inv, 0, 0, 0).await;
     record(&inv, 60, 0, 0).await;
     record(&inv, 120, 6, 2).await;
     record(&inv, 180, 6, 2).await;
     let now = Utc::now() + Duration::minutes(6);
-    let pending = inv.pending_alert_telegram_deliveries(now).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert!(pending[0].kind.starts_with("server.path.recovered."));
-    assert!(pending[0].acked_at.is_some());
-    assert!(
-        inv.claim_alert_telegram_delivery(pending[0].id, now, true)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        inv.claim_alert_telegram_delivery(pending[0].id, now, true)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let alerts = inv.recent_alerts(10, true).await.unwrap();
+    let recovery = alerts
+        .iter()
+        .find(|a| a.kind.starts_with("server.path.recovered."))
+        .unwrap();
+    assert!(recovery.acked_at.is_some());
     assert!(
         inv.pending_alert_telegram_deliveries(now)
             .await
             .unwrap()
             .is_empty()
     );
+    for retry in [false, true] {
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(recovery.id, now, retry)
+                .await
+                .unwrap(),
+            None
+        );
+    }
 }
 
 #[tokio::test]

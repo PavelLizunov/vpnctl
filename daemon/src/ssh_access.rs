@@ -154,6 +154,19 @@ fn transport_for_route(
     )
 }
 
+/// Make a fresh authenticated connection. The monitoring cache only supplies
+/// a key already verified against the pin. OpenSSH still checks it on the wire.
+pub(crate) async fn confirm_direct_pin(server: &Server) -> bool {
+    let check = observe(
+        server,
+        SshAccessRoute::Direct,
+        None,
+        &crate::app::deploy_key_path(),
+    )
+    .await;
+    check.state == SshAccessState::Available
+}
+
 async fn observe(
     target: &Server,
     route: SshAccessRoute,

@@ -744,3 +744,214 @@ async fn has_unacked_alert_tracks_open_alerts_and_respects_scope() {
     assert!(inv.ack_alert(id_global).await.unwrap());
     assert!(!inv.has_unacked_alert("backup.failed", None).await.unwrap());
 }
+
+#[tokio::test]
+async fn isolated_network_warnings_stay_in_the_digest_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    inv.add_server(&srv("de")).await.unwrap();
+    let server = sid("de");
+    let tcp = r#"{"stage":"external_path","failure_code":"tcp_connect_failed"}"#;
+    let mut quiet = Vec::new();
+    for kind in [
+        "server.path.unavailable.7",
+        "server.quality.degraded",
+        "protocol.assurance.failed.example",
+    ] {
+        let id = inv
+            .insert_alert(kind, Some(&server), "warning", "sample", Some(tcp))
+            .await
+            .unwrap();
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(id, chrono::Utc::now(), false)
+                .await
+                .unwrap(),
+            None
+        );
+        quiet.push(id);
+    }
+    let mut urgent = Vec::new();
+    for (kind, severity, payload) in [
+        ("server.singbox.down", "critical", None),
+        ("server.path.unavailable.8", "critical", Some(tcp)),
+        (
+            "protocol.assurance.failed.other",
+            "warning",
+            Some(r#"{"stage":"listener","failure_code":"tcp_connect_failed"}"#),
+        ),
+        (
+            "protocol.assurance.failed.tunnel",
+            "warning",
+            Some(r#"{"stage":"external_path","failure_code":"transfer_failed"}"#),
+        ),
+        (
+            "protocol.assurance.failed.legacy",
+            "warning",
+            Some("not-json"),
+        ),
+        ("server.unreachable", "warning", None),
+    ] {
+        urgent.push(
+            inv.insert_alert(kind, Some(&server), severity, "sample", payload)
+                .await
+                .unwrap(),
+        );
+    }
+    drop(inv);
+    let inv = open(&dir).await;
+    let later = chrono::Utc::now() + chrono::Duration::minutes(6);
+    let queue = inv.pending_alert_telegram_deliveries(later).await.unwrap();
+    assert_eq!(queue.len(), urgent.len());
+    for id in urgent {
+        assert!(queue.iter().any(|a| a.id == id));
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(id, later, true)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+    }
+    let digest = inv.telegram_digest_alerts().await.unwrap();
+    for id in quiet {
+        assert!(digest.iter().any(|a| a.id == id));
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(id, later, true)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn ssh_warning_waits_for_loss_of_traffic_evidence_without_touching_an_older_message() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let server = sid("de");
+    inv.add_server(&srv("de")).await.unwrap();
+    let old = fire(&inv, "server.unreachable", Some(&server))
+        .await
+        .unwrap();
+    inv.set_alert_telegram_message_id(old, "123").await.unwrap();
+    inv.ack_alert(old).await.unwrap();
+    inv.record_vpn_stats(
+        &server,
+        &[vpnctl_inventory::VpnStatsDelta {
+            user_id: None,
+            upload_bytes: 4,
+            download_bytes: 8,
+            active_connections: 1,
+        }],
+    )
+    .await
+    .unwrap();
+    let id = fire(&inv, "server.unreachable", Some(&server))
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    assert_eq!(
+        inv.latest_alert_message_id("server.unreachable", Some(&server))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(id, now, false)
+            .await
+            .unwrap(),
+        None
+    );
+    let soon = now + chrono::Duration::minutes(10);
+    assert!(
+        inv.pending_alert_telegram_deliveries(soon)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(id, soon, true)
+            .await
+            .unwrap(),
+        None
+    );
+    let later = now + chrono::Duration::minutes(16);
+    assert_eq!(
+        inv.pending_alert_telegram_deliveries(later)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(id, later, true)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn only_identical_delivered_key_evidence_is_quiet_for_one_day() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let server = sid("de");
+    inv.add_server(&srv("de")).await.unwrap();
+    let kind = "server.fingerprint.drift:de";
+    let first = r#"{"observed_keys":["example"]}"#;
+    let changed = r#"{"observed_keys":["changed"]}"#;
+    let now = chrono::Utc::now();
+    for (payload, sent, expected) in [
+        (first, false, Some(1)),
+        (first, true, Some(1)),
+        (first, false, None),
+        (changed, true, Some(1)),
+        (first, true, Some(1)),
+    ] {
+        let id = inv
+            .insert_alert(kind, Some(&server), "warning", "sample", Some(payload))
+            .await
+            .unwrap();
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(id, now, false)
+                .await
+                .unwrap(),
+            expected
+        );
+        if sent {
+            inv.set_alert_telegram_message_id(id, "123").await.unwrap();
+        }
+        if expected.is_none() {
+            let later = now + chrono::Duration::minutes(10);
+            assert!(
+                inv.pending_alert_telegram_deliveries(later)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                inv.claim_alert_telegram_delivery(id, later, true)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        inv.ack_alert(id).await.unwrap();
+    }
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        dir.path().join("inventory.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE admin_alerts SET telegram_delivered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','-24 hours') WHERE telegram_delivered_at IS NOT NULL").execute(&pool).await.unwrap();
+    let id = inv
+        .insert_alert(kind, Some(&server), "warning", "sample", Some(first))
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(id, chrono::Utc::now(), false)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+}

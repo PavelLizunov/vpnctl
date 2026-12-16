@@ -475,15 +475,14 @@ pub fn render_alert(
             )
         }
         "server.fingerprint.drift" => {
-            let ip = ps(payload, "ip").map(code).unwrap_or_default();
             (
-                pick(loc, format!("SSH host-key changed — {subj}"), format!("Сменился SSH-отпечаток — {subj}")),
+                pick(loc, format!("Verify server identity — {subj}"), format!("Проверь ключ сервера — {subj}")),
                 pick(loc,
-                    format!("The SSH host-key of {subj} {ip} no longer matches the pinned one. Either the node was reinstalled, or it's a MITM."),
-                    format!("SSH host-key ноды {subj} {ip} не совпадает с закреплённым. Либо ноду переустановили, либо это MITM.")),
+                    "The panel could not verify the saved SSH key after several checks. A partial response or a key change is possible. The saved key is unchanged.".into(),
+                    "После нескольких проверок панель не смогла подтвердить сохранённый ключ SSH. Возможно, сервер ответил не полностью или ключ изменился. Панель сохранила прежний ключ.".into()),
                 Some(pick(loc,
-                    "If you reinstalled the node, re-pin the fingerprint on the server page. If not — that's a red flag, investigate.".into(),
-                    "Если переустанавливал ноду — обнови отпечаток на странице сервера. Если нет — тревожный знак, проверь.".into())),
+                    "Compare the key in the provider console with the server page. Only approve a change you verified.".into(),
+                    "Сверь ключ в консоли хостера с ключом в карточке сервера. До сверки не подтверждай замену.".into())),
             )
         }
         kind if kind.starts_with("protocol.assurance.failed.") && severity == "info" => {

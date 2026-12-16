@@ -489,6 +489,12 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                 }
 
                 @if telegram_configured {
+                    p.ed-form-hint {
+                        (t(
+                            "Critical failures and new SSH key warnings arrive immediately. The summary groups network checks by server. SSH warnings wait while recent VPN traffic is visible.",
+                            "Критические сбои и новые предупреждения о ключах SSH приходят сразу. Проверки сети собраны в сводке по серверам. Пока виден свежий трафик VPN, сбои управления по SSH остаются в сводке.",
+                        ))
+                    }
                     p.ed-form-hint style="margin: 16px 0 8px;" {
                         (t(
                             "These buttons use the saved settings. Send a test message to check delivery or get today's summary now.",
