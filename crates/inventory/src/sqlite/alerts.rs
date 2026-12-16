@@ -6,6 +6,36 @@ use vpnctl_core::ServerId;
 const TELEGRAM_ALERT_KIND_FILTER: &str =
     "kind != 'user.sub_no_traffic' AND kind NOT GLOB 'user.sub_no_traffic:*'";
 
+// The queue and the atomic claim must agree, including after a restart.
+// Keep the digest independent. Only a delivered alert can suppress a repeat.
+fn immediate_filter(clock: &str) -> String {
+    format!(
+        "{TELEGRAM_ALERT_KIND_FILTER} AND CASE
+           WHEN severity NOT IN ('info', 'warning') THEN 1
+           WHEN kind GLOB 'server.path.unavailable.*'
+             OR kind GLOB 'server.path.recovered.*'
+             OR kind = 'server.quality.degraded' THEN 0
+           WHEN kind GLOB 'protocol.assurance.failed.*' AND json_valid(payload_json)
+             THEN NOT (json_extract(payload_json, '$.stage') IS 'external_path'
+                   AND json_extract(payload_json, '$.failure_code') IS 'tcp_connect_failed')
+           WHEN kind = 'server.unreachable' THEN NOT EXISTS (
+             SELECT 1 FROM vpn_connection_stats AS v
+              WHERE v.server_id = admin_alerts.server_id
+                AND v.ts >= strftime('%Y-%m-%dT%H:%M:%fZ', {clock}, '-15 minutes')
+                AND v.ts <= strftime('%Y-%m-%dT%H:%M:%fZ', {clock})
+                AND (v.upload_bytes > 0 OR v.download_bytes > 0))
+           WHEN kind GLOB 'server.fingerprint.drift:*' AND payload_json IS NOT NULL
+             THEN payload_json IS NOT (
+               SELECT prior.payload_json FROM admin_alerts AS prior
+                WHERE prior.kind = admin_alerts.kind
+                  AND prior.server_id = admin_alerts.server_id
+                  AND prior.id < admin_alerts.id
+                  AND julianday(prior.telegram_delivered_at) > julianday(admin_alerts.created_at, '-24 hours')
+                ORDER BY prior.id DESC LIMIT 1)
+           ELSE 1 END"
+    )
+}
+
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn row_to_admin_alert(r: sqlx::sqlite::SqliteRow) -> Result<AdminAlert> {
     let created_at_s: String = r.try_get("created_at")?;
@@ -216,12 +246,13 @@ impl SqliteInventory {
         now: DateTime<Utc>,
         retry: bool,
     ) -> Result<Option<i64>> {
+        let eligible = immediate_filter("?4");
         let sql = format!(
             "UPDATE admin_alerts
              SET telegram_attempts = telegram_attempts + 1,
                  telegram_next_attempt_at = ?2
              WHERE id = ?1 AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
-               AND {TELEGRAM_ALERT_KIND_FILTER}
+               AND {eligible}
                AND ((?3 = 0 AND telegram_attempts = 0)
                  OR (?3 = 1 AND (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
                      AND julianday(created_at) > julianday(?4, '-24 hours')
@@ -243,12 +274,13 @@ impl SqliteInventory {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<AdminAlert>> {
+        let eligible = immediate_filter("?1");
         let sql = format!(
             "SELECT id, created_at, kind, server_id, severity, summary, payload_json, acked_at
              FROM admin_alerts
              WHERE (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
                AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
-               AND {TELEGRAM_ALERT_KIND_FILTER}
+               AND {eligible}
                AND julianday(created_at) > julianday(?1, '-24 hours')
                AND julianday(COALESCE(telegram_next_attempt_at,
                    strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+5 minutes'))) <= julianday(?1)
@@ -298,6 +330,7 @@ impl SqliteInventory {
     }
 
     pub async fn expire_alert_telegram_deliveries(&self, now: DateTime<Utc>) -> Result<u64> {
+        let eligible = immediate_filter("?1");
         let clear_panel_only = format!(
             "UPDATE admin_alerts SET telegram_next_attempt_at = NULL
              WHERE acked_at IS NULL AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
@@ -309,7 +342,7 @@ impl SqliteInventory {
             "UPDATE admin_alerts SET telegram_gave_up_at = ?1, telegram_next_attempt_at = NULL
              WHERE (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
                AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
-               AND {TELEGRAM_ALERT_KIND_FILTER}
+               AND {eligible}
                AND julianday(created_at) <= julianday(?1, '-24 hours')",
         );
         let res = sqlx::query(&sql)
@@ -328,7 +361,6 @@ impl SqliteInventory {
             "SELECT telegram_message_id FROM admin_alerts
              WHERE kind = ?1
                AND ((?2 IS NULL AND server_id IS NULL) OR server_id = ?2)
-               AND telegram_message_id IS NOT NULL
              ORDER BY id DESC
              LIMIT 1",
         )

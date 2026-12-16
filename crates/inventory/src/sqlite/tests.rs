@@ -2084,7 +2084,7 @@ async fn telegram_pending_delivery_recovers_abandoned_claims_and_skips_closed_al
 }
 
 #[tokio::test]
-async fn telegram_catch_up_skips_subscription_observations_before_the_batch_limit() -> Result<()> {
+async fn telegram_catch_up_filters_quiet_events_before_the_batch_limit() -> Result<()> {
     let inv = fresh().await;
     let mut legacy_ids = Vec::new();
     for subject in 0..21 {
@@ -2093,12 +2093,18 @@ async fn telegram_catch_up_skips_subscription_observations_before_the_batch_limi
             .insert_alert(&kind, None, "warning", "test", None)
             .await?;
         legacy_ids.push(id);
+        let path = format!("server.path.unavailable.{subject}");
+        inv.insert_alert(&path, None, "warning", "test", None)
+            .await?;
     }
     let similar = inv
         .insert_alert("user.subXnoYtraffic:sample", None, "warning", "test", None)
         .await?;
     let recovered = inv
         .insert_alert_acked("server.path.recovered.1", None, "info", "test", None)
+        .await?;
+    let urgent = inv
+        .insert_alert("server.singbox.down", None, "critical", "test", None)
         .await?;
     let created = "2026-10-01T00:00:00Z"
         .parse::<chrono::DateTime<chrono::Utc>>()
@@ -2120,7 +2126,7 @@ async fn telegram_catch_up_skips_subscription_observations_before_the_batch_limi
             .iter()
             .map(|alert| alert.id)
             .collect::<Vec<_>>(),
-        [similar, recovered]
+        [similar, urgent]
     );
     assert_eq!(
         inv.claim_alert_telegram_delivery(legacy_ids[0], created, false)
@@ -2135,8 +2141,15 @@ async fn telegram_catch_up_skips_subscription_observations_before_the_batch_limi
     assert_eq!(
         inv.claim_alert_telegram_delivery(recovered, ready, true)
             .await?,
+        None
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(urgent, ready, true)
+            .await?,
         Some(1)
     );
+    inv.record_alert_telegram_delivery(urgent, Some("123"))
+        .await?;
     assert_eq!(
         inv.expire_alert_telegram_deliveries(created + chrono::Duration::hours(24))
             .await?,
@@ -2151,6 +2164,14 @@ async fn telegram_catch_up_skips_subscription_observations_before_the_batch_limi
     .fetch_one(inv.pool())
     .await?;
     assert_eq!(untouched, 21);
+    let quiet_paths: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_alerts WHERE kind GLOB 'server.path.*'
+           AND telegram_attempts = 0 AND telegram_next_attempt_at IS NULL
+           AND telegram_gave_up_at IS NULL AND telegram_delivered_at IS NULL",
+    )
+    .fetch_one(inv.pool())
+    .await?;
+    assert_eq!(quiet_paths, 22);
     Ok(())
 }
 

@@ -305,7 +305,7 @@ pub(crate) async fn settings_digest_now(
     headers: HeaderMap,
 ) -> Response {
     let lang = Locale::from_request(&headers);
-    match crate::node_probe_poller::send_digest(&state.inv).await {
+    match crate::node_probe_poller::send_digest(&state.inv, true).await {
         Ok(true) => {}
         Ok(false) => return telegram_unavailable(lang),
         Err(error) => {

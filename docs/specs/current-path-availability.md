@@ -29,3 +29,9 @@
 - Opening or restoring a frozen production70 inventory applies missing71/72 while preserving users, per-server grant UUIDs, subscription tokens, server secrets and hoster quotas byte-for-byte. Reopen is idempotent. Existing migration70 metadata/checksum remain exactly unchanged; no migration.server_traffic.reindex audit is emitted.
 - Unknown checksums and conflicting migration71 metadata fail with no compatibility rewrites or changes to pre-existing identities. A fresh/current-main inventory upgrades normally and can record current path state.
 - Validate the actual legacy schema independently using the original traffic SQL/checksum frozen in docs/specs/corp-live-base-integration.md, alongside the existing canonical upgrade tests.
+
+## Telegram delivery
+
+The [monitoring notification policy](telegram-monitoring.md) supersedes
+immediate delivery for TCP path transitions. Preserve both incident rows and
+the existing acknowledgement semantics. Only open incidents enter the digest.
