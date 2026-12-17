@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 657 (416 prod / 241 test)
-- **Total Rust LOC:** 285,925 (155,085 prod / 130,840 test)
+- **Total Rust LOC:** 286,635 (155,614 prod / 131,021 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 175
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 24,227 (75) | 36,274 (81) | **60,501** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 74 tests | 24,238 (75) | 36,455 (81) | **60,693** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 102,050 (245) | 79,043 (118) | **181,093** |
-| **Total** | | | | **155,085 (416)** | **130,840 (241)** | **285,925** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 102,568 (245) | 79,043 (118) | **181,611** |
+| **Total** | | | | **155,614 (416)** | **131,021 (241)** | **286,635** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -47,6 +47,7 @@
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/src/serverscamp/web.rs` | 1,757 | `daemon` | Prod |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
+| `daemon/src/node_probe_poller/alerts.rs` | 1,687 | `daemon` | Prod |
 | `daemon/src/handlers/p100_telegram.rs` | 1,674 | `daemon` | Prod |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/dashboard.rs` | 1,648 | `daemon` | Test |
@@ -54,7 +55,6 @@
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
 | `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
-| `daemon/tests/spec_vpnrouter_source_diagnosis.rs` | 1,554 | `daemon` | Test |
 
 ## Database Migrations (89)
 

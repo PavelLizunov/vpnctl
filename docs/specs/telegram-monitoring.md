@@ -13,10 +13,17 @@ acknowledge alerts on the operator's behalf or send operational data to an LLM.
 - Put TCP path warnings and recoveries, quality warnings and external TCP connect
   failures in the panel. Group open items in the digest by server with SSH
   warnings and recent traffic evidence. Missing telemetry is inconclusive.
-- Check SSH warnings against VPN bytes in the last 15 minutes. While traffic is
-  visible, defer delivery. Reassess on the normal retry sweep while eligible.
-  Alert on loss of management and missing traffic evidence. Edit a delivered
-  warning on recovery without sending a standalone recovery for a quiet event.
+- Check SSH warnings against a pinned secondary-vantage SSH probe (up to 2 healthy
+  direct servers other than the target and its current jump hop) before alerting,
+  without changing trust or adopting keys. If a secondary vantage reaches the
+  target, record `secondary_vantage.reachable = true` in the alert payload and
+  keep the incident in the panel and daily digest without paging Telegram.
+- Check remaining SSH warnings against VPN bytes in the last 15 minutes and a
+  12-hour per-server flap-dampening cooldown from the last delivered
+  `server.unreachable` Telegram alert. While traffic is visible or within the
+  12-hour cooldown, defer delivery. Reassess on the normal retry sweep while
+  eligible. Edit a delivered warning on recovery without sending a standalone
+  recovery for a quiet event.
 - Verify an apparent key mismatch once more with a strictly pinned connection.
   Never adopt a key. Notify on the first unresolved mismatch, deduplicate the
   same delivered evidence per server for 24 hours, and notify on new evidence.

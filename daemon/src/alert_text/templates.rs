@@ -189,15 +189,65 @@ pub fn render_alert(
                 }
                 None => target,
             };
-            (
-                pick(loc, format!("SSH monitoring failed — {subj}"), format!("Сбой проверки по SSH — {subj}")),
-                pick(loc,
-                    format!("The panel could not reach {route} over SSH. Failed checks in a row — {n}. VPN traffic may still be flowing."),
-                    format!("Панель не смогла проверить {route} по SSH. Сбоев подряд — {n}. VPN может продолжать работать.")),
-                Some(pick(loc,
-                    "Check the SSH route and recent VPN traffic on the server page.".into(),
-                    "В карточке сервера проверь маршрут управления и свежие данные о трафике VPN.".into())),
-            )
+            let secondary = payload.get("secondary_vantage");
+            let secondary_reachable = secondary
+                .and_then(|v| v.get("reachable"))
+                .and_then(Value::as_bool);
+            let secondary_via = secondary
+                .and_then(|v| v.get("via_label"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(code);
+            let secondary_hops = secondary
+                .and_then(|v| v.get("checked_hops"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            match secondary_reachable {
+                Some(true) => {
+                    let via = secondary_via.unwrap_or_else(|| {
+                        pick(loc, "a backup server".into(), "резервный узел".into())
+                    });
+                    (
+                        pick(loc, format!("SSH route failed — {subj}"), format!("Сбой маршрута SSH — {subj}")),
+                        pick(
+                            loc,
+                            format!("The panel could not reach {route} over SSH ({n} failed checks in a row), but the server is alive and reachable via {via}."),
+                            format!("Панель не смогла подключиться к {route} по SSH (сбоев подряд — {n}), но сервер жив и доступен через {via}."),
+                        ),
+                        Some(pick(
+                            loc,
+                            "No restart needed — switch the SSH jump route on the server page.".into(),
+                            "Перезагружать сервер не нужно — переключи маршрут управления (jump-хост) в карточке сервера.".into(),
+                        )),
+                    )
+                }
+                Some(false) if secondary_hops > 0 => (
+                    pick(loc, format!("SSH monitoring failed — {subj}"), format!("Сбой проверки по SSH — {subj}")),
+                    pick(
+                        loc,
+                        format!("The panel could not reach {route} over SSH ({n} failed checks in a row), and a backup vantage node could not reach it either. This looks like a VPS or hoster network outage."),
+                        format!("Панель не смогла проверить {route} по SSH (сбоев подряд — {n}), и резервный узел тоже не достучался. Похоже на реальный сбой VPS или сети хостера."),
+                    ),
+                    Some(pick(
+                        loc,
+                        "Check the server status in the hoster console.".into(),
+                        "Проверь состояние сервера в панели хостера.".into(),
+                    )),
+                ),
+                _ => (
+                    pick(loc, format!("SSH monitoring failed — {subj}"), format!("Сбой проверки по SSH — {subj}")),
+                    pick(
+                        loc,
+                        format!("The panel could not reach {route} over SSH. Failed checks in a row — {n}. VPN traffic may still be flowing."),
+                        format!("Панель не смогла проверить {route} по SSH. Сбоев подряд — {n}. VPN может продолжать работать."),
+                    ),
+                    Some(pick(
+                        loc,
+                        "Check the SSH route and recent VPN traffic on the server page.".into(),
+                        "В карточке сервера проверь маршрут управления и свежие данные о трафике VPN.".into(),
+                    )),
+                ),
+            }
         }
         "server.fail2ban.down" => (
             pick(

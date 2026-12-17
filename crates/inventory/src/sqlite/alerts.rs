@@ -18,12 +18,23 @@ fn immediate_filter(clock: &str) -> String {
            WHEN kind GLOB 'protocol.assurance.failed.*' AND json_valid(payload_json)
              THEN NOT (json_extract(payload_json, '$.stage') IS 'external_path'
                    AND json_extract(payload_json, '$.failure_code') IS 'tcp_connect_failed')
-           WHEN kind = 'server.unreachable' THEN NOT EXISTS (
-             SELECT 1 FROM vpn_connection_stats AS v
-              WHERE v.server_id = admin_alerts.server_id
-                AND v.ts >= strftime('%Y-%m-%dT%H:%M:%fZ', {clock}, '-15 minutes')
-                AND v.ts <= strftime('%Y-%m-%dT%H:%M:%fZ', {clock})
-                AND (v.upload_bytes > 0 OR v.download_bytes > 0))
+           WHEN kind = 'server.unreachable' THEN
+             NOT (payload_json IS NOT NULL
+                  AND json_valid(payload_json)
+                  AND json_type(payload_json, '$.secondary_vantage.reachable') IS 'true')
+             AND NOT EXISTS (
+               SELECT 1 FROM vpn_connection_stats AS v
+                WHERE v.server_id = admin_alerts.server_id
+                  AND v.ts >= strftime('%Y-%m-%dT%H:%M:%fZ', {clock}, '-15 minutes')
+                  AND v.ts <= strftime('%Y-%m-%dT%H:%M:%fZ', {clock})
+                  AND (v.upload_bytes > 0 OR v.download_bytes > 0))
+             AND NOT EXISTS (
+               SELECT 1 FROM admin_alerts AS prior
+                WHERE prior.kind = 'server.unreachable'
+                  AND prior.server_id = admin_alerts.server_id
+                  AND prior.id < admin_alerts.id
+                  AND prior.telegram_delivered_at IS NOT NULL
+                  AND julianday(prior.telegram_delivered_at) > julianday({clock}, '-12 hours'))
            WHEN kind GLOB 'server.fingerprint.drift:*' AND payload_json IS NOT NULL
              THEN payload_json IS NOT (
                SELECT prior.payload_json FROM admin_alerts AS prior
