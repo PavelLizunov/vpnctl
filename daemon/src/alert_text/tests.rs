@@ -426,6 +426,97 @@ fn unreachable_info_severity_renders_recovery_not_down() {
 }
 
 #[test]
+fn unreachable_renders_secondary_vantage_alive_and_confirmed_down() {
+    let alive_ru = render_alert(
+        "server.unreachable",
+        "warning",
+        "Clouding · 192.0.2.10",
+        &json!({
+            "consecutive_failures": 3,
+            "ip": "192.0.2.10",
+            "secondary_vantage": {
+                "reachable": true,
+                "via_server_id": "node7k4",
+                "via_label": "BitFolk · 192.0.2.15",
+                "checked_hops": 1
+            }
+        }),
+        Locale::Ru,
+    );
+    assert!(
+        alive_ru.title.contains("Сбой маршрута SSH"),
+        "got: {}",
+        alive_ru.title
+    );
+    assert!(
+        alive_ru
+            .body
+            .contains("сервер жив и доступен через <code>BitFolk · 192.0.2.15</code>")
+    );
+    assert!(
+        alive_ru
+            .action
+            .as_deref()
+            .unwrap_or("")
+            .contains("Перезагружать сервер не нужно")
+    );
+
+    let alive_en = render_alert(
+        "server.unreachable",
+        "warning",
+        "Clouding · 192.0.2.10",
+        &json!({
+            "consecutive_failures": 3,
+            "ip": "192.0.2.10",
+            "secondary_vantage": {
+                "reachable": true,
+                "via_label": "BitFolk & <hop>",
+                "checked_hops": 1
+            }
+        }),
+        Locale::En,
+    );
+    assert!(
+        alive_en.title.contains("SSH route failed"),
+        "got: {}",
+        alive_en.title
+    );
+    assert!(
+        alive_en
+            .body
+            .contains("<code>BitFolk &amp; &lt;hop&gt;</code>")
+    );
+    assert!(
+        alive_en
+            .action
+            .as_deref()
+            .unwrap_or("")
+            .contains("No restart needed")
+    );
+
+    let down_ru = render_alert(
+        "server.unreachable",
+        "warning",
+        "Clouding · 192.0.2.10",
+        &json!({
+            "consecutive_failures": 3,
+            "ip": "192.0.2.10",
+            "secondary_vantage": {
+                "reachable": false,
+                "checked_hops": 2
+            }
+        }),
+        Locale::Ru,
+    );
+    assert!(down_ru.title.contains("Сбой проверки по SSH"));
+    assert!(down_ru.body.contains("резервный узел тоже не достучался"));
+    assert_eq!(
+        down_ru.action.as_deref(),
+        Some("Проверь состояние сервера в панели хостера.")
+    );
+}
+
+#[test]
 fn user_body_keeps_inline_bold_and_escapes_subject() {
     let r = render_alert(
         "user.traffic_limit:weird",

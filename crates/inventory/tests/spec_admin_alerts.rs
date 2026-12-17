@@ -834,6 +834,18 @@ async fn ssh_warning_waits_for_loss_of_traffic_evidence_without_touching_an_olde
         .unwrap();
     inv.set_alert_telegram_message_id(old, "123").await.unwrap();
     inv.ack_alert(old).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        dir.path().join("inventory.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE admin_alerts SET telegram_delivered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','-13 hours') WHERE id = ?1")
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
     inv.record_vpn_stats(
         &server,
         &[vpnctl_inventory::VpnStatsDelta {
@@ -950,6 +962,175 @@ async fn only_identical_delivered_key_evidence_is_quiet_for_one_day() {
         .unwrap();
     assert_eq!(
         inv.claim_alert_telegram_delivery(id, chrono::Utc::now(), false)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn ssh_warning_reachable_via_secondary_vantage_stays_out_of_telegram_but_in_digest() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let server = sid("de");
+    inv.add_server(&srv("de")).await.unwrap();
+
+    let alive_payload = r#"{"ip":"192.0.2.10","secondary_vantage":{"reachable":true,"via_server_id":"hop1","via_label":"BitFolk","checked_hops":1}}"#;
+    let alive_id = inv
+        .insert_alert(
+            "server.unreachable",
+            Some(&server),
+            "warning",
+            "route failed but server alive",
+            Some(alive_payload),
+        )
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(alive_id, now, false)
+            .await
+            .unwrap(),
+        None
+    );
+    let later = now + chrono::Duration::minutes(20);
+    assert!(
+        inv.pending_alert_telegram_deliveries(later)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(alive_id, later, true)
+            .await
+            .unwrap(),
+        None
+    );
+    let digest = inv.telegram_digest_alerts().await.unwrap();
+    assert!(digest.iter().any(|a| a.id == alive_id));
+
+    inv.ack_alert(alive_id).await.unwrap();
+
+    let dead_payload =
+        r#"{"ip":"192.0.2.10","secondary_vantage":{"reachable":false,"checked_hops":2}}"#;
+    let dead_id = inv
+        .insert_alert(
+            "server.unreachable",
+            Some(&server),
+            "warning",
+            "unreachable from both primary and backup",
+            Some(dead_payload),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(dead_id, now, false)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn ssh_warning_flap_dampens_repeat_telegram_pages_for_12_hours() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let server_a = sid("de");
+    let server_b = sid("nl");
+    inv.add_server(&srv("de")).await.unwrap();
+    inv.add_server(&srv("nl")).await.unwrap();
+
+    let now = chrono::Utc::now();
+    // An undelivered earlier alert must NOT dampen the next one.
+    let undelivered = fire(&inv, "server.unreachable", Some(&server_a))
+        .await
+        .unwrap();
+    inv.ack_alert(undelivered).await.unwrap();
+
+    let first = fire(&inv, "server.unreachable", Some(&server_a))
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(first, now, false)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    inv.set_alert_telegram_message_id(first, "901")
+        .await
+        .unwrap();
+    inv.ack_alert(first).await.unwrap();
+
+    // Flapping again on server A within 12 hours is kept in the panel & digest, not paged.
+    let flap = fire(&inv, "server.unreachable", Some(&server_a))
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(flap, now + chrono::Duration::minutes(1), false)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        inv.pending_alert_telegram_deliveries(now + chrono::Duration::hours(6))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        inv.pending_alert_telegram_deliveries(
+            now + chrono::Duration::hours(11) + chrono::Duration::minutes(59)
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        inv.telegram_digest_alerts()
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.id == flap)
+    );
+
+    // Different server B is NOT dampened by server A's cooldown.
+    let other = fire(&inv, "server.unreachable", Some(&server_b))
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(other, now + chrono::Duration::minutes(5), false)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Critical alerts on server A are NOT dampened by SSH warning cooldown.
+    let crit = inv
+        .insert_alert(
+            "server.fail2ban.banned_self",
+            Some(&server_a),
+            "critical",
+            "banned",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(crit, now + chrono::Duration::minutes(5), false)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Once 12 hours have elapsed since the prior delivered alert, the still-open alert becomes eligible.
+    let after_cooldown = now + chrono::Duration::hours(12) + chrono::Duration::seconds(5);
+    let queue = inv
+        .pending_alert_telegram_deliveries(after_cooldown)
+        .await
+        .unwrap();
+    assert!(queue.iter().any(|a| a.id == flap));
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(flap, after_cooldown, true)
             .await
             .unwrap(),
         Some(1)

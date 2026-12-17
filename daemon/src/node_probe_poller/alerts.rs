@@ -1,4 +1,8 @@
-use vpnctl_core::ServerId;
+use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
+
+use vpnctl_core::{PinnedJumpRoute, Server, ServerId, SshTransport};
 use vpnctl_inventory::SqliteInventory;
 
 use super::{FailState, ProbeOutcome, UnreachableTransition};
@@ -6,11 +10,157 @@ use crate::alert_text::server_context::{ServerContext, TELEGRAM_GEO};
 use crate::alert_text::{self, is_panel_only, row_payload, row_subject};
 use crate::i18n::{Locale, tr};
 
+const MAX_SECONDARY_VANTAGE_HOPS: usize = 2;
+const SECONDARY_VANTAGE_TIMEOUT_SECS: u64 = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SecondaryVantage {
+    reachable: bool,
+    via_server_id: Option<String>,
+    via_label: Option<String>,
+    checked_hops: usize,
+}
+
+impl SecondaryVantage {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "reachable": self.reachable,
+            "via_server_id": self.via_server_id,
+            "via_label": self.via_label,
+            "checked_hops": self.checked_hops,
+        })
+    }
+}
+
+fn select_secondary_vantage_candidates(
+    server: &Server,
+    all_servers: &[Server],
+    unreachable_ids: &HashSet<ServerId>,
+) -> Vec<(Server, PinnedJumpRoute)> {
+    let mut candidates: Vec<&Server> = all_servers
+        .iter()
+        .filter(|cand| {
+            cand.id != server.id
+                && cand.address != server.address
+                && Some(&cand.id) != server.jump_via.as_ref()
+                && cand.jump_via.is_none()
+                && !unreachable_ids.contains(&cand.id)
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+
+    let mut out = Vec::new();
+    for cand in candidates {
+        let mut probe_target = server.clone();
+        probe_target.jump_via = Some(cand.id.clone());
+        if let Ok(Some(route)) = vpnctl_inventory::resolve_jump_host(&probe_target, Some(cand)) {
+            out.push((cand.clone(), route));
+            if out.len() >= MAX_SECONDARY_VANTAGE_HOPS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+async fn verify_secondary_vantage_with_probe<F, Fut>(
+    inv: &SqliteInventory,
+    server: &Server,
+    mut probe_hop: F,
+) -> Option<SecondaryVantage>
+where
+    F: FnMut(&Server, PinnedJumpRoute) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let all_servers = inv.list_servers().await.ok()?;
+    let mut unreachable_ids = HashSet::new();
+    for cand in &all_servers {
+        if cand.id != server.id
+            && inv
+                .has_unacked_alert("server.unreachable", Some(&cand.id))
+                .await
+                .unwrap_or(false)
+        {
+            unreachable_ids.insert(cand.id.clone());
+        }
+    }
+    let candidates = select_secondary_vantage_candidates(server, &all_servers, &unreachable_ids);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut checked_hops = 0usize;
+    for (hop, route) in candidates {
+        checked_hops += 1;
+        if probe_hop(&hop, route).await {
+            let via_label =
+                crate::handlers::admin::helpers::operator_server_title(&hop.address, &hop.hoster);
+            tracing::info!(
+                target = "vpnctld::node_probe",
+                server = %server.id.0,
+                via = %hop.id.0,
+                "secondary-vantage SSH probe confirmed target is alive; suppressing immediate Telegram page"
+            );
+            return Some(SecondaryVantage {
+                reachable: true,
+                via_server_id: Some(hop.id.0),
+                via_label: Some(via_label),
+                checked_hops,
+            });
+        }
+    }
+
+    Some(SecondaryVantage {
+        reachable: false,
+        via_server_id: None,
+        via_label: None,
+        checked_hops,
+    })
+}
+
+async fn verify_secondary_vantage(
+    inv: &SqliteInventory,
+    server: &Server,
+) -> Option<SecondaryVantage> {
+    let key_path = crate::app::deploy_key_path();
+    if !key_path.exists() {
+        return None;
+    }
+    verify_secondary_vantage_with_probe(inv, server, move |_hop, route| {
+        let key_path = key_path.clone();
+        let target = server.clone();
+        async move {
+            let ssh = crate::ssh_subprocess::SubprocessSshTransport::new(
+                target.address,
+                target.ssh_user,
+                key_path,
+            )
+            .with_monitoring_cache()
+            .port(target.ssh_port)
+            .trusted_fingerprint(target.trusted_host_fingerprint)
+            .with_jump(Some(route))
+            .timeout(Duration::from_secs(SECONDARY_VANTAGE_TIMEOUT_SECS));
+            ssh.exec("true").await.is_ok()
+        }
+    })
+    .await
+}
+
 pub async fn dispatch_alerts(
     inv: &SqliteInventory,
     server: &vpnctl_core::Server,
     outcome: &ProbeOutcome,
     fail_state: &mut FailState,
+) {
+    dispatch_alerts_inner(inv, server, outcome, fail_state, None).await;
+}
+
+async fn dispatch_alerts_inner(
+    inv: &SqliteInventory,
+    server: &vpnctl_core::Server,
+    outcome: &ProbeOutcome,
+    fail_state: &mut FailState,
+    secondary_override: Option<Option<SecondaryVantage>>,
 ) {
     let mut transition = fail_state.observe(&server.id, outcome);
     if matches!(outcome, ProbeOutcome::Ok(_)) {
@@ -37,6 +187,13 @@ pub async fn dispatch_alerts(
             consecutive_failures,
             threshold,
         } => {
+            let already_open = inv
+                .has_unacked_alert("server.unreachable", Some(&server.id))
+                .await
+                .unwrap_or(false);
+            if already_open {
+                return;
+            }
             let reason = match outcome {
                 ProbeOutcome::SshFailed(msg) => msg.as_str(),
                 _ => "unknown",
@@ -50,7 +207,11 @@ pub async fn dispatch_alerts(
                 }),
                 None => None,
             };
-            let payload_val = serde_json::json!({
+            let secondary = match secondary_override {
+                Some(v) => v,
+                None => verify_secondary_vantage(inv, server).await,
+            };
+            let mut payload_val = serde_json::json!({
                 "consecutive_failures": consecutive_failures,
                 "threshold": threshold,
                 "last_ssh_error": reason,
@@ -59,11 +220,23 @@ pub async fn dispatch_alerts(
                 "ssh_port": server.ssh_port,
                 "ip": server.address,
             });
+            if let (Some(sec), Some(map)) = (&secondary, payload_val.as_object_mut()) {
+                map.insert("secondary_vantage".into(), sec.to_json());
+            }
             let payload = payload_val.to_string();
 
-            let summary = format!(
-                "{consecutive_failures} consecutive SSH probes failed. VPN traffic may still be flowing."
-            );
+            let summary = match &secondary {
+                Some(sec) if sec.reachable => format!(
+                    "{consecutive_failures} consecutive SSH probes failed on the configured route, but the server is reachable via {}.",
+                    sec.via_label.as_deref().unwrap_or("a backup server")
+                ),
+                Some(sec) if sec.checked_hops > 0 => format!(
+                    "{consecutive_failures} consecutive SSH probes failed on both the configured route and a backup vantage node."
+                ),
+                _ => format!(
+                    "{consecutive_failures} consecutive SSH probes failed. VPN traffic may still be flowing."
+                ),
+            };
             match inv
                 .insert_alert_if_no_unacked(
                     "server.unreachable",
@@ -238,14 +411,26 @@ async fn telegram_alert_text(
             let title = context.event_title(payload, loc);
             let mut alert = alert_text::render_alert(kind, severity, &title, payload, loc);
             if kind == "server.unreachable" && severity == "warning" {
+                let sec = payload.get("secondary_vantage");
+                let sec_failed = sec
+                    .and_then(|v| v.get("reachable"))
+                    .and_then(|v| v.as_bool())
+                    == Some(false)
+                    && sec
+                        .and_then(|v| v.get("checked_hops"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        > 0;
                 alert.body.push_str(tr(loc,
                     " No VPN bytes were recorded in the previous 15 minutes. The panel may have lost access to the counters.",
                     " За последние 15 минут панель не видела трафика VPN. Возможно, она потеряла доступ к счётчикам.",
                 ));
-                alert.action = Some(tr(loc,
-                    "Check the server in the provider console and test the VPN from another network before restarting anything.",
-                    "Проверь состояние сервера у хостера и попробуй подключиться к VPN из другой сети.",
-                ).into());
+                if !sec_failed {
+                    alert.action = Some(tr(loc,
+                        "Check the server in the provider console and test the VPN from another network before restarting anything.",
+                        "Проверь состояние сервера у хостера и попробуй подключиться к VPN из другой сети.",
+                    ).into());
+                }
             }
             let details = context.telegram_details(&title, loc);
             if !details.is_empty() {
@@ -561,7 +746,21 @@ fn monitoring_label(alert: &vpnctl_inventory::AdminAlert, loc: Locale) -> Option
         return None;
     }
     match alert.kind.as_str() {
-        "server.unreachable" => Some(tr(loc, "SSH management", "управление по SSH").into()),
+        "server.unreachable" => {
+            let payload = row_payload(alert);
+            if payload["secondary_vantage"]["reachable"].as_bool() == Some(true) {
+                Some(
+                    tr(
+                        loc,
+                        "SSH route (alive via backup)",
+                        "маршрут SSH (сервер жив через резерв)",
+                    )
+                    .into(),
+                )
+            } else {
+                Some(tr(loc, "SSH management", "управление по SSH").into())
+            }
+        }
         "server.quality.degraded" => Some(tr(loc, "connection quality", "качество связи").into()),
         kind if kind.starts_with("server.path.unavailable.") => {
             Some(tr(loc, "TCP access", "доступ по TCP").into())
@@ -1305,6 +1504,184 @@ mod tests {
                 .await
                 .unwrap(),
             Some(2)
+        );
+    }
+
+    const TEST_FP_A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const TEST_FP_B: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const TEST_FP_C: &str = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    const TEST_FP_D: &str = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+
+    fn test_server(
+        id: &str,
+        ip: &str,
+        hoster: &str,
+        fp: Option<&str>,
+        jump_via: Option<&str>,
+    ) -> Server {
+        Server {
+            id: ServerId(id.into()),
+            address: ip.into(),
+            ssh_port: 22,
+            ssh_user: "root".into(),
+            kernels: vec![vpnctl_core::KernelId("sing-box".into())],
+            enabled_protocols: vec![],
+            trusted_host_fingerprint: fp.map(Into::into),
+            hoster: hoster.into(),
+            jump_via: jump_via.map(|j| ServerId(j.into())),
+            usage_coefficient: 1.0,
+        }
+    }
+
+    #[test]
+    fn secondary_vantage_candidates_filter_self_current_jump_nested_unpinned_and_down() {
+        let target = test_server(
+            "target",
+            "192.0.2.10",
+            "Clouding",
+            Some(TEST_FP_A),
+            Some("cur"),
+        );
+        let cur = test_server("cur", "192.0.2.11", "CurHop", Some(TEST_FP_B), None);
+        let nested = test_server(
+            "nested",
+            "192.0.2.12",
+            "Nested",
+            Some(TEST_FP_B),
+            Some("hop1"),
+        );
+        let unpinned = test_server("unpinned", "192.0.2.13", "NoPin", None, None);
+        let down = test_server("down", "192.0.2.14", "DownHop", Some(TEST_FP_B), None);
+        let hop1 = test_server("hop1", "192.0.2.15", "BitFolk", Some(TEST_FP_B), None);
+        let hop2 = test_server("hop2", "192.0.2.16", "TransIP", Some(TEST_FP_C), None);
+        let hop3 = test_server("hop3", "192.0.2.17", "SkyByte", Some(TEST_FP_D), None);
+
+        let all = vec![
+            target.clone(),
+            cur,
+            nested,
+            unpinned,
+            down,
+            hop3,
+            hop2,
+            hop1,
+        ];
+        let mut unreachable = HashSet::new();
+        unreachable.insert(ServerId("down".into()));
+
+        let selected = select_secondary_vantage_candidates(&target, &all, &unreachable);
+        let ids: Vec<&str> = selected.iter().map(|(s, _)| s.id.0.as_str()).collect();
+        assert_eq!(ids, vec!["hop1", "hop2"]);
+        assert_eq!(selected[0].1.host, "192.0.2.15");
+        assert_eq!(selected[1].1.host, "192.0.2.16");
+    }
+
+    #[tokio::test]
+    async fn secondary_vantage_reachable_records_panel_alert_but_suppresses_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let target = test_server("target", "192.0.2.10", "Clouding", Some(TEST_FP_A), None);
+        let hop = test_server("hop1", "192.0.2.15", "BitFolk", Some(TEST_FP_B), None);
+        inv.add_server(&target).await.unwrap();
+        inv.add_server(&hop).await.unwrap();
+
+        let secondary = verify_secondary_vantage_with_probe(&inv, &target, |cand, route| {
+            let ok = cand.id.0 == "hop1" && route.host == "192.0.2.15";
+            async move { ok }
+        })
+        .await;
+        let sec = secondary.unwrap();
+        assert!(sec.reachable);
+        assert_eq!(sec.via_server_id.as_deref(), Some("hop1"));
+        assert_eq!(sec.checked_hops, 1);
+
+        let mut fail_state = FailState::new();
+        let fail = ProbeOutcome::SshFailed("connect timed out".into());
+        for _ in 0..2 {
+            dispatch_alerts_inner(&inv, &target, &fail, &mut fail_state, Some(None)).await;
+        }
+        dispatch_alerts_inner(&inv, &target, &fail, &mut fail_state, Some(Some(sec))).await;
+
+        let open = inv.recent_alerts(10, false).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, "server.unreachable");
+        let now = chrono::Utc::now();
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(open[0].id, now, false)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            inv.pending_alert_telegram_deliveries(now + chrono::Duration::minutes(20))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let titles = digest_titles(&inv, &crate::geoip::GeoLookup::disabled(), Locale::Ru)
+            .await
+            .unwrap();
+        assert_eq!(titles.len(), 1);
+        assert!(
+            titles[0].contains("маршрут SSH (сервер жив через резерв)"),
+            "unexpected digest line: {}",
+            titles[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn secondary_vantage_unreachable_allows_telegram_with_hoster_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let target = test_server("target", "192.0.2.10", "Clouding", Some(TEST_FP_A), None);
+        let hop = test_server("hop1", "192.0.2.15", "BitFolk", Some(TEST_FP_B), None);
+        inv.add_server(&target).await.unwrap();
+        inv.add_server(&hop).await.unwrap();
+
+        let secondary =
+            verify_secondary_vantage_with_probe(&inv, &target, |_cand, _route| async { false })
+                .await;
+        let sec = secondary.unwrap();
+        assert!(!sec.reachable);
+        assert_eq!(sec.checked_hops, 1);
+
+        let mut fail_state = FailState::new();
+        let fail = ProbeOutcome::SshFailed("connect timed out".into());
+        for _ in 0..2 {
+            dispatch_alerts_inner(&inv, &target, &fail, &mut fail_state, Some(None)).await;
+        }
+        dispatch_alerts_inner(&inv, &target, &fail, &mut fail_state, Some(Some(sec))).await;
+
+        let open = inv.recent_alerts(10, false).await.unwrap();
+        assert_eq!(open.len(), 1);
+        let now = chrono::Utc::now();
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(open[0].id, now, false)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        let text = telegram_alert_text(
+            &inv,
+            "server.unreachable",
+            "warning",
+            AlertSubject::Server(&target.id),
+            &row_payload(&open[0]),
+            Locale::Ru,
+            now,
+        )
+        .await;
+        assert!(
+            text.contains("резервный узел тоже не достучался"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("Проверь состояние сервера в панели хостера."),
+            "got: {text}"
         );
     }
 }
