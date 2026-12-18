@@ -82,7 +82,11 @@ impl Evidence {
     }
 }
 
-pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
+pub(super) async fn enable(
+    state: &AppState,
+    job: &Job,
+    checked_route: Option<&str>,
+) -> anyhow::Result<()> {
     let (source, jump) = source_for(state, &job.source.id, false).await?;
     ensure!(
         same_source(&source, &job.source) && jump == job.source_jump,
@@ -103,6 +107,20 @@ pub(super) async fn enable(state: &AppState, job: &Job) -> anyhow::Result<()> {
         serverspace::verify_deploy_key(job)?;
     }
     let (route, _) = observe_route(state, &job.source).await?;
+    if let Some(expected) = checked_route {
+        ensure!(
+            expected == super::stage::digest(&route.route_ipv4.to_string()),
+            "The client route changed again. Check it before approving automatic replacement."
+        );
+    } else if api.provider == Provider::Serverspace
+        && let Some(previous) = state.inv.serverscamp_auto_policy(&job.source.id).await?
+    {
+        let previous: Policy = serde_json::from_str(&previous.data)?;
+        ensure!(
+            previous.route_ipv4 == route.route_ipv4,
+            "Check the changed client route before approving automatic replacement."
+        );
+    }
     let policy = Policy {
         revision: vpnctl_crypto::gen_uuid(),
         initial_source: job.source.clone(),
@@ -140,7 +158,30 @@ async fn observe_route(
     Ok((route, ports))
 }
 
-async fn traffic(state: &AppState, id: &ServerId) -> anyhow::Result<Option<bool>> {
+pub(super) enum RouteCheck {
+    Changed(String),
+    TimedOut,
+    Responding,
+}
+
+/// A manual observation never contributes to the scheduler's timeout window.
+pub(super) async fn check_route(
+    state: &AppState,
+    source: &Server,
+    row: &ServersCampAutoPolicy,
+) -> anyhow::Result<RouteCheck> {
+    let policy: Policy = serde_json::from_str(&row.data)?;
+    let (route, _) = observe_route(state, source).await?;
+    Ok(if route.route_ipv4 != policy.route_ipv4 {
+        RouteCheck::Changed(super::stage::digest(&route.route_ipv4.to_string()))
+    } else if route.all_timed_out {
+        RouteCheck::TimedOut
+    } else {
+        RouteCheck::Responding
+    })
+}
+
+pub(super) async fn traffic(state: &AppState, id: &ServerId) -> anyhow::Result<Option<bool>> {
     let now = Utc::now();
     Ok(state
         .inv
@@ -264,7 +305,7 @@ async fn consider(
         .await?;
     if bound.as_deref().is_none_or(|id| id == policy.initial_vps) {
         ensure!(
-            if provider == Provider::ServersCamp {
+            if provider.supports_auto_gateway() {
                 same_source_identity(&source, &policy.initial_source)
             } else {
                 same_source(&source, &policy.initial_source)
@@ -463,11 +504,22 @@ mod tests {
 
     #[tokio::test]
     async fn missing_traffic_clears_the_timeout_window_without_queuing_replacement() {
-        let job = super::super::tests::queued_job();
+        assert_missing_traffic_clears_window(false).await;
+        assert_missing_traffic_clears_window(true).await;
+    }
+
+    async fn assert_missing_traffic_clears_window(serverspace_gateway: bool) {
+        let mut job = super::super::tests::queued_job();
         let dir = tempfile::tempdir().unwrap();
         let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inventory.db"))
             .await
             .unwrap();
+        if serverspace_gateway {
+            job.source.hoster = "Serverspace.io".into();
+            job.source.address = "93.184.216.34".into();
+            job.source.trusted_host_fingerprint =
+                Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+        }
         inv.add_server(&job.source).await.unwrap();
         let policy = Policy {
             revision: "fixture-policy".into(),
@@ -483,7 +535,7 @@ mod tests {
             bootstrap_key_fingerprint: None,
             credential: job.credential_id,
             route_ipv4: Ipv4Addr::new(198, 51, 100, 2),
-            delete_first: true,
+            delete_first: !serverspace_gateway,
         };
         inv.set_serverscamp_auto_policy(
             &job.source.id,
@@ -491,6 +543,20 @@ mod tests {
         )
         .await
         .unwrap();
+        if serverspace_gateway {
+            let mut gateway = job.source.clone();
+            gateway.id = ServerId("gateway".into());
+            gateway.address = "10.0.0.9".into();
+            inv.add_server(&gateway).await.unwrap();
+            inv.set_server_routing_policy_as(
+                "admin",
+                &job.source.id,
+                vpnctl_inventory::ServerRole::VpnExit,
+                Some(&gateway.id),
+            )
+            .await
+            .unwrap();
+        }
         let [row] = inv
             .serverscamp_auto_policies()
             .await
@@ -513,6 +579,33 @@ mod tests {
         assert_eq!(evidence.count, 0);
         assert!(evidence.previous.is_none());
         assert!(state.inv.active_serverscamp_job().await.unwrap().is_none());
+        if serverspace_gateway {
+            let mut queued = super::super::tests::queued_job();
+            (queued.source, queued.source_jump) =
+                source_for(&state, &row.server_id, false).await.unwrap();
+            queued.automatic_route = Some(policy.route_ipv4);
+            original_source(&state, &queued).await.unwrap();
+            state
+                .inv
+                .update_trusted_fingerprint(
+                    &ServerId("gateway".into()),
+                    "SHA256:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                )
+                .await
+                .unwrap();
+            let error = original_source(&state, &queued).await.unwrap_err();
+            assert_eq!(error.to_string(), "The original SSH gateway changed.");
+            state
+                .inv
+                .update_trusted_fingerprint(
+                    &job.source.id,
+                    "SHA256:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                )
+                .await
+                .unwrap();
+            let error = consider(&state, &row, &mut evidence).await.unwrap_err();
+            assert_eq!(error.to_string(), "The approved original endpoint changed.");
+        }
         writer.abort();
     }
 }

@@ -109,10 +109,16 @@ async fn audit_count(inv: &SqliteInventory) -> usize {
 }
 
 #[tokio::test]
-async fn serverscamp_with_configured_ssh_gateway_can_enable_and_queue_automatic_replacement() {
+async fn pinned_gateway_allows_automatic_replacement_with_a_direct_client_route() {
+    for hoster in ["SeRvErSCaMp", "SeRvErSpAcE", "Serverspace.IO"] {
+        assert_gateway_auto_replacement(hoster).await;
+    }
+}
+
+async fn assert_gateway_auto_replacement(hoster: &str) {
     let dir = TempDir::new().unwrap();
     let inv = open(&dir).await;
-    let (edge, gateway) = gateway_fixture(&inv, "SeRvErSCaMp").await;
+    let (edge, gateway) = gateway_fixture(&inv, hoster).await;
     inv.set_server_routing_policy_as("admin", &edge.id, ServerRole::VpnExit, Some(&gateway))
         .await
         .unwrap();
@@ -151,7 +157,8 @@ async fn serverscamp_with_configured_ssh_gateway_can_enable_and_queue_automatic_
 async fn unsupported_gateway_routes_cannot_enable_or_queue_automatic_replacement() {
     for (hoster, client_detour) in [
         ("Clouding.io", false),
-        ("SeRvErSpAcE", false),
+        ("SeRvErSpAcE", true),
+        ("Serverspace.IO", true),
         ("serverscamp.com", false),
         ("serverscamp", true),
     ] {

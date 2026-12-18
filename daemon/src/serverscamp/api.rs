@@ -25,6 +25,10 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
+    pub(super) fn supports_auto_gateway(self) -> bool {
+        matches!(self, Self::ServersCamp | Self::Serverspace)
+    }
+
     pub(crate) fn from_hoster(hoster: &str) -> Option<Self> {
         if hoster.eq_ignore_ascii_case("serverscamp") {
             Some(Self::ServersCamp)
