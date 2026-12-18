@@ -243,7 +243,7 @@ async fn source_for(
     }
     if source.jump_via.is_some() {
         ensure!(
-            provider == Provider::ServersCamp
+            provider.supports_auto_gateway()
                 || (allow_clouding_jump && provider == Provider::Clouding),
             "This replacement requires direct SSH access."
         );

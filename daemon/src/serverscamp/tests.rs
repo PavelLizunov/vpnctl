@@ -606,7 +606,13 @@ async fn missing_ports_after_removal_require_a_deliberate_order_for_the_saved_at
 
     let mut headers = HeaderMap::new();
     headers.insert("cookie", "vpnctl_lang=ru".parse().unwrap());
-    let response = web::view(State(state.clone()), Path(job.source.id.0.clone()), headers).await;
+    let response = web::view(
+        State(state.clone()),
+        Path(job.source.id.0.clone()),
+        axum::extract::RawQuery(None),
+        headers,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
         .await

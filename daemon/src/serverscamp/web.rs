@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use hmac::{Hmac, Mac};
@@ -745,12 +745,13 @@ fn plan_unavailable(error: &anyhow::Error, lang: Locale) -> &'static str {
 pub(crate) async fn view(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let id = ServerId(id);
     let (theme, accent, lang) = theme_accent_lang(&headers);
-    let automatic_enabled = match state.inv.serverscamp_auto_policy(&id).await {
-        Ok(policy) => policy.is_some(),
+    let policy = match state.inv.serverscamp_auto_policy(&id).await {
+        Ok(policy) => policy,
         Err(_) => {
             return bad_request(tr(
                 lang,
@@ -759,6 +760,7 @@ pub(crate) async fn view(
             ));
         }
     };
+    let automatic_enabled = policy.is_some();
     let existing = match state.inv.serverscamp_job(&id).await {
         Ok(Some(row)) => match decode(&row) {
             Ok(job) => Some((job, row)),
@@ -780,6 +782,8 @@ pub(crate) async fn view(
         }
     };
     let pending = existing.as_ref().is_some_and(|(_, row)| row.active);
+    let mut route_check = None;
+    let mut can_check_route = false;
     let (provider, quoted) = if pending {
         (
             existing
@@ -791,6 +795,14 @@ pub(crate) async fn view(
         match source_for(&state, &id, true).await {
             Ok((source, jump)) => {
                 let provider = Provider::from_hoster(&source.hoster);
+                if provider == Some(Provider::Serverspace)
+                    && let Some(policy) = &policy
+                {
+                    can_check_route = true;
+                    if query.as_deref() == Some("check_route=1") {
+                        route_check = Some(automatic::check_route(&state, &source, policy).await);
+                    }
+                }
                 let quoted = plan(&state, source, jump, false).await.and_then(|job| {
                     let fingerprint = plan_fingerprint(&state.admin_session_secret, &job)?;
                     Ok((job, fingerprint))
@@ -808,6 +820,11 @@ pub(crate) async fn view(
                 (provider, Some(Err(error)))
             }
         }
+    };
+    let recent_traffic = if can_check_route {
+        automatic::traffic(&state, &id).await.ok().flatten()
+    } else {
+        None
     };
     let body = html! {
         h1.ed-art-h1 { (title(lang, provider)) }
@@ -833,7 +850,42 @@ pub(crate) async fn view(
             }
         }
         @if automatic_enabled {
-            p { (tr(lang, "Automatic replacement is enabled.", "Автоматическая замена включена.")) }
+            @if provider == Some(Provider::Serverspace) && matches!(quoted, Some(Err(_))) {
+                p { (tr(lang, "Automatic replacement is waiting for a valid plan.", "Автозамена приостановлена. Не удалось подготовить план замены.")) }
+            } @else if matches!(route_check, Some(Err(_) | Ok(automatic::RouteCheck::Changed(_)))) {
+                p { (tr(lang, "Automatic replacement is waiting for route verification.", "Автозамена ожидает подтверждения маршрута.")) }
+            } @else {
+                p { (tr(lang, "Automatic replacement is enabled.", "Автоматическая замена включена.")) }
+            }
+            @if can_check_route {
+                p {
+                    @match recent_traffic {
+                        Some(true) => (tr(lang, "VPN activity in the last six minutes prevents an automatic start.",
+                            "За последние шесть минут был VPN-трафик или активные подключения. Автозамена ждёт прекращения активности.")),
+                        Some(false) => (tr(lang, "No VPN activity in the last six minutes. Automatic replacement requires three consecutive SSH and VPN timeouts on the approved client route.",
+                            "За последние шесть минут активности не было. Для автозамены нужны три проверки подряд с тайм-аутами SSH и VPN из подтверждённой сети.")),
+                        None => (tr(lang, "Recent VPN traffic data is unavailable. Automatic starts are paused.",
+                            "Нет свежих данных о VPN-трафике. Автозапуск приостановлен.")),
+                    }
+                }
+                @if let Some(result) = &route_check {
+                    p role="status" {
+                        @match result {
+                            Ok(automatic::RouteCheck::Changed(_)) => (tr(lang, "The client network's public IP changed. Review the price and approve the new route to resume automatic starts.",
+                                "Внешний IP клиентской сети изменился. Для автозапуска проверьте цену и подтвердите новый маршрут.")),
+                            Ok(automatic::RouteCheck::TimedOut) => (tr(lang, "The approved client route timed out on SSH and all VPN ports.",
+                                "Из подтверждённой сети SSH и все VPN-порты не ответили в срок.")),
+                            Ok(automatic::RouteCheck::Responding) => (tr(lang, "The approved client route did not confirm a complete outage.",
+                                "Проверка из подтверждённой сети не выявила полной недоступности.")),
+                            Err(_) => (tr(lang, "The client route could not be verified. Automatic starts require a successful route check.",
+                                "Не удалось проверить клиентскую сеть. Для автозапуска нужна успешная проверка маршрута.")),
+                        }
+                    }
+                }
+                a.ed-abtn.ed-abtn--secondary href=(format!("{}?check_route=1", path(&id))) {
+                    (tr(lang, "Check client route", "Проверить клиентскую сеть"))
+                }
+            }
             form method="post" action=(path(&id)) {
                 button.ed-abtn.ed-abtn--secondary type="submit" name="action" value="disable-auto" {
                     (tr(lang, "Disable automatic starts", "Выключить автозапуск"))
@@ -882,6 +934,12 @@ pub(crate) async fn view(
                     p.ed-form-hint {
                         (tr(lang, "Automatic starts require direct SSH access to the original VPS.",
                             "Для автозапуска нужен прямой доступ по SSH к исходному VPS."))
+                    }
+                } @else if let Some(Ok(automatic::RouteCheck::Changed(digest))) = &route_check {
+                    input type="hidden" name="checked_route" value=(digest);
+                    button.ed-abtn.ed-abtn--secondary type="submit" name="action" value="enable-auto" {
+                        (tr(lang, "Approve the current route and price for automatic replacement",
+                            "Подтвердить текущий маршрут и цену для автозамены"))
                     }
                 } @else if !automatic_enabled {
                     p.ed-form-hint {
@@ -997,7 +1055,9 @@ pub(crate) async fn submit(
                 return bad_request("The VPS or quoted plan changed. Open a new replacement plan.");
             }
             if action == "enable-auto" {
-                if let Err(error) = automatic::enable(&state, &job).await {
+                let checked_route = unique_field(&body, "checked_route");
+                if let Err(error) = automatic::enable(&state, &job, checked_route.as_deref()).await
+                {
                     return bad_request(&error.to_string());
                 }
                 return Redirect::to(&path(&id)).into_response();

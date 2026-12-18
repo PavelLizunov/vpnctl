@@ -4,7 +4,7 @@
 
 An operator can enable automatic starts for an eligible node from its
 replacement page. Enabling verifies the original provider VPS ID against pinned
-SSH while the original is reachable. ServersCamp can verify the source through
+SSH while the original is reachable. ServersCamp and Serverspace can verify the source through
 a working SSH gateway. The policy approves the current plan,
 image, credential fingerprint and price. ServersCamp offers parallel or
 one-slot mode. One-slot approval covers deleting the original and the resulting
@@ -78,9 +78,9 @@ provider and DNS confirm the old endpoint is gone.
   approved attempt. Verify that saved port evidence permits the normal order.
 - Prove job, alert, cooldown and daily cap commit together and survive restart.
   Prove a concurrent start or changed policy cannot create a second job.
-- Prove a ServersCamp source with a configured SSH gateway and a direct client
-  route can enable a policy, read it back and queue a job. Clouding and
-  Serverspace still require direct SSH for automatic replacement.
+- Prove ServersCamp and Serverspace sources with a configured SSH gateway and a
+  direct client route can enable a policy, read it back and queue a job.
+  Clouding requires direct SSH for automatic replacement.
 - Confirm live Admin opt-in, affected-route control and the configured alert
   sink. Use fixtures for the destructive provider path. A live test on the
   sole serving VPS would cause an outage.

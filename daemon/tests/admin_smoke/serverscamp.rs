@@ -198,6 +198,78 @@ async fn clouding_start_without_a_token_leaves_no_replacement_job() {
 }
 
 #[tokio::test]
+async fn serverspace_keeps_existing_approval_when_management_moves_to_a_gateway() {
+    let dir = TempDir::new().unwrap();
+    let state = state(&dir).await;
+    let edge = ServerId("vstack-edge".into());
+    let gateway = ServerId("gateway".into());
+    add_server(&state, &edge.0, "93.184.216.35", "Serverspace.io").await;
+    add_server(&state, &gateway.0, "10.0.0.9", "generic").await;
+    for id in [&edge, &gateway] {
+        state
+            .inv
+            .update_trusted_fingerprint(id, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .await
+            .unwrap();
+    }
+    state
+        .inv
+        .set_serverscamp_auto_policy(&edge, Some("{}"))
+        .await
+        .unwrap();
+    state
+        .inv
+        .set_server_routing_policy_as(
+            "test",
+            &edge,
+            vpnctl_inventory::ServerRole::VpnExit,
+            Some(&gateway),
+        )
+        .await
+        .unwrap();
+    let router = vpnctld::router(state.clone());
+    let page = "/admin/servers/vstack-edge/serverscamp-replacement";
+    let html = fetch_html(router.clone(), page).await;
+    assert!(html.contains("Configure the Serverspace token file and project ID."));
+    assert!(html.contains("Recent VPN traffic data is unavailable"));
+    assert!(html.contains("?check_route=1"));
+    state
+        .inv
+        .record_vpn_stats(
+            &edge,
+            &[vpnctl_inventory::VpnStatsDelta {
+                user_id: None,
+                upload_bytes: 1,
+                download_bytes: 0,
+                active_connections: 0,
+            }],
+        )
+        .await
+        .unwrap();
+    let html = fetch_html(router.clone(), &format!("{page}?check_route=1")).await;
+    assert!(html.contains("VPN activity in the last six minutes"));
+    assert!(html.contains("The client route could not be verified."));
+    assert!(state.inv.serverscamp_job(&edge).await.unwrap().is_none());
+    assert_eq!(
+        state
+            .inv
+            .serverscamp_auto_policy(&edge)
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        "{}"
+    );
+    state
+        .inv
+        .set_client_detour_via_as("test", &edge, Some(&gateway))
+        .await
+        .unwrap();
+    let html = fetch_html(router, page).await;
+    assert!(html.contains("The source must use a direct client route."));
+}
+
+#[tokio::test]
 async fn clouding_setup_accepts_a_pinned_gateway_for_manual_replacement_only() {
     assert!(std::env::var_os("VPNCTLD_CLOUDING_TOKEN_FILE").is_none());
     let dir = TempDir::new().unwrap();

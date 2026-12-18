@@ -460,7 +460,9 @@ async fn cutover_requires_explicit_intent_and_an_eligible_route_to_clear_the_jum
         ("Clouding.io", CLOUDING_VPS_ID, false, true, false),
         ("ServersCamp", SERVERSCAMP_VPS_ID, true, true, true),
         ("SeRvErSpAcE", SERVERSPACE_VPS_ID, true, false, false),
-        ("SeRvErSpAcE", SERVERSPACE_VPS_ID, true, true, false),
+        ("SeRvErSpAcE", SERVERSPACE_VPS_ID, true, true, true),
+        ("Serverspace.IO", SERVERSPACE_VPS_ID, true, true, true),
+        ("Serverspace.IO", SERVERSPACE_VPS_ID, false, true, false),
     ] {
         let (_dir, inv, original, _) = fixture(hoster).await;
         let original = if has_jump {

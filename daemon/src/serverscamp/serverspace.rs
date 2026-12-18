@@ -387,6 +387,9 @@ pub(super) async fn create(
         "The imported Serverspace deploy key changed since preflight."
     );
     let source = original_source(state, job).await?;
+    if job.source_jump.is_some() {
+        super::verify_source_key(&source, job.source_jump.clone()).await?;
+    }
     check_binding(state, &source, &job.source_vps).await?;
     verify_quote(api, job).await?;
     verify_source(api, job).await?;
@@ -412,6 +415,9 @@ async fn submit_order(
         job.first_request.is_none(),
         "The Serverspace order may already be in progress."
     );
+    if job.source_jump.is_some() {
+        original_source(state, job).await?;
+    }
     let mut intent = job.clone();
     intent.first_request = Some(Utc::now().timestamp());
     *row = persist(state, row, &intent, false).await?;

@@ -11,7 +11,8 @@ const AUTO_COOLDOWN_SECS: i64 = 3600;
 const AUTO_WINDOW_SECS: i64 = 24 * 60 * 60;
 const AUTO_START_LIMIT: i64 = 3;
 const AUTO_ROUTE_ELIGIBLE: &str = "(jump_via IS NULL OR
-    (hoster COLLATE NOCASE = 'serverscamp' AND client_detour_via IS NULL))";
+    (hoster COLLATE NOCASE IN ('serverscamp', 'serverspace', 'serverspace.io')
+     AND client_detour_via IS NULL))";
 const AUTO_POLICY_SELECT: &str = "SELECT p.server_id, p.data, p.last_started_at,
     (SELECT started_at + ?1 FROM serverscamp_auto_starts WHERE server_id = p.server_id
      ORDER BY started_at DESC LIMIT 1 OFFSET ?2 - 1) AS rate_limited_until
@@ -207,7 +208,7 @@ impl SqliteInventory {
                 .await?;
             if !eligible {
                 return Err(SqliteInventoryError::Invalid(
-                    "Automatic replacement requires direct SSH access. A ServersCamp source can use an SSH gateway if its client route is direct.".into(),
+                    "Automatic replacement requires direct SSH access. ServersCamp and Serverspace can use an SSH gateway with a direct client route.".into(),
                 ));
             }
             sqlx::query(
@@ -418,7 +419,9 @@ impl SqliteInventory {
             || address == original.address
             || !vpnctl_host_fingerprint::validate_shape(change.fingerprint)
             || !valid_provider_vps_id(&original.hoster, change.provider_vps_id)
-            || (is_serverspace(&original.hoster) && original.jump_via.is_some())
+            || (is_serverspace(&original.hoster)
+                && original.jump_via.is_some()
+                && !change.clear_jump_via)
             || (change.clear_jump_via && original.jump_via.is_none())
         {
             return Ok(false);
