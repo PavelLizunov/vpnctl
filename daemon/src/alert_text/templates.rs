@@ -25,14 +25,20 @@ pub fn render_alert(
     let base = kind.split(':').next().unwrap_or(kind);
     let replacement_provider = match ps(payload, "provider") {
         Some("Clouding") => "Clouding",
+        Some("Serverspace") => "Serverspace",
         _ => "ServersCamp",
     };
 
     let (title, body, action): (String, String, Option<String>) = match base {
         "server.serverscamp.auto_started" => {
             let rounds = u(payload, "rounds").unwrap_or(0);
-            let traffic = match ps(payload, "traffic") {
-                Some("zero") => pick(
+            let traffic = match (ps(payload, "traffic"), u(payload, "traffic_bytes")) {
+                (Some("within_limit"), Some(bytes)) => pick(
+                    loc,
+                    format!("VPN traffic in six minutes was {bytes} bytes, within the 256 KiB limit. No active connections were observed."),
+                    format!("За шесть минут учтено {bytes} байт при лимите 256 КиБ. Активных соединений не обнаружено."),
+                ),
+                (Some("zero"), _) => pick(
                     loc,
                     "Recent traffic samples show zero.".into(),
                     "Последние замеры трафика показывают ноль.".into(),

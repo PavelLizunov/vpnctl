@@ -126,6 +126,15 @@ impl From<AutoPolicyRow> for ServersCampAutoPolicy {
     }
 }
 
+fn policy_audit(data: Option<&str>) -> serde_json::Value {
+    let policy = data.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    if policy.is_some_and(|p| p["allow_background_traffic"] == true) {
+        serde_json::json!({"enabled": true, "traffic_limit_bytes": 262_144})
+    } else {
+        serde_json::json!({"enabled": data.is_some()})
+    }
+}
+
 async fn audit(
     tx: &mut Transaction<'_, Sqlite>,
     id: &ServerId,
@@ -235,12 +244,48 @@ impl SqliteInventory {
                 &mut tx,
                 id,
                 "server.replacement.auto_policy",
-                serde_json::json!({"enabled": data.is_some()}),
+                policy_audit(data),
             )
             .await?;
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Change a still-enabled policy only if it is unchanged and has no active job.
+    pub async fn update_serverscamp_auto_policy(
+        &self,
+        id: &ServerId,
+        expected: &str,
+        data: &str,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let sql = format!(
+            "UPDATE serverscamp_auto_policies SET data = ?3
+             WHERE server_id = ?1 AND data = ?2 AND data <> ?3
+               AND EXISTS (SELECT 1 FROM servers WHERE id = ?1 AND {AUTO_ROUTE_ELIGIBLE})
+               AND NOT EXISTS (SELECT 1 FROM serverscamp_replacements
+                               WHERE server_id = ?1 AND active = 1)"
+        );
+        let changed = sqlx::query(&sql)
+            .bind(&id.0)
+            .bind(expected)
+            .bind(data)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            != 0;
+        if changed {
+            audit(
+                &mut tx,
+                id,
+                "server.replacement.auto_policy",
+                policy_audit(Some(data)),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Queue an eligible automatic replacement and return its warning ID.
@@ -344,6 +389,89 @@ impl SqliteInventory {
             .filter(|(ts, _)| *ts >= since && *ts <= now)
             .map(|(_, active)| active)
             .reduce(|recent, active| recent || active))
+    }
+
+    /// Sum background traffic in [now-6min, now] when flow samples cover the window.
+    pub async fn serverscamp_background_traffic(
+        &self,
+        id: &ServerId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(u64, bool)>> {
+        let Some(since) = now.checked_sub_signed(chrono::Duration::minutes(6)) else {
+            return Ok(None);
+        };
+        let max_gap = chrono::Duration::seconds(90);
+        let oldest_baseline = now.timestamp().saturating_sub(max_gap.num_seconds());
+        let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
+        let baseline = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT upload_pending, download_pending
+             FROM vpn_server_counter_baselines
+             WHERE server_id = ?1 AND observed_at BETWEEN ?2 AND ?3
+               AND upload_total >= 0 AND download_total >= 0
+               AND uptime_seconds >= 0 AND upload_ahead >= 0 AND download_ahead >= 0
+               AND upload_pending >= 0 AND download_pending >= 0",
+        )
+        .bind(&id.0)
+        .bind(oldest_baseline)
+        .bind(now.timestamp())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((up, down)) = baseline else {
+            return Ok(None);
+        };
+        let (Ok(upload_pending), Ok(download_pending)) = (u64::try_from(up), u64::try_from(down))
+        else {
+            return Ok(None);
+        };
+        let rows = sqlx::query_as::<_, (DateTime<Utc>, bool, i64, i64, i64)>(
+            "SELECT ts, user_id IS NULL, upload_bytes, download_bytes, active_connections
+             FROM vpn_connection_stats
+             WHERE server_id = ?1 AND ts BETWEEN ?2 AND ?3",
+        )
+        .bind(&id.0)
+        .bind(since.format("%Y-%m-%dT%H:%M:%S").to_string())
+        .bind(now.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut total = upload_pending.saturating_add(download_pending);
+        let mut active = false;
+        let mut coverage = Vec::new();
+        for (ts, server_wide, upload_bytes, download_bytes, active_connections) in rows {
+            if ts < since || ts > now {
+                continue;
+            }
+            let Ok(upload) = u64::try_from(upload_bytes) else {
+                return Ok(None);
+            };
+            let Ok(download) = u64::try_from(download_bytes) else {
+                return Ok(None);
+            };
+            if active_connections < 0 {
+                return Ok(None);
+            }
+            total = total.saturating_add(upload).saturating_add(download);
+            active |= active_connections > 0;
+            // Clash emits this row even when no connections are open.
+            if server_wide && upload == 0 && download == 0 {
+                coverage.push(ts);
+            }
+        }
+        if coverage.is_empty() {
+            return Ok(None);
+        }
+        coverage.sort_unstable();
+        let mut previous = since;
+        for ts in coverage {
+            if ts.signed_duration_since(previous) > max_gap {
+                return Ok(None);
+            }
+            previous = ts;
+        }
+        if now.signed_duration_since(previous) > max_gap {
+            return Ok(None);
+        }
+        Ok(Some((total, active)))
     }
 
     pub async fn serverscamp_provider_vps_id(&self, id: &ServerId) -> Result<Option<String>> {
