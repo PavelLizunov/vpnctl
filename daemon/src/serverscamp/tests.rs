@@ -195,6 +195,7 @@ pub(super) fn queued_job() -> Job {
     let mut job = Job {
         automatic_route: None,
         automatic_ports: Vec::new(),
+        automatic_traffic_revision: None,
         source_jump: None,
         source: Server {
             id: ServerId("fixture-edge".into()),

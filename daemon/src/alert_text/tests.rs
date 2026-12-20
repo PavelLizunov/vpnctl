@@ -850,3 +850,20 @@ fn digest_messages_split_only_after_the_telegram_limit() {
         assert_eq!(super::to_plain(&messages[0]).encode_utf16().count(), 4096);
     }
 }
+
+#[test]
+fn automatic_start_reports_the_provider_and_actual_background_bytes() {
+    let payload = json!({"provider":"Serverspace", "rounds":3, "traffic":"within_limit", "traffic_bytes":6144});
+    for loc in [Locale::En, Locale::Ru] {
+        let alert = render_alert(
+            "server.serverscamp.auto_started",
+            "warning",
+            "fixture",
+            &payload,
+            loc,
+        );
+        assert!(alert.title.contains("Serverspace"));
+        assert!(alert.body.contains("6144"));
+        assert!(alert.body.contains("256"));
+    }
+}

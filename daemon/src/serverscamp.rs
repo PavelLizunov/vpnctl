@@ -75,6 +75,8 @@ struct Job {
     automatic_route: Option<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automatic_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_traffic_revision: Option<String>,
     credential_id: String,
     source_vps: String,
     #[serde(default)]
@@ -389,6 +391,7 @@ async fn plan(
         source_jump,
         automatic_route: None,
         automatic_ports: Vec::new(),
+        automatic_traffic_revision: None,
         credential_id: api.credential_id().into(),
         source_vps: old.id,
         source_confirmed: bound,

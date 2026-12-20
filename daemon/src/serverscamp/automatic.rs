@@ -28,6 +28,8 @@ const PAUSE_ALERT: &str = "server.serverscamp.auto_paused";
 #[derive(Deserialize, Serialize)]
 struct Policy {
     revision: String,
+    #[serde(default)]
+    allow_background_traffic: bool,
     initial_source: Server,
     initial_vps: String,
     plan: String,
@@ -107,13 +109,18 @@ pub(super) async fn enable(
         serverspace::verify_deploy_key(job)?;
     }
     let (route, _) = observe_route(state, &job.source).await?;
+    let previous = state.inv.serverscamp_auto_policy(&job.source.id).await?;
+    let keep_allowance = previous
+        .as_ref()
+        .and_then(|row| traffic_setting(row, api.provider))
+        .is_some_and(|(_, allow)| allow);
     if let Some(expected) = checked_route {
         ensure!(
             expected == super::stage::digest(&route.route_ipv4.to_string()),
             "The client route changed again. Check it before approving automatic replacement."
         );
     } else if api.provider == Provider::Serverspace
-        && let Some(previous) = state.inv.serverscamp_auto_policy(&job.source.id).await?
+        && let Some(previous) = previous
     {
         let previous: Policy = serde_json::from_str(&previous.data)?;
         ensure!(
@@ -123,6 +130,7 @@ pub(super) async fn enable(
     }
     let policy = Policy {
         revision: vpnctl_crypto::gen_uuid(),
+        allow_background_traffic: keep_allowance,
         initial_source: job.source.clone(),
         initial_vps: job.source_vps.clone(),
         plan: job.plan.clone(),
@@ -181,21 +189,119 @@ pub(super) async fn check_route(
     })
 }
 
-pub(super) async fn traffic(state: &AppState, id: &ServerId) -> anyhow::Result<Option<bool>> {
-    let now = Utc::now();
-    Ok(state
-        .inv
-        .serverscamp_recent_traffic(id, now - chrono::Duration::minutes(6), now)
-        .await?)
+const BACKGROUND_LIMIT: u64 = 256 * 1024;
+
+impl Policy {
+    fn supports_allowance(&self, id: &ServerId, provider: Provider) -> bool {
+        self.initial_source.id == *id
+            && matches!(provider, Provider::ServersCamp | Provider::Serverspace)
+            && Provider::from_hoster(&self.initial_source.hoster) == Some(provider)
+    }
 }
 
-async fn require_zero_traffic(state: &AppState, id: &ServerId) -> anyhow::Result<()> {
-    match traffic(state, id).await? {
-        Some(false) => Ok(()),
-        Some(true) => {
-            bail!("Automatic replacement paused because recent VPN traffic was observed.")
+pub(super) fn traffic_setting(
+    row: &ServersCampAutoPolicy,
+    provider: Provider,
+) -> Option<(String, bool)> {
+    let policy = serde_json::from_str::<Policy>(&row.data).ok()?;
+    policy
+        .supports_allowance(&row.server_id, provider)
+        .then_some((policy.revision, policy.allow_background_traffic))
+}
+
+pub(super) async fn change_traffic_setting(
+    state: &AppState,
+    id: &ServerId,
+    revision: &str,
+    allow: bool,
+) -> anyhow::Result<()> {
+    let row = state
+        .inv
+        .serverscamp_auto_policy(id)
+        .await?
+        .context("Disabled policy")?;
+    let source = state.inv.get_server(id).await?.context("Missing server")?;
+    let provider = Provider::from_hoster(&source.hoster).context("Unsupported provider")?;
+    let mut policy: Policy = serde_json::from_str(&row.data)?;
+    ensure!(
+        policy.supports_allowance(id, provider)
+            && policy.revision == revision
+            && policy.allow_background_traffic != allow,
+        "Invalid or stale traffic approval"
+    );
+    policy.revision = vpnctl_crypto::gen_uuid();
+    policy.allow_background_traffic = allow;
+    ensure!(
+        state
+            .inv
+            .update_serverscamp_auto_policy(id, &row.data, &serde_json::to_string(&policy)?)
+            .await?,
+        "Automatic policy or job changed"
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Traffic {
+    Allowed(u64),
+    Busy,
+    Missing,
+}
+
+impl Traffic {
+    fn background(sample: Option<(u64, bool)>) -> Self {
+        match sample {
+            Some((bytes, false)) if bytes <= BACKGROUND_LIMIT => Self::Allowed(bytes),
+            Some(_) => Self::Busy,
+            None => Self::Missing,
         }
-        None => bail!(
+    }
+}
+
+pub(super) async fn traffic(
+    state: &AppState,
+    id: &ServerId,
+    allow: bool,
+) -> anyhow::Result<Traffic> {
+    let now = Utc::now();
+    if allow {
+        return Ok(Traffic::background(
+            state.inv.serverscamp_background_traffic(id, now).await?,
+        ));
+    }
+    Ok(
+        match state
+            .inv
+            .serverscamp_recent_traffic(id, now - chrono::Duration::minutes(6), now)
+            .await?
+        {
+            Some(false) => Traffic::Allowed(0),
+            Some(true) => Traffic::Busy,
+            None => Traffic::Missing,
+        },
+    )
+}
+
+async fn require_idle(state: &AppState, job: &Job) -> anyhow::Result<u64> {
+    let id = &job.source.id;
+    if let Some(revision) = &job.automatic_traffic_revision {
+        let provider = Provider::from_hoster(&job.source.hoster).context("Unsupported provider")?;
+        let setting = state
+            .inv
+            .serverscamp_auto_policy(id)
+            .await?
+            .and_then(|row| traffic_setting(&row, provider));
+        ensure!(
+            matches!(setting, Some((current, true)) if current == *revision),
+            "Automatic replacement paused because the traffic approval changed."
+        );
+    }
+    match traffic(state, id, job.automatic_traffic_revision.is_some()).await? {
+        Traffic::Allowed(bytes) => Ok(bytes),
+        Traffic::Busy => bail!(
+            "Automatic replacement paused because VPN activity exceeded the approved limit or a connection was active."
+        ),
+        Traffic::Missing => bail!(
             "Automatic replacement paused because recent VPN traffic telemetry is unavailable."
         ),
     }
@@ -213,7 +319,7 @@ pub(super) async fn require_outage(state: &AppState, job: &Job) -> anyhow::Resul
     if let Some(approved_route) = job.automatic_route {
         require_saved_ports(job)?;
         let source = original_source(state, job).await?;
-        require_zero_traffic(state, &source.id).await?;
+        require_idle(state, job).await?;
         let (route, ports) = observe_route(state, &source).await?;
         ensure!(
             job.automatic_ports == ports,
@@ -223,7 +329,7 @@ pub(super) async fn require_outage(state: &AppState, job: &Job) -> anyhow::Resul
             route.route_ipv4 == approved_route && route.all_timed_out,
             "Automatic replacement paused because the outage is no longer confirmed."
         );
-        require_zero_traffic(state, &source.id).await?;
+        require_idle(state, job).await?;
     }
     Ok(())
 }
@@ -313,8 +419,11 @@ async fn consider(
             "The approved original endpoint changed."
         );
     }
-    let observed_traffic = traffic(state, &source.id).await?;
-    if observed_traffic != Some(false) {
+    let allow = policy.allow_background_traffic && policy.supports_allowance(&source.id, provider);
+    if !matches!(
+        traffic(state, &source.id, allow).await?,
+        Traffic::Allowed(_)
+    ) {
         *evidence = Evidence::default();
         return Ok(());
     }
@@ -376,15 +485,19 @@ async fn consider(
     job.automatic_route = Some(policy.route_ipv4);
     job.automatic_ports = ports;
     original_source(state, &job).await?;
-    require_zero_traffic(state, &job.source.id).await?;
+    job.automatic_traffic_revision = allow.then_some(policy.revision);
+    let bytes = require_idle(state, &job).await?;
+    let limit = if allow { BACKGROUND_LIMIT } else { 0 };
     let summary = format!(
-        "Automatic {} replacement started after repeated SSH and VPN timeouts. Recent traffic samples show zero.",
+        "Automatic {} replacement started after repeated SSH and VPN timeouts. VPN traffic over six minutes: {bytes} bytes (limit {limit}). No active connections observed.",
         provider.name()
     );
     let payload = serde_json::json!({
         "provider": provider.name(),
         "rounds": REQUIRED,
-        "traffic": "zero",
+        "traffic": if allow { "within_limit" } else { "zero" },
+        "traffic_bytes": bytes,
+        "traffic_limit_bytes": limit,
         "delete_first": job.delete_first,
     });
     let queued = ServersCampJob {
@@ -461,6 +574,132 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounded_traffic_never_overrides_a_connection_or_incomplete_data() {
+        for bytes in [0, 6144, 262_144] {
+            assert_eq!(
+                Traffic::background(Some((bytes, false))),
+                Traffic::Allowed(bytes)
+            );
+            assert_eq!(Traffic::background(Some((bytes, true))), Traffic::Busy);
+        }
+        for bytes in [262_145, u64::MAX] {
+            assert_eq!(Traffic::background(Some((bytes, false))), Traffic::Busy);
+        }
+        assert_eq!(Traffic::background(None), Traffic::Missing);
+    }
+
+    #[tokio::test]
+    async fn traffic_approval_is_per_policy_and_checked_again_before_mutation() {
+        use axum::{
+            extract::{Path, State},
+            http::{HeaderMap, StatusCode},
+        };
+        let mut job = super::super::tests::queued_job();
+        job.source.id = ServerId("traffic-approval-fixture".into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.db");
+        let inv = vpnctl_inventory::SqliteInventory::open(&path)
+            .await
+            .unwrap();
+        inv.add_server(&job.source).await.unwrap();
+        let id = &job.source.id;
+        let policy = serde_json::json!({
+            "revision":"old","initial_source":job.source,"initial_vps":job.source_vps,
+            "plan":job.plan,"image":job.image,"monthly":job.monthly_eur,
+            "credential":job.credential_id,"route_ipv4":"192.0.2.1","delete_first":true,
+        });
+        inv.set_serverscamp_auto_policy(id, Some(&policy.to_string()))
+            .await
+            .unwrap();
+        let (state, writer) =
+            crate::make_app_state_for_tests(inv, std::sync::Arc::new(vpnctl_core::Registry::new()));
+        let row = state
+            .inv
+            .serverscamp_auto_policy(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            traffic_setting(&row, Provider::ServersCamp),
+            Some(("old".into(), false))
+        );
+        assert_eq!(traffic_setting(&row, Provider::Clouding), None);
+        let response = super::super::web::submit(
+            State(state.clone()),
+            Path(id.0.clone()),
+            HeaderMap::new(),
+            "action=traffic-256&policy_revision=old".into(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let row = state
+            .inv
+            .serverscamp_auto_policy(id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (revision, allow) = traffic_setting(&row, Provider::ServersCamp).unwrap();
+        assert!(allow);
+        assert_ne!(revision, "old");
+        assert!(
+            serde_json::from_str::<Policy>(&row.data)
+                .unwrap()
+                .delete_first
+        );
+        assert!(
+            change_traffic_setting(&state, id, "old", false)
+                .await
+                .is_err()
+        );
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO vpn_server_counter_baselines(server_id,upload_total,download_total,uptime_seconds,observed_at,upload_pending)
+            VALUES (?1,0,0,0,unixepoch(),1)").bind(&id.0).execute(&pool).await.unwrap();
+        for minutes in 0..6 {
+            sqlx::query("INSERT INTO vpn_connection_stats(server_id, ts) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2))")
+                .bind(&id.0).bind(format!("-{minutes} minutes")).execute(&pool).await.unwrap();
+        }
+        let delta = vpnctl_inventory::VpnStatsDelta {
+            user_id: None,
+            upload_bytes: 131_072,
+            download_bytes: 131_071,
+            active_connections: 0,
+        };
+        state.inv.record_vpn_stats(id, &[delta]).await.unwrap();
+        assert!(require_idle(&state, &job).await.is_err());
+        job.automatic_traffic_revision = Some(revision.clone());
+        let saved: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(require_idle(&state, &saved).await.unwrap(), 262_144);
+        state
+            .inv
+            .record_vpn_stats(
+                id,
+                &[vpnctl_inventory::VpnStatsDelta {
+                    user_id: None,
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    active_connections: 1,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(require_idle(&state, &saved).await.is_err());
+        change_traffic_setting(&state, id, &revision, false)
+            .await
+            .unwrap();
+        assert!(
+            require_idle(&state, &saved)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("approval changed")
+        );
+        assert!(state.inv.active_serverscamp_job().await.unwrap().is_none());
+        writer.abort();
+    }
+
+    #[test]
     fn consecutive_timeouts_require_separate_fresh_checks_under_the_same_policy() {
         let start = Instant::now();
         let mut evidence = Evidence::default();
@@ -523,6 +762,7 @@ mod tests {
         inv.add_server(&job.source).await.unwrap();
         let policy = Policy {
             revision: "fixture-policy".into(),
+            allow_background_traffic: false,
             initial_source: job.source.clone(),
             initial_vps: job.source_vps.clone(),
             plan: job.plan,
@@ -574,7 +814,10 @@ mod tests {
         };
         let (state, writer) =
             crate::make_app_state_for_tests(inv, std::sync::Arc::new(vpnctl_core::Registry::new()));
-        assert_eq!(traffic(&state, &job.source.id).await.unwrap(), None);
+        assert_eq!(
+            traffic(&state, &job.source.id, false).await.unwrap(),
+            Traffic::Missing
+        );
         consider(&state, &row, &mut evidence).await.unwrap();
         assert_eq!(evidence.count, 0);
         assert!(evidence.previous.is_none());

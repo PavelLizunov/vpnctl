@@ -18,9 +18,10 @@ Every two minutes, a trusted helper first verifies its direct egress and then
 checks SSH and every configured TCP VPN port on the original IPv4 from the
 client route. Three consecutive all-timeout rounds on the same port set are
 required. Control failure, a port answering or refusing the connection, a
-change to the port set or recent recorded activity resets the evidence. An
-empty port set cannot trigger a job. Traffic in the last six minutes is
-reported as active, observed zero, or missing. The provider must still
+change to the port set or a failed traffic check resets the evidence. An
+empty port set cannot trigger a job. The default requires observed zero
+activity in the last six minutes. Eligible nodes can use a per-node
+[256 KiB allowance](replacement-background-traffic.md) with no live connections. The provider must still
 report the bound VPS running. The worker rechecks the trigger and port set
 before sending a paid order alongside the original or issuing a one-slot
 delete. A saved automatic job without the original port set cannot authorize

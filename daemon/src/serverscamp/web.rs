@@ -821,10 +821,21 @@ pub(crate) async fn view(
             }
         }
     };
-    let recent_traffic = if can_check_route {
-        automatic::traffic(&state, &id).await.ok().flatten()
-    } else {
+    let setting = if pending {
         None
+    } else {
+        policy
+            .as_ref()
+            .zip(provider)
+            .and_then(|(row, provider)| automatic::traffic_setting(row, provider))
+    };
+    let allow = matches!(setting, Some((_, true)));
+    let recent_traffic = if can_check_route || setting.is_some() {
+        automatic::traffic(&state, &id, allow)
+            .await
+            .unwrap_or(automatic::Traffic::Missing)
+    } else {
+        automatic::Traffic::Missing
     };
     let body = html! {
         h1.ed-art-h1 { (title(lang, provider)) }
@@ -857,17 +868,54 @@ pub(crate) async fn view(
             } @else {
                 p { (tr(lang, "Automatic replacement is enabled.", "Автоматическая замена включена.")) }
             }
-            @if can_check_route {
+            @if let Some((revision, _)) = &setting {
                 p {
-                    @match recent_traffic {
-                        Some(true) => (tr(lang, "VPN activity in the last six minutes prevents an automatic start.",
-                            "За последние шесть минут был VPN-трафик или активные подключения. Автозамена ждёт прекращения активности.")),
-                        Some(false) => (tr(lang, "No VPN activity in the last six minutes. Automatic replacement requires three consecutive SSH and VPN timeouts on the approved client route.",
-                            "За последние шесть минут активности не было. Для автозамены нужны три проверки подряд с тайм-аутами SSH и VPN из подтверждённой сети.")),
-                        None => (tr(lang, "Recent VPN traffic data is unavailable. Automatic starts are paused.",
-                            "Нет свежих данных о VPN-трафике. Автозапуск приостановлен.")),
+                    @if allow {
+                        (tr(lang, "Traffic limit for six minutes: 256 KiB total. Any active connection or missing sample blocks replacement.",
+                            "Лимит за шесть минут — 256 КиБ на весь сервер. Активное соединение или пропуск замеров остановят замену."))
+                    } @else {
+                        (tr(lang, "Automatic replacement requires zero traffic and no active connections for six minutes.",
+                            "Для автозамены нужны шесть минут без трафика и активных соединений."))
+                    }
+                    " " (tr(lang, "The client route must still time out on SSH and all VPN ports three times in a row.",
+                        "Из подтверждённой сети SSH и все порты VPN должны три раза подряд не ответить в срок."))
+                }
+                form method="post" action=(path(&id)) {
+                    input type="hidden" name="policy_revision" value=(revision);
+                    @if allow {
+                        button.ed-abtn.ed-abtn--secondary type="submit" name="action" value="traffic-zero" {
+                            (tr(lang, "Require zero traffic", "Требовать нулевой трафик"))
+                        }
+                    } @else {
+                        p.ed-form-hint {
+                            (tr(lang, "A short user session can fit within 256 KiB. Replacement may interrupt it.",
+                                "Короткий сеанс пользователя может уложиться в 256 КиБ. Замена может его прервать."))
+                        }
+                        button.ed-abtn.ed-abtn--secondary type="submit" name="action" value="traffic-256" {
+                            (tr(lang, "Allow up to 256 KiB in six minutes", "Разрешить до 256 КиБ за шесть минут"))
+                        }
                     }
                 }
+            }
+            @if can_check_route || setting.is_some() {
+                p {
+                    @match recent_traffic {
+                        automatic::Traffic::Busy if allow => (tr(lang, "Traffic exceeded 256 KiB or a connection was active. Automatic starts are paused.",
+                            "Трафик превысил 256 КиБ или были активные соединения. Автозамена приостановлена.")),
+                        automatic::Traffic::Busy => (tr(lang, "VPN activity in the last six minutes prevents an automatic start.",
+                            "За последние шесть минут был VPN-трафик или активные подключения. Автозамена ждёт прекращения активности.")),
+                        automatic::Traffic::Allowed(bytes) if allow => {
+                            (tr(lang, "Bytes counted in six minutes", "Учтено байт за шесть минут")) " — " (bytes) ". "
+                            (tr(lang, "No active connections observed.", "Активных соединений не обнаружено."))
+                        },
+                        automatic::Traffic::Allowed(_) => (tr(lang, "No VPN activity in the last six minutes.",
+                            "За последние шесть минут активности не было.")),
+                        automatic::Traffic::Missing => (tr(lang, "Recent VPN traffic data is unavailable. Automatic starts are paused.",
+                            "Недостаточно свежих данных о VPN-трафике. Автозапуск приостановлен.")),
+                    }
+                }
+            }
+            @if can_check_route {
                 @if let Some(result) = &route_check {
                     p role="status" {
                         @match result {
@@ -1014,6 +1062,25 @@ pub(crate) async fn submit(
         Err(_) => return bad_request("Could not read replacement status."),
     };
     match action.as_deref() {
+        Some(action @ ("traffic-256" | "traffic-zero")) => {
+            let revision = unique_field(&body, "policy_revision").unwrap_or_default();
+            if revision.is_empty()
+                || automatic::change_traffic_setting(
+                    &state,
+                    &id,
+                    &revision,
+                    action == "traffic-256",
+                )
+                .await
+                .is_err()
+            {
+                return bad_request(tr(
+                    lang,
+                    "Could not update the traffic limit. Reload the replacement page.",
+                    "Не удалось изменить лимит трафика. Обновите страницу замены сервера.",
+                ));
+            }
+        }
         Some(action @ ("start" | "enable-auto")) => {
             let (source, jump) = match source_for(&state, &id, action == "start").await {
                 Ok(endpoint) => endpoint,

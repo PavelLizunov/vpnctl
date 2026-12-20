@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, SecondsFormat, TimeZone, Utc};
 use tempfile::TempDir;
 use vpnctl_core::{Server, ServerId};
 use vpnctl_inventory::{
@@ -534,4 +534,360 @@ async fn traffic_uses_a_closed_per_server_window_and_distinguishes_zero_from_mis
             None
         );
     }
+}
+
+async fn raw_pool(dir: &TempDir) -> sqlx::SqlitePool {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            dir.path().join("inventory.db").display()
+        ))
+        .await
+        .unwrap()
+}
+
+async fn put_baseline(
+    pool: &sqlx::SqlitePool,
+    server_id: &str,
+    observed_at: i64,
+    upload_total: i64,
+    download_total: i64,
+    upload_pending: i64,
+    download_pending: i64,
+) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO vpn_server_counter_baselines(server_id, upload_total, download_total, uptime_seconds, observed_at, upload_pending, download_pending) VALUES (?, ?, ?, 0, ?, ?, ?)",
+    )
+    .bind(server_id)
+    .bind(upload_total)
+    .bind(download_total)
+    .bind(observed_at)
+    .bind(upload_pending)
+    .bind(download_pending)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn put_flow(
+    pool: &sqlx::SqlitePool,
+    server_id: &str,
+    ts: DateTime<Utc>,
+    user_id: Option<&str>,
+    upload_bytes: i64,
+    download_bytes: i64,
+    active_connections: i64,
+) {
+    sqlx::query(
+        "INSERT INTO vpn_connection_stats(ts, server_id, user_id, upload_bytes, download_bytes, active_connections) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ts.to_rfc3339_opts(SecondsFormat::Millis, true))
+    .bind(server_id)
+    .bind(user_id)
+    .bind(upload_bytes)
+    .bind(download_bytes)
+    .bind(active_connections)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn marker(pool: &sqlx::SqlitePool, server_id: &str, ts: DateTime<Utc>) {
+    put_flow(pool, server_id, ts, None, 0, 0, 0).await;
+}
+
+async fn cover(pool: &sqlx::SqlitePool, server_id: &str, now: DateTime<Utc>) {
+    for offset in [-360, -270, -180, -90, 0] {
+        marker(pool, server_id, now + Duration::seconds(offset)).await;
+    }
+}
+
+#[tokio::test]
+async fn background_traffic_sums_the_closed_window_and_flags_active_connections_per_server() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let edge = add_server(&inv, "edge").await;
+    let other = add_server(&inv, "other").await;
+    let calm = add_server(&inv, "calm").await;
+    let pool = raw_pool(&dir).await;
+    let now = Utc.timestamp_opt(START, 250_000_000).unwrap();
+    for id in ["edge", "other", "calm"] {
+        cover(&pool, id, now).await;
+    }
+    put_baseline(&pool, "edge", now.timestamp() - 30, 0, 0, 100, 23).await;
+    put_baseline(&pool, "other", now.timestamp(), 0, 0, 10, 20).await;
+    put_baseline(&pool, "calm", now.timestamp() - 90, 0, 0, 0, 0).await;
+
+    for (id, offset_ms, user, up, down, active) in [
+        ("edge", -360_000, Some("alice"), 262_144, 0, 0),
+        ("edge", 0, Some("bob"), 0, 262_145, 1),
+        ("edge", -180_000, None, 500, 700, 0),
+        ("edge", -360_001, Some("before"), 9_000, 9_000, 0),
+        ("edge", 1, Some("after"), 8_000, 8_000, 0),
+        ("other", -60_000, Some("carol"), 11, 13, 7),
+        ("calm", 1, Some("late"), 7_000, 7_000, 3),
+    ] {
+        put_flow(
+            &pool,
+            id,
+            now + Duration::milliseconds(offset_ms),
+            user,
+            up,
+            down,
+            active,
+        )
+        .await;
+    }
+
+    let edge_sum = 262_144u64 + 262_145 + 500 + 700 + 100 + 23;
+    assert_eq!(
+        inv.serverscamp_background_traffic(&edge.id, now)
+            .await
+            .unwrap(),
+        Some((edge_sum, true))
+    );
+    assert_eq!(
+        inv.serverscamp_background_traffic(&other.id, now)
+            .await
+            .unwrap(),
+        Some((11 + 13 + 10 + 20, true))
+    );
+    assert_eq!(
+        inv.serverscamp_background_traffic(&calm.id, now)
+            .await
+            .unwrap(),
+        Some((0, false))
+    );
+}
+
+#[tokio::test]
+async fn background_traffic_gates_on_baseline_age_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let pool = raw_pool(&dir).await;
+    let now = Utc.timestamp_opt(START, 0).unwrap();
+    for (name, observed_at, expected) in [
+        ("exact-now", now.timestamp(), Some((0, false))),
+        ("exact-90", now.timestamp() - 90, Some((0, false))),
+        ("stale-91", now.timestamp() - 91, None),
+        ("future-1", now.timestamp() + 1, None),
+    ] {
+        let server = add_server(&inv, name).await;
+        cover(&pool, name, now).await;
+        put_baseline(&pool, name, observed_at, 0, 0, 0, 0).await;
+        assert_eq!(
+            inv.serverscamp_background_traffic(&server.id, now)
+                .await
+                .unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+    let missing = add_server(&inv, "missing-baseline").await;
+    cover(&pool, "missing-baseline", now).await;
+    assert_eq!(
+        inv.serverscamp_background_traffic(&missing.id, now)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn background_traffic_rejects_negative_counters() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let pool = raw_pool(&dir).await;
+    let now = Utc.timestamp_opt(START, 0).unwrap();
+    // Simulate a damaged baseline on this temporary fixture connection only.
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (name, [up, down, pending_up, pending_down], [flow_up, flow_down, active]) in [
+        ("flow-upload", [0; 4], [-1, 2, 0]),
+        ("flow-download", [0; 4], [2, -1, 0]),
+        ("negative-active", [0; 4], [0, 0, -1]),
+        ("baseline-upload-pending", [0, 0, -1, 0], [2, 3, 0]),
+        ("baseline-download-pending", [0, 0, 0, -1], [2, 3, 0]),
+        ("baseline-upload-total", [-1, 0, 0, 0], [2, 3, 0]),
+        ("baseline-download-total", [0, -1, 0, 0], [2, 3, 0]),
+    ] {
+        let server = add_server(&inv, name).await;
+        cover(&pool, name, now).await;
+        put_baseline(
+            &pool,
+            name,
+            now.timestamp(),
+            up,
+            down,
+            pending_up,
+            pending_down,
+        )
+        .await;
+        put_flow(&pool, name, now, Some("user"), flow_up, flow_down, active).await;
+        assert_eq!(
+            inv.serverscamp_background_traffic(&server.id, now)
+                .await
+                .unwrap(),
+            None,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn background_traffic_requires_coverage_with_gaps_at_most_ninety_seconds_including_edges() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let pool = raw_pool(&dir).await;
+    let now = Utc.timestamp_opt(START, 0).unwrap();
+    let cases = [
+        ("covered", vec![-360, -270, -180, -90, 0], Some((0, false))),
+        ("start-edge-90", vec![-270, -180, -90, 0], Some((0, false))),
+        ("end-edge-90", vec![-360, -270, -180, -90], Some((0, false))),
+        ("start-edge-91", vec![-269, -179, -89, 0], None),
+        ("end-edge-91", vec![-360, -270, -180, -91], None),
+        ("middle-gap-91", vec![-360, -270, -179, -89, 0], None),
+        ("no-rows", vec![], None),
+    ];
+    for (name, offsets, expected) in cases {
+        let server = add_server(&inv, name).await;
+        put_baseline(&pool, name, now.timestamp(), 0, 0, 0, 0).await;
+        for offset in offsets {
+            marker(&pool, name, now + Duration::seconds(offset)).await;
+        }
+        assert_eq!(
+            inv.serverscamp_background_traffic(&server.id, now)
+                .await
+                .unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+
+    for (name, user, up) in [
+        ("wrong-user", Some("alice"), 0),
+        ("nonzero-marker", None, 1),
+    ] {
+        let server = add_server(&inv, name).await;
+        put_baseline(&pool, name, now.timestamp(), 0, 0, 0, 0).await;
+        for offset in [-360, -270, -90, 0] {
+            marker(&pool, name, now + Duration::seconds(offset)).await;
+        }
+        put_flow(&pool, name, now - Duration::seconds(180), user, up, 0, 0).await;
+        assert_eq!(
+            inv.serverscamp_background_traffic(&server.id, now)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn background_traffic_saturates_the_sum_at_u64_max() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let pool = raw_pool(&dir).await;
+    let now = Utc.timestamp_opt(START, 0).unwrap();
+    for (name, pending, bytes) in [
+        ("rows-over", 0, vec![i64::MAX; 3]),
+        ("mixed-over", i64::MAX, vec![2]),
+        ("exact-max", i64::MAX, vec![1]),
+    ] {
+        let server = add_server(&inv, name).await;
+        cover(&pool, name, now).await;
+        put_baseline(&pool, name, now.timestamp(), 0, 0, pending, pending).await;
+        for amount in bytes {
+            put_flow(&pool, name, now, Some("user"), amount, 0, 0).await;
+        }
+        assert_eq!(
+            inv.serverscamp_background_traffic(&server.id, now)
+                .await
+                .unwrap(),
+            Some((u64::MAX, false)),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auto_policy_update_is_compare_and_swap_without_an_active_job() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let edge = add_server(&inv, "edge").await;
+    let updated = r#"{"mode":"automatic","revision":2}"#;
+
+    let before = audit_count(&inv).await;
+    assert!(
+        !inv.update_serverscamp_auto_policy(&edge.id, POLICY, updated)
+            .await
+            .unwrap()
+    );
+    assert_eq!(audit_count(&inv).await, before);
+    assert!(
+        inv.serverscamp_auto_policy(&edge.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    inv.set_serverscamp_auto_policy(&edge.id, Some(POLICY))
+        .await
+        .unwrap();
+    let before = audit_count(&inv).await;
+    for (expected, data) in [(r#"{"mode": "automatic"}"#, updated), (POLICY, POLICY)] {
+        assert!(
+            !inv.update_serverscamp_auto_policy(&edge.id, expected, data)
+                .await
+                .unwrap()
+        );
+        assert_eq!(audit_count(&inv).await, before);
+        assert_policy(&inv, &edge.id, POLICY, None).await;
+    }
+
+    assert!(
+        inv.update_serverscamp_auto_policy(&edge.id, POLICY, updated)
+            .await
+            .unwrap()
+    );
+    assert_eq!(audit_count(&inv).await, before + 1);
+    assert_policy(&inv, &edge.id, updated, None).await;
+
+    inv.set_serverscamp_auto_policy(&edge.id, None)
+        .await
+        .unwrap();
+    let before = audit_count(&inv).await;
+    assert!(
+        !inv.update_serverscamp_auto_policy(&edge.id, updated, POLICY)
+            .await
+            .unwrap()
+    );
+    assert_eq!(audit_count(&inv).await, before);
+    assert!(
+        inv.serverscamp_auto_policy(&edge.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let active = add_server(&inv, "active").await;
+    inv.set_serverscamp_auto_policy(&active.id, Some(POLICY))
+        .await
+        .unwrap();
+    assert!(
+        inv.save_serverscamp_job(&job(&active, "queued", true, false), None)
+            .await
+            .unwrap()
+    );
+    let before = audit_count(&inv).await;
+    assert!(
+        !inv.update_serverscamp_auto_policy(&active.id, POLICY, updated)
+            .await
+            .unwrap()
+    );
+    assert_eq!(audit_count(&inv).await, before);
+    assert_policy(&inv, &active.id, POLICY, None).await;
 }
