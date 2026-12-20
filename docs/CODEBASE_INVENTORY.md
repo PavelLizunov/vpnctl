@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 657 (416 prod / 241 test)
-- **Total Rust LOC:** 286,888 (155,786 prod / 131,102 test)
+- **Total Rust LOC:** 287,079 (155,977 prod / 131,102 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 175
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,654 (20) | 2,668 (9) | **11,322** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 102,737 (245) | 79,115 (118) | **181,852** |
-| **Total** | | | | **155,786 (416)** | **131,102 (241)** | **286,888** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 102,928 (245) | 79,115 (118) | **182,043** |
+| **Total** | | | | **155,977 (416)** | **131,102 (241)** | **287,079** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -32,12 +32,12 @@
 |---|---|---|---|
 | `daemon/tests/admin_smoke/settings_integrations.rs` | 4,627 | `daemon` | Test |
 | `daemon/src/handlers/p100_spec_tests.rs` | 2,635 | `daemon` | Test |
+| `daemon/src/serverscamp/tests.rs` | 2,593 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
 | `crates/inventory/tests/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
-| `daemon/src/serverscamp/tests.rs` | 2,462 | `daemon` | Prod |
 | `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
 | `crates/inventory/src/sqlite/tests.rs` | 2,258 | `crates/inventory` | Prod |
-| `daemon/src/serverscamp.rs` | 2,199 | `daemon` | Prod |
+| `daemon/src/serverscamp.rs` | 2,244 | `daemon` | Prod |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
 | `crates/kernels/src/sing_box/tests.rs` | 2,046 | `crates/kernels` | Prod |
 | `crates/ssh/src/subprocess.rs` | 1,942 | `crates/ssh` | Prod |

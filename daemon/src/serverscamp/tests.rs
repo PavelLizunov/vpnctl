@@ -237,6 +237,7 @@ pub(super) fn queued_job() -> Job {
         retire_failed_actions: Vec::new(),
         candidate_ip: None,
         candidate_pin: None,
+        stage_pin_deadline: None,
         prepared_revision: None,
         delete_first: false,
         ssh_key: Some(SshKeyId::ServersCamp(42)),
@@ -2319,6 +2320,136 @@ async fn clouding_automatic_start_cancels_if_the_outage_cannot_be_confirmed() {
     );
     assert!(!stored.active && !stored.held);
     assert!(provider.lock().unwrap().orders.is_empty());
+    writer.abort();
+}
+
+fn running_candidate(job: &mut Job, provider: &ServersCampFixture) -> Ipv4Addr {
+    let ip = Ipv4Addr::new(93, 184, 216, 35);
+    job.candidate_vps = Some(CANDIDATE.into());
+    provider.details.lock().unwrap().insert(
+        CANDIDATE.into(),
+        json!({
+            "vps_uuid": CANDIDATE, "name": job.name, "plan_id": job.plan,
+            "image": job.image, "status": "running", "ipv4": ip,
+        }),
+    );
+    ip
+}
+
+#[tokio::test]
+async fn stage_entry_persists_the_first_key_deadline_across_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("inventory.db");
+    let (api, provider) = fixture_provider(false).await;
+    let mut job = queued_job();
+    job.phase = Phase::Wait;
+    job.wait_until = Utc::now().timestamp() + POLL_LIMIT;
+    let ip = running_candidate(&mut job, &provider);
+    let (state, row, writer) = job_state(&path, &job).await;
+    let before = Utc::now().timestamp();
+    wait_for_candidate(&state, &row, &mut job, &api)
+        .await
+        .unwrap();
+    let deadline = job.stage_pin_deadline.unwrap();
+    assert!((before + 120..=Utc::now().timestamp() + 120).contains(&deadline));
+    drop(state);
+    writer.abort();
+    let _ = writer.await;
+    let inv = SqliteInventory::open(&path).await.unwrap();
+    let saved = decode(&inv.active_serverscamp_job().await.unwrap().unwrap()).unwrap();
+    assert!(saved.phase == Phase::Stage);
+    assert_eq!(saved.candidate_ip, Some(ip));
+    assert!(saved.candidate_pin.is_none());
+    assert_eq!(saved.stage_pin_deadline, Some(deadline));
+    assert_eq!(saved.wait_until, job.wait_until);
+    assert_eq!(saved.create_key, job.create_key);
+    assert!(provider.orders.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_an_unavailable_first_key_can_wait_until_the_deadline() {
+    use stage::PinError::{Fatal, Unavailable};
+    use vpnctl_host_fingerprint::Error;
+    assert_eq!(
+        stage::PinError::from(Error::KeyscanEmpty {
+            host: "fixture".into(),
+            port: 22
+        }),
+        Unavailable
+    );
+    assert_eq!(
+        stage::PinError::from(Error::KeyscanFailed {
+            host: "fixture".into(),
+            port: 22,
+            code: Some(1),
+            stderr: String::new(),
+        }),
+        Unavailable
+    );
+    assert_eq!(stage::PinError::from(Error::KeygenFailed(Some(1))), Fatal);
+    let mut job = queued_job();
+    job.phase = Phase::Stage;
+    let mut legacy: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+    assert!(apply_initial_pin(&mut legacy, 0, Err(Unavailable)).is_err());
+    job.stage_pin_deadline = Some(1_000);
+    assert!(!apply_initial_pin(&mut job, 910, Err(Unavailable)).unwrap());
+    assert!(!apply_initial_pin(&mut job, 999, Err(Unavailable)).unwrap());
+    assert_eq!(job.stage_pin_deadline, Some(1_000));
+    assert!(apply_initial_pin(&mut job, 999, Err(Fatal)).is_err());
+    assert!(apply_initial_pin(&mut job, 1_000, Err(Unavailable)).is_err());
+    assert!(job.candidate_pin.is_none());
+    assert!(apply_initial_pin(&mut job, 1_001, Ok("first".into())).unwrap());
+    assert!(job.stage_pin_deadline.is_none());
+    assert!(apply_initial_pin(&mut job, 1_002, Ok("other".into())).is_err());
+    assert_eq!(job.candidate_pin.as_deref(), Some("first"));
+}
+
+#[tokio::test]
+async fn first_key_retry_does_not_mask_provider_or_inventory_conflicts() {
+    let dir = tempdir().unwrap();
+    let (api, provider) = fixture_provider(false).await;
+    let mut job = queued_job();
+    job.phase = Phase::Stage;
+    let ip = running_candidate(&mut job, &provider);
+    job.candidate_ip = Some(ip);
+    job.stage_pin_deadline = Some(Utc::now().timestamp() + STAGE_PIN_WINDOW);
+    let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    provider.details.lock().unwrap().get_mut(CANDIDATE).unwrap()["name"] = json!("other-attempt");
+    let error = advance(&state, &mut row, &mut job, &api).await.unwrap_err();
+    assert!(error.to_string().contains("candidate identity changed"));
+    running_candidate(&mut job, &provider);
+    let mut other = job.source.clone();
+    other.id = ServerId("other-node".into());
+    other.address = ip.to_string();
+    state.inv.add_server(&other).await.unwrap();
+    let error = advance(&state, &mut row, &mut job, &api).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("already belongs to a node in the inventory")
+    );
+    assert!(job.candidate_pin.is_none());
+    assert!(provider.orders.lock().unwrap().is_empty());
+    writer.abort();
+}
+
+#[tokio::test]
+async fn stage_keeps_an_existing_pin_without_restarting_the_host_key_window() {
+    let dir = tempdir().unwrap();
+    let (api, provider) = fixture_provider(false).await;
+    let mut job = queued_job();
+    job.phase = Phase::Stage;
+    let ip = running_candidate(&mut job, &provider);
+    job.candidate_ip = Some(ip);
+    let pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    job.candidate_pin = Some(pin.into());
+    let (state, mut row, writer) = job_state(&dir.path().join("inventory.db"), &job).await;
+    advance(&state, &mut row, &mut job, &api).await.unwrap();
+    let saved = decode(&state.inv.active_serverscamp_job().await.unwrap().unwrap()).unwrap();
+    assert_eq!(saved.candidate_pin.as_deref(), Some(pin));
+    assert!(saved.stage_pin_deadline.is_none());
+    assert!(saved.probe_pending);
+    assert!(provider.orders.lock().unwrap().is_empty());
     writer.abort();
 }
 
