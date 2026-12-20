@@ -32,6 +32,7 @@ const CLOUDING_BOOTSTRAP_KEY: &str = "VPNCTLD_CLOUDING_BOOTSTRAP_KEY";
 const SNAPSHOT_DIR: &str = "VPNCTLD_SERVERSCAMP_SNAPSHOT_DIR";
 const CREATE_WINDOW: i64 = 24 * 60 * 60;
 const POLL_LIMIT: i64 = 8 * 60;
+const STAGE_PIN_WINDOW: i64 = 2 * 60;
 const TICK: Duration = Duration::from_secs(5);
 const PURCHASE_APPROVAL_REQUIRED: &str =
     "This automatic replacement has no saved VPN port evidence. Approve the paid order in Admin.";
@@ -121,6 +122,8 @@ struct Job {
     retire_failed_actions: Vec<String>,
     candidate_ip: Option<Ipv4Addr>,
     candidate_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage_pin_deadline: Option<i64>,
     prepared_revision: Option<String>,
     delete_first: bool,
     ssh_key: Option<SshKeyId>,
@@ -415,6 +418,7 @@ async fn plan(
         retire_failed_actions: Vec::new(),
         candidate_ip: None,
         candidate_pin: None,
+        stage_pin_deadline: None,
         prepared_revision: None,
         delete_first,
         ssh_key: None,
@@ -1456,8 +1460,12 @@ async fn advance(
                 .candidate_ip
                 .context("Replacement IPv4 was not recorded.")?;
             verify_candidate(api, job, ip).await?;
+            validate_candidate_address(state, job, ip).await?;
             if job.candidate_pin.is_none() {
-                job.candidate_pin = Some(stage::pin(ip).await?);
+                let result = stage::pin(ip).await;
+                if !apply_initial_pin(job, Utc::now().timestamp(), result)? {
+                    return Ok(());
+                }
                 return save(state, row, job, row.held).await;
             }
             let pin = job
@@ -1643,6 +1651,7 @@ async fn discard_candidate(
     job.candidate_vps = None;
     job.candidate_ip = None;
     job.candidate_pin = None;
+    job.stage_pin_deadline = None;
     job.prepared_revision = None;
     job.probe_pending = false;
     job.phase = Phase::Create;
@@ -1913,6 +1922,56 @@ async fn candidate(api: &Api, job: &Job) -> anyhow::Result<api::Vps> {
         .context("The candidate VPS is absent in the provider account.")
 }
 
+async fn validate_candidate_address(
+    state: &AppState,
+    job: &Job,
+    ip: Ipv4Addr,
+) -> anyhow::Result<()> {
+    ensure!(
+        crate::provider_first_vps::order::public_ipv4(ip),
+        "The replacement requires a public IPv4."
+    );
+    ensure!(
+        ip.to_string() != job.source.address,
+        "The provider assigned the original IPv4."
+    );
+    ensure!(
+        state
+            .inv
+            .server_id_for_address(&ip.to_string())
+            .await?
+            .is_none(),
+        "The replacement IPv4 already belongs to a node in the inventory."
+    );
+    Ok(())
+}
+
+fn apply_initial_pin(
+    job: &mut Job,
+    now: i64,
+    result: Result<String, stage::PinError>,
+) -> anyhow::Result<bool> {
+    ensure!(
+        job.candidate_pin.is_none(),
+        "The candidate SSH identity is already recorded."
+    );
+    match result {
+        Ok(pin) => {
+            job.candidate_pin = Some(pin);
+            job.stage_pin_deadline = None;
+            Ok(true)
+        }
+        Err(stage::PinError::Unavailable)
+            if job.stage_pin_deadline.is_some_and(|until| now < until) =>
+        {
+            Ok(false)
+        }
+        Err(_) => {
+            bail!("The candidate SSH identity could not be retrieved. Check the VPS and resume.")
+        }
+    }
+}
+
 async fn wait_for_candidate(
     state: &AppState,
     row: &ServersCampJob,
@@ -1946,24 +2005,10 @@ async fn wait_for_candidate(
                 "Provider candidate settings changed."
             );
             let ip = vm.ipv4.context("The replacement has no IPv4.")?;
-            ensure!(
-                crate::provider_first_vps::order::public_ipv4(ip),
-                "The replacement requires a public IPv4."
-            );
-            ensure!(
-                ip.to_string() != job.source.address,
-                "The provider assigned the original IPv4."
-            );
-            ensure!(
-                state
-                    .inv
-                    .server_id_for_address(&ip.to_string())
-                    .await?
-                    .is_none(),
-                "The replacement IPv4 already belongs to a node in the inventory."
-            );
+            validate_candidate_address(state, job, ip).await?;
             job.candidate_ip = Some(ip);
             job.phase = Phase::Stage;
+            job.stage_pin_deadline = Some(Utc::now().timestamp().saturating_add(STAGE_PIN_WINDOW));
             save(state, row, job, row.held).await
         }
         Some(vm)

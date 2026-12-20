@@ -89,13 +89,28 @@ pub(super) async fn validate_source(
     }
 }
 
-pub(super) async fn pin(ip: Ipv4Addr) -> anyhow::Result<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PinError {
+    Unavailable,
+    Fatal,
+}
+
+impl From<vpnctl_host_fingerprint::Error> for PinError {
+    fn from(error: vpnctl_host_fingerprint::Error) -> Self {
+        use vpnctl_host_fingerprint::Error;
+        match error {
+            Error::KeyscanFailed { .. } | Error::KeyscanEmpty { .. } => Self::Unavailable,
+            _ => Self::Fatal,
+        }
+    }
+}
+
+pub(super) async fn pin(ip: Ipv4Addr) -> Result<String, PinError> {
     let addr = ip.to_string();
     tokio::task::spawn_blocking(move || vpnctl_host_fingerprint::fetch_via_keyscan(&addr, 22))
         .await
-        .ok()
-        .and_then(Result::ok)
-        .context("The candidate SSH identity could not be retrieved. Check the VPS and resume.")
+        .map_err(|_| PinError::Fatal)?
+        .map_err(PinError::from)
 }
 
 pub(super) fn digest(data: &str) -> String {
