@@ -4,8 +4,9 @@
 
 An operator can enable automatic starts for an eligible node from its
 replacement page. Enabling verifies the original provider VPS ID against pinned
-SSH while the original is reachable. ServersCamp and Serverspace can verify the source through
-a working SSH gateway. The policy approves the current plan,
+SSH while the original is reachable. ServersCamp, Clouding and Serverspace
+can verify the source through a working SSH gateway with a direct client
+route. The policy approves the current plan,
 image, credential fingerprint and price. ServersCamp offers parallel or
 one-slot mode. One-slot approval covers deleting the original and the resulting
 outage. [Clouding](clouding-replacement.md) and
@@ -20,8 +21,9 @@ client route. Three consecutive all-timeout rounds on the same port set are
 required. Control failure, a port answering or refusing the connection, a
 change to the port set or a failed traffic check resets the evidence. An
 empty port set cannot trigger a job. The default requires observed zero
-activity in the last six minutes. Eligible nodes can use a per-node
-[256 KiB allowance](replacement-background-traffic.md) with no live connections. The provider must still
+activity in the last six minutes. ServersCamp and Serverspace nodes can use a
+per-node [256 KiB allowance](replacement-background-traffic.md) with no live
+connections; Clouding always requires zero traffic. The provider must still
 report the bound VPS running. The worker rechecks the trigger and port set
 before sending a paid order alongside the original or issuing a one-slot
 delete. A saved automatic job without the original port set cannot authorize
@@ -79,9 +81,12 @@ provider and DNS confirm the old endpoint is gone.
   approved attempt. Verify that saved port evidence permits the normal order.
 - Prove job, alert, cooldown and daily cap commit together and survive restart.
   Prove a concurrent start or changed policy cannot create a second job.
-- Prove ServersCamp and Serverspace sources with a configured SSH gateway and a
-  direct client route can enable a policy, read it back and queue a job.
-  Clouding requires direct SSH for automatic replacement.
+- Prove ServersCamp, Clouding and Serverspace sources with a configured SSH
+  gateway and a direct client route can enable a policy, read it back and
+  queue a job. Verify Clouding rejects the background-traffic allowance,
+  requires strict zero traffic, and preserves its existing authorized policy
+  when only the source gateway changes. Verify invalid or client-detour
+  routes remain rejected.
 - Confirm live Admin opt-in, affected-route control and the configured alert
   sink. Use fixtures for the destructive provider path. A live test on the
   sole serving VPS would cause an outage.

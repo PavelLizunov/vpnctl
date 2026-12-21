@@ -503,3 +503,89 @@ async fn udp_availability_requires_fresh_transfer_and_reports_alongside_tcp_for_
         assert!(!area.contains("2/2 verified"), "{path}");
     }
 }
+
+#[tokio::test]
+async fn client_transfer_result_is_primary_on_pure_tcp_servers_and_orders_failures_first() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 3, 0, &[]).await;
+    let now = chrono::Utc::now();
+    for idx in 0..3 {
+        let mut sample = release_quality_sample(&format!("s{idx}"), 0, true);
+        sample.ts = now - chrono::TimeDelta::seconds(30);
+        sample.vantage = "fixture client transfer network".into();
+        s.inv
+            .record_service_path(&sample, "fixture-client-transfer", 630)
+            .await
+            .unwrap();
+    }
+    for (server, state) in [
+        ("s0", AssuranceState::Blocked),
+        ("s1", AssuranceState::Verified),
+    ] {
+        s.inv
+            .record_protocol_assurance_sample(&ProtocolAssuranceSample {
+                ts: now,
+                server_id: ServerId(server.into()),
+                protocol_id: ProtocolId("vless+reality".into()),
+                client_kind: "client-route".into(),
+                stage: AssuranceStage::Transfer,
+                state,
+                latency_ms: None,
+                failure_code: (state == AssuranceState::Blocked).then(|| "transfer_failed".into()),
+            })
+            .await
+            .unwrap();
+    }
+
+    let app = router(s);
+    let dashboard = fetch_html_with_cookie(app.clone(), "/admin/", "vpnctl_lang=en").await;
+    let panel = section(&dashboard, "fleet-current-path");
+    for (status, count) in [
+        ("client_failed", 1),
+        ("client_verified", 1),
+        ("client_unknown", 1),
+    ] {
+        let item = panel
+            .split_once(&format!(r#"data-path-count="{status}""#))
+            .unwrap_or_else(|| panic!("missing count {status}"))
+            .1
+            .split_once("</span>")
+            .unwrap()
+            .0;
+        assert!(
+            item.contains(&format!("<b>{count}</b>")),
+            "{status}: {item}"
+        );
+    }
+    assert!(panel.contains("Client VPN transfer check failed"));
+    assert!(panel.contains("failed: vless+reality"));
+    assert!(panel.contains("TCP reachable (port only)"));
+    let s0 = panel.find(r#"data-path-server="s0""#).unwrap();
+    let s1 = panel.find(r#"data-path-server="s1""#).unwrap();
+    let s2 = panel.find(r#"data-path-server="s2""#).unwrap();
+    assert!(s0 < s1 && s0 < s2, "failed client transfer must sort first");
+
+    for path in ["/admin/", "/admin/servers", "/admin/servers/s0/status"] {
+        let page = fetch_html_with_cookie(app.clone(), path, "vpnctl_lang=en").await;
+        assert!(
+            page.contains(r#"data-path-status="client_failed""#),
+            "{path}"
+        );
+        assert!(page.contains("Client VPN transfer check failed"), "{path}");
+        assert!(page.contains("failed: vless+reality"), "{path}");
+    }
+    let verified =
+        fetch_html_with_cookie(app.clone(), "/admin/servers/s1/status", "vpnctl_lang=en").await;
+    assert!(verified.contains(r#"data-path-status="client_verified""#));
+    assert!(verified.contains("Client VPN transfer verified"));
+    let unknown =
+        fetch_html_with_cookie(app.clone(), "/admin/servers/s2/status", "vpnctl_lang=ru").await;
+    let current = section(&unknown, "current-path-availability");
+    assert!(current.contains(r#"data-path-status="client_unknown""#));
+    assert!(current.contains("VPN из клиентской сети · нет подтверждения"));
+    let failed_ru = fetch_html_with_cookie(app, "/admin/servers/s0/status", "vpnctl_lang=ru").await;
+    let current = section(&failed_ru, "current-path-availability");
+    assert!(current.contains("VPN из клиентской сети · сбой"));
+    assert!(current.contains("с ошибкой: vless+reality"));
+}

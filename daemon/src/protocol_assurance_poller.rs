@@ -470,7 +470,7 @@ print(json.dumps(interpret(0, b'{{"result":"verified","protocol":"dnstt","stage"
     ))
 }
 
-fn node_health_is_fresh(ts: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> bool {
+pub(crate) fn node_health_is_fresh(ts: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> bool {
     let age = now.signed_duration_since(ts);
     age >= chrono::Duration::zero() && age <= NODE_HEALTH_MAX_AGE
 }

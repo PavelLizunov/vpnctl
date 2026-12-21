@@ -63,11 +63,14 @@ pub(crate) async fn monitoring(
     let recent_all_alerts = state.inv.recent_alerts(50, true).await.unwrap_or_default();
 
     let probeable_total = latest.len();
-    let up_count = latest
+    let now = chrono::Utc::now();
+    let service_states = latest
         .iter()
-        .filter(|(_, h)| h.as_ref().and_then(|h| h.sing_box_active) == Some(true))
-        .count();
-    let probed_count = latest.iter().filter(|(_, h)| h.is_some()).count();
+        .filter_map(|(_, h)| h.as_ref())
+        .filter(|h| crate::protocol_assurance_poller::node_health_is_fresh(h.ts, now))
+        .filter_map(|h| h.sing_box_active);
+    let probed_count = service_states.clone().count();
+    let up_count = service_states.filter(|running| *running).count();
     let open_total: u64 = alerts_by_kind.iter().map(|(_, _, n)| *n).sum();
     let open_sub_access: u64 = alerts_by_kind
         .iter()
@@ -126,7 +129,6 @@ pub(crate) async fn monitoring(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(600)
         / 60;
-    let now = chrono::Utc::now();
     let has_open = |kind: &str| -> bool { alerts_by_kind.iter().any(|(k, _, _)| k == kind) };
     let probe_failures: Vec<&vpnctl_inventory::AdminAlert> = recent_all_alerts
         .iter()
@@ -156,8 +158,8 @@ pub(crate) async fn monitoring(
             h1.ed-sumbar__h { (tr(lang, "Fleet ", "Состояние ")) em { (tr(lang, "health", "серверов")) } }
             span.ed-tip title=(tr(
                 lang,
-                "These checks show whether servers and services respond, along with resource use, log sizes and open ports. Availability is calculated from servers with a known check result.",
-                "Проверки показывают доступность серверов и служб, нагрузку, расход памяти и диска, размеры журналов и открытые порты. Доступность считается по серверам с известным результатом проверки.",
+                "Service status uses sing-box samples from the last 20 minutes. The VPN transfer check is on the dashboard.",
+                "Здесь показано, на скольких серверах запущена служба sing-box. Учитываем замеры за последние 20 минут. Передачу данных через VPN можно проверить в сводке.",
             )) { (icon("info")) }
             span style="font-family: var(--mono); font-size: 11px; color: var(--mute);" {
                 (probeable_total) " " (crate::i18n::noun_for(lang, probeable_total as u64, "server", "servers", "сервер", "сервера", "серверов"))
@@ -184,23 +186,27 @@ pub(crate) async fn monitoring(
             }
         }
 
+        p.ed-grid__mut {
+            (tr(lang, "Service status is measured on the server. ", "Здесь показано состояние служб на серверах. "))
+            a href="/admin/#fleet-current-path" { (tr(lang, "VPN transfer from the client network", "Передача данных через VPN из клиентской сети")) }
+        }
         div.ed-status-strip style="margin-top: 12px;" {
             @if probed_count == 0 {
                 (status_tile_with_warn(
-                    tr(lang, "servers", "серверы"),
-                    tr(lang, "not checked yet", "ещё не проверены"),
+                    tr(lang, "sing-box service", "Служба sing-box"),
+                    tr(lang, "no fresh service status", "нет свежего статуса службы"),
                     "var(--mute)",
                     false,
                 ))
             } @else {
                 (status_tile_with_warn(
-                    tr(lang, "servers", "серверы"),
+                    tr(lang, "sing-box service", "Служба sing-box"),
                     &if probed_count == probeable_total {
-                        format!("{up_count} / {probeable_total} {}", tr(lang, "up", "доступны"))
+                        format!("{up_count} / {probeable_total} {}", tr(lang, "up", "запущено"))
                     } else {
-                        format!("{up_count} / {probed_count} {} · {} {}", tr(lang, "up", "доступны"), probeable_total - probed_count, tr(lang, "not checked", "без проверки"))
+                        format!("{up_count} / {probed_count} {} · {} {}", tr(lang, "up", "запущено"), probeable_total - probed_count, tr(lang, "without fresh service status", "без свежего статуса службы"))
                     },
-                    if up_count == probed_count { "var(--green)" } else { "var(--red)" },
+                    if up_count < probed_count { "var(--red)" } else { "var(--ink)" },
                     up_count != probed_count,
                 ))
             }

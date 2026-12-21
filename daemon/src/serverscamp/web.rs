@@ -792,10 +792,10 @@ pub(crate) async fn view(
             None,
         )
     } else {
-        match source_for(&state, &id, true).await {
+        match source_for(&state, &id).await {
             Ok((source, jump)) => {
                 let provider = Provider::from_hoster(&source.hoster);
-                if provider == Some(Provider::Serverspace)
+                if matches!(provider, Some(Provider::Clouding | Provider::Serverspace))
                     && let Some(policy) = &policy
                 {
                     can_check_route = true;
@@ -861,7 +861,9 @@ pub(crate) async fn view(
             }
         }
         @if automatic_enabled {
-            @if provider == Some(Provider::Serverspace) && matches!(quoted, Some(Err(_))) {
+            @if matches!(provider, Some(Provider::Clouding | Provider::Serverspace))
+                && matches!(quoted, Some(Err(_)))
+            {
                 p { (tr(lang, "Automatic replacement is waiting for a valid plan.", "Автозамена приостановлена. Не удалось подготовить план замены.")) }
             } @else if matches!(route_check, Some(Err(_) | Ok(automatic::RouteCheck::Changed(_)))) {
                 p { (tr(lang, "Automatic replacement is waiting for route verification.", "Автозамена ожидает подтверждения маршрута.")) }
@@ -978,12 +980,7 @@ pub(crate) async fn view(
                 button.ed-abtn.ed-abtn--primary type="submit" name="action" value="start" {
                     (tr(lang, "Start replacement", "Начать замену"))
                 }
-                @if quote.source_jump.is_some() && provider == Some(Provider::Clouding) {
-                    p.ed-form-hint {
-                        (tr(lang, "Automatic starts require direct SSH access to the original VPS.",
-                            "Для автозапуска нужен прямой доступ по SSH к исходному VPS."))
-                    }
-                } @else if let Some(Ok(automatic::RouteCheck::Changed(digest))) = &route_check {
+                @if let Some(Ok(automatic::RouteCheck::Changed(digest))) = &route_check {
                     input type="hidden" name="checked_route" value=(digest);
                     button.ed-abtn.ed-abtn--secondary type="submit" name="action" value="enable-auto" {
                         (tr(lang, "Approve the current route and price for automatic replacement",
@@ -992,8 +989,8 @@ pub(crate) async fn view(
                 } @else if !automatic_enabled {
                     p.ed-form-hint {
                         @if provider == Some(Provider::Clouding) {
-                            (tr(lang, "Approve future paid orders at the quoted hourly rate when repeated SSH and VPN timeouts confirm an outage and a slot is available.",
-                                "Разрешите будущие платные заказы по указанной почасовой цене, если повторные тайм-ауты SSH и VPN подтвердят сбой и будет свободный слот."))
+                            (tr(lang, "Approve future paid orders at the quoted hourly rate when repeated SSH and VPN timeouts confirm an outage from the direct client route, recent VPN traffic is zero, and a slot is available.",
+                                "Разрешите будущие платные заказы по указанной почасовой цене, если повторные тайм-ауты SSH и VPN из прямого клиентского маршрута подтвердят сбой, свежий VPN-трафик равен нулю и будет свободный слот."))
                         } @else if provider == Some(Provider::Serverspace) {
                             (tr(lang, "Approve future paid orders at the quoted rate when repeated SSH and VPN timeouts confirm an outage and a slot is available.",
                                 "Разрешите будущие платные заказы по указанному тарифу, если повторные тайм-ауты SSH и VPN подтвердят сбой и будет свободный слот."))
@@ -1082,7 +1079,7 @@ pub(crate) async fn submit(
             }
         }
         Some(action @ ("start" | "enable-auto")) => {
-            let (source, jump) = match source_for(&state, &id, action == "start").await {
+            let (source, jump) = match source_for(&state, &id).await {
                 Ok(endpoint) => endpoint,
                 Err(error) => return bad_request(&error.to_string()),
             };

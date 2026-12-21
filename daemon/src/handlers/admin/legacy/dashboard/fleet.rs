@@ -282,7 +282,7 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
                                 .find(|(id, _)| *id == s.id)
                                 .and_then(|(_, h)| h.as_ref());
                             @let probe_age = health.map(|h| now - h.ts);
-                            @let probe_stale = probe_age.is_some_and(|age| age.num_seconds() > PROBE_STALE_SECONDS);
+                            @let probe_stale = health.is_some_and(|h| !crate::protocol_assurance_poller::node_health_is_fresh(h.ts, now));
                             @let kv_json = kernel_versions
                                 .iter()
                                 .find(|(id, _)| *id == s.id)
