@@ -11,7 +11,8 @@ const AUTO_COOLDOWN_SECS: i64 = 3600;
 const AUTO_WINDOW_SECS: i64 = 24 * 60 * 60;
 const AUTO_START_LIMIT: i64 = 3;
 const AUTO_ROUTE_ELIGIBLE: &str = "(jump_via IS NULL OR
-    (hoster COLLATE NOCASE IN ('serverscamp', 'serverspace', 'serverspace.io')
+    (hoster COLLATE NOCASE IN ('serverscamp', 'clouding', 'clouding.io',
+     'serverspace', 'serverspace.io')
      AND client_detour_via IS NULL))";
 const AUTO_POLICY_SELECT: &str = "SELECT p.server_id, p.data, p.last_started_at,
     (SELECT started_at + ?1 FROM serverscamp_auto_starts WHERE server_id = p.server_id
@@ -217,7 +218,7 @@ impl SqliteInventory {
                 .await?;
             if !eligible {
                 return Err(SqliteInventoryError::Invalid(
-                    "Automatic replacement requires direct SSH access. ServersCamp and Serverspace can use an SSH gateway with a direct client route.".into(),
+                    "Automatic replacement requires direct SSH access. ServersCamp, Clouding and Serverspace can use an SSH gateway with a direct client route.".into(),
                 ));
             }
             sqlx::query(

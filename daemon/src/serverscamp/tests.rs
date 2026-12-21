@@ -1606,52 +1606,69 @@ async fn resume_clouding_removal(
 }
 
 #[tokio::test]
-async fn clouding_gateway_pin_drift_blocks_paid_intent_for_a_confirmed_source() {
-    let dir = tempdir().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
-        .await
-        .unwrap();
-    let fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let mut job = clouding_job();
-    job.source.address = "93.184.216.34".into();
-    job.source.trusted_host_fingerprint = Some(fingerprint.into());
-    let mut gateway = job.source.clone();
-    gateway.id = ServerId("fixture-gateway".into());
-    gateway.address = "10.0.0.9".into();
-    inv.add_server(&gateway).await.unwrap();
-    job.source.jump_via = Some(gateway.id.clone());
-    inv.add_server(&job.source).await.unwrap();
-    job.source_jump = inv.resolve_jump_host(&job.source).await.unwrap();
-    assert!(job.source_confirmed && job.source_jump.is_some());
-    let mut row = ServersCampJob {
-        server_id: job.source.id.clone(),
-        data: serde_json::to_string(&job).unwrap(),
-        active: true,
-        held: false,
-    };
-    assert!(inv.save_serverscamp_job(&row, None).await.unwrap());
-    let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
-    original_source(&state, &job).await.unwrap();
-    state
-        .inv
-        .update_trusted_fingerprint(
-            &gateway.id,
-            "SHA256:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        )
-        .await
-        .unwrap();
-    let (api, provider) = clouding_fixture(CloudingFixture::default()).await;
+async fn clouding_gateway_and_source_pin_drift_block_paid_intent_for_a_confirmed_source() {
+    for automatic_route in [None, Some(Ipv4Addr::new(198, 51, 100, 2))] {
+        for source_drift in [false, true] {
+            let dir = tempdir().unwrap();
+            let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
+                .await
+                .unwrap();
+            let fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            let mut job = clouding_job();
+            job.automatic_route = automatic_route;
+            job.source.address = "93.184.216.34".into();
+            job.source.trusted_host_fingerprint = Some(fingerprint.into());
+            let mut gateway = job.source.clone();
+            gateway.id = ServerId("fixture-gateway".into());
+            gateway.address = "10.0.0.9".into();
+            inv.add_server(&gateway).await.unwrap();
+            job.source.jump_via = Some(gateway.id.clone());
+            inv.add_server(&job.source).await.unwrap();
+            job.source_jump = inv.resolve_jump_host(&job.source).await.unwrap();
+            assert!(job.source_confirmed && job.source_jump.is_some());
+            let mut row = ServersCampJob {
+                server_id: job.source.id.clone(),
+                data: serde_json::to_string(&job).unwrap(),
+                active: true,
+                held: false,
+            };
+            assert!(inv.save_serverscamp_job(&row, None).await.unwrap());
+            let (state, writer) = crate::make_app_state_for_tests(inv, Arc::new(Registry::new()));
+            original_source(&state, &job).await.unwrap();
+            let changed = if source_drift {
+                &job.source.id
+            } else {
+                &gateway.id
+            };
+            state
+                .inv
+                .update_trusted_fingerprint(
+                    changed,
+                    "SHA256:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                )
+                .await
+                .unwrap();
+            let (api, provider) = clouding_fixture(CloudingFixture::default()).await;
 
-    let error = submit_order(&state, &mut row, &mut job, &api)
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "The original SSH gateway changed.");
-    assert!(provider.lock().unwrap().orders.is_empty());
-    let stored = state.inv.active_serverscamp_job().await.unwrap().unwrap();
-    assert!(decode(&stored).unwrap().first_request.is_none() && !stored.held);
-    let source = state.inv.get_server(&job.source.id).await.unwrap().unwrap();
-    assert_eq!(source.jump_via, Some(gateway.id));
-    writer.abort();
+            let error = submit_order(&state, &mut row, &mut job, &api)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if source_drift {
+                    "The original SSH endpoint changed."
+                } else {
+                    "The original SSH gateway changed."
+                }
+            );
+            assert!(provider.lock().unwrap().orders.is_empty());
+            let stored = state.inv.active_serverscamp_job().await.unwrap().unwrap();
+            assert!(decode(&stored).unwrap().first_request.is_none() && !stored.held);
+            let source = state.inv.get_server(&job.source.id).await.unwrap().unwrap();
+            assert_eq!(source.jump_via, Some(gateway.id));
+            writer.abort();
+        }
+    }
 }
 
 #[tokio::test]

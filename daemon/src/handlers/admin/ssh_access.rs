@@ -57,12 +57,12 @@ fn badge(check: Option<&SshAccessCheck>, lang: Locale) -> Markup {
     let state = check.map_or(SshAccessState::Unknown, |c| c.state);
     let (label, color, code) = match state {
         SshAccessState::Available => (
-            tr(lang, "Available", "Доступен"),
+            tr(lang, "SSH available", "SSH доступен"),
             "var(--soft)",
             "available",
         ),
         SshAccessState::Unavailable => (
-            tr(lang, "Unavailable", "Недоступен"),
+            tr(lang, "SSH unavailable", "SSH недоступен"),
             "var(--acc)",
             "unavailable",
         ),

@@ -680,6 +680,8 @@ async fn admin_monitoring_renders_fleet_health() {
     let html = fetch_html(app, "/admin/monitoring").await;
 
     assert!(html.contains("Fleet"), "Fleet health h1 missing");
+    assert!(html.contains("sing-box service"));
+    assert!(html.contains(r#"href="/admin/#fleet-current-path""#));
     assert!(
         html.contains(r#"action="/admin/monitoring/probe-all""#),
         "probe-all POST form missing"
@@ -1631,4 +1633,47 @@ async fn alerts_show_current_server_context_and_legacy_subscription_info() {
     assert!(legacy.contains(r#"aria-label="Information""#));
     assert!(legacy.contains("No recorded traffic after subscription fetch"));
     assert!(!legacy.contains(r#"aria-label="Warning""#));
+}
+
+#[tokio::test]
+async fn service_totals_and_details_exclude_unreliable_health_samples() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    seed(&s.inv, 4, 0, &[]).await;
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_health (sample_id, ts, server_id, sing_box_active) VALUES
+        ('current', strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute'), 's0', 1),
+        ('old', strftime('%Y-%m-%dT%H:%M:%fZ','now','-21 minutes'), 's1', 1),
+        ('future', strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'), 's2', 1),
+        ('missing', strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute'), 's3', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let app = router(s);
+    let monitor = fetch_html(app.clone(), "/admin/monitoring").await;
+    assert!(monitor.contains("1 / 1 up · 3 without fresh service status"));
+    let dashboard = fetch_html(app.clone(), "/admin/").await;
+    let fleet = dashboard
+        .split_once(r#"id="fleet-at-a-glance""#)
+        .unwrap()
+        .1
+        .split_once("</table>")
+        .unwrap()
+        .0;
+    assert_eq!(fleet.matches(">stale</span>").count(), 2);
+    assert_eq!(fleet.matches(">up</span>").count(), 1);
+    for id in ["s1", "s2"] {
+        let detail = fetch_html(app.clone(), &format!("/admin/servers/{id}/status")).await;
+        assert!(detail.contains("sing-box · no fresh data"));
+        assert!(!detail.contains("sing-box running"));
+    }
+    let fresh = fetch_html(app, "/admin/servers/s0/status").await;
+    assert!(fresh.contains("sing-box running"));
 }

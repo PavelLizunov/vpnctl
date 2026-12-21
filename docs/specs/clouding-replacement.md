@@ -5,10 +5,12 @@
 Replace the VPS behind an existing direct VPN exit while preserving its vpnctl
 server ID, grants, protocol keys, tuning and subscription tokens. Clouding uses
 parallel replacement. The old VPS stays published until the candidate passes
-SSH pinning, each configured protocol and any DNS/TLS cutover checks. A manual
-replacement can move management from one pinned SSH gateway to direct SSH.
-Automatic replacement requires direct SSH to the source. A quota or price
-change stops ordering. The existing ServersCamp modes retain their contracts.
+SSH pinning, each configured protocol and any DNS/TLS cutover checks. Manual
+and automatic replacement can verify the source through one pinned SSH
+gateway with a direct client route, and move management to direct SSH after
+cutover. Clouding automatic starts strictly require zero VPN traffic. A quota
+or price change stops ordering. The existing ServersCamp modes retain their
+contracts.
 
 ## Interface and data contract
 
@@ -21,7 +23,16 @@ change stops ordering. The existing ServersCamp modes retain their contracts.
   SSH on port 22 and a direct client route. The quote records the inventory
   gateway and both host pins. The controller verifies deploy-key access along
   this route before recording the paid order intent, including for an already
-  bound VPS. A change to the approved source or gateway stops progress.
+  bound VPS. A change to the approved source, gateway or client route stops
+  progress. Changing only the inventory gateway preserves an existing
+  authorized automatic policy; the changed gateway and both host pins are
+  verified again before the next paid order.
+- Automatic starts require three consecutive SSH and VPN timeouts on the
+  approved direct client route and port set, strict zero VPN traffic, the
+  approved provider identity and price, and a free slot. The replacement page
+  shows recent traffic and a manual client-route check. A changed client route
+  requires explicit reapproval of the current quote; a page read never counts
+  as outage evidence.
 - Candidate SSH always connects directly. For a source with a gateway, cutover
   also requires the controller to reach the pinned candidate by deploy key and
   connect directly to every declared effective TCP port. REALITY and XHTTP
@@ -79,10 +90,13 @@ change stops ordering. The existing ServersCamp modes retain their contracts.
   restart without duplicate POST, quote drift and candidate identity mismatch.
 - Confirm stale requests or wrong provider credentials cannot mutate either
   provider. Run the existing ServersCamp replacement and inventory suites.
-- Exercise gateway and pin drift, automatic start and enable rejection, direct
-  SSH or service-port failure, and atomic clearing of the gateway on cutover.
+- Exercise gateway and target pin drift, automatic gateway start and enable,
+  strict zero traffic, rejection of invalid routes or client detours, direct
+  SSH or service-port failure, route-change reapproval, and atomic clearing of
+  the gateway on cutover.
 - Verify Admin and controller probe access with installed artifacts before
   enabling a live automatic policy. Check manual Clouding helper selection and
-  shared fallback without changing the automatic outage verifier.
+  shared fallback; automatic Clouding outage checks always use the shared
+  helper.
 - Verify the installed daily backup script includes both Clouding credentials
   at their configured paths and that a restore preserves both files.

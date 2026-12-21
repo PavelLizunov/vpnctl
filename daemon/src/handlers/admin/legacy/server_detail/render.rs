@@ -116,6 +116,10 @@ pub(super) async fn server_detail_render(
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
 
+    let health_now = chrono::Utc::now();
+    let fresh_health = latest
+        .as_ref()
+        .filter(|h| crate::protocol_assurance_poller::node_health_is_fresh(h.ts, health_now));
     let ssh_access = state
         .inv
         .ssh_access_for_server(&sid, chrono::Utc::now(), crate::ssh_access::max_age_secs())
@@ -629,19 +633,23 @@ pub(super) async fn server_detail_render(
                 (operator_server_identity(&server.id, display_name.as_deref(), &server.address, &server.hoster, lang))
             }
             @if let Some(h) = latest.as_ref() {
-                @if h.sing_box_active == Some(true) {
+                @if fresh_health.is_none() {
+                    span.ed-stat.ed-stat--unknown {
+                        (crate::i18n::tr(lang, "sing-box · no fresh data", "sing-box · нет свежих данных"))
+                    }
+                } @else if h.sing_box_active == Some(true) {
                     span.ed-stat.ed-stat--active {
                         (icon("circle"))
-                        (crate::i18n::tr(lang, "up", "работает"))
+                        (crate::i18n::tr(lang, "sing-box running", "sing-box запущен"))
                         " · " (crate::i18n::tr(lang, "probe ", "проба "))
-                        (humanize_age(chrono::Utc::now() - h.ts, lang))
+                        (humanize_age(health_now - h.ts, lang))
                     }
                 } @else if h.sing_box_active == Some(false) {
                     span.ed-stat.ed-stat--failed {
                         (icon("circle-x"))
-                        (crate::i18n::tr(lang, "down", "не работает"))
+                        (crate::i18n::tr(lang, "sing-box stopped", "sing-box остановлен"))
                         " · " (crate::i18n::tr(lang, "probe ", "проба "))
-                        (humanize_age(chrono::Utc::now() - h.ts, lang))
+                        (humanize_age(health_now - h.ts, lang))
                     }
                 } @else {
                     span.ed-stat.ed-stat--unknown {
@@ -1198,17 +1206,17 @@ pub(super) async fn server_detail_render(
                         }
                     }
                     tr {
-                        td { (observation_icon(latest.as_ref().and_then(|h| h.sing_box_active))) }
+                        td { (observation_icon(fresh_health.and_then(|h| h.sing_box_active))) }
                         td { b { "sing-box " (crate::i18n::tr(lang, "service active", "сервис активен")) } }
                         td.num.ed-grid__mut.ed-grid__sm {
-                            (service_probe_label(latest.as_ref().and_then(|h| h.sing_box_active), lang))
+                            (service_probe_label(fresh_health.and_then(|h| h.sing_box_active), lang))
                         }
                     }
                     tr {
-                        td { (observation_icon(latest.as_ref().and_then(|h| h.fail2ban_active))) }
+                        td { (observation_icon(fresh_health.and_then(|h| h.fail2ban_active))) }
                         td { b { "fail2ban " (crate::i18n::tr(lang, "active · sshd jail", "активен · sshd jail")) } }
                         td.num.ed-grid__mut.ed-grid__sm {
-                            (service_probe_label(latest.as_ref().and_then(|h| h.fail2ban_active), lang))
+                            (service_probe_label(fresh_health.and_then(|h| h.fail2ban_active), lang))
                         }
                     }
                     tr {
@@ -1281,8 +1289,8 @@ pub(super) async fn server_detail_render(
                 }
                 @if provider == crate::serverscamp::Provider::Clouding && server.jump_via.is_some() {
                     p.ed-form-hint {
-                        (crate::i18n::tr(lang, "Manual replacement uses the SSH gateway for the original VPS. The replacement must pass direct checks from vpnctld before the gateway is removed from the node's settings.",
-                            "При ручной замене исходный VPS проверяется через SSH-шлюз. Шлюз будет убран из настроек узла после проверки прямого доступа к новому VPS из vpnctld."))
+                        (crate::i18n::tr(lang, "Clouding replacement uses the SSH gateway for the original VPS. Automatic starts require a direct client route and zero recent VPN traffic, and recheck the gateway and source pins before every paid order. The replacement must pass direct checks from vpnctld before the gateway is removed from the node's settings.",
+                            "При замене Clouding исходный VPS проверяется через SSH-шлюз. Для автозапуска нужны прямой клиентский маршрут и шесть минут без VPN-трафика и подключений. Перед каждым платным заказом vpnctl заново сверяет ключи шлюза и сервера. Шлюз будет убран из настроек узла после проверки прямого доступа к новому VPS из vpnctld."))
                     }
                 }
             }

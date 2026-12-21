@@ -89,7 +89,7 @@ pub(super) async fn enable(
     job: &Job,
     checked_route: Option<&str>,
 ) -> anyhow::Result<()> {
-    let (source, jump) = source_for(state, &job.source.id, false).await?;
+    let (source, jump) = source_for(state, &job.source.id).await?;
     ensure!(
         same_source(&source, &job.source) && jump == job.source_jump,
         "The original SSH endpoint changed."
@@ -103,10 +103,22 @@ pub(super) async fn enable(
             .is_some_and(|vm| { vm.status == "running" && source_matches_vps(job, &vm) }),
         "The provider must confirm the original running VPS after SSH verification."
     );
-    if api.provider == Provider::Serverspace {
-        serverspace::verify_source(&api, job).await?;
-        serverspace::verify_quote(&api, job).await?;
-        serverspace::verify_deploy_key(job)?;
+    match api.provider {
+        Provider::Serverspace => {
+            serverspace::verify_source(&api, job).await?;
+            serverspace::verify_quote(&api, job).await?;
+            serverspace::verify_deploy_key(job)?;
+        }
+        Provider::Clouding => {
+            let (_, public) = super::stage::clouding_key().await?;
+            ensure!(
+                job.bootstrap_key_fingerprint.as_deref()
+                    == Some(super::stage::digest(&public).as_str()),
+                "The Clouding bootstrap key changed since the quote."
+            );
+            super::verify_quote(&api, job).await?;
+        }
+        Provider::ServersCamp => {}
     }
     let (route, _) = observe_route(state, &job.source).await?;
     let previous = state.inv.serverscamp_auto_policy(&job.source.id).await?;
@@ -119,7 +131,7 @@ pub(super) async fn enable(
             expected == super::stage::digest(&route.route_ipv4.to_string()),
             "The client route changed again. Check it before approving automatic replacement."
         );
-    } else if api.provider == Provider::Serverspace
+    } else if matches!(api.provider, Provider::Clouding | Provider::Serverspace)
         && let Some(previous) = previous
     {
         let previous: Policy = serde_json::from_str(&previous.data)?;
@@ -193,6 +205,7 @@ const BACKGROUND_LIMIT: u64 = 256 * 1024;
 
 impl Policy {
     fn supports_allowance(&self, id: &ServerId, provider: Provider) -> bool {
+        // Clouding always requires zero VPN traffic before an automatic start.
         self.initial_source.id == *id
             && matches!(provider, Provider::ServersCamp | Provider::Serverspace)
             && Provider::from_hoster(&self.initial_source.hoster) == Some(provider)
@@ -398,7 +411,7 @@ async fn consider(
 ) -> anyhow::Result<()> {
     let policy: Policy =
         serde_json::from_str(&row.data).context("Invalid automatic replacement policy.")?;
-    let (source, jump) = source_for(state, &row.server_id, false).await?;
+    let (source, jump) = source_for(state, &row.server_id).await?;
     let provider =
         Provider::from_hoster(&source.hoster).context("The VPS provider is unsupported.")?;
     ensure!(
@@ -743,18 +756,19 @@ mod tests {
 
     #[tokio::test]
     async fn missing_traffic_clears_the_timeout_window_without_queuing_replacement() {
-        assert_missing_traffic_clears_window(false).await;
-        assert_missing_traffic_clears_window(true).await;
+        assert_missing_traffic_clears_window(None).await;
+        assert_missing_traffic_clears_window(Some("Serverspace.io")).await;
+        assert_missing_traffic_clears_window(Some("Clouding.IO")).await;
     }
 
-    async fn assert_missing_traffic_clears_window(serverspace_gateway: bool) {
+    async fn assert_missing_traffic_clears_window(gateway_hoster: Option<&str>) {
         let mut job = super::super::tests::queued_job();
         let dir = tempfile::tempdir().unwrap();
         let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inventory.db"))
             .await
             .unwrap();
-        if serverspace_gateway {
-            job.source.hoster = "Serverspace.io".into();
+        if let Some(hoster) = gateway_hoster {
+            job.source.hoster = hoster.into();
             job.source.address = "93.184.216.34".into();
             job.source.trusted_host_fingerprint =
                 Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
@@ -769,13 +783,13 @@ mod tests {
             image: job.image,
             monthly: job.monthly_eur,
             hourly: job.hourly_eur,
-            clouding: None,
+            clouding: job.clouding,
             serverspace_profile: None,
             serverspace_monthly: None,
             bootstrap_key_fingerprint: None,
             credential: job.credential_id,
             route_ipv4: Ipv4Addr::new(198, 51, 100, 2),
-            delete_first: !serverspace_gateway,
+            delete_first: gateway_hoster.is_none(),
         };
         inv.set_serverscamp_auto_policy(
             &job.source.id,
@@ -783,7 +797,7 @@ mod tests {
         )
         .await
         .unwrap();
-        if serverspace_gateway {
+        if gateway_hoster.is_some() {
             let mut gateway = job.source.clone();
             gateway.id = ServerId("gateway".into());
             gateway.address = "10.0.0.9".into();
@@ -822,10 +836,9 @@ mod tests {
         assert_eq!(evidence.count, 0);
         assert!(evidence.previous.is_none());
         assert!(state.inv.active_serverscamp_job().await.unwrap().is_none());
-        if serverspace_gateway {
+        if gateway_hoster.is_some() {
             let mut queued = super::super::tests::queued_job();
-            (queued.source, queued.source_jump) =
-                source_for(&state, &row.server_id, false).await.unwrap();
+            (queued.source, queued.source_jump) = source_for(&state, &row.server_id).await.unwrap();
             queued.automatic_route = Some(policy.route_ipv4);
             original_source(&state, &queued).await.unwrap();
             state
@@ -850,5 +863,39 @@ mod tests {
             assert_eq!(error.to_string(), "The approved original endpoint changed.");
         }
         writer.abort();
+    }
+
+    #[test]
+    fn clouding_policy_never_accepts_a_background_traffic_allowance() {
+        let mut job = super::super::tests::queued_job();
+        job.source.hoster = "clouding.io".into();
+        job.source.address = "93.184.216.34".into();
+        job.source.trusted_host_fingerprint =
+            Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+        let policy = Policy {
+            revision: "fixture-policy".into(),
+            allow_background_traffic: true,
+            initial_source: job.source.clone(),
+            initial_vps: job.source_vps,
+            plan: job.plan,
+            image: job.image,
+            monthly: job.monthly_eur,
+            hourly: job.hourly_eur,
+            clouding: job.clouding,
+            serverspace_profile: None,
+            serverspace_monthly: None,
+            bootstrap_key_fingerprint: None,
+            credential: job.credential_id,
+            route_ipv4: Ipv4Addr::new(198, 51, 100, 2),
+            delete_first: false,
+        };
+        let row = ServersCampAutoPolicy {
+            server_id: job.source.id.clone(),
+            data: serde_json::to_string(&policy).unwrap(),
+            last_started_at: None,
+            rate_limited_until: None,
+        };
+        assert!(!policy.supports_allowance(&job.source.id, Provider::Clouding));
+        assert_eq!(traffic_setting(&row, Provider::Clouding), None);
     }
 }

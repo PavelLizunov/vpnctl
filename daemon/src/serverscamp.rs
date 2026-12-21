@@ -224,7 +224,6 @@ fn legacy_attempt_name(name: &str) -> bool {
 async fn source_for(
     state: &AppState,
     id: &ServerId,
-    allow_clouding_jump: bool,
 ) -> anyhow::Result<(Server, Option<PinnedJumpRoute>)> {
     let source = state
         .inv
@@ -248,8 +247,7 @@ async fn source_for(
     }
     if source.jump_via.is_some() {
         ensure!(
-            provider.supports_auto_gateway()
-                || (allow_clouding_jump && provider == Provider::Clouding),
+            provider.supports_auto_gateway(),
             "This replacement requires direct SSH access."
         );
         ensure!(
@@ -272,12 +270,7 @@ async fn source_for(
 }
 
 async fn original_source(state: &AppState, job: &Job) -> anyhow::Result<Server> {
-    let (source, jump) = source_for(
-        state,
-        &job.source.id,
-        job.automatic_route.is_none() && !job.delete_first,
-    )
-    .await?;
+    let (source, jump) = source_for(state, &job.source.id).await?;
     ensure!(
         same_source(&source, &job.source),
         "The original SSH endpoint changed."
@@ -299,7 +292,7 @@ async fn active_candidate(
     ip: Ipv4Addr,
     pin: &str,
 ) -> anyhow::Result<Server> {
-    let (current, _) = source_for(state, &job.source.id, false).await?;
+    let (current, _) = source_for(state, &job.source.id).await?;
     ensure!(
         same_source(&current, &candidate_endpoint(job.source.clone(), ip, pin)),
         "The new endpoint is not active in vpnctl."
