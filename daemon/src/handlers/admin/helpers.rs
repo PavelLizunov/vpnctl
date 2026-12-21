@@ -14,6 +14,7 @@ const VALID_THEMES: &[&str] = &["default", "newsprint", "foxed", "ink"];
 const VALID_ACCENTS: &[&str] = &["default", "rust", "forest", "plum"];
 const VALID_LANGS: &[&str] = &["en", "ru"];
 
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ServerNames(std::collections::HashMap<vpnctl_core::ServerId, ServerName>);
 
 struct ServerName {

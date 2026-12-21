@@ -154,6 +154,27 @@ impl GeoLookup {
     pub fn lookup(&self, _ip: IpAddr) -> Option<GeoInfo> {
         None
     }
+
+    /// First-level subdivision name (or its ISO code) for the given address.
+    #[cfg(feature = "geoip")]
+    pub(crate) fn lookup_region(&self, ip: IpAddr) -> Option<String> {
+        use maxminddb::geoip2;
+        let inner = self.inner.as_ref()?;
+        let reader = inner.city.as_ref()?;
+        let lookup = reader.lookup(ip).ok()?;
+        let city_rec = lookup.decode::<geoip2::City>().ok().flatten()?;
+        let subdivision = city_rec.subdivisions.first()?;
+        subdivision
+            .names
+            .english
+            .map(str::to_owned)
+            .or_else(|| subdivision.iso_code.map(str::to_owned))
+    }
+
+    #[cfg(not(feature = "geoip"))]
+    pub(crate) fn lookup_region(&self, _ip: IpAddr) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +187,7 @@ mod tests {
         let g = GeoLookup::disabled();
         assert!(!g.is_loaded());
         assert!(g.lookup("8.8.8.8".parse().unwrap()).is_none());
+        assert!(g.lookup_region("8.8.8.8".parse().unwrap()).is_none());
     }
 
     #[test]

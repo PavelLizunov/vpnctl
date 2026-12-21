@@ -1,5 +1,6 @@
 mod abuse;
 mod fleet;
+mod quality_reports;
 mod render;
 mod telemetry;
 

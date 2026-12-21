@@ -144,9 +144,16 @@ fn router_with_admin_auth(
             ),
         );
 
+    let quality_router = Router::new()
+        .route(
+            "/api/v1/vpnrouter/quality",
+            post(handlers::vpnrouter_quality::receive),
+        )
+        .with_state(state.clone());
     let legacy = public_router
         .with_state(state.clone())
         .layer(RequestBodyLimitLayer::new(8 * 1024))
+        .merge(quality_router)
         .merge(admin_router)
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
