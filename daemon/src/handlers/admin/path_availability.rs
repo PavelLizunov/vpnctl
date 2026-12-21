@@ -956,8 +956,8 @@ mod tests {
         assert!(page.contains("failed: vless+reality"));
         assert!(page.contains("TCP reachable (port only)"));
         assert!(
-            page.find("Client VPN transfer check failed").unwrap()
-                < page.find("TCP reachable (port only)").unwrap()
+            page.split_once("TCP reachable (port only)")
+                .is_some_and(|(before, _)| before.contains("Client VPN transfer check failed"))
         );
         let ru = status_badge(Some(&observation), Locale::Ru).into_string();
         assert!(ru.contains("VPN из клиентской сети · сбой"));
@@ -968,8 +968,8 @@ mod tests {
     fn client_transfer_unknown_stays_neutral_for_missing_wrong_and_unfresh_results() {
         let now = Utc::now();
         let server = fixture_server(&["vless+reality"]);
-        let max_age =
-            chrono::Duration::from_std(crate::protocol_assurance_poller::status_max_age()).unwrap();
+        let max_age = crate::protocol_assurance_poller::status_max_age();
+
         let cases = [
             Vec::new(),
             vec![sample_with(
