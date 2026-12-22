@@ -46,9 +46,9 @@ pub use operation_lock::NodeOperationLock;
 pub use quality::{QUALITY_MIN_SAMPLES, ServiceQualitySample, ServiceQualityScore, score_samples};
 pub use sqlite::{
     AccessBucket, AdminAlert, AuditEntry, Ban, BillingCycle, BoostySettings, ConversionResult,
-    CurrencyRate, CurrencySettings, CurrencySettingsInput, FleetBillingSummary, HeavyUser,
-    MeteredBillingCadence, NodeHealthRow, NodeNicDelta, NodeNicUsage, P100_TOKEN_PREFIX,
-    ProxyMaskedStats, ServerBilling, ServerBillingInput, ServerBillingItem,
+    CurrencyRate, CurrencySettings, CurrencySettingsInput, FleetBillingSummary, FleetVpnActivity,
+    FleetVpnNode, HeavyUser, MeteredBillingCadence, NodeHealthRow, NodeNicDelta, NodeNicUsage,
+    P100_TOKEN_PREFIX, ProxyMaskedStats, ServerBilling, ServerBillingInput, ServerBillingItem,
     ServerBillingSummaryItem, ServerLiveActivity, ServerMeteredBilling, ServerMeteredBillingInput,
     ServerPayment, ServerPaymentInput, ServerRole, ServerSubscriptionAudience, ServerTrafficLimit,
     SharingSignals, SqliteInventory, SqliteInventoryError, SubAccessAggregates, SubAccessEntry,

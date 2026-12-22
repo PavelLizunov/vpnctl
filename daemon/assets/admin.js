@@ -988,7 +988,7 @@
   function refreshCheckPanel(panel, url, errorSelector, apply) {
     var controller = new AbortController();
     var timeout = setTimeout(function () { controller.abort(); }, 15000);
-    fetch(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal })
+    return fetch(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal })
       .then(function (response) {
         if (!response.ok) throw new Error("refresh failed");
         return response.text();
@@ -1008,6 +1008,51 @@
 
   // The ordinary POST/redirect remains the source of truth. Poll only this
   // read-only fragment while a sweep is running; never replay a POST.
+  function watchLiveFleet() {
+    var root = document.getElementById("live-fleet");
+    if (!root) return;
+    var button = root.querySelector("#lf-refresh");
+    var timer;
+    function select(view) {
+      root.dataset.view = view;
+      root.querySelectorAll("button[data-view]").forEach(function (item) {
+        item.setAttribute("aria-pressed", String(item.dataset.view === view));
+      });
+    }
+    root.querySelectorAll("button[data-view]").forEach(function (item) {
+      item.addEventListener("click", function () { select(item.dataset.view); });
+    });
+    select("load");
+    function schedule() {
+      button.disabled = false;
+      clearTimeout(timer);
+      if (!document.hidden) timer = setTimeout(refresh, 60000);
+    }
+    function refresh() {
+      if (document.hidden || button.disabled) return;
+      var panel = root.querySelector("#lf-snapshot");
+      button.disabled = true;
+      panel.setAttribute("aria-busy", "true");
+      refreshCheckPanel(panel, "/admin/live/snapshot", ".lf-error", function (next) {
+        var focused = document.activeElement;
+        var href = panel.contains(focused) && focused.getAttribute("href");
+        panel.replaceWith(next);
+        if (href) {
+          var link = Array.from(next.querySelectorAll("a")).find(function (a) {
+            return a.href === focused.href && a.getClientRects().length;
+          });
+          if (link) link.focus({ preventScroll: true });
+        }
+      }).finally(schedule);
+    }
+    button.addEventListener("click", refresh);
+    document.addEventListener("visibilitychange", function () {
+      clearTimeout(timer);
+      if (!document.hidden) refresh();
+    });
+    schedule();
+  }
+
   function watchPrivateChecks() {
     var panel = document.getElementById("private-checks");
     if (!panel || panel.dataset.running !== "true") return;
@@ -1185,6 +1230,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
+    watchLiveFleet();
     wireCallsignPicker();
     watchPrivateChecks();
     watchCheburcheckChecks();

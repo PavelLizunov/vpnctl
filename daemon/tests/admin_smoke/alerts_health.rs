@@ -745,6 +745,20 @@ async fn api_stats_sub_access_requires_admin_auth() {
 
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);
+    for path in ["/admin/live", "/admin/live/snapshot"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
     for authorization in [None, Some("Basic invalid".to_string())] {
         let mut request =
             Request::builder().uri("/api/v1/stats/sub-access?bucket=hour&since_hours=720");

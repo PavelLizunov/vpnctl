@@ -249,6 +249,22 @@ pub struct ServerLiveActivity {
     pub distinct_users_attributed: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FleetVpnActivity {
+    pub nodes: std::collections::HashMap<ServerId, FleetVpnNode>,
+    pub accounts_15m: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FleetVpnNode {
+    pub changed: DateTime<Utc>,
+    pub via: Option<ServerId>,
+    pub accounts_15m: u64,
+    pub bytes_15m: u64,
+    pub bytes_24h: u64,
+    pub last_sample: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VpnUserSessionRow {
     pub id: i64,

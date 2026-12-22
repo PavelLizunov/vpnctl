@@ -18,6 +18,7 @@ MODULES = [
     "charts.css",
     "private-checks.css",
     "cheburcheck.css",
+    "live-fleet.css",
 ]
 
 

@@ -415,16 +415,7 @@ async fn dashboard_render(
     let body = html! {
         div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageDashboard)) }
         (dashboard_summary_bar(&stats, &flows, lang))
-        (detail_tabs(
-            "/admin",
-            tab.slug(),
-            &[
-                ("overview", crate::i18n::tr(lang, "Overview", "Обзор")),
-                ("activity", crate::i18n::tr(lang, "Activity", "Активность")),
-                ("sharing", crate::i18n::tr(lang, "Sharing risk", "Риск расшаривания")),
-            ],
-            lang,
-        ))
+        (dashboard_tabs(tab.slug(), lang))
 
         @if let Some((heavy_users, _, _)) = &activity_data {
             (window_picker_section("/admin/activity", window.slug, lang))
@@ -466,4 +457,24 @@ async fn dashboard_render(
         }
     };
     Ok(render_page(&state, "dashboard", &theme, &accent, lang, body).await)
+}
+
+pub(super) fn dashboard_tabs(active: &str, lang: crate::i18n::Locale) -> Markup {
+    detail_tabs(
+        "/admin",
+        active,
+        &[
+            ("overview", crate::i18n::tr(lang, "Overview", "Обзор")),
+            (
+                "live",
+                crate::i18n::tr(lang, "Live servers", "Серверы сейчас"),
+            ),
+            ("activity", crate::i18n::tr(lang, "Activity", "Активность")),
+            (
+                "sharing",
+                crate::i18n::tr(lang, "Sharing risk", "Риск расшаривания"),
+            ),
+        ],
+        lang,
+    )
 }

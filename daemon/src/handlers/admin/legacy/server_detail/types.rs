@@ -58,7 +58,7 @@ pub(crate) fn detail_tabs(
                   style="cursor: pointer; text-decoration: none;" {
                     (crate::handlers::admin::icons::icon(match *slug {
                         "overview" => "layout-dashboard",
-                        "status" | "activity" => "activity",
+                        "live" | "status" | "activity" => "activity",
                         "protocols" => "network",
                         "access" | "grants" => "key-round",
                         "delivery" => "send",

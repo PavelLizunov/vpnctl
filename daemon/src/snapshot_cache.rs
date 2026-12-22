@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use vpnctl_core::ServerId;
+use vpnctl_core::{Server, ServerId};
 
 use crate::clash_api::Snapshot;
 
@@ -41,6 +41,20 @@ pub(crate) enum ObservationStatus {
 
 pub(crate) const ATTRIBUTION_MIN_FLOWS: usize = 5;
 pub(crate) const ATTRIBUTION_STALL_WINDOW: chrono::Duration = chrono::Duration::minutes(15);
+const MOBILE_MAX_AGE: chrono::Duration = chrono::Duration::seconds(120);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MobileExits {
+    pub checked_at: DateTime<Utc>,
+    pub active: Option<String>,
+    pub passed: Vec<String>,
+}
+
+#[derive(Debug)]
+struct MobileObservation {
+    address: String,
+    exits: MobileExits,
+}
 
 #[derive(Debug, Default)]
 struct ServerObservations {
@@ -50,6 +64,7 @@ struct ServerObservations {
     unattributed_since: Option<DateTime<Utc>>,
     attribution_verified: bool,
     last_round: Option<u64>,
+    mobile: Option<MobileObservation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +165,30 @@ impl SnapshotCache {
         result: Result<(), TelemetryFailure>,
     ) {
         self.update(server.clone(), |obs| obs.stats = Some((result, Utc::now())));
+    }
+
+    pub(crate) fn store_mobile_exits(&self, server: &Server, exits: MobileExits) {
+        self.update(server.id.clone(), |obs| {
+            obs.mobile = Some(MobileObservation {
+                address: server.address.clone(),
+                exits,
+            });
+        });
+    }
+
+    pub(crate) fn clear_mobile_exits(&self, server: &ServerId) {
+        self.update(server.clone(), |obs| obs.mobile = None);
+    }
+
+    pub(crate) fn mobile_exits(&self, server: &Server, now: DateTime<Utc>) -> Option<MobileExits> {
+        let g = self.inner.read().ok()?;
+        let obs = g.get(&server.id)?;
+        let mobile = obs.mobile.as_ref()?;
+        if mobile.address != server.address {
+            return None;
+        }
+        let age = now.signed_duration_since(mobile.exits.checked_at);
+        (age >= chrono::Duration::zero() && age <= MOBILE_MAX_AGE).then(|| mobile.exits.clone())
     }
 
     pub fn forget(&self, server: &ServerId) {
@@ -714,5 +753,85 @@ mod tests {
         let top = aggregate_by_source(&s, 5);
         assert_eq!(top.len(), 5);
         assert_eq!(top[0].label, "10.0.0.19");
+    }
+
+    fn mobile_server(id: &str, address: &str) -> Server {
+        Server {
+            id: ServerId(id.into()),
+            address: address.into(),
+            ssh_port: 22,
+            ssh_user: "root".into(),
+            kernels: vec![vpnctl_core::KernelId("sing-box".into())],
+            enabled_protocols: Vec::new(),
+            trusted_host_fingerprint: None,
+            hoster: "generic".into(),
+            jump_via: None,
+            usage_coefficient: 1.0,
+        }
+    }
+
+    #[test]
+    fn mobile_exits_require_fresh_non_future_matching_address() {
+        let cache = SnapshotCache::new();
+        let server = mobile_server("mobile", "203.0.113.20");
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let exits = MobileExits {
+            checked_at: now - chrono::Duration::seconds(120),
+            active: Some("Example".into()),
+            passed: vec!["Example".into(), "Example".into()],
+        };
+
+        cache.store_mobile_exits(&server, exits.clone());
+        assert_eq!(cache.mobile_exits(&server, now), Some(exits.clone()));
+        assert!(
+            cache
+                .mobile_exits(&server, now + chrono::Duration::seconds(1))
+                .is_none(),
+            "an observation older than 120 seconds must be unknown"
+        );
+
+        let mut moved = server.clone();
+        moved.address = "203.0.113.21".into();
+        assert!(
+            cache.mobile_exits(&moved, now).is_none(),
+            "an observation must not follow the server to another address"
+        );
+
+        cache.store_mobile_exits(
+            &server,
+            MobileExits {
+                checked_at: now + chrono::Duration::seconds(1),
+                active: Some("Example".into()),
+                passed: Vec::new(),
+            },
+        );
+        assert!(
+            cache.mobile_exits(&server, now).is_none(),
+            "a future check time must be unknown"
+        );
+    }
+
+    #[test]
+    fn mobile_errors_clear_only_mobile_evidence() {
+        let cache = SnapshotCache::new();
+        let server = mobile_server("mobile", "203.0.113.20");
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        cache.store(server.id.clone(), Snapshot::default());
+        cache.store_mobile_exits(
+            &server,
+            MobileExits {
+                checked_at: now,
+                active: Some("Example".into()),
+                passed: vec!["Example".into()],
+            },
+        );
+        assert!(cache.mobile_exits(&server, now).is_some());
+
+        cache.clear_mobile_exits(&server.id);
+        assert!(cache.mobile_exits(&server, now).is_none());
+        assert!(
+            cache.get(&server.id).is_some(),
+            "clearing Mobile evidence must keep the Clash snapshot"
+        );
     }
 }

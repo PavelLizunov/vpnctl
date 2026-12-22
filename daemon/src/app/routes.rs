@@ -206,6 +206,8 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
         .route("/admin", get(admin::dashboard))
         .route("/admin/", get(admin::dashboard))
         .route("/admin/overview", get(admin::dashboard))
+        .route("/admin/live", get(admin::dashboard_live))
+        .route("/admin/live/snapshot", get(admin::live_snapshot))
         .route("/admin/activity", get(admin::dashboard_activity))
         .route("/admin/sharing", get(admin::sharing))
         .route("/admin/sharing/", get(admin::sharing))
