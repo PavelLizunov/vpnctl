@@ -64,7 +64,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = { version = "0.10", default-features = false }
 tokio-stream = "0.1"
 futures-core = "0.3"
-maxminddb = { version = "0.27", optional = true }
+maxminddb = { version = "0.31", optional = true }
 tempfile = "3"
 
 [features]
