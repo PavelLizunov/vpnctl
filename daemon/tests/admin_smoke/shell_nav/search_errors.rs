@@ -166,7 +166,12 @@ async fn search_empty_q_renders_prompt_no_groups() {
 async fn search_localizes_match_counts() {
     let dir = TempDir::new().unwrap();
     let st = state(&dir).await;
-    seed(&st.inv, 0, 4, &[]).await;
+    // Search also matches subscription tokens. Random tokens can contain "u0".
+    for i in 0..4 {
+        let mut user = mk_user(&format!("u{i}"), false);
+        user.sub_token = Some(format!("test-key-{i}"));
+        st.inv.add_user(&user).await.unwrap();
+    }
     let app = router(st);
 
     for (query, expected) in [

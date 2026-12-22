@@ -1,4 +1,5 @@
 mod activity;
+mod fleet_activity;
 mod ingest;
 mod limits;
 mod rollups;

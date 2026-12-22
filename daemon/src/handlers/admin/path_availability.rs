@@ -188,6 +188,44 @@ fn client_transfer_availability(
     }
 }
 
+pub(super) fn live_direct(
+    server: &Server,
+    assurance: &[ProtocolAssuranceSample],
+    now: DateTime<Utc>,
+    lang: Locale,
+) -> Markup {
+    let Some(row) = assurance.iter().find(|row| {
+        row.server_id == server.id
+            && row.protocol_id.0 == "vless+reality"
+            && server.enabled_protocols.contains(&row.protocol_id)
+            && row.client_kind == CLIENT_ROUTE_KIND
+    }) else {
+        return html! { (tr(lang, "No client test", "Нет проверки")) };
+    };
+    let client = client_transfer_availability(server, std::slice::from_ref(row), now);
+    let Some(at) = client.checked_at else {
+        return html! { (tr(lang, "Stale or invalid sample", "Нет свежего замера")) };
+    };
+    let (tone, label) = match client.status() {
+        Status::ClientVerified => ("ok", tr(lang, "Data passed", "Данные прошли")),
+        Status::ClientFailed => ("bad", tr(lang, "Transfer failed", "Данные не прошли")),
+        _ if row.failure_code.as_deref().is_some_and(|code| {
+            code.contains("control") || code.starts_with("client_route_unknown")
+        }) =>
+        {
+            ("unknown", tr(lang, "Control failed", "Сбой контроля"))
+        }
+        _ => (
+            "unknown",
+            tr(lang, "Test unavailable", "Проверка недоступна"),
+        ),
+    };
+    html! {
+        span data-tone=(tone) { (label) }
+        small { "REALITY · " (compact_check_time(at)) }
+    }
+}
+
 fn client_route_neutral_code(code: Option<&str>) -> bool {
     let Some(code) = code else {
         return false;
