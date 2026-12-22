@@ -2044,3 +2044,174 @@ esac
         );
     }
 }
+
+#[test]
+fn centos9_preflight_requires_prepared_unmanaged_sing_box() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = root.join("sing-box");
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+[ "$1" = version ] || exit 1
+echo "sing-box version $VERSION"
+[ "$FAIL" != api ] || exit 0
+echo "Tags: with_grpc,with_v2ray_api,with_quic"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let release = root.join("os-release");
+    std::fs::write(&release, "ID=\"centos\"\nVERSION_ID=\"9\"\n").unwrap();
+    // Exercise the real setup branch up to the shared TLS provisioning.
+    let setup = SING_BOX_SETUP_SCRIPT
+        .split_once(SING_BOX_TLS_PROVISION_SCRIPT)
+        .unwrap()
+        .0
+        .replace("/etc/os-release", release.to_str().unwrap())
+        .replace("/usr/bin/sing-box", binary.to_str().unwrap())
+        .replace("/var/lib/sing-box", work.to_str().unwrap())
+        .replace("/etc/sing-box", root.join("config").to_str().unwrap());
+    let mocks = r#"
+        systemctl() { [ "$*" = "cat sing-box" ] && [ "$FAIL" != unit ]; }
+        getent() { [ "$2" = sing-box ] && [ "$FAIL" != "$1" ]; }
+        stat() { if [ "$FAIL" = permissions ]; then echo 0:777; else echo 0:755; fi; }
+        rpm() {
+            if [ "$1" = -q ]; then
+                [ "$*" = "-q openssl logrotate fail2ban-server fail2ban-systemd python3-systemd" ] && [ "$FAIL" != packages ]
+                return
+            fi
+            [ "$FAIL" != owned ] || return 0
+            [ "$FAIL" != error ] || return 2
+            echo "file $2 is not owned by any package"
+            return 1
+        }
+        dpkg-query() { exit 1; }
+        apt-get() { exit 1; }
+        apt-mark() { exit 1; }
+    "#;
+    let run = |fail: &str, version: &str| {
+        std::process::Command::new("bash")
+            .args(["-c", &format!("{mocks}\n{setup}")])
+            .env("FAIL", fail)
+            .env("VERSION", version)
+            .output()
+            .unwrap()
+    };
+    for version in [SING_BOX_MIN_VERSION, SING_BOX_VPNCTL_VERSION] {
+        let out = run("", version);
+        assert!(out.status.success(), "{out:?}");
+    }
+    for failure in [
+        "unit",
+        "passwd",
+        "group",
+        "packages",
+        "permissions",
+        "owned",
+        "error",
+        "api",
+    ] {
+        assert!(
+            !run(failure, SING_BOX_VPNCTL_VERSION).status.success(),
+            "{failure}"
+        );
+    }
+    for version in ["1.13.9-vpnctl.1", "1.14.0-beta.3", "2.bad"] {
+        assert!(!run("", version).status.success(), "{version}");
+    }
+    std::fs::remove_dir(&work).unwrap();
+    assert!(!run("", SING_BOX_VPNCTL_VERSION).status.success());
+    std::fs::create_dir(&work).unwrap();
+    let original = root.join("original");
+    std::fs::rename(&binary, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &binary).unwrap();
+    assert!(!run("", SING_BOX_VPNCTL_VERSION).status.success());
+}
+
+#[test]
+fn managed_install_holds_package_only_outside_centos9() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (name, os_release, expect_hold) in [
+        ("ubuntu", "ID=ubuntu\nVERSION_ID=\"22.04\"\n", true),
+        ("centos9", "ID=\"centos\"\nVERSION_ID=\"9\"\n", false),
+        ("unquoted", "ID=centos\nVERSION_ID=9\n", false),
+        ("centos10", "ID=centos\nVERSION_ID=10\n", true),
+        ("other", "ID=rhel\nVERSION_ID=9\n", true),
+        ("unknown", "", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let live = root.join("usr/bin/sing-box");
+        let old = "#!/bin/sh\necho old-with_v2ray_api\n";
+        let new = "#!/bin/sh\necho new-with_v2ray_api\n";
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let os_release_path = root.join("etc/os-release");
+        std::fs::write(&os_release_path, os_release).unwrap();
+        let script = managed_install_fixture(root, new, "fixture helper")
+            .replace("/etc/os-release", os_release_path.to_str().unwrap());
+        std::fs::write(&live, old).unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let apt_log = root.join("apt.log");
+        let mocks = format!(
+            r#"
+            systemctl() {{
+                case "$*" in
+                    'is-active --quiet caddy-vlessws') return 3 ;;
+                    'is-active --quiet sing-box') return 0 ;;
+                    'restart sing-box') return 0 ;;
+                    'start sing-box') return 0 ;;
+                    *) return 1 ;;
+                esac
+            }}
+            apt-mark() {{ printf '%s\n' "$*" >> '{}'; return 0; }}
+            "#,
+            apt_log.display(),
+        );
+        let output = std::process::Command::new("bash")
+            .args(["-c", &format!("{mocks}\n{script}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let calls = std::fs::read_to_string(&apt_log).unwrap_or_default();
+        assert_eq!(
+            calls.trim() == "hold sing-box",
+            expect_hold,
+            "{name}: {calls:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), new);
+    }
+}
+
+#[test]
+fn centos9_shell_fragments_are_valid_posix_shell() {
+    let scripts = [
+        ("setup", sing_box_setup_script(Some(22))),
+        (
+            "artifacts",
+            install_managed_artifacts_script(
+                "/var/tmp/vpnctl-singbox-stage.Ab123x",
+                "sb-fixture-digest",
+                "sh-fixture-digest",
+            ),
+        ),
+        ("tls", SING_BOX_TLS_PROVISION_SCRIPT.to_string()),
+        ("tail", SING_BOX_SETUP_SCRIPT_TAIL.to_string()),
+    ];
+    for (name, script) in scripts {
+        let output = std::process::Command::new("sh")
+            .args(["-n", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
