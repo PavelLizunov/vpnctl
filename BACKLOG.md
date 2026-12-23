@@ -2,16 +2,6 @@
 
 Deferred work items with enough context to pick up cold. Newest first.
 
-## Verify and roll out the reviewed Mobile runtime
-
-The source import is separate from deployment. Follow the
-[operations guide](scripts/mobile/README.md) and [selection policy](docs/specs/mobile-selection.md).
-Check rendered guard ordering with global and shared inbound rules, validate
-the release manifest and confirm the rollback path. Preserve the existing
-coordinated policies. Upgrade one entrance at a time in a maintenance window,
-verify service-account HTTPS and per-account uniqueness after each change,
-and record the installed revision before closing this item.
-
 ## Link an existing provider VPS in Admin
 
 Add **Link existing VPS** to verify the provider resource and exact address

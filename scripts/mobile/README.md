@@ -44,13 +44,13 @@ path also changes slot ordering. The repository monitor loads the sibling
 test fallback. The repository handoff additionally rejects optimized Python
 and execution outside its installed directory.
 
-Review of the import identified three corrections relative to the installed
+Review of the import identified three corrections relative to the original
 baseline. Global and shared inbound guards must run before account routes.
 An ambiguous guard after a routing decision stops rendering. Manual rollback
 also accepts a failed or inactive monitor, with the original block hook and an
 active sing-box still required. Bootstrap collects recent activity itself.
-These changes require a separate deployment. Before upgrading the base
-renderer, check the per-host rendered config and validate the new release
+Before upgrading the base renderer, check the per-host rendered config
+and validate the new release
 against its own reviewed manifest. The original handoff guard only accepts
 the original base release.
 
@@ -71,6 +71,30 @@ The base renderer consumes provisioned TLS and probe credentials, sing-box
 configuration and the catalog. A source checkout alone cannot regenerate them.
 The coordinator recognizes exactly three logical entry names. Update its
 inventory checks, matching capacity, endpoints and tests before adding another.
+
+## Verified deployment on 2026-12-23
+
+The Mobile coordinator and all three existing entrances were updated to
+`b5ff004428da0f3c7ba2ed96b556cc432a68d986`. This revision identifies the
+operational components, independently of the daemon build. The upgrade
+kept the coordinated policies and per-host renderer settings. No bootstrap
+or legacy monitor handoff was needed.
+
+On each entrance the old and new rendered configurations matched after
+normalizing rule order. Both passed sing-box validation. After each restart
+we checked the installed files and verified that resolve, private-address
+rejection and CIDR rejection precede the account routes in the running
+configuration. Service-account HTTPS checks included a 1 MiB transfer and
+matching exit addresses before and after the transfer. Reconciliation
+confirmed disjoint permissions and no blocked profiles. The admin report
+accounted for all assignments.
+
+The entrance release directory `/opt/kate-mobile/releases/mobile-b5ff0044/`
+holds the release manifest and the previous coordinated code in `previous/`.
+The controller's `/opt/mobile-distinct-v1/releases/b5ff0044/` contains the
+**pre-upgrade** coordinator backup. Use the coordinated rollback procedure
+below for this release. The previous renderer predates the shared guard fix.
+Verify rule ordering again after any restoration.
 
 ## Recovery
 
