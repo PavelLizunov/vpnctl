@@ -3,7 +3,9 @@ use maud::{Markup, html};
 use std::collections::HashSet;
 use vpnctl_core::{ProtocolId, Server, ServerId, User};
 
-use super::super::delivery_readiness::{primary_artifact, recipient_scope};
+use super::super::delivery_readiness::{
+    PrimaryArtifact, PrimaryArtifactKind, primary_artifact, recipient_scope,
+};
 use super::super::render::DEPLOY_SERVER_LIST_STYLE;
 use crate::AppState;
 use crate::handlers::admin::legacy::{qr_svg, share_link_card};
@@ -21,6 +23,7 @@ pub(crate) fn render_delivery_tab(
     deploy_evidence: &HashSet<ServerId>,
     public_base_configured: bool,
     has_renderable_applied_grants: bool,
+    device_url: Option<&str>,
     app_config_url_str: Option<&str>,
     sub_url_str: Option<&str>,
     sub_token: Option<&str>,
@@ -36,7 +39,14 @@ pub(crate) fn render_delivery_tab(
     names: &crate::handlers::admin::helpers::ServerNames,
     lang: Locale,
 ) -> Markup {
-    let primary = primary_artifact(app_config_url_str, sub_url_str);
+    let primary = if has_renderable_applied_grants {
+        primary_artifact(app_config_url_str, sub_url_str)
+    } else {
+        device_url.map(|url| PrimaryArtifact {
+            kind: PrimaryArtifactKind::SingBoxTun,
+            url,
+        })
+    };
     let user_path = format!("/admin/users/{}", path_segment_encode(&user.id.0));
     let access_href = format!("{user_path}/access#server-access");
     let has_applied = servers.iter().any(|server| {
@@ -143,7 +153,7 @@ pub(crate) fn render_delivery_tab(
                 }
             } @else if !has_applied {
                 b { (crate::i18n::tr(lang, "Deployment is not confirmed.", "Готовность подписки не подтверждена.")) }
-            } @else if !has_renderable_applied_grants {
+            } @else if !has_renderable_applied_grants && device_url.is_none() {
                 div style="margin-top: 8px; font-family: var(--serif); font-size: 13px; line-height: 1.6; color: var(--ink);" {
                     b { (crate::i18n::tr(lang, "No renderable protocol is delivered on an applied node yet.", "Подписка пока пуста.")) }
                     " "
@@ -310,6 +320,15 @@ pub(crate) fn render_delivery_tab(
                     " · " (crate::i18n::tr(lang, "LAN-only fallback", "только для локальной сети"))
                 }
             }
+        }
+        @if has_renderable_applied_grants && let Some(url) = device_url && !recipient_scope(url).blocks_copy() {
+            div.ed-art-eyebrow { (PrimaryArtifactKind::SingBoxTun.label(lang)) }
+            (share_link_card(url, &html! {
+                (PrimaryArtifactKind::SingBoxTun.note(lang))
+                @if let Some(hint) = recipient_scope(url).hint(lang, public_base_configured) {
+                    " " (hint)
+                }
+            }, lang))
         }
         @if let Some(url) = mihomo_sub_url_str {
             div style="margin: 20px 0; padding: 16px; border: 1px solid var(--rule); background: var(--paper-2);" {

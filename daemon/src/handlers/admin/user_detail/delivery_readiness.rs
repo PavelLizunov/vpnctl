@@ -10,6 +10,7 @@ use crate::i18n::{Locale, tr};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrimaryArtifactKind {
     Subscription,
+    SingBoxTun,
     AppConfig,
 }
 
@@ -27,6 +28,11 @@ impl PrimaryArtifactKind {
                 "Hiddify / sing-box subscription",
                 "Подписка Hiddify / sing-box",
             ),
+            Self::SingBoxTun => tr(
+                lang,
+                "Hysteria2 VPN for sing-box 1.13+",
+                "VPN Hysteria2 для sing-box 1.13+",
+            ),
             Self::AppConfig => tr(lang, "VPNRouter app config", "Конфиг приложения VPNRouter"),
         }
     }
@@ -37,6 +43,11 @@ impl PrimaryArtifactKind {
                 lang,
                 "One URL for the subscription flow. It contains the servers and protocols the subscription currently exposes; review the per-server links below for anything missing. Other clients stay available.",
                 "Один URL для подписки. Он содержит серверы и протоколы, которые подписка отдаёт сейчас; если чего-то не хватает, смотри ссылки по серверам ниже. Другие клиенты остаются доступны.",
+            ),
+            Self::SingBoxTun => tr(
+                lang,
+                "Import this personal URL as a remote profile in sing-box. Turn on the VPN and choose a server in the proxy group. Only direct Hysteria2 servers are included.",
+                "Добавьте эту личную ссылку в sing-box как удалённый профиль. Включите VPN и выберите сервер в группе proxy. Здесь доступны только прямые подключения Hysteria2.",
             ),
             Self::AppConfig => tr(
                 lang,
