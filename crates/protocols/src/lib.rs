@@ -26,7 +26,7 @@ pub use amneziawg::{
 };
 pub use anytls::{ANYTLS_PORT, AnyTls};
 pub use dnstt::Dnstt;
-pub use hysteria2::Hysteria2;
+pub use hysteria2::{HYSTERIA2_PORT, Hysteria2, hysteria2_public_port};
 pub use mieru::{MIERU_PORT, Mieru};
 pub use naive::{NAIVE_PORT, Naive};
 pub use shadowsocks2022::{SS_2022_PORT, Shadowsocks2022};

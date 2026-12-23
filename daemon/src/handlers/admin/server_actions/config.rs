@@ -353,32 +353,51 @@ pub(crate) async fn server_set_quic_tls_config(
         Ok(None) => return not_found(&format!("no such server '{server_id}'")),
         Err(e) => return internal_error(anyhow::Error::new(e)),
     };
-    if !server
-        .enabled_protocols
-        .iter()
-        .any(|p| matches!(p.0.as_str(), "tuic-v5" | "hysteria2"))
-    {
+    let hysteria2_enabled = server.enabled_protocols.iter().any(|p| p.0 == "hysteria2");
+    if !hysteria2_enabled && !server.enabled_protocols.iter().any(|p| p.0 == "tuic-v5") {
         return bad_request("TUIC or Hysteria2 is not enabled on this server");
     }
 
-    let sni_raw = form_field(&body, "server_name").unwrap_or_default();
-    let sni = sni_raw.trim();
-    if !sni.is_empty() && !vpnctl_protocols::is_valid_reality_sni(sni) {
+    let sni_raw = form_field(&body, "server_name");
+    let sni = sni_raw.as_deref().map(str::trim);
+    if sni.is_some_and(|name| !name.is_empty() && !vpnctl_protocols::is_valid_reality_sni(name)) {
         return bad_request("invalid QUIC TLS server_name (expected a hostname)");
     }
+    let port_raw = form_field(&body, "hysteria2_public_port");
+    if port_raw.is_some() && !hysteria2_enabled {
+        return bad_request("Hysteria2 is not enabled on this server");
+    }
+    let Ok(public_port) = port_raw
+        .as_deref()
+        .map(vpnctl_protocols::hysteria2_public_port)
+        .transpose()
+    else {
+        return bad_request("invalid Hysteria2 public port (expected 1..=65535)");
+    };
 
     let candidate = match state.inv.list_server_secrets(&sid).await {
         Ok(s) => s,
         Err(e) => return internal_error(anyhow::Error::new(e)),
     };
     let mut values = Vec::new();
-    if !sni.is_empty() || candidate.contains_key("tls.server_name") {
+    let mut remove = Vec::new();
+    if let Some(sni) = sni
+        && (!sni.is_empty() || candidate.contains_key("tls.server_name"))
+    {
         values.push(("tls.server_name", sni));
     }
-    if !values.is_empty()
+    let port_setting = public_port
+        .filter(|&port| port != vpnctl_protocols::HYSTERIA2_PORT)
+        .map(|port| port.to_string());
+    if let Some(port) = &port_setting {
+        values.push(("hysteria2.public_port", port.as_str()));
+    } else if public_port.is_some() {
+        remove.push("hysteria2.public_port");
+    }
+    if (!values.is_empty() || !remove.is_empty())
         && let Err(e) = state
             .inv
-            .set_server_secrets_audited(&sid, "admin", "server.quic_tls.set", &values)
+            .update_server_secrets_audited(&sid, "admin", "server.quic_tls.set", &values, &remove)
             .await
     {
         return internal_error(anyhow::Error::new(e));

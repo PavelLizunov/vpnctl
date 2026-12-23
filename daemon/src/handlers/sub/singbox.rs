@@ -9,6 +9,7 @@ use crate::app::AppState;
 enum Compatibility {
     Legacy,
     Stock,
+    Device,
     Mihomo,
 }
 
@@ -38,6 +39,41 @@ fn sing_box_supports_quic_pinning(user_agent: Option<&str>, explicit_native: boo
         }
         _ => explicit_native,
     }
+}
+
+/// Use the actual subscription renderer for the Delivery card, including
+/// visibility, individual protocol denials, pinning and live suppression.
+pub(crate) async fn has_device_routes(state: &AppState, user: &User) -> bool {
+    matches!(
+        render_device_profile(state, user, None).await,
+        Ok((_, config)) if config["route"]["final"] == "proxy"
+    )
+}
+
+pub(super) async fn render_device_profile(
+    state: &AppState,
+    user: &User,
+    user_agent: Option<&str>,
+) -> Result<(UserId, Value), SubError> {
+    let (uid, mut config) = render_singbox_with(
+        state,
+        user,
+        Compatibility::Device,
+        sing_box_supports_quic_pinning(user_agent, true),
+        state.current_subscription_callsigns,
+    )
+    .await?;
+    if config["route"]["final"] != "proxy" {
+        // A refresh after revocation must not leave the old credentials in use
+        // or silently send requests through a direct outbound.
+        config = json!({"route": {"rules": [{"action": "reject"}]}});
+    }
+    config["log"] = json!({"disabled": true});
+    config["inbounds"] = json!([{
+        "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+        "mtu": 1500, "auto_route": true, "strict_route": true
+    }]);
+    Ok((uid, config))
 }
 
 pub(super) async fn render_singbox_for_mihomo(
@@ -79,6 +115,26 @@ async fn render_singbox_with(
         .await
         .map_err(|e| SubError::Internal(format!("inventory: {e}")))?;
 
+    let applied = if matches!(compatibility, Compatibility::Device) {
+        let ids = servers.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        let mut deployed = state
+            .inv
+            .servers_deployed_since_grant(&user.id)
+            .await
+            .map_err(|e| SubError::Internal(format!("deployment history: {e}")))?;
+        for pending in state
+            .inv
+            .servers_pending_deploy_for_user(&user.id, &ids)
+            .await
+            .map_err(|e| SubError::Internal(format!("pending deployments: {e}")))?
+        {
+            deployed.remove(&pending);
+        }
+        Some(deployed)
+    } else {
+        None
+    };
+
     let mut rendered = Vec::new();
     let mut detours: std::collections::HashMap<ServerId, Option<ServerId>> =
         std::collections::HashMap::new();
@@ -89,6 +145,12 @@ async fn render_singbox_with(
             .client_detour_via(&server.id)
             .await
             .map_err(|e| SubError::Internal(format!("inventory: {e}")))?;
+        if applied
+            .as_ref()
+            .is_some_and(|ids| detour.is_some() || !ids.contains(&server.id))
+        {
+            continue;
+        }
         if detour.is_none()
             && state
                 .inv
@@ -152,6 +214,9 @@ async fn render_singbox_with(
             let compatible = match compatibility {
                 Compatibility::Legacy => proto.appears_in_sing_box_sub(),
                 Compatibility::Stock => proto.appears_in_stock_sing_box_sub(),
+                Compatibility::Device => {
+                    pid.0 == "hysteria2" && proto.appears_in_stock_sing_box_sub()
+                }
                 Compatibility::Mihomo => {
                     matches!(pid.0.as_str(), "vless+reality" | "vless+grpc" | "vless-ws")
                         || (fingerprint.is_some()

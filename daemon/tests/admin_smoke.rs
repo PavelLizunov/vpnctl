@@ -13,6 +13,8 @@ mod dashboard_path;
 mod deploy_actions;
 #[path = "admin_smoke/grants.rs"]
 mod grants;
+#[path = "admin_smoke/hysteria2_device.rs"]
+mod hysteria2_device;
 #[path = "admin_smoke/icon_fixtures.rs"]
 mod icon_fixtures;
 #[path = "admin_smoke/monitoring.rs"]
