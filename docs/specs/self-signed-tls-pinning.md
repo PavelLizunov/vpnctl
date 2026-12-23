@@ -39,8 +39,9 @@ remains stateless and uses existing inventory fields.
   server identity, including on same-address hosts and client detours.
 - Hysteria2 and TUIC use pinned subscriptions. Generic URI exports omit both
   protocols because URI importers can ignore a pin or lack a compatible pin
-  parameter. App-config keeps NaiveProxy routes and omits the URI pairing tag
-  when no Hysteria2 URI can be delivered.
+  parameter. [VPNRouter app-config](hysteria2-vpnrouter.md) adds direct
+  Hysteria2 routes only for clients advertising `hy2-spki-v1`. Existing
+  NaiveProxy routes remain unchanged.
 
 ## Verification
 
