@@ -2,27 +2,27 @@
 set -euo pipefail
 
 FORCE_BUILD="${FORCE_BUILD:-0}"
-VERSION="1.14.7-vpnctl.1"
+VERSION="1.14.10-vpnctl.2"
 TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="${OUT:-${HERE}/sing-box-${VERSION}-${TARGET_ARCH}}"
-SOURCE_REV="12e8aa8e90add2b2cbbf6eb5a4667bf9ffabce58"
+SOURCE_REV="fb52f9a067a0989d941ddb1281fa58da9bad149e"
 SOURCE_URL="https://github.com/PavelLizunov/sing-box-vpnctl.git"
 
 case "$TARGET_ARCH" in
     x86_64|amd64)
         ASSET="sing-box-${VERSION}-linux-amd64.tar.gz"
-        EXPECTED_SHA="d806b49984a2e889a067cfc586bc3fdbcfbbc1a4811209c6872ce769c20f5a67"
+        EXPECTED_SHA="c4af41501f155d889cc4cd229bdad2d452a8fce504254448c495f0e553534e12"
         GOARCH="amd64"
         ;;
     aarch64|arm64)
         ASSET="sing-box-${VERSION}-linux-arm64.tar.gz"
-        EXPECTED_SHA="24d2c7926c4fbeb21aef69ca0d8de7c3ce4313a0400306fbe614f2d742e235e8"
+        EXPECTED_SHA="f5d65dbbfa96b2e92bfb692894bbdd0af9ff4dae20fc80a069e56bbf3a6b60c7"
         GOARCH="arm64"
         ;;
     armv7*|armhf)
         ASSET="sing-box-${VERSION}-linux-armv7.tar.gz"
-        EXPECTED_SHA="6811da844fb3044cbf5683c48154b4bc2cd0514c79933a14930b5c0d13ec7f6c"
+        EXPECTED_SHA="369875974420238fe3b0934b01dd6ecec1e6377798423cc870b854783608fa9c"
         GOARCH="arm"
         export GOARM=7
         ;;
@@ -56,7 +56,7 @@ verify_or_skip_exec() {
             return 1
         fi
         tags=$(sed -n 's/^Tags: //p' <<<"$version_output")
-        for feature in with_v2ray_api with_trusttunnel with_mieru with_soar with_connectudp; do
+        for feature in with_v2ray_api http2legacy with_trusttunnel with_mieru with_soar with_connectudp; do
             if ! grep -Fxq "$feature" < <(tr ',' '\n' <<<"$tags"); then
                 echo "managed sing-box lacks required build tag $feature" >&2
                 return 1
@@ -87,7 +87,7 @@ fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_v2ray_api,badlinkname,tfogo_checklinkname0,with_xhttp,with_awg,with_turnrelay,with_trusttunnel,with_mieru,with_soar,with_connectudp"
+TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_v2ray_api,http2legacy,badlinkname,tfogo_checklinkname0,with_xhttp,with_awg,with_turnrelay,with_trusttunnel,with_mieru,with_soar,with_connectudp"
 
 git -C "$WORK" init -q
 git -C "$WORK" fetch --depth 1 "$SOURCE_URL" "$SOURCE_REV"
@@ -95,6 +95,7 @@ git -C "$WORK" checkout --quiet --detach FETCH_HEAD
 test "$(git -C "$WORK" rev-parse HEAD)" = "$SOURCE_REV"
 OUT="$(realpath -m "$OUT")"
 cd "$WORK"
+export GOTOOLCHAIN=go1.26.12
 CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -mod=readonly -trimpath -buildvcs=true \
   -tags "$TAGS" \
   -ldflags "-s -w -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=${VERSION}+${SOURCE_REV:0:8}" \
