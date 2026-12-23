@@ -6,8 +6,10 @@ The Mobile ingress monitor publishes a small public JSON status on the ingress
 node. The daemon reads it only through the existing bounded SSH command
 (`head -c 65537`, 64 KiB limit) and shows the result only in the live dashboard
 hop column. This change adds internal parsing and rendering for the monitor's
-balanced format. It adds no public API and no new operator action. The monitor
-writer itself is operational work outside this repository.
+balanced format. It adds no public API and no new operator action. The [monitor and coordinator](../../scripts/mobile/README.md)
+are separately deployed operational components. The [selection contract](mobile-selection.md)
+governs per-account ownership. Aggregates cannot prove that a given account has
+distinct exits across entrances.
 
 The cached report holds only public display names and aggregate counts. Route
 tags, protocol types, account identifiers, keys and subscription data are never

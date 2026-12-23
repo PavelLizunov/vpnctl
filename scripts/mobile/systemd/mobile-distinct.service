@@ -1,0 +1,17 @@
+[Unit]
+Description=Validate exclusive egress assignments across Mobile entrances
+After=network-online.target vpnctld.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=user
+RuntimeDirectory=mobile-distinct
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+TimeoutStartSec=75
+ExecStart=/usr/bin/python3 -B /opt/mobile-distinct-v1/coordinator.py sync

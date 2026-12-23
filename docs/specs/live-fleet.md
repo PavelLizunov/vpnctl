@@ -27,6 +27,10 @@ Only current, matching end-to-end evidence can confirm a route.
 - Rollback restores the previous dashboard binary and assets. No migration.
 
 ## Mobile ingress evidence
+
+See [Mobile selection](mobile-selection.md) for cross-entrance ownership and
+[Mobile egress distribution](mobile-egress-distribution.md) for the report.
+
 Only for display callsigns ending in " Mobile", the existing scheduled poller
 may also read the monitor's bounded status.json via the same pinned transport.
 No remote read on dashboard refresh. Cache only the checked time, active exit

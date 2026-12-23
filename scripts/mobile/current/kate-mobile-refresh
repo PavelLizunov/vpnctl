@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+umask 077
+base=$(mktemp /run/kate-mobile/base.XXXXXXXX)
+next=$(mktemp /run/kate-mobile/config.XXXXXXXX)
+trap 'rm -f -- "$base" "$next"' EXIT
+/usr/bin/sing-box -D /var/lib/sing-box -C /etc/sing-box merge "$base" >/dev/null 2>&1
+/opt/kate-mobile/current/kate-node.py render "$next" "$base"
+/usr/bin/sing-box -D /var/lib/sing-box -c "$next" check
+mv -fT -- "$next" /run/kate-mobile/config.json

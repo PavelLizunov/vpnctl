@@ -86,6 +86,8 @@ jobs:
           sudo apt-get install -y zstd sqlite3
           bash -n scripts/vpnctl-backup.sh scripts/tests/test_vpnctl_backup.sh
           bash scripts/tests/test_vpnctl_backup.sh
+      - name: Mobile exit policy and failover tests
+        run: scripts/mobile/test
       - name: script and docs regression tests
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - run: |
