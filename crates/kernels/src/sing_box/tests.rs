@@ -886,9 +886,10 @@ fn setup_script_retains_install_log_and_logrotate_steps() {
 fn sing_box_setup_script_gates_install_on_min_version() {
     let s = SING_BOX_SETUP_SCRIPT.as_str();
     assert!(
-            s.contains(r#"[ "$(dpkg-query -W -f='${Status}' sing-box 2>/dev/null || true)" != "install ok installed" ]"#),
-            "gate must require exact dpkg-query status 'install ok installed' for sing-box: {s}"
-        );
+        s.contains(r#"SB_STATUS=$(dpkg-query -W -f='${Status}' sing-box 2>/dev/null || true)"#)
+            && s.contains(r#"[ "$SB_STATUS" != "install ok installed" ] && [ "$SB_STATUS" != "hold ok installed" ]"#),
+        "only fully installed packages, including the managed hold, qualify for the binary check"
+    );
     assert!(
         s.contains("[ ! -x /usr/bin/sing-box ]"),
         "gate must check for /usr/bin/sing-box executable: {s}"
@@ -1034,6 +1035,20 @@ fn sing_box_setup_script_gate_evaluation() {
         "SKIPPED",
         "installed package above min version must skip apt"
     );
+
+    assert_eq!(
+        run_gate("hold ok installed", true, SING_BOX_VPNCTL_VERSION),
+        "SKIPPED",
+        "redeploy of our managed build must not run apt"
+    );
+    for (status, exists, version) in [
+        ("hold ok installed", true, "1.13.7"),
+        ("hold ok installed", false, ""),
+        ("hold ok half-installed", true, "1.15.0"),
+        ("hold reinstreq installed", true, "1.15.0"),
+    ] {
+        assert_eq!(run_gate(status, exists, version), "TRIGGERED");
+    }
 
     assert_eq!(
         run_gate("", true, "1.15.0"),

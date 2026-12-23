@@ -324,6 +324,20 @@ pub(crate) async fn user_detail_render(
             || amnezia_files
                 .iter()
                 .any(|(sid, _, ready)| *ready && renderable_on_applied(sid)));
+    let device_url = if tab == UserTab::Delivery
+        && delivery_history_known
+        && !user.disabled
+        && let Some(url) = mihomo_sub_url_str.as_deref()
+        && direct_link_servers.iter().any(|server| {
+            renderable_on_applied(&server.id)
+                && server.enabled_protocols.iter().any(|p| p.0 == "hysteria2")
+        })
+        && crate::handlers::sub::has_device_routes(&state, &user).await
+    {
+        Some(format!("{url}?format=sing-box-tun"))
+    } else {
+        None
+    };
     let mut chain_route_labels = Vec::with_capacity(chain_routes.len());
     for (target, entry) in &chain_routes {
         let target_name = state
@@ -611,6 +625,7 @@ pub(crate) async fn user_detail_render(
                 &deploy_evidence,
                 public_base_configured,
                 has_renderable_applied_grants,
+                device_url.as_deref(),
                 app_config_url_str.as_deref(),
                 flow_a_sub_url_str.as_deref(),
                 sub_token.as_deref(),

@@ -229,7 +229,10 @@ pub(super) static SING_BOX_SETUP_SCRIPT: std::sync::LazyLock<String> = std::sync
     if [ "$PLATFORM" = centos9 ]; then
         floor="{min}"
 {preflight}    else
-        if [ "$(dpkg-query -W -f='${{Status}}' sing-box 2>/dev/null || true)" != "install ok installed" ]; then
+        # Managed artifact installation holds this package. A normal user grant
+        # must not trigger APT again just because the selection is now "hold".
+        SB_STATUS=$(dpkg-query -W -f='${{Status}}' sing-box 2>/dev/null || true)
+        if [ "$SB_STATUS" != "install ok installed" ] && [ "$SB_STATUS" != "hold ok installed" ]; then
             NEED=1
         elif [ ! -x /usr/bin/sing-box ]; then
             NEED=1

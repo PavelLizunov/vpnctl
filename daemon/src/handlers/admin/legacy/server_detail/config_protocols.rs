@@ -263,8 +263,13 @@ pub(crate) fn server_detail_quic_tls_section(
         return html! {};
     }
     let sid_enc = path_segment_encode(&server.id.0);
+    let hysteria2_enabled = server.enabled_protocols.iter().any(|p| p.0 == "hysteria2");
     let server_name = server_secrets
         .get("tls.server_name")
+        .map(String::as_str)
+        .unwrap_or("");
+    let public_port = server_secrets
+        .get("hysteria2.public_port")
         .map(String::as_str)
         .unwrap_or("");
     html! {
@@ -279,6 +284,11 @@ pub(crate) fn server_detail_quic_tls_section(
             (tr(lang,
                 "Clients receive the updated SNI when they refresh their subscription. Leave blank to clear.",
                 "Клиенты получат обновлённый SNI при обновлении подписки. Оставь пустым, чтобы очистить."))
+            @if hysteria2_enabled {
+                (tr(lang,
+                    " If your provider forwards another UDP port to port 8444 on this server, enter the external port below. Refresh the subscription to apply it.",
+                    " Если провайдер перенаправляет другой UDP-порт на порт 8444 этого сервера, укажи внешний порт ниже. Для подключения достаточно обновить подписку."))
+            }
         }
         form.ed-form method="post"
              action=(format!("/admin/servers/{sid_enc}/quic-tls-config")) {
@@ -292,11 +302,27 @@ pub(crate) fn server_detail_quic_tls_section(
                           placeholder="ozon.ru"
                           title=(tr(lang, "Optional hostname emitted as tls.server_name for pinned TUIC/Hysteria2 clients.", "Опциональное имя хоста, передаваемое как tls.server_name для клиентов TUIC/Hysteria2."));
                 }
+                @if hysteria2_enabled {
+                    div.ed-form-row {
+                        label.ed-form-label for="quic-tls-hysteria2-public-port" {
+                            (tr(lang, "Hysteria2 external UDP port", "Внешний UDP-порт Hysteria2"))
+                        }
+                        input.ed-field id="quic-tls-hysteria2-public-port" type="text" name="hysteria2_public_port" inputmode="numeric" pattern="[0-9]+"
+                              value=(public_port)
+                              placeholder="8444"
+                              title=(tr(lang, "Leave blank to use UDP port 8444.", "Оставь поле пустым, чтобы использовать порт 8444."));
+                    }
+                }
             }
             div.ed-form-actions {
                 button.ed-btn-primary type="submit"
-                       title=(tr(lang, "Save QUIC TLS SNI", "Сохранить QUIC TLS SNI")) {
-                    (icon("save")) (tr(lang, "save QUIC TLS SNI", "сохранить QUIC TLS SNI"))
+                       title=(tr(lang, "Save QUIC settings", "Сохранить настройки QUIC")) {
+                    (icon("save"))
+                    @if hysteria2_enabled {
+                        (tr(lang, "save QUIC TLS SNI and port", "сохранить QUIC TLS SNI и порт"))
+                    } @else {
+                        (tr(lang, "save QUIC TLS SNI", "сохранить QUIC TLS SNI"))
+                    }
                 }
             }
         }

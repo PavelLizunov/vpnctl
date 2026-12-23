@@ -329,6 +329,30 @@ pub(crate) async fn run(
         }
 
         ServerCmd::Secret { server, key, value } => {
+            if key == "hysteria2.public_port" {
+                let port = vpnctl_protocols::hysteria2_public_port(&value)?;
+                let sid = ServerId(server.clone());
+                if port == vpnctl_protocols::HYSTERIA2_PORT {
+                    inv.update_server_secrets_audited(
+                        &sid,
+                        "cli",
+                        "server.quic_tls.set",
+                        &[],
+                        &[&key],
+                    )
+                    .await?;
+                } else {
+                    inv.set_server_secrets_audited(
+                        &sid,
+                        "cli",
+                        "server.quic_tls.set",
+                        &[(&key, &port.to_string())],
+                    )
+                    .await?;
+                }
+                println!("set Hysteria2 public port on server '{server}'");
+                return Ok(());
+            }
             let value = if key.ends_with(".listen_port") {
                 let port = value.trim();
                 if !port.is_empty() && !matches!(port.parse::<u16>(), Ok(p) if p != 0) {
@@ -640,6 +664,45 @@ mod tests {
         };
         inv.add_server(&server).await.unwrap();
         inv
+    }
+
+    #[tokio::test]
+    async fn forwarded_port_cli_validates_resets_and_audits_only_changes() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("inv.db");
+        let inv = setup_test_server(&db_path).await;
+        let sid = ServerId("s1".into());
+        let key = "hysteria2.public_port";
+        let save = |value: &str| {
+            run(
+                ServerCmd::Secret {
+                    server: sid.0.clone(),
+                    key: key.into(),
+                    value: value.into(),
+                },
+                Some(db_path.clone()),
+                OutputFormat::Text,
+            )
+        };
+        let before = inv.recent_audit(20).await.unwrap().len();
+        save(" 23456 ").await.unwrap();
+        save("23456").await.unwrap();
+        assert!(save("65536").await.is_err());
+        assert_eq!(
+            inv.get_server_secret(&sid, key).await.unwrap().as_deref(),
+            Some("23456")
+        );
+        save("8444").await.unwrap();
+        save("").await.unwrap();
+        assert!(inv.get_server_secret(&sid, key).await.unwrap().is_none());
+        let audit = inv.recent_audit(20).await.unwrap();
+        assert_eq!(audit.len(), before + 2);
+        assert!(
+            audit[..2]
+                .iter()
+                .all(|row| row.action == "server.quic_tls.set")
+        );
+        assert!(!inv.server_pending_deploy(&sid).await.unwrap());
     }
 
     #[tokio::test]
