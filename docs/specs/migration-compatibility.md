@@ -57,6 +57,8 @@ Behavior rules:
 - Fresh Hysteria2 and TUIC routes require observed TLS pins in supported
   native sing-box and Mihomo formats. Refresh or reimport a pinned subscription
   to receive the new settings. Generic URI exports omit these protocols.
+  [VPNRouter app-config](hysteria2-vpnrouter.md) also supports direct
+  Hysteria2 for clients advertising `hy2-spki-v1`.
   See [self-signed TLS pinning](self-signed-tls-pinning.md).
 - Disabled users and users with no usable routes get an empty config envelope.
   Empty sing-box responses route DNS and final traffic to the existing `block`

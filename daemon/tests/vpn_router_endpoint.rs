@@ -11,6 +11,8 @@ mod client_detour_capability;
 mod core_http;
 #[path = "vpn_router_endpoint/dnstt.rs"]
 mod dnstt;
+#[path = "vpn_router_endpoint/hysteria2_spki.rs"]
+mod hysteria2_spki;
 #[path = "vpn_router_endpoint/protocols.rs"]
 mod protocols;
 #[path = "vpn_router_endpoint/trusttunnel_mieru.rs"]
