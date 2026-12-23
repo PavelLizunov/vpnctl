@@ -48,6 +48,19 @@ pub(crate) struct MobileExits {
     pub checked_at: DateTime<Utc>,
     pub active: Option<String>,
     pub passed: Vec<String>,
+    pub distribution: Option<MobileDistribution>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MobileDistribution {
+    pub exits: Vec<MobileExitShare>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MobileExitShare {
+    pub name: String,
+    pub assigned: u64,
+    pub connected: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -779,6 +792,7 @@ mod tests {
             checked_at: now - chrono::Duration::seconds(120),
             active: Some("Example".into()),
             passed: vec!["Example".into(), "Example".into()],
+            distribution: None,
         };
 
         cache.store_mobile_exits(&server, exits.clone());
@@ -803,6 +817,7 @@ mod tests {
                 checked_at: now + chrono::Duration::seconds(1),
                 active: Some("Example".into()),
                 passed: Vec::new(),
+                distribution: None,
             },
         );
         assert!(
@@ -823,6 +838,7 @@ mod tests {
                 checked_at: now,
                 active: Some("Example".into()),
                 passed: vec!["Example".into()],
+                distribution: None,
             },
         );
         assert!(cache.mobile_exits(&server, now).is_some());
@@ -832,6 +848,32 @@ mod tests {
         assert!(
             cache.get(&server.id).is_some(),
             "clearing Mobile evidence must keep the Clash snapshot"
+        );
+    }
+
+    #[test]
+    fn mobile_balanced_distribution_is_cached_only_while_fresh() {
+        let cache = SnapshotCache::new();
+        let server = mobile_server("mobile", "203.0.113.20");
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let exits = MobileExits {
+            checked_at: now,
+            active: None,
+            passed: vec!["Example".into()],
+            distribution: Some(MobileDistribution {
+                exits: vec![MobileExitShare {
+                    name: "Example".into(),
+                    assigned: 15,
+                    connected: Some(5),
+                }],
+            }),
+        };
+        cache.store_mobile_exits(&server, exits.clone());
+        assert_eq!(cache.mobile_exits(&server, now), Some(exits));
+        assert!(
+            cache
+                .mobile_exits(&server, now + chrono::Duration::seconds(121))
+                .is_none()
         );
     }
 }

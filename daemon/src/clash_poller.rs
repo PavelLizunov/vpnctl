@@ -1304,6 +1304,7 @@ mod tests {
             checked_at: now,
             active: Some("Example".into()),
             passed: vec!["Example".into()],
+            distribution: None,
         };
 
         persist_mobile(&inv, &cache, target, Ok(exits.clone())).await;
@@ -1342,6 +1343,7 @@ mod tests {
                 checked_at: now,
                 active: Some("Example".into()),
                 passed: vec!["Example".into()],
+                distribution: None,
             }),
         )
         .await;

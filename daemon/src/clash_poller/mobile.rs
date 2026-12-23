@@ -1,9 +1,11 @@
 //! Bounded reader for the public Mobile ingress monitor status.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::snapshot_cache::MobileExits;
+use crate::snapshot_cache::{MobileDistribution, MobileExitShare, MobileExits};
 
 // Read one sentinel byte so truncation cannot turn an oversized report into valid JSON.
 pub(super) const STATUS_COMMAND: &str = "head -c 65537 /run/kate-mobile-monitor/status.json";
@@ -46,6 +48,17 @@ struct RawRoute {
     #[serde(rename = "type")]
     protocol: String,
     passed: bool,
+    #[serde(default, deserialize_with = "present_u64")]
+    assigned: Option<u64>,
+    #[serde(default, deserialize_with = "present_u64")]
+    connected: Option<u64>,
+}
+
+fn present_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(Some)
 }
 
 pub(super) fn is_mobile_callsign(display_name: &str) -> bool {
@@ -83,6 +96,17 @@ pub(super) fn parse_status(raw: &str) -> Result<MobileExits, MobileStatusError> 
         .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
         .ok_or(MobileStatusError::Malformed)?;
     let routes = status.routes.ok_or(MobileStatusError::Malformed)?;
+    if status.active == "balanced" {
+        return parse_balanced(checked_at, routes);
+    }
+    parse_legacy(checked_at, &status.active, routes)
+}
+
+fn parse_legacy(
+    checked_at: DateTime<Utc>,
+    active_tag: &str,
+    routes: Vec<RawRoute>,
+) -> Result<MobileExits, MobileStatusError> {
     let mut passed = Vec::new();
     let mut active_name = None;
     let mut active_matches = 0usize;
@@ -90,13 +114,15 @@ pub(super) fn parse_status(raw: &str) -> Result<MobileExits, MobileStatusError> 
         if route.tag.trim().is_empty()
             || route.name.trim().is_empty()
             || route.protocol.trim().is_empty()
+            || route.assigned.is_some()
+            || route.connected.is_some()
         {
             return Err(MobileStatusError::Malformed);
         }
         if route.passed {
             passed.push(route.name.clone());
         }
-        if route.tag == status.active {
+        if route.tag == active_tag {
             active_matches += 1;
             active_name = route.passed.then_some(route.name);
         }
@@ -110,6 +136,92 @@ pub(super) fn parse_status(raw: &str) -> Result<MobileExits, MobileStatusError> 
         checked_at,
         active,
         passed,
+        distribution: None,
+    })
+}
+
+fn parse_balanced(
+    checked_at: DateTime<Utc>,
+    routes: Vec<RawRoute>,
+) -> Result<MobileExits, MobileStatusError> {
+    if routes.is_empty() {
+        return Err(MobileStatusError::Malformed);
+    }
+    let mut tags = HashSet::new();
+    let mut connected_known = None;
+    let mut exits: Vec<MobileExitShare> = Vec::new();
+    let mut passed = Vec::new();
+    let mut total_assigned = 0u64;
+    for route in routes {
+        if route.tag.trim().is_empty()
+            || route.name.trim().is_empty()
+            || route.protocol.trim().is_empty()
+        {
+            return Err(MobileStatusError::Malformed);
+        }
+        if !tags.insert(route.tag) {
+            return Err(MobileStatusError::Malformed);
+        }
+        let assigned = route.assigned.ok_or(MobileStatusError::Malformed)?;
+        let connected = route.connected;
+        let has_connected = connected.is_some();
+        match connected_known {
+            Some(previous) if previous != has_connected => {
+                return Err(MobileStatusError::Malformed);
+            }
+            None => connected_known = Some(has_connected),
+            _ => {}
+        }
+        if connected.is_some_and(|count| count > assigned) || (!route.passed && assigned != 0) {
+            return Err(MobileStatusError::Malformed);
+        }
+        if !route.passed {
+            continue;
+        }
+        // Keep route evidence even for standbys without assigned profiles.
+        passed.push(route.name.clone());
+        if assigned == 0 {
+            continue;
+        }
+        total_assigned = total_assigned
+            .checked_add(assigned)
+            .ok_or(MobileStatusError::Malformed)?;
+        let name = route.name;
+        if let Some(share) = exits.iter_mut().find(|share| share.name == name) {
+            share.assigned = share
+                .assigned
+                .checked_add(assigned)
+                .ok_or(MobileStatusError::Malformed)?;
+            share.connected = match (share.connected, connected) {
+                (Some(total), Some(current)) => Some(
+                    total
+                        .checked_add(current)
+                        .ok_or(MobileStatusError::Malformed)?,
+                ),
+                (None, None) => None,
+                _ => return Err(MobileStatusError::Malformed),
+            };
+        } else {
+            exits.push(MobileExitShare {
+                name,
+                assigned,
+                connected,
+            });
+        }
+    }
+    if passed.is_empty() {
+        return Err(MobileStatusError::Blocked);
+    }
+    exits.sort_by(|a, b| {
+        b.assigned
+            .cmp(&a.assigned)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(MobileExits {
+        checked_at,
+        active: None,
+        passed,
+        distribution: Some(MobileDistribution { exits }),
     })
 }
 
@@ -206,5 +318,121 @@ mod tests {
             " ".repeat(STATUS_MAX_BYTES)
         );
         assert_eq!(parse_status(&oversized), Err(MobileStatusError::TooLarge));
+    }
+
+    #[test]
+    fn balanced_report_aggregates_protocols_by_exit() {
+        let raw = r#"{"checked_at":1700000000,"active":"balanced","routes":[
+            {"tag":"a","name":"Exit One","type":"vless","passed":true,"assigned":12,"connected":4},
+            {"tag":"b","name":"Exit One","type":"trojan","passed":true,"assigned":3,"connected":1},
+            {"tag":"c","name":"Exit Two","type":"vless","passed":true,"assigned":5,"connected":0},
+            {"tag":"d","name":"Exit Three","type":"vless","passed":false,"assigned":0,"connected":0}
+        ]}"#;
+        let exits = parse_status(raw).unwrap();
+        assert_eq!(exits.active, None);
+        assert_eq!(
+            exits.passed,
+            vec![
+                "Exit One".to_string(),
+                "Exit One".to_string(),
+                "Exit Two".to_string()
+            ]
+        );
+        assert_eq!(
+            exits.distribution,
+            Some(MobileDistribution {
+                exits: vec![
+                    MobileExitShare {
+                        name: "Exit One".into(),
+                        assigned: 15,
+                        connected: Some(5),
+                    },
+                    MobileExitShare {
+                        name: "Exit Two".into(),
+                        assigned: 5,
+                        connected: Some(0),
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn balanced_report_distinguishes_unknown_connected_and_zero_assignments() {
+        let unknown = parse_status(
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[
+                {"tag":"a","name":"Exit One","type":"vless","passed":true,"assigned":7}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unknown.distribution,
+            Some(MobileDistribution {
+                exits: vec![MobileExitShare {
+                    name: "Exit One".into(),
+                    assigned: 7,
+                    connected: None,
+                }],
+            })
+        );
+
+        let zero = parse_status(
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[
+                {"tag":"a","name":"Exit One","type":"vless","passed":true,"assigned":0,"connected":0}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(zero.active, None);
+        assert_eq!(zero.passed, vec!["Exit One".to_string()]);
+        assert_eq!(
+            zero.distribution,
+            Some(MobileDistribution { exits: Vec::new() })
+        );
+    }
+
+    #[test]
+    fn balanced_report_without_a_passing_route_is_blocked() {
+        let raw = r#"{"checked_at":1700000000,"active":"balanced","routes":[
+            {"tag":"a","name":"Exit","type":"vless","passed":false,"assigned":0,"connected":0}
+        ]}"#;
+        assert_eq!(parse_status(raw), Err(MobileStatusError::Blocked));
+    }
+
+    #[test]
+    fn balanced_report_rejects_inconsistent_or_malformed_data() {
+        for raw in [
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[{"tag":"a","name":"Exit","type":"vless","passed":true}]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[{"tag":"a","name":"Exit","type":"vless","passed":true,"assigned":-1}]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[{"tag":"a","name":"Exit","type":"vless","passed":true,"assigned":null}]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[{"tag":"a","name":"Exit","type":"vless","passed":true,"assigned":1,"connected":null}]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[{"tag":"a","name":"Exit","type":"vless","passed":true,"assigned":1,"connected":2}]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[{"tag":"a","name":"Exit","type":"vless","passed":false,"assigned":1}]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[
+                {"tag":"a","name":"Exit","type":"vless","passed":true,"assigned":1,"connected":1},
+                {"tag":"a","name":"Other","type":"vless","passed":true,"assigned":1,"connected":1}
+            ]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[
+                {"tag":"a","name":"Exit","type":"vless","passed":true,"assigned":1,"connected":1},
+                {"tag":"b","name":"Other","type":"vless","passed":true,"assigned":1}
+            ]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[
+                {"tag":"a","name":"Exit","type":"vless","passed":true,"assigned":18446744073709551615},
+                {"tag":"b","name":"Exit","type":"trojan","passed":true,"assigned":1}
+            ]}"#,
+            r#"{"checked_at":1700000000,"active":"balanced","routes":[
+                {"tag":"a","name":"First","type":"vless","passed":true,"assigned":18446744073709551615},
+                {"tag":"b","name":"Second","type":"trojan","passed":true,"assigned":1}
+            ]}"#,
+            r#"{"checked_at":1700000000,"active":"route-tag","routes":[
+                {"tag":"route-tag","name":"Exit","type":"vless","passed":true,"assigned":1}
+            ]}"#,
+        ] {
+            assert_eq!(
+                parse_status(raw),
+                Err(MobileStatusError::Malformed),
+                "{raw}"
+            );
+        }
     }
 }
