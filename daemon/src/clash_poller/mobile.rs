@@ -326,7 +326,7 @@ mod tests {
             {"tag":"a","name":"Exit One","type":"vless","passed":true,"assigned":12,"connected":4},
             {"tag":"b","name":"Exit One","type":"trojan","passed":true,"assigned":3,"connected":1},
             {"tag":"c","name":"Exit Two","type":"vless","passed":true,"assigned":5,"connected":0},
-            {"tag":"d","name":"Exit Three","type":"vless","passed":false,"assigned":0}
+            {"tag":"d","name":"Exit Three","type":"vless","passed":false,"assigned":0,"connected":0}
         ]}"#;
         let exits = parse_status(raw).unwrap();
         assert_eq!(exits.active, None);
