@@ -153,7 +153,7 @@ async fn render_singbox_with(
                 Compatibility::Legacy => proto.appears_in_sing_box_sub(),
                 Compatibility::Stock => proto.appears_in_stock_sing_box_sub(),
                 Compatibility::Mihomo => {
-                    pid.0 == "vless+reality"
+                    matches!(pid.0.as_str(), "vless+reality" | "vless+grpc" | "vless-ws")
                         || (fingerprint.is_some()
                             && (requires_pin || matches!(pid.0.as_str(), "trojan" | "anytls")))
                 }

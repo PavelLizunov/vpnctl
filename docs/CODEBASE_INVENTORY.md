@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 661 (419 prod / 242 test)
-- **Total Rust LOC:** 290,248 (158,185 prod / 132,063 test)
+- **Total Rust LOC:** 290,629 (158,263 prod / 132,366 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 177
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,883 (20) | 2,668 (9) | **11,551** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 19 tests | 6,114 (29) | 8,001 (19) | **14,115** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 104,641 (247) | 79,419 (118) | **184,060** |
-| **Total** | | | | **158,185 (419)** | **132,063 (242)** | **290,248** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 32 tests | 104,719 (247) | 79,722 (118) | **184,441** |
+| **Total** | | | | **158,263 (419)** | **132,366 (242)** | **290,629** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -47,6 +47,7 @@
 | `daemon/tests/admin_smoke/users.rs` | 1,814 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/tests/admin_smoke/dashboard.rs` | 1,727 | `daemon` | Test |
+| `daemon/tests/sub_endpoint/mihomo.rs` | 1,701 | `daemon` | Test |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,693 | `daemon` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
 | `daemon/src/node_probe_poller/alerts.rs` | 1,687 | `daemon` | Prod |
@@ -54,7 +55,6 @@
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
-| `daemon/src/handlers/suflyor_assistant_spec_tests.rs` | 1,561 | `daemon` | Test |
 
 ## Database Migrations (89)
 
