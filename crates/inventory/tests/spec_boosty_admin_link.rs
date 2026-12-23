@@ -313,6 +313,8 @@ async fn either_write_failure_rolls_back_admin_and_cli_transitions() {
     observe(&inv, &linked.id, 11, Some(42)).await;
     let before = audit(&inv).await;
 
+    // Reuse one SQLite schema cache when dropping and recreating the same trigger.
+    let mut ddl = pool.acquire().await.unwrap();
     for trigger in [
         "CREATE TRIGGER reject_change BEFORE INSERT ON audit_log
          WHEN NEW.action IN ('boosty.link', 'boosty.unlink')
@@ -320,7 +322,7 @@ async fn either_write_failure_rolls_back_admin_and_cli_transitions() {
         "CREATE TRIGGER reject_change BEFORE UPDATE ON users
          BEGIN SELECT RAISE(ABORT, 'user fixture failure'); END",
     ] {
-        sqlx::query(trigger).execute(&pool).await.unwrap();
+        sqlx::query(trigger).execute(&mut *ddl).await.unwrap();
 
         assert!(
             inv.set_boosty_admin_link(&free.id, None, Some(22))
@@ -343,7 +345,7 @@ async fn either_write_failure_rolls_back_admin_and_cli_transitions() {
         assert_eq!(audit(&inv).await, before);
 
         sqlx::query("DROP TRIGGER reject_change")
-            .execute(&pool)
+            .execute(&mut *ddl)
             .await
             .unwrap();
     }
