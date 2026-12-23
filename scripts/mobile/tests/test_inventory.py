@@ -13,6 +13,8 @@ class InventoryPolicy(unittest.TestCase):
     def test_policy_tracks_server_identity_and_replacement_state(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / 'fixture.db'
+            excluded = Path(work) / 'excluded.json'
+            self.enterContext(patch.object(c, 'EXCLUDED', excluded))
             with closing(sqlite3.connect(path)) as db, patch.object(c, 'INV', path.as_uri() + '?mode=ro'):
                 db.executescript("""
                     CREATE TABLE servers (
@@ -39,6 +41,19 @@ class InventoryPolicy(unittest.TestCase):
                 db.execute("UPDATE servers SET address='192.0.2.11', display_name='New' WHERE id='s'")
                 db.commit()
                 expect('New', '192.0.2.11', 'drain')
+                excluded.write_text('["s"]')
+                expect('New', '192.0.2.11', 'deny')
+                db.execute("UPDATE servers SET address='192.0.2.12', display_name='Renamed' WHERE id='s'")
+                db.commit()
+                expect('Renamed', '192.0.2.12', 'deny')
+                db.execute("UPDATE servers SET address='192.0.2.11', display_name='New' WHERE id='s'")
+                db.commit()
+                for bad in ('{', '{}', '[""]', '[null]', '[" s"]'):
+                    excluded.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        c.inventory()
+                excluded.write_text('[]')
+                expect('New', '192.0.2.11', 'drain')
                 db.execute("INSERT INTO serverscamp_replacements VALUES ('s', 1, 1)")
                 db.commit()
                 expect('New', '192.0.2.11', 'deny')
@@ -48,6 +63,10 @@ class InventoryPolicy(unittest.TestCase):
                 expect('New', '192.0.2.11', 'deny')
                 db.execute('UPDATE serverscamp_replacements SET active=0')
                 db.commit()
+                expect('New', '192.0.2.11', 'normal')
+                excluded.write_text('["s"]')
+                expect('New', '192.0.2.11', 'deny')
+                excluded.write_text('["other"]')
                 expect('New', '192.0.2.11', 'normal')
                 db.execute("UPDATE servers SET trusted_host_fingerprint=NULL WHERE id='s'")
                 db.commit()
