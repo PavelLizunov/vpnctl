@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+sh -n current/kate-mobile-refresh
+sh -n lab/run
+exec python3 -I -B -c '
+import sys, unittest
+sys.path[:0] = ["controller", "exclusive-v1", "current"]
+suite = unittest.defaultTestLoader.discover("tests")
+if not suite.countTestCases():
+    raise SystemExit("No Mobile tests collected")
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+raise SystemExit(not result.wasSuccessful())
+'
