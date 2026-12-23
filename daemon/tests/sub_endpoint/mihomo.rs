@@ -9,8 +9,11 @@ use tower::ServiceExt;
 
 use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
 use vpnctl_inventory::SqliteInventory;
+use vpnctl_inventory::sqlite::direct_ipv6::Profile;
 use vpnctl_kernels::SingBox;
-use vpnctl_protocols::{AnyTls, Hysteria2, Trojan, TuicV5, VlessReality, VlessXhttp, WireGuard};
+use vpnctl_protocols::{
+    AnyTls, Hysteria2, Trojan, TuicV5, VlessGrpc, VlessReality, VlessWs, VlessXhttp, WireGuard,
+};
 use vpnctld::router;
 
 async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteInventory) {
@@ -1395,4 +1398,314 @@ async fn legacy_endpoints_stay_unchanged() {
     assert!(json_val["outbounds"].is_array());
 
     assert_ne!(body1, body2);
+}
+
+async fn setup_vless_transport_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteInventory) {
+    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
+        .await
+        .unwrap();
+    let mut reg = Registry::new();
+    reg.register_kernel(Box::new(SingBox::new())).unwrap();
+    reg.register_protocol(Box::new(VlessReality::new()))
+        .unwrap();
+    reg.register_protocol(Box::new(VlessGrpc::new())).unwrap();
+    reg.register_protocol(Box::new(VlessWs::new())).unwrap();
+    reg.register_protocol(Box::new(VlessXhttp::new())).unwrap();
+
+    let server = Server {
+        id: ServerId("srv".into()),
+        address: "198.51.100.10".into(),
+        ssh_port: 22,
+        ssh_user: "root".into(),
+        kernels: vec![KernelId("sing-box".into())],
+        enabled_protocols: vec![
+            ProtocolId("vless+reality".into()),
+            ProtocolId("vless+grpc".into()),
+            ProtocolId("vless-ws".into()),
+            ProtocolId("vless+xhttp".into()),
+        ],
+        trusted_host_fingerprint: None,
+        hoster: "generic".into(),
+        jump_via: None,
+        usage_coefficient: 1.0,
+    };
+    inv.add_server(&server).await.unwrap();
+    let certificate = super::tls::pem("CERTIFICATE", super::tls::TLS_CERTIFICATE_DER);
+    let key = super::tls::pem("PRIVATE KEY", super::tls::TLS_KEY_DER);
+    for (key_name, value) in [
+        ("vless.public_key", "PUB_TEST"),
+        ("vless.short_id", "12345678"),
+        ("vlessgrpc.domain", "fixture.example.com"),
+        ("vlessgrpc.certificate", certificate.as_str()),
+        ("vlessgrpc.key", key.as_str()),
+        ("vlessws.domain", "ws.example.com"),
+        ("vlessws.path", "Ab3xKp"),
+        ("vlessxhttp.path", "secretpath"),
+    ] {
+        inv.set_server_secret(&server.id, key_name, value)
+            .await
+            .unwrap();
+    }
+
+    let user = User {
+        id: UserId("alice".into()),
+        uuid: "11111111-2222-3333-4444-555555555555".into(),
+        tuic_password: None,
+        wireguard_pubkey: None,
+        wireguard_private: None,
+        sub_token: None,
+        vpn_router_device_id: None,
+        disabled: false,
+    };
+    inv.add_user(&user).await.unwrap();
+    inv.grant(&user.id, &server.id).await.unwrap();
+    let token = inv
+        .get_user(&user.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .sub_token
+        .unwrap();
+    let (state, writer) = vpnctld::make_app_state_for_tests(inv.clone(), Arc::new(reg));
+    writer.abort();
+    (state, token, inv)
+}
+
+#[tokio::test]
+async fn permitted_tls_vless_grpc_and_ws_keep_exact_mihomo_fields() {
+    let dir = TempDir::new().unwrap();
+    let (state, token, inv) = setup_vless_transport_env(&dir).await;
+    let uri = format!("/api/v1/sub/{token}");
+    let (status, headers, body) = request_sub(state.clone(), &uri, Some("Mihomo/1.19.34")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "text/yaml");
+    let config: Value =
+        serde_saphyr::from_str(std::str::from_utf8(&body).unwrap()).expect("parse YAML");
+    let proxies = config["proxies"].as_array().unwrap();
+
+    let grpc = proxies
+        .iter()
+        .find(|proxy| proxy["name"] == "SRV VLESS gRPC ~alice")
+        .expect("permitted gRPC proxy");
+    assert_eq!(grpc["type"], "vless");
+    assert_eq!(grpc["server"], "fixture.example.com");
+    assert_eq!(grpc["port"], 8445);
+    assert_eq!(grpc["uuid"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(grpc["network"], "grpc");
+    assert_eq!(grpc["udp"], true);
+    assert_eq!(grpc["tls"], true);
+    assert_eq!(grpc["servername"], "fixture.example.com");
+    assert_eq!(grpc["alpn"], json!(["h2"]));
+    assert_eq!(grpc["skip-cert-verify"], false);
+    assert_eq!(grpc["grpc-opts"]["grpc-service-name"], "vpnctl");
+    assert!(grpc.get("reality-opts").is_none());
+    assert!(grpc.get("client-fingerprint").is_none());
+
+    let ws = proxies
+        .iter()
+        .find(|proxy| proxy["name"] == "SRV VLESS-WS ~alice")
+        .expect("permitted WebSocket proxy");
+    assert_eq!(ws["type"], "vless");
+    assert_eq!(ws["server"], "ws.example.com");
+    assert_eq!(ws["port"], 8443);
+    assert_eq!(ws["uuid"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(ws["network"], "ws");
+    assert_eq!(ws["udp"], true);
+    assert_eq!(ws["tls"], true);
+    assert_eq!(ws["servername"], "ws.example.com");
+    assert_eq!(ws["client-fingerprint"], "chrome");
+    assert_eq!(ws["skip-cert-verify"], false);
+    assert_eq!(ws["ws-opts"]["path"], "/Ab3xKp");
+    assert_eq!(ws["ws-opts"]["headers"]["Host"], "ws.example.com");
+    assert!(ws.get("reality-opts").is_none());
+    assert!(ws.get("flow").is_none());
+
+    let reality = proxies
+        .iter()
+        .find(|proxy| proxy["name"] == "SRV VLESS ~alice")
+        .expect("unchanged REALITY proxy");
+    assert_eq!(reality["server"], "198.51.100.10");
+    assert_eq!(reality["reality-opts"]["public-key"], "PUB_TEST");
+    assert!(!proxies.iter().any(|proxy| {
+        proxy["name"]
+            .as_str()
+            .is_some_and(|name| name.contains("XHTTP"))
+            || proxy["network"] == "xhttp"
+            || proxy.get("xhttp-opts").is_some()
+    }));
+    assert_eq!(proxies.len(), 3);
+
+    let group = &config["proxy-groups"][0];
+    assert_eq!(group["type"], "select");
+    let group_proxies = group["proxies"].as_array().unwrap();
+    for name in [
+        "SRV VLESS ~alice",
+        "SRV VLESS gRPC ~alice",
+        "SRV VLESS-WS ~alice",
+    ] {
+        assert!(group_proxies.contains(&json!(name)), "missing {name}");
+    }
+
+    inv.set_server_protocol_hidden(
+        &ServerId("srv".into()),
+        &ProtocolId("vless-ws".into()),
+        true,
+    )
+    .await
+    .unwrap();
+    let (status, _, body) = request_sub(state, &uri, Some("Mihomo/1.19.34")).await;
+    assert_eq!(status, StatusCode::OK);
+    let config: Value =
+        serde_saphyr::from_str(std::str::from_utf8(&body).unwrap()).expect("parse YAML");
+    let proxies = config["proxies"].as_array().unwrap();
+    assert!(
+        !proxies
+            .iter()
+            .any(|proxy| proxy["name"] == "SRV VLESS-WS ~alice"),
+        "hidden WebSocket protocol must be absent"
+    );
+    assert!(
+        proxies
+            .iter()
+            .any(|proxy| proxy["name"] == "SRV VLESS gRPC ~alice"),
+        "visible gRPC protocol must remain"
+    );
+}
+
+#[tokio::test]
+async fn mihomo_direct_ipv6_grpc_preserves_tls_profile() {
+    let dir = TempDir::new().unwrap();
+    let (state, token, inv) = setup_vless_transport_env(&dir).await;
+    let sid = ServerId("srv".into());
+    let server = inv.get_server(&sid).await.unwrap().unwrap();
+    let secrets = inv.list_server_secrets(&sid).await.unwrap();
+    let revision = Profile::Grpc.revision(&server, None, &secrets);
+    assert!(
+        inv.set_direct_ipv6(
+            &sid,
+            Profile::Grpc,
+            &revision,
+            Some("2abc:abcd:1234::7".parse().unwrap()),
+        )
+        .await
+        .unwrap()
+    );
+
+    let (status, _, body) = request_sub(
+        state,
+        &format!("/api/v1/sub/{token}"),
+        Some("Mihomo/1.19.34"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let config: Value =
+        serde_saphyr::from_str(std::str::from_utf8(&body).unwrap()).expect("parse YAML");
+    let proxies = config["proxies"].as_array().unwrap();
+    let grpc = proxies
+        .iter()
+        .find(|proxy| proxy["name"] == "SRV VLESS gRPC ~alice")
+        .expect("original gRPC proxy");
+    let ipv6 = proxies
+        .iter()
+        .find(|proxy| proxy["name"] == "SRV IPv6 VLESS gRPC ~alice")
+        .expect("direct gRPC IPv6 alternate");
+    assert_eq!(ipv6["server"], "2abc:abcd:1234::7");
+    assert_eq!(ipv6["port"], grpc["port"]);
+    assert_eq!(ipv6["uuid"], grpc["uuid"]);
+    assert_eq!(ipv6["network"], "grpc");
+    assert_eq!(ipv6["grpc-opts"], grpc["grpc-opts"]);
+    assert_eq!(ipv6["servername"], grpc["servername"]);
+    assert_eq!(ipv6["alpn"], grpc["alpn"]);
+    assert_eq!(ipv6["skip-cert-verify"], false);
+    assert!(ipv6.get("dialer-proxy").is_none());
+    assert!(
+        config["proxy-groups"][0]["proxies"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("SRV IPv6 VLESS gRPC ~alice"))
+    );
+}
+
+#[tokio::test]
+async fn mihomo_grpc_and_ws_chains_use_dialer_proxy_and_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let (state, token, inv) = setup_vless_transport_env(&dir).await;
+    let certificate = super::tls::pem("CERTIFICATE", super::tls::TLS_CERTIFICATE_DER);
+    let key = super::tls::pem("PRIVATE KEY", super::tls::TLS_KEY_DER);
+    let target = Server {
+        id: ServerId("target".into()),
+        address: "198.51.100.20".into(),
+        ssh_port: 22,
+        ssh_user: "root".into(),
+        kernels: vec![KernelId("sing-box".into())],
+        enabled_protocols: vec![
+            ProtocolId("vless+grpc".into()),
+            ProtocolId("vless-ws".into()),
+        ],
+        trusted_host_fingerprint: None,
+        hoster: "generic".into(),
+        jump_via: None,
+        usage_coefficient: 1.0,
+    };
+    inv.add_server(&target).await.unwrap();
+    for (key_name, value) in [
+        ("vlessgrpc.domain", "fixture.example.com"),
+        ("vlessgrpc.certificate", certificate.as_str()),
+        ("vlessgrpc.key", key.as_str()),
+        ("vlessws.domain", "ws.example.com"),
+        ("vlessws.path", "TargetPath"),
+    ] {
+        inv.set_server_secret(&target.id, key_name, value)
+            .await
+            .unwrap();
+    }
+    let user_id = UserId("alice".into());
+    inv.grant(&user_id, &target.id).await.unwrap();
+    inv.set_client_detour_via_as("test", &target.id, Some(&ServerId("srv".into())))
+        .await
+        .unwrap();
+
+    let uri = format!("/api/v1/sub/{token}");
+    let entry = ServerId("srv".into());
+    for (hide_grpc, hide_reality, expected) in [
+        (false, false, "SRV VLESS gRPC ~alice"),
+        (false, true, "SRV VLESS gRPC ~alice"),
+        (true, false, "SRV VLESS ~alice"),
+        (true, true, "SRV VLESS-WS ~alice"),
+    ] {
+        for (pid, hidden) in [("vless+grpc", hide_grpc), ("vless+reality", hide_reality)] {
+            inv.set_server_protocol_hidden(&entry, &ProtocolId(pid.into()), hidden)
+                .await
+                .unwrap();
+        }
+        let (status, _, body) = request_sub(state.clone(), &uri, Some("Mihomo/1.19.34")).await;
+        assert_eq!(status, StatusCode::OK);
+        let config: Value =
+            serde_saphyr::from_str(std::str::from_utf8(&body).unwrap()).expect("parse YAML");
+        let proxies = config["proxies"].as_array().unwrap();
+        for name in ["TARGET VLESS gRPC ~alice", "TARGET VLESS-WS ~alice"] {
+            let target_proxy = proxies
+                .iter()
+                .find(|proxy| proxy["name"] == name)
+                .unwrap_or_else(|| panic!("missing chained target {name}"));
+            assert_eq!(target_proxy["dialer-proxy"], expected);
+        }
+        let upstream = proxies
+            .iter()
+            .find(|proxy| proxy["name"] == expected)
+            .unwrap();
+        assert!(upstream.get("dialer-proxy").is_none());
+    }
+
+    inv.revoke(&user_id, &entry).await.unwrap();
+    let (status, _, body) = request_sub(state, &uri, Some("Mihomo/1.19.34")).await;
+    assert_eq!(status, StatusCode::OK);
+    let config: Value =
+        serde_saphyr::from_str(std::str::from_utf8(&body).unwrap()).expect("parse YAML");
+    let proxies = config["proxies"].as_array().unwrap();
+    assert!(
+        proxies.is_empty(),
+        "chained targets must not fall back to a direct route: {proxies:?}"
+    );
+    assert_eq!(config["proxy-groups"][0]["proxies"], json!(["REJECT"]));
 }
