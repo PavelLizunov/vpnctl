@@ -2,13 +2,13 @@ use vpnctl_core::shell::single_quote;
 use vpnctl_core::{CoreError, Result};
 
 pub const SING_BOX_MIN_VERSION: &str = "1.14.0";
-pub const SING_BOX_VPNCTL_VERSION: &str = "1.14.7-vpnctl.1";
+pub const SING_BOX_VPNCTL_VERSION: &str = "1.14.10-vpnctl.2";
 pub const SING_BOX_AMD64_SHA256: &str =
-    "d806b49984a2e889a067cfc586bc3fdbcfbbc1a4811209c6872ce769c20f5a67";
+    "c4af41501f155d889cc4cd229bdad2d452a8fce504254448c495f0e553534e12";
 pub const SING_BOX_ARM64_SHA256: &str =
-    "24d2c7926c4fbeb21aef69ca0d8de7c3ce4313a0400306fbe614f2d742e235e8";
+    "f5d65dbbfa96b2e92bfb692894bbdd0af9ff4dae20fc80a069e56bbf3a6b60c7";
 pub const SING_BOX_ARMV7_SHA256: &str =
-    "6811da844fb3044cbf5683c48154b4bc2cd0514c79933a14930b5c0d13ec7f6c";
+    "369875974420238fe3b0934b01dd6ecec1e6377798423cc870b854783608fa9c";
 
 pub(super) const DEFAULT_SING_BOX_ARTIFACT: &str = "/opt/vpnctl/node-artifacts/sing-box";
 pub(super) const DEFAULT_STATS_HELPER_ARTIFACT: &str =
