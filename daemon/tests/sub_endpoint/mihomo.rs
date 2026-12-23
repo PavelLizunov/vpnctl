@@ -1666,28 +1666,38 @@ async fn mihomo_grpc_and_ws_chains_use_dialer_proxy_and_fail_closed() {
         .unwrap();
 
     let uri = format!("/api/v1/sub/{token}");
-    let (status, _, body) = request_sub(state.clone(), &uri, Some("Mihomo/1.19.34")).await;
-    assert_eq!(status, StatusCode::OK);
-    let config: Value =
-        serde_saphyr::from_str(std::str::from_utf8(&body).unwrap()).expect("parse YAML");
-    let proxies = config["proxies"].as_array().unwrap();
-    for name in ["TARGET VLESS gRPC ~alice", "TARGET VLESS-WS ~alice"] {
-        let target_proxy = proxies
+    let entry = ServerId("srv".into());
+    for (hide_grpc, hide_reality, expected) in [
+        (false, false, "SRV VLESS gRPC ~alice"),
+        (false, true, "SRV VLESS gRPC ~alice"),
+        (true, false, "SRV VLESS ~alice"),
+        (true, true, "SRV VLESS-WS ~alice"),
+    ] {
+        for (pid, hidden) in [("vless+grpc", hide_grpc), ("vless+reality", hide_reality)] {
+            inv.set_server_protocol_hidden(&entry, &ProtocolId(pid.into()), hidden)
+                .await
+                .unwrap();
+        }
+        let (status, _, body) = request_sub(state.clone(), &uri, Some("Mihomo/1.19.34")).await;
+        assert_eq!(status, StatusCode::OK);
+        let config: Value =
+            serde_saphyr::from_str(std::str::from_utf8(&body).unwrap()).expect("parse YAML");
+        let proxies = config["proxies"].as_array().unwrap();
+        for name in ["TARGET VLESS gRPC ~alice", "TARGET VLESS-WS ~alice"] {
+            let target_proxy = proxies
+                .iter()
+                .find(|proxy| proxy["name"] == name)
+                .unwrap_or_else(|| panic!("missing chained target {name}"));
+            assert_eq!(target_proxy["dialer-proxy"], expected);
+        }
+        let upstream = proxies
             .iter()
-            .find(|proxy| proxy["name"] == name)
-            .unwrap_or_else(|| panic!("missing chained target {name}"));
-        assert_eq!(target_proxy["dialer-proxy"], "SRV VLESS ~alice");
+            .find(|proxy| proxy["name"] == expected)
+            .unwrap();
+        assert!(upstream.get("dialer-proxy").is_none());
     }
-    assert!(
-        proxies
-            .iter()
-            .find(|proxy| proxy["name"] == "SRV VLESS ~alice")
-            .unwrap()
-            .get("dialer-proxy")
-            .is_none()
-    );
 
-    inv.revoke(&user_id, &ServerId("srv".into())).await.unwrap();
+    inv.revoke(&user_id, &entry).await.unwrap();
     let (status, _, body) = request_sub(state, &uri, Some("Mihomo/1.19.34")).await;
     assert_eq!(status, StatusCode::OK);
     let config: Value =
