@@ -37,6 +37,51 @@ For the [manual DNSTT check](dnstt-on-demand-assurance.md), install
 `VPNCTLD_DNSTT_CHECK_RUNNER` to it. The adapter uses the separately provisioned
 one-shot probe and its private template.
 
+### Voluntary VPNRouter periodic HTTPS probes
+
+The [periodic probe receiver](vpnrouter-periodic-probes.md) uses its own exact
+HTTPS path on the official origin (`https://ninitux.com/api/v1/vpnrouter/probes`)
+over direct physical internet. Exclude this exact path from access logs and
+request capture at every ingress (including upstream proxies) before enabling
+it. Never attach subscription authentication, cookies, or query parameters to
+probe requests. For Caddy with `log_skip` support, place this block inside the
+public site block before any fallback handler and point it at the same upstream
+as the existing application API:
+
+```caddyfile
+@vpnrouter_probes path /api/v1/vpnrouter/probes
+log_skip @vpnrouter_probes
+handle @vpnrouter_probes {
+    request_body {
+        max_size 512
+    }
+    reverse_proxy 127.0.0.1:18402 {
+        header_up -X-Real-IP
+        header_up X-Real-IP {http.request.remote.host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+```
+
+Strip any client-supplied `X-Real-IP` before routing and configure the last
+proxy in `VPNCTLD_TRUSTED_PROXIES` on `vpnctld` so the controller resolves the
+source address only from a trusted proxy or direct peer (ignoring
+`X-Forwarded-For`). If another proxy sits in front of Caddy, verify the client
+address source before enabling. Local GeoIP databases (`VPNCTLD_GEOIP_DIR`) are
+optional; without them per-node totals still work while client network labels
+stay omitted. Validate the Caddy config before reloading, then verify:
+
+- `POST /api/v1/vpnrouter/probes` with a synthetic unknown node returns `204`
+  with an empty body, adds no counters, and writes no access-log entry.
+- Extra fields or non-`vless` / non-`direct` payloads return `400` with an
+  empty body.
+- Aggregates appear only in the authenticated admin UI under
+  `/admin/#vpnrouter-probes`.
+
+To stop intake or roll back, close only `/api/v1/vpnrouter/probes` at the
+proxy; in-memory counters are volatile and clear at UTC midnight or daemon
+restart without affecting subscriptions or other routes.
+
 ### VPNRouter source-diagnosis catalog
 
 `POST /api/v1/assistant/vpnrouter/source-diagnosis` uses the same

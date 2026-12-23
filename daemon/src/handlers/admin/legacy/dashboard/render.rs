@@ -426,6 +426,7 @@ async fn dashboard_render(
         (dashboard_fleet_table(&server_list_fleet, &latest_health_per_server, &active_conns_now, &nic_day, &kernel_versions, &current_paths, &names, &topology, &auto_replacement_servers, &stats.grants_by_server, &idle_servers, lang))
 
         @if let Some((fleet_quality, (recent_alerts, unacked_total))) = overview_data {
+            (super::probe_reports::panel(state.vpnrouter_probes.rows(), &server_list_fleet, &names, lang))
             (dashboard_quality_ranking(&fleet_quality, &names, &stats.grants_by_server, &idle_servers, lang))
             div.ed-dash-cols {
                 (dashboard_abuse_summary(likely_shared.as_deref(), lang))
