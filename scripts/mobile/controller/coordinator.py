@@ -17,6 +17,7 @@ from matching import plan
 ENTRIES=('kate','byte','loud')
 TARGET='/opt/kate-mobile/exclusive-v1/distinct.py'
 INV='file:/var/lib/vpnctl/inv.db?mode=ro'
+EXCLUDED=Path('/etc/mobile-distinct/excluded-exits.json')
 LOCK=Path('/run/mobile-distinct/plan.lock')
 
 
@@ -30,12 +31,18 @@ def address_key(address):
 
 
 def inventory():
+    try:
+        excluded=json.loads(EXCLUDED.read_bytes())
+    except FileNotFoundError:
+        excluded=[]
+    require(isinstance(excluded,list) and all(isinstance(v,str) and v and v==v.strip() for v in excluded),
+            'invalid Mobile exclusions')
     with sqlite3.connect(INV,uri=True,timeout=4) as db:
         db.execute('pragma query_only=ON')
         data=db.execute("""
         SELECT trim(s.display_name),s.address,s.ssh_port,s.trusted_host_fingerprint is not null,
                p.data is not null,coalesce(r.active,0) or coalesce(r.held,0),
-               s.suppressed_at is null and s.client_detour_via is null
+               s.suppressed_at is null and s.client_detour_via is null,s.id
         FROM servers s
         LEFT JOIN serverscamp_auto_policies p ON p.server_id=s.id
         LEFT JOIN serverscamp_replacements r ON r.server_id=s.id
@@ -44,7 +51,7 @@ def inventory():
     entries={}
     hosts={}
     seen=set()
-    for label,address,port,pinned,auto,changing,direct in data:
+    for label,address,port,pinned,auto,changing,direct,server_id in data:
         if not label:continue
         if label.endswith(' Mobile'):
             name=label.split(' ')[0].lower()
@@ -54,7 +61,7 @@ def inventory():
         try:key=address_key(address)
         except ValueError:continue
         require(label not in seen and key not in hosts,'ambiguous egress in inventory')
-        hosts[key]=(label,'deny' if changing or not pinned else ('drain' if auto else 'normal'))
+        hosts[key]=(label,'deny' if changing or not pinned or server_id in excluded else ('drain' if auto else 'normal'))
         seen.add(label)
     require(set(entries)==set(ENTRIES),'missing entrance')
     return entries,hosts
