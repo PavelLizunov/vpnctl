@@ -406,6 +406,103 @@ async fn quic_tls_sni_form_saves_audits_clears_and_rejects_invalid_or_disabled()
 }
 
 #[tokio::test]
+async fn forwarded_hysteria2_port_is_atomic_audited_and_client_only() {
+    let dir = TempDir::new().unwrap();
+    let s = fixture(&dir).await;
+    let sid = ServerId("s0".into());
+    let action = "quic-tls-config";
+    let key = "hysteria2.public_port";
+    let path = "/admin/servers/s0/protocols";
+    let before = client_artifacts(&s).await;
+    let original = s.inv.recent_audit(1).await.unwrap()[0].id;
+
+    let en = fetch_html(router(s.clone()), path).await;
+    assert!(en.contains("Hysteria2 external UDP port"));
+    assert!(en.contains(r#"name="hysteria2_public_port""#));
+    for raw in ["0", "65536", "%2B1", "12%203", "bad-port"] {
+        let form = format!("server_name=test.example.org&hysteria2_public_port={raw}");
+        assert_eq!(
+            post(&s, action, &form).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(s.inv.recent_audit(1).await.unwrap()[0].id, original);
+    assert_eq!(client_artifacts(&s).await, before);
+
+    let form = "server_name=test.example.org&hysteria2_public_port=%2023456%20";
+    assert_eq!(post(&s, action, form).await.status(), StatusCode::SEE_OTHER);
+    let audit = s.inv.recent_audit(2).await.unwrap();
+    assert_eq!(audit[1].id, original);
+    assert_eq!(audit[0].action, "server.quic_tls.set");
+    assert_eq!(
+        audit[0].payload,
+        Some(serde_json::json!({"keys": ["tls.server_name", key]}))
+    );
+    let ru = fetch_html_with_cookie(router(s.clone()), path, "vpnctl_lang=ru").await;
+    assert!(ru.contains("Внешний UDP-порт Hysteria2"));
+    assert!(ru.contains(r#"value="23456""#));
+    for repeat in [
+        form,
+        "server_name=test.example.org",
+        "hysteria2_public_port=23456",
+    ] {
+        assert_eq!(
+            post(&s, action, repeat).await.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(s.inv.recent_audit(1).await.unwrap()[0].id, audit[0].id);
+    let (other, hy2) = client_artifacts(&s).await;
+    assert_eq!(other, before.0);
+    assert!(hy2.contains(r#""server_port":23456"#));
+    assert!(hy2.contains("test.example.org"));
+    assert!(!s.inv.server_pending_deploy(&sid).await.unwrap());
+
+    for default in ["8444", ""] {
+        let set = "server_name=&hysteria2_public_port=65535";
+        assert_eq!(post(&s, action, set).await.status(), StatusCode::SEE_OTHER);
+        let reset = format!("hysteria2_public_port={default}");
+        assert_eq!(
+            post(&s, action, &reset).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert!(s.inv.get_server_secret(&sid, key).await.unwrap().is_none());
+        assert_eq!(client_artifacts(&s).await, before);
+        assert!(!s.inv.server_pending_deploy(&sid).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn tuic_only_hides_and_rejects_the_hysteria2_port() {
+    let dir = TempDir::new().unwrap();
+    let s = fixture(&dir).await;
+    let sid = ServerId("s0".into());
+    s.inv
+        .remove_server_protocol(&sid, &ProtocolId("hysteria2".into()))
+        .await
+        .unwrap();
+    s.inv
+        .add_server_protocol(&sid, &ProtocolId("tuic-v5".into()))
+        .await
+        .unwrap();
+    let page = fetch_html(router(s.clone()), "/admin/servers/s0/protocols").await;
+    assert!(page.contains("/quic-tls-config"));
+    assert!(!page.contains("hysteria2_public_port"));
+    let form = "server_name=example.org&hysteria2_public_port=443";
+    assert_eq!(
+        post(&s, "quic-tls-config", form).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        s.inv
+            .get_server_secret(&sid, "tls.server_name")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn hysteria2_rotation_generates_secret_audits_and_preserves_other_link_bytes() {
     let dir = TempDir::new().unwrap();
     let s = fixture(&dir).await;

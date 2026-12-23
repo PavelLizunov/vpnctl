@@ -441,6 +441,67 @@ async fn sing_box_quic_routes_require_a_supported_client_and_public_key_pin() {
 }
 
 #[tokio::test]
+async fn hysteria2_forwarding_changes_only_one_port_in_native_subscription_bytes() {
+    let dir = TempDir::new().unwrap();
+    let (mut state, token, inv) = setup_tls_env(&dir).await;
+    state.rate_limiter = Arc::new(vpnctld::rate_limit::RateLimiter::new(
+        32.0,
+        0.0,
+        std::time::Duration::from_secs(60),
+    ));
+    let sid = ServerId("srv-direct".into());
+    inv.remove_server_protocol(&sid, &ProtocolId("vless+xhttp".into()))
+        .await
+        .unwrap();
+    inv.set_server_secrets_audited(
+        &sid,
+        "admin",
+        "server.deployed_secrets.set",
+        &[
+            ("tls.cert_sha256", &"ab".repeat(32)),
+            ("observed.tls.cert_public_key_sha256", &"cd".repeat(32)),
+        ],
+    )
+    .await
+    .unwrap();
+    let key = "hysteria2.public_port";
+    // A different server must never supply the port for the granted one.
+    inv.set_server_secret(&ServerId("srv-entry".into()), key, "12345")
+        .await
+        .unwrap();
+    for (uri, supported, old) in [
+        (
+            format!("/sub/{token}?format=sing-box"),
+            "sing-box/1.13.0",
+            "sing-box/1.12.9",
+        ),
+        (
+            format!("/api/v1/sub/{token}"),
+            "Mihomo/1.19.20",
+            "Mihomo/1.19.19",
+        ),
+    ] {
+        let read = async |ua: &str| {
+            let (status, _, bytes) = request_sub(state.clone(), &uri, Some(ua)).await;
+            assert_eq!(status, StatusCode::OK);
+            String::from_utf8(bytes).unwrap()
+        };
+        let baseline = read(supported).await;
+        let legacy = read(old).await;
+        assert_eq!(baseline.matches("8444").count(), 1);
+        assert!(baseline.contains("hysteria2"));
+        assert!(!legacy.contains("hysteria2"));
+        inv.set_server_secret(&sid, key, "23456").await.unwrap();
+        assert_eq!(read(supported).await, baseline.replace("8444", "23456"));
+        assert_eq!(read(old).await, legacy);
+        inv.update_server_secrets_audited(&sid, "admin", "server.quic_tls.set", &[], &[key])
+            .await
+            .unwrap();
+        assert_eq!(read(supported).await, baseline);
+    }
+}
+
+#[tokio::test]
 async fn generic_uri_payloads_omit_quic_and_keep_reality_byte_equal() {
     let pin = "ab".repeat(32);
     let device = "0123456789abcdef0123456789abcdef";
