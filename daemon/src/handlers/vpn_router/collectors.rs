@@ -285,6 +285,65 @@ fn encode_vmess_profile(profile: serde_json::Map<String, serde_json::Value>) -> 
     format!("vmess://{encoded}")
 }
 
+// Only app-config clients explicitly supporting SPKI verification may use this URI.
+// Generic Hysteria2 share links stay unavailable.
+pub(super) fn collect_hysteria2_uris(
+    state: &AppState,
+    inputs: &[SubscriptionServer],
+    user: &User,
+) -> Vec<String> {
+    let pid = ProtocolId("hysteria2".into());
+    let Some(protocol) = state.registry.protocol(&pid) else {
+        return Vec::new();
+    };
+    inputs
+        .iter()
+        .filter(|input| {
+            !input.suppressed && input.detour_via.is_none() && input.visible.contains(&pid)
+        })
+        .filter_map(|input| {
+            let ctx = RenderCtx::new(&input.server, &input.secrets);
+            let config = protocol.client_config(&ctx, user).ok()?;
+            let digest = |key: &str| {
+                input.secrets.get(key).filter(|value| {
+                    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            };
+            digest("tls.cert_sha256")?;
+            let pin = digest("observed.tls.cert_public_key_sha256")?.to_ascii_lowercase();
+            let password = config["password"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())?;
+            let address = crate::wizard::validate_address(config["server"].as_str()?).ok()?;
+            let host = host_for_url(address);
+            let port = config["server_port"].as_u64()?;
+            let mut uri = format!(
+                "hysteria2://{}@{host}:{port}/?spkiSHA256={pin}",
+                utf8_percent_encode(password, NINITUX_QUOTE)
+            );
+            if let Some(sni) = config["tls"]["server_name"].as_str() {
+                uri.push_str("&sni=");
+                uri.push_str(&utf8_percent_encode(sni, NINITUX_QUOTE).to_string());
+            }
+            if let Some(obfs) = config.get("obfs") {
+                if obfs["type"] != "salamander" {
+                    return None;
+                }
+                uri.push_str("&obfs=salamander&obfs-password=");
+                uri.push_str(
+                    &utf8_percent_encode(obfs["password"].as_str()?, NINITUX_QUOTE).to_string(),
+                );
+            }
+            let name = server_display_label(&input.server.id.0, input.display_name.as_deref());
+            let label = format!("{name} HY2 ~{}", user.id.0);
+            Some(format!(
+                "{uri}#{}",
+                utf8_percent_encode(&label, NINITUX_QUOTE)
+            ))
+        })
+        .collect()
+}
+
 pub(crate) fn collect_extra_protocol_uris(
     state: &AppState,
     inputs: &[SubscriptionServer],

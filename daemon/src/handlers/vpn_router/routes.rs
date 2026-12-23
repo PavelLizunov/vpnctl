@@ -6,8 +6,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
 use super::collectors::{
-    collect_awg_subscription_uris, collect_extra_protocol_uris, collect_turnrelay_uris,
-    collect_vless_uris_with_entries, collect_vmess_uris, make_config_blob,
+    collect_awg_subscription_uris, collect_extra_protocol_uris, collect_hysteria2_uris,
+    collect_turnrelay_uris, collect_vless_uris_with_entries, collect_vmess_uris, make_config_blob,
 };
 use super::compat::{
     CALLSIGN_REFRESH_CAPABILITY, has_client_capability, is_vpn_client_ua, is_vpnrouter_client_ua,
@@ -287,6 +287,10 @@ pub(crate) async fn get_config(
                 false,
             ));
         }
+    }
+
+    if supports("hy2-spki-v1") {
+        uris.extend(collect_hysteria2_uris(&state, &inputs, &user));
     }
 
     let Some(config) = make_config_blob(&uris) else {
