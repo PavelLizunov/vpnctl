@@ -18,6 +18,8 @@ ENTRIES=('kate','byte','loud')
 TARGET='/opt/kate-mobile/exclusive-v1/distinct.py'
 INV='file:/var/lib/vpnctl/inv.db?mode=ro'
 EXCLUDED=Path('/etc/mobile-distinct/excluded-exits.json')
+EUROPE_FIRST=Path('/etc/mobile-distinct/prefer-europe')
+CITY_DB=Path('/var/lib/vpnctl/geoip/GeoLite2-City.mmdb')
 LOCK=Path('/run/mobile-distinct/plan.lock')
 
 
@@ -51,6 +53,7 @@ def inventory():
     entries={}
     hosts={}
     seen=set()
+    ordinary={}
     for label,address,port,pinned,auto,changing,direct,server_id in data:
         if not label:continue
         if label.endswith(' Mobile'):
@@ -62,7 +65,16 @@ def inventory():
         except ValueError:continue
         require(label not in seen and key not in hosts,'ambiguous egress in inventory')
         hosts[key]=(label,'deny' if changing or not pinned or server_id in excluded else ('drain' if auto else 'normal'))
+        if hosts[key][1]=='normal':
+            ordinary[key]=address
         seen.add(label)
+    if EUROPE_FIRST.is_file():
+        import maxminddb
+        with maxminddb.open_database(str(CITY_DB)) as reader:
+            for key,address in ordinary.items():
+                record=reader.get(address) or {}
+                if record.get('continent',{}).get('code')=='EU':
+                    hosts[key]=(hosts[key][0],'preferred')
     require(set(entries)==set(ENTRIES),'missing entrance')
     return entries,hosts
 
@@ -110,6 +122,7 @@ def owners(policies):
 def propose(snap,hosts):
     current,healthy,busy,previous,permitted={},{},{},{},{}
     drains={i:{} for i in snap}
+    preferred={k for k,(_,mode) in hosts.items() if mode=='preferred'}
     retained=set()
     for i in sorted(snap):
         row=snap[i]
@@ -119,7 +132,7 @@ def propose(snap,hosts):
         previous[i]=row['policy']['allow'] if row['policy'] else {}
         require(len(set(row['names'].values()))==len(row['names']),'duplicate label')
         verified={k for k,label in row['names'].items() if k in hosts and hosts[k][0]==label}
-        permitted[i]={k for k in verified if hosts[k][1]=='normal'}
+        permitted[i]={k for k in verified if hosts[k][1] in ('normal','preferred')}
         healthy[i]=set(row['good']) & permitted[i]
     # Keep one working retiring path only for an already active account. It is
     # never part of a candidate list or a reserve, including on the other nodes.
@@ -133,9 +146,9 @@ def propose(snap,hosts):
                 retained.add((user,key))
     previous={i:{u:lst for u,lst in v.items() if u in current[i]} for i,v in previous.items()}
     ongoing=any(s['policy'] and not s['policy'].get('pending') for s in snap.values())
-    allow=plan(current,healthy,busy,previous,preserve=ongoing)
-    # A recovered path can take idle accounts only after 3 min of continuous
-    # proof. Swap with a private backup, without touching other entrances.
+    allow=plan(current,healthy,busy,previous,preserve=ongoing,preferred=preferred)
+    # Load-only moves require 3 min of continuous proof. Never use a
+    # lower-priority reserve just because it has fewer assignments.
     if ongoing:
         for i,options in allow.items():
             mature=set(snap[i].get('mature',[]))
@@ -143,7 +156,8 @@ def propose(snap,hosts):
             for u,choices in options.items():
                 if u in busy[i] or len(choices)<2:continue
                 old=choices[0]
-                candidates=[e for e in choices[1:] if e in mature and counts[old]-counts[e]>=2]
+                candidates=[e for e in choices[1:] if e in mature
+                            and (e in preferred)==(old in preferred) and counts[old]-counts[e]>=2]
                 if not candidates:continue
                 new=min(candidates,key=lambda e:(counts[e],e))
                 pos=choices.index(new)

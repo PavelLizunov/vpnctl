@@ -84,3 +84,26 @@ class Coordination(unittest.TestCase):
         snap['byte']['busy']=[]
         goal=c.propose(snap,hosts)
         self.assertFalse(any(p['drain'] for p in goal.values()))
+
+    def test_geography_survives_rebalance_failure_and_recovery(self):
+        names = {key: key for key in ('eu', 'us')}
+        hosts = {'eu': ('eu', 'preferred'), 'us': ('us', 'normal')}
+        users = ['a', 'b', 'c']
+        row = dict(at=time.time(), names=names, good=list(names), mature=list(names),
+                   current=dict.fromkeys(users, 'eu'), busy=[],
+                   policy={'allow': {u: ['eu', 'us'] for u in users}})
+        def step():
+            policy = c.propose({'one': row}, hosts)['one']
+            row['policy'] = policy
+            row['current'] = {u: v[0] for u, v in policy['allow'].items()}
+            return list(row['current'].values())
+
+        self.assertEqual(step(), ['eu'] * 3)
+        row['good'] = ['us']
+        self.assertEqual(step(), ['us'] * 3)
+        row['busy'] = ['a']
+        row['good'] = list(names)
+        self.assertEqual(step(), ['us', 'eu', 'eu'])
+        row['busy'] = []
+        self.assertEqual(step(), ['eu'] * 3)
+        self.assertEqual(step(), ['eu'] * 3)

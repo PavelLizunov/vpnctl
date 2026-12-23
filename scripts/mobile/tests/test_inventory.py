@@ -1,10 +1,11 @@
 """Public labels never decide whether an exit can be reassigned."""
 import sqlite3
+import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import coordinator as c
 
@@ -13,6 +14,8 @@ class InventoryPolicy(unittest.TestCase):
     def test_policy_tracks_server_identity_and_replacement_state(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / 'fixture.db'
+            marker = Path(work) / 'prefer-europe'
+            self.enterContext(patch.object(c, 'EUROPE_FIRST', marker))
             excluded = Path(work) / 'excluded.json'
             self.enterContext(patch.object(c, 'EXCLUDED', excluded))
             with closing(sqlite3.connect(path)) as db, patch.object(c, 'INV', path.as_uri() + '?mode=ro'):
@@ -37,10 +40,30 @@ class InventoryPolicy(unittest.TestCase):
                     self.assertEqual(hosts, {c.address_key(address): (label, mode)})
 
                 expect('auto', '192.0.2.10', 'normal')
+                reader = MagicMock()
+                module = MagicMock()
+                module.open_database.return_value.__enter__.return_value = reader
+                self.enterContext(patch.dict(sys.modules, {'maxminddb': module}))
+                marker.touch()
+                reader.get.return_value = {'continent': {'code': 'EU'}}
+                expect('auto', '192.0.2.10', 'preferred')
+                reader.get.assert_called_once_with('192.0.2.10')
+                excluded.write_text('["s"]')
+                expect('auto', '192.0.2.10', 'deny')
+                excluded.write_text('[]')
+                for record in (None, {}, {'continent': {'code': 'NA'}}):
+                    reader.get.return_value = record
+                    expect('auto', '192.0.2.10', 'normal')
+                module.open_database.side_effect = OSError()
+                with self.assertRaises(OSError):
+                    c.inventory()
+                module.open_database.side_effect = None
+                reader.get.return_value = {'continent': {'code': 'EU'}}
                 db.execute("INSERT INTO serverscamp_auto_policies VALUES ('s', '{}')")
                 db.execute("UPDATE servers SET address='192.0.2.11', display_name='New' WHERE id='s'")
                 db.commit()
                 expect('New', '192.0.2.11', 'drain')
+                marker.unlink()
                 excluded.write_text('["s"]')
                 expect('New', '192.0.2.11', 'deny')
                 db.execute("UPDATE servers SET address='192.0.2.12', display_name='Renamed' WHERE id='s'")

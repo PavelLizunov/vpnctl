@@ -106,11 +106,11 @@ def _normalize(current, healthy, busy, previous):
     )
 
 
-def _assign_backups(matched_primary, all_healthy, previous_backups, offset=0):
+def _assign_backups(matched_primary, all_healthy, previous_backups, offset, preferred):
     """Assign every leftover exit as a reserve, maximizing covered entries."""
     matched_entries = sorted(matched_primary)
     if not matched_entries:
-        return {}, 0, 0
+        return {}, (0, 0, 0)
 
     offset %= len(matched_entries)
     matched_entries = matched_entries[offset:] + matched_entries[:offset]
@@ -130,18 +130,19 @@ def _assign_backups(matched_primary, all_healthy, previous_backups, offset=0):
         if eligible:
             assignable.append((exit_name, eligible))
 
-    # State: covered-entry mask -> (previous hits, chosen entry indexes).
+    # Track total reserve coverage and preferred reserve coverage separately.
     # Every eligible leftover exit is assigned to exactly one entry.
-    states = {0: (0, ())}
+    states = {(0, 0): (0, ())}
     for exit_name, eligible in assignable:
         next_states = {}
-        for mask, (hits, path) in states.items():
+        for (mask, regional), (hits, path) in states.items():
             for index in eligible:
                 entry = matched_entries[index]
                 new_hits = hits + (
                     1 if exit_name in previous_backups.get(entry, set()) else 0
                 )
-                new_mask = mask | (1 << index)
+                bit = 1 << index
+                new_mask = (mask | bit, regional | bit if exit_name in preferred else regional)
                 new_path = path + (index,)
                 old = next_states.get(new_mask)
                 new_key = (new_hits, tuple(-value for value in new_path))
@@ -153,10 +154,11 @@ def _assign_backups(matched_primary, all_healthy, previous_backups, offset=0):
                         next_states[new_mask] = (new_hits, new_path)
         states = next_states
 
-    _best_mask, best_value = max(
+    best_mask, best_value = max(
         states.items(),
         key=lambda item: (
-            item[0].bit_count(),
+            item[0][0].bit_count(),
+            item[0][1].bit_count(),
             item[1][0],
             tuple(-value for value in item[1][1]),
         ),
@@ -168,11 +170,10 @@ def _assign_backups(matched_primary, all_healthy, previous_backups, offset=0):
         assignment[exit_name] = matched_entries[index]
 
     backups = {entry: [] for entry in matched_entries}
-    for exit_name in sorted(assignment):
+    for exit_name in sorted(assignment, key=lambda e: (e not in preferred, e)):
         backups[assignment[exit_name]].append(exit_name)
 
-    coverage = sum(1 for entry in matched_entries if backups[entry])
-    return backups, coverage, best_hits
+    return backups, (best_mask[0].bit_count(), best_mask[1].bit_count(), best_hits)
 
 
 def _candidate_exits(entry, exits, current_exit, previous_primary, score_edge):
@@ -196,7 +197,7 @@ def _candidate_exits(entry, exits, current_exit, previous_primary, score_edge):
     return kept
 
 
-def plan(current, healthy, busy, previous, *, preserve=False):
+def plan(current, healthy, busy, previous, *, preserve=False, preferred=frozenset()):
     """Return the deterministic assignment for every entry and account."""
     (
         entries,
@@ -249,19 +250,15 @@ def plan(current, healthy, busy, previous, *, preserve=False):
             total_count = get_count(totals, entry, exit_name)
             active_count = get_count(active_counts, entry, exit_name)
             other_count = get_count(other_counts, entry, exit_name)
-            return (
-                1,
-                1
-                if is_busy and exit_name == working_current[entry]
-                else 0,
+            keep = exit_name == working_current[entry]
+            priority = (1, int(is_busy and keep), int(exit_name in preferred))
+            continuity = (int(not is_busy and keep), int(exit_name == previous_primary[entry]))
+            balance = (
                 -(2 * active_count + 1) if is_busy else 0,
                 -(2 * other_count + 1) if not is_busy else 0,
                 -(2 * total_count + 1),
-                1
-                if not is_busy and exit_name == working_current[entry]
-                else 0,
-                1 if exit_name == previous_primary[entry] else 0,
             )
+            return priority + (continuity + balance if preserve else balance + continuity)
 
         candidates = {}
         for entry in account_entries:
@@ -273,38 +270,24 @@ def plan(current, healthy, busy, previous, *, preserve=False):
                 edge_score,
             )
 
+        scores = {
+            (entry, name): edge_score(entry, name)
+            for entry in account_entries for name in candidates[entry]
+        }
         best_key = None
         best_matching = None
         best_backups = None
 
         def evaluate(matching):
             nonlocal best_key, best_matching, best_backups
-            primary_key = [len(matching), 0, 0, 0, 0, 0, 0]
-            for entry, exit_name in matching.items():
-                is_busy = account in busy[entry]
-                total_count = get_count(totals, entry, exit_name)
-                active_count = get_count(active_counts, entry, exit_name)
-                other_count = get_count(other_counts, entry, exit_name)
-                if is_busy and exit_name == working_current[entry]:
-                    primary_key[1] += 1
-                if is_busy:
-                    primary_key[2] -= 2 * active_count + 1
-                else:
-                    primary_key[3] -= 2 * other_count + 1
-                primary_key[4] -= 2 * total_count + 1
-                if not is_busy and exit_name == working_current[entry]:
-                    primary_key[5] += 1
-                if exit_name == previous_primary[entry]:
-                    primary_key[6] += 1
-            if preserve:
-                primary_key = primary_key[:2] + primary_key[5:] + primary_key[2:5]
-            primary_key = tuple(primary_key)
+            edges = (scores[pair] for pair in matching.items())
+            primary_key = tuple(map(sum, zip(*edges))) if matching else (0,) * 8
             if best_key is not None and primary_key < best_key[0]:
                 return
-            backups, coverage, previous_hits = _assign_backups(
-                matching, account_healthy, previous_backups, offset
+            backups, backup_score = _assign_backups(
+                matching, account_healthy, previous_backups, offset, preferred
             )
-            key = (primary_key, (coverage, previous_hits))
+            key = (primary_key, backup_score)
             if best_key is None or key > best_key:
                 best_key = key
                 best_matching = dict(matching)
