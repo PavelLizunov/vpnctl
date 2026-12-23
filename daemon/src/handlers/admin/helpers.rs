@@ -14,6 +14,7 @@ const VALID_THEMES: &[&str] = &["default", "newsprint", "foxed", "ink"];
 const VALID_ACCENTS: &[&str] = &["default", "rust", "forest", "plum"];
 const VALID_LANGS: &[&str] = &["en", "ru"];
 
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ServerNames(std::collections::HashMap<vpnctl_core::ServerId, ServerName>);
 
 struct ServerName {
@@ -28,6 +29,26 @@ impl ServerNames {
 
     pub(crate) fn configured(&self, id: &vpnctl_core::ServerId) -> Option<&str> {
         self.0.get(id).and_then(|name| name.configured.as_deref())
+    }
+}
+
+#[cfg(test)]
+impl ServerNames {
+    pub(crate) fn for_tests<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .map(|(id, name)| {
+                    (
+                        vpnctl_core::ServerId(id.to_owned()),
+                        ServerName {
+                            effective: name.to_owned(),
+                            configured: Some(name.to_owned()),
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 }
 
