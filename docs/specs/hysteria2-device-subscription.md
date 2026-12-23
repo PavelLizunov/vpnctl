@@ -26,6 +26,10 @@ authorization path. Preserve the existing generic, app, stock and Mihomo bytes.
   route. Keep existing recommendation and offer the device link separately
   for mixed users. Reuse recipient-scope and deployment gates. No false ready
   indication or new device link for unready or disabled accounts.
+- On a repeat deployment, a fully installed Debian package held by vpnctl
+  passes the same executable and version checks as an unheld package. Avoid
+  repeating repository updates on memory-limited nodes when granting access.
+  Repair missing, outdated or partially installed packages as before.
 
 ## Verification
 
