@@ -3,7 +3,7 @@
 use std::sync::{Arc, mpsc};
 
 use axum::body::Body;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
@@ -12,8 +12,7 @@ use tower::ServiceExt;
 use vpnctl_core::User;
 
 use super::assistant_spec_support::{
-    Fixture, IDENTITY, assert_no_store, body_limit_cases, credentials, padded_body, request_at,
-    response_text,
+    Fixture, assert_no_store, body_limit_cases, credentials, padded_body, request_at, response_text,
 };
 use super::nina_assistant::Gateway;
 use super::vpnrouter_assistant::{router, router_with_catalog};
