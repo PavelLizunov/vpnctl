@@ -62,49 +62,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_sha_is_shortened_to_seven_chars() {
-        let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
-        assert_eq!(with_provenance("0.9.0", Some(sha)), "0.9.0+a1b2c3d");
-    }
-
-    #[test]
-    fn seven_char_sha_is_kept_verbatim() {
-        assert_eq!(with_provenance("0.9.0", Some("a1b2c3d")), "0.9.0+a1b2c3d");
-    }
-
-    #[test]
-    fn uppercase_sha_is_lowercased() {
-        assert_eq!(with_provenance("0.9.0", Some("A1B2C3D")), "0.9.0+a1b2c3d");
-    }
-
-    #[test]
-    fn surrounding_whitespace_is_trimmed() {
-        assert_eq!(
-            with_provenance("0.9.0", Some("  a1b2c3d\n")),
-            "0.9.0+a1b2c3d"
-        );
-    }
-
-    #[test]
-    fn missing_sha_falls_back_to_unknown() {
-        assert_eq!(with_provenance("0.9.0", None), "0.9.0+unknown");
-    }
-
-    #[test]
-    fn empty_sha_falls_back_to_unknown() {
-        assert_eq!(with_provenance("0.9.0", Some("")), "0.9.0+unknown");
-        assert_eq!(with_provenance("0.9.0", Some("   ")), "0.9.0+unknown");
-    }
-
-    #[test]
-    fn too_short_sha_falls_back_to_unknown() {
-        assert_eq!(with_provenance("0.9.0", Some("a1b2c3")), "0.9.0+unknown");
-    }
-
-    #[test]
-    fn non_hex_sha_falls_back_to_unknown() {
-        assert_eq!(with_provenance("0.9.0", Some("notasha")), "0.9.0+unknown");
-        assert_eq!(with_provenance("0.9.0", Some("zzzzzzz")), "0.9.0+unknown");
+    fn short_sha_parsing_table() {
+        for (sha, expected) in [
+            (
+                Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"),
+                "0.9.0+a1b2c3d",
+            ),
+            (Some("a1b2c3d"), "0.9.0+a1b2c3d"),
+            (Some("A1B2C3D"), "0.9.0+a1b2c3d"),
+            (Some("  a1b2c3d\n"), "0.9.0+a1b2c3d"),
+            (None, "0.9.0+unknown"),
+            (Some(""), "0.9.0+unknown"),
+            (Some("   "), "0.9.0+unknown"),
+            (Some("a1b2c3"), "0.9.0+unknown"),
+            (Some("notasha"), "0.9.0+unknown"),
+            (Some("zzzzzzz"), "0.9.0+unknown"),
+        ] {
+            assert_eq!(with_provenance("0.9.0", sha), expected, "sha {sha:?}");
+        }
     }
 
     #[test]
