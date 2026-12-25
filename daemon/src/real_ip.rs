@@ -223,43 +223,36 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_peer_returns_peer_ignoring_header() {
-        let h = header("1.2.3.4");
+    fn resolve_real_ip_table() {
         let untrusted = peer(100);
-        let got = resolve_real_ip(&h, untrusted);
-        assert_eq!(got, untrusted);
-    }
+        let h = header("1.2.3.4");
+        assert_eq!(
+            resolve_real_ip(&h, untrusted),
+            untrusted,
+            "untrusted peer ignores x-real-ip"
+        );
 
-    #[test]
-    fn trusted_peer_extracts_x_real_ip() {
-        let h = header("203.0.113.7");
         let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        let got = resolve_real_ip_with(&h, trusted, &[trusted]);
-        assert_eq!(got, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
-    }
-
-    #[test]
-    fn trusted_peer_no_header_falls_back_to_peer() {
-        let h = HeaderMap::new();
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        let got = resolve_real_ip_with(&h, trusted, &[trusted]);
-        assert_eq!(got, trusted);
-    }
-
-    #[test]
-    fn trusted_peer_malformed_header_falls_back() {
-        let h = header("not-an-ip, also-not");
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        let got = resolve_real_ip_with(&h, trusted, &[trusted]);
-        assert_eq!(got, trusted);
-    }
-
-    #[test]
-    fn trusted_peer_extracts_ipv6_x_real_ip() {
-        let h = header("2001:db8::42");
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        let got = resolve_real_ip_with(&h, trusted, &[trusted]);
-        assert_eq!(got.to_string(), "2001:db8::42");
+        let cases: [(Option<&str>, IpAddr); 4] = [
+            (
+                Some("203.0.113.7"),
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+            ),
+            (None, trusted),
+            (Some("not-an-ip, also-not"), trusted),
+            (Some("2001:db8::42"), "2001:db8::42".parse().unwrap()),
+        ];
+        for (value, expected) in cases {
+            let h = match value {
+                Some(value) => header(value),
+                None => HeaderMap::new(),
+            };
+            assert_eq!(
+                resolve_real_ip_with(&h, trusted, &[trusted]),
+                expected,
+                "x-real-ip={value:?}"
+            );
+        }
     }
 
     #[test]
@@ -319,81 +312,51 @@ mod tests {
     }
 
     #[test]
-    fn trusted_header_untrusted_peer_returns_none() {
-        let h = ja_header("x-ssl-ja3", "769,49195-49199,0-23-65281,29-23-24,0");
+    fn resolve_trusted_header_validation_table() {
+        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
+        let ja3 = "x-ssl-ja3";
+        let ja4 = "x-ssl-ja4";
+        let ja3_value = "769,49195-49199,0-23-65281,29-23-24,0";
+        let hex = "abcdef0123456789abcdef0123456789";
+        let ja4_value = "t13d1516h2_8daaf6152771_b186095e22b6";
+        let big = "a".repeat(200);
+
+        let untrusted = ja_header(ja3, ja3_value);
         assert_eq!(
-            resolve_trusted_header(&h, peer(100), "x-ssl-ja3"),
+            resolve_trusted_header(&untrusted, peer(100), ja3),
             None,
             "untrusted peer must not be able to spoof a JA3 header"
         );
-    }
 
-    #[test]
-    fn trusted_header_trusted_peer_returns_value() {
-        let h = ja_header("x-ssl-ja3", "abcdef0123456789abcdef0123456789");
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        let got = resolve_trusted_header_with(&h, trusted, "x-ssl-ja3", &[trusted]);
-        assert_eq!(got.as_deref(), Some("abcdef0123456789abcdef0123456789"));
-    }
-
-    #[test]
-    fn trusted_header_rejects_oversized() {
-        let big = "a".repeat(200);
-        let h = ja_header("x-ssl-ja3", &big);
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        assert_eq!(
-            resolve_trusted_header_with(&h, trusted, "x-ssl-ja3", &[trusted]),
-            None,
-            "≥121-char header must be rejected (log-bomb defense)"
-        );
-    }
-
-    #[test]
-    fn trusted_header_rejects_whitespace_and_quotes() {
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        for bad in ["abc def", "abc\tdef", "abc<def", "abc\"def", "abc'def"] {
-            let h = ja_header("x-ssl-ja3", bad);
+        let cases = [
+            (ja3, hex, "trusted ja3", Some(hex)),
+            (ja3, big.as_str(), "oversized", None),
+            (ja3, "abc def", "space", None),
+            (ja3, "abc\tdef", "tab", None),
+            (ja3, "abc<def", "angle", None),
+            (ja3, "abc\"def", "double quote", None),
+            (ja3, "abc'def", "single quote", None),
+            (ja3, "abc;def", "semicolon", None),
+            (ja3, "abc$def", "dollar", None),
+            (ja3, "abc`def", "backtick", None),
+            (ja3, "abc|def", "pipe", None),
+            (ja3, "abc&def", "ampersand", None),
+            (ja3, "abc(def", "open paren", None),
+            (ja3, "abc)def", "close paren", None),
+            (ja3, "abc\\def", "backslash", None),
+            (ja3, "abc=def", "equals", None),
+            (ja3, "abc/def", "slash", None),
+            (ja3, "Дашборд", "non-ascii", None),
+            (ja4, ja4_value, "ja4", Some(ja4_value)),
+        ];
+        for (name, value, label, expected) in cases {
+            let h = ja_header(name, value);
             assert_eq!(
-                resolve_trusted_header_with(&h, trusted, "x-ssl-ja3", &[trusted]),
-                None,
-                "header value {bad:?} must be rejected"
+                resolve_trusted_header_with(&h, trusted, name, &[trusted]).as_deref(),
+                expected,
+                "trusted header {label}: {value:?}"
             );
         }
-    }
-
-    #[test]
-    fn trusted_header_rejects_shell_and_log_metacharacters() {
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        for bad in [
-            "abc;def", "abc$def", "abc`def", "abc|def", "abc&def", "abc(def", "abc)def",
-            "abc\\def", "abc=def", "abc/def",
-        ] {
-            let h = ja_header("x-ssl-ja3", bad);
-            assert_eq!(
-                resolve_trusted_header_with(&h, trusted, "x-ssl-ja3", &[trusted]),
-                None,
-                "header value {bad:?} must be rejected by the tight allowlist"
-            );
-        }
-    }
-
-    #[test]
-    fn trusted_header_rejects_non_ascii() {
-        let h = ja_header("x-ssl-ja3", "Дашборд");
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        assert_eq!(
-            resolve_trusted_header_with(&h, trusted, "x-ssl-ja3", &[trusted]),
-            None,
-            "non-ASCII must be rejected"
-        );
-    }
-
-    #[test]
-    fn trusted_header_accepts_ja4_composite_shape() {
-        let h = ja_header("x-ssl-ja4", "t13d1516h2_8daaf6152771_b186095e22b6");
-        let trusted = DEFAULT_TRUSTED_PROXY_LAN;
-        let got = resolve_trusted_header_with(&h, trusted, "x-ssl-ja4", &[trusted]);
-        assert_eq!(got.as_deref(), Some("t13d1516h2_8daaf6152771_b186095e22b6"));
     }
 
     #[test]

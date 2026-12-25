@@ -33,23 +33,44 @@ mod helper_tests {
     use chrono::TimeZone;
 
     #[test]
-    fn format_msk_shifts_utc_by_plus_three_hours_and_marks_timezone() {
-        let utc = chrono::Utc.with_ymd_and_hms(2026, 5, 21, 12, 0, 0).unwrap();
-        assert_eq!(format_msk(utc), "05-21 15:00 MSK");
-    }
-
-    #[test]
-    fn format_msk_wraps_across_midnight_when_adding_offset() {
-        let utc = chrono::Utc
+    fn format_msk_table() {
+        let shift = chrono::Utc.with_ymd_and_hms(2026, 5, 21, 12, 0, 0).unwrap();
+        let midnight = chrono::Utc
             .with_ymd_and_hms(2026, 5, 21, 22, 30, 0)
             .unwrap();
-        assert_eq!(format_msk(utc), "05-22 01:30 MSK");
+        let cases = [
+            (format_msk(shift), "05-21 15:00 MSK", "shift"),
+            (format_msk(midnight), "05-22 01:30 MSK", "midnight"),
+            (format_msk_iso(shift), "2026-05-21 15:00 MSK", "iso"),
+        ];
+        for (got, expected, label) in cases {
+            assert_eq!(got, expected, "{label}");
+        }
     }
 
     #[test]
-    fn extract_ip_from_label_returns_ip_for_bare_ipv4_port_form() {
-        assert_eq!(extract_ip_from_label("1.2.3.4:443"), Some("1.2.3.4"));
-        assert_eq!(extract_ip_from_label("10.0.0.1:80"), Some("10.0.0.1"));
+    fn extract_ip_from_label_table() {
+        let cases: [(&str, Option<&str>); 12] = [
+            ("1.2.3.4:443", Some("1.2.3.4")),
+            ("10.0.0.1:80", Some("10.0.0.1")),
+            ("www.microsoft.com:443", None),
+            ("api-v2.example.io:8443", None),
+            ("example.com:443 (1.2.3.4)", None),
+            ("2001:db8::1:8080", None),
+            ("no-colon-at-all", None),
+            (":443", None),
+            ("1.2.3.4:", None),
+            ("1.2.3.4:notaport", None),
+            ("1.2.3.4", Some("1.2.3.4")),
+            ("10.0.0.1", Some("10.0.0.1")),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                extract_ip_from_label(input),
+                expected,
+                "extract_ip_from_label({input:?})"
+            );
+        }
     }
 
     #[test]
@@ -89,36 +110,6 @@ mod helper_tests {
     }
 
     #[test]
-    fn extract_ip_from_label_returns_none_for_hostname_form() {
-        assert!(extract_ip_from_label("www.microsoft.com:443").is_none());
-        assert!(extract_ip_from_label("api-v2.example.io:8443").is_none());
-    }
-
-    #[test]
-    fn extract_ip_from_label_returns_none_for_already_enriched_label() {
-        assert!(extract_ip_from_label("example.com:443 (1.2.3.4)").is_none());
-    }
-
-    #[test]
-    fn extract_ip_from_label_returns_none_for_ipv6_form() {
-        assert!(extract_ip_from_label("2001:db8::1:8080").is_none());
-    }
-
-    #[test]
-    fn extract_ip_from_label_returns_none_for_malformed_input() {
-        assert!(extract_ip_from_label("no-colon-at-all").is_none());
-        assert!(extract_ip_from_label(":443").is_none());
-        assert!(extract_ip_from_label("1.2.3.4:").is_none());
-        assert!(extract_ip_from_label("1.2.3.4:notaport").is_none());
-    }
-
-    #[test]
-    fn extract_ip_from_label_returns_ip_for_portless_bare_ipv4() {
-        assert_eq!(extract_ip_from_label("1.2.3.4"), Some("1.2.3.4"));
-        assert_eq!(extract_ip_from_label("10.0.0.1"), Some("10.0.0.1"));
-    }
-
-    #[test]
     fn classify_reserved_ip_labels_private_and_special_ranges() {
         assert_eq!(classify_reserved_ip("192.168.0.207"), Some("private/LAN"));
         assert_eq!(classify_reserved_ip("10.1.2.3"), Some("private/LAN"));
@@ -146,61 +137,29 @@ mod helper_tests {
     }
 
     #[test]
-    fn format_msk_iso_emits_full_date_with_msk_marker() {
-        let utc = chrono::Utc.with_ymd_and_hms(2026, 5, 21, 12, 0, 0).unwrap();
-        assert_eq!(format_msk_iso(utc), "2026-05-21 15:00 MSK");
-    }
-
-    #[test]
-    fn enrich_destination_label_inserts_hostname_for_cache_hit_with_port() {
-        let mut cache = std::collections::HashMap::new();
-        cache.insert("1.2.3.4".to_string(), Some("example.com".to_string()));
-        assert_eq!(
-            enrich_destination_label("1.2.3.4:443", &cache),
-            "example.com:443 (1.2.3.4)"
-        );
-    }
-
-    #[test]
-    fn enrich_destination_label_inserts_hostname_for_cache_hit_portless() {
-        let mut cache = std::collections::HashMap::new();
-        cache.insert("1.2.3.4".to_string(), Some("example.com".to_string()));
-        assert_eq!(
-            enrich_destination_label("1.2.3.4", &cache),
-            "example.com (1.2.3.4)"
-        );
-    }
-
-    #[test]
-    fn enrich_destination_label_passes_through_when_cache_misses() {
-        let cache = std::collections::HashMap::new();
-        assert_eq!(
-            enrich_destination_label("1.2.3.4:443", &cache),
-            "1.2.3.4:443"
-        );
-    }
-
-    #[test]
-    fn enrich_destination_label_passes_through_for_negative_cache_entry() {
-        let mut cache = std::collections::HashMap::new();
-        cache.insert("1.2.3.4".to_string(), None);
-        assert_eq!(
-            enrich_destination_label("1.2.3.4:443", &cache),
-            "1.2.3.4:443"
-        );
-    }
-
-    #[test]
-    fn enrich_destination_label_passes_through_for_hostname_label() {
-        let mut cache = std::collections::HashMap::new();
-        cache.insert(
-            "www.microsoft.com".to_string(),
-            Some("ms.example".to_string()),
-        );
-        assert_eq!(
-            enrich_destination_label("www.microsoft.com:443", &cache),
-            "www.microsoft.com:443"
-        );
+    fn enrich_destination_label_table() {
+        let hit = Some(("1.2.3.4", Some("example.com")));
+        for (input, entry, expected) in [
+            ("1.2.3.4:443", hit, "example.com:443 (1.2.3.4)"),
+            ("1.2.3.4", hit, "example.com (1.2.3.4)"),
+            ("1.2.3.4:443", None, "1.2.3.4:443"),
+            ("1.2.3.4:443", Some(("1.2.3.4", None)), "1.2.3.4:443"),
+            (
+                "www.microsoft.com:443",
+                Some(("www.microsoft.com", Some("ms.example"))),
+                "www.microsoft.com:443",
+            ),
+        ] {
+            let cache = entry
+                .into_iter()
+                .map(|(ip, name)| (ip.to_owned(), name.map(str::to_owned)))
+                .collect();
+            assert_eq!(
+                enrich_destination_label(input, &cache),
+                expected,
+                "enrich_destination_label({input:?})"
+            );
+        }
     }
 
     fn user(id: &str, uuid: &str) -> vpnctl_core::User {
@@ -221,58 +180,30 @@ mod helper_tests {
     }
 
     #[test]
-    fn compute_orphan_uuids_flags_on_node_uuid_absent_from_inventory() {
-        let alice = user("alice", "uuid-alice");
-        let granted = vec![alice.clone()];
-        let all = vec![alice];
-        let node = uuid_set(&["uuid-alice", "uuid-stray"]);
-        let orphans = compute_orphan_uuids(&node, &granted, &all);
-        assert_eq!(orphans.len(), 1, "exactly one orphan expected");
-        assert_eq!(orphans[0].uuid, "uuid-stray");
-        assert_eq!(
-            orphans[0].name, None,
-            "a UUID in no known user must be unresolved"
-        );
-    }
-
-    #[test]
-    fn compute_orphan_uuids_names_a_revoked_user_still_on_node() {
+    fn compute_orphan_uuids_table() {
         let alice = user("alice", "uuid-alice");
         let bob = user("bob", "uuid-bob");
-        let granted = vec![alice.clone()];
-        let all = vec![alice, bob];
-        let node = uuid_set(&["uuid-alice", "uuid-bob"]);
-        let orphans = compute_orphan_uuids(&node, &granted, &all);
-        assert_eq!(orphans.len(), 1);
-        assert_eq!(orphans[0].uuid, "uuid-bob");
-        assert_eq!(
-            orphans[0].name.as_deref(),
-            Some("bob"),
-            "a revoked-but-known user must resolve to their id"
-        );
-    }
-
-    #[test]
-    fn compute_orphan_uuids_empty_when_node_matches_inventory() {
-        let alice = user("alice", "uuid-alice");
-        let granted = vec![alice.clone()];
-        let all = vec![alice];
-        let node = uuid_set(&["uuid-alice"]);
-        assert!(
-            compute_orphan_uuids(&node, &granted, &all).is_empty(),
-            "no orphan when every on-node UUID is granted"
-        );
-    }
-
-    #[test]
-    fn compute_orphan_uuids_ignores_inventory_uuid_not_on_node() {
-        let alice = user("alice", "uuid-alice");
-        let granted = vec![alice.clone()];
-        let all = vec![alice];
-        let node = uuid_set(&[]);
-        assert!(
-            compute_orphan_uuids(&node, &granted, &all).is_empty(),
-            "inventory-only UUIDs must never count as orphans"
-        );
+        let granted = std::slice::from_ref(&alice);
+        for (all, node, expected) in [
+            (
+                vec![alice.clone()],
+                uuid_set(&["uuid-alice", "uuid-stray"]),
+                vec![("uuid-stray", None)],
+            ),
+            (
+                vec![alice.clone(), bob],
+                uuid_set(&["uuid-alice", "uuid-bob"]),
+                vec![("uuid-bob", Some("bob"))],
+            ),
+            (vec![alice.clone()], uuid_set(&["uuid-alice"]), vec![]),
+            (vec![alice.clone()], uuid_set(&[]), vec![]),
+        ] {
+            let orphans = compute_orphan_uuids(&node, granted, &all);
+            let got: Vec<_> = orphans
+                .iter()
+                .map(|o| (o.uuid.as_str(), o.name.as_deref()))
+                .collect();
+            assert_eq!(got, expected, "node={node:?}");
+        }
     }
 }

@@ -292,96 +292,73 @@ mod tests {
     }
 
     #[test]
-    fn default_locale_is_en() {
-        assert_eq!(Locale::from_request(&hm(&[])), Locale::En);
-    }
+    fn locale_selection_and_tr_table() {
+        let lang_cases = [
+            (Some("ru"), Locale::Ru),
+            (Some("en"), Locale::En),
+            (Some("de"), Locale::En),
+            (Some(""), Locale::En),
+            (None, Locale::En),
+        ];
+        for (code, expected) in lang_cases {
+            assert_eq!(
+                Locale::from_lang_code(code),
+                expected,
+                "from_lang_code({code:?})"
+            );
+        }
 
-    #[test]
-    fn from_lang_code_maps_ru_else_en() {
-        assert_eq!(Locale::from_lang_code(Some("ru")), Locale::Ru);
-        assert_eq!(Locale::from_lang_code(Some("en")), Locale::En);
-        assert_eq!(Locale::from_lang_code(Some("de")), Locale::En);
-        assert_eq!(Locale::from_lang_code(Some("")), Locale::En);
-        assert_eq!(Locale::from_lang_code(None), Locale::En);
-    }
+        let request_cases: [(&[(&str, &str)], Locale); 11] = [
+            (&[], Locale::En),
+            (
+                &[
+                    ("cookie", "vpnctl_lang=ru; other=foo"),
+                    ("accept-language", "en-US,en;q=0.9"),
+                ],
+                Locale::Ru,
+            ),
+            (
+                &[
+                    ("cookie", "vpnctl_lang=en"),
+                    ("accept-language", "ru-RU,ru;q=0.9"),
+                ],
+                Locale::En,
+            ),
+            (
+                &[("accept-language", "ru-RU,ru;q=0.9,en;q=0.8")],
+                Locale::Ru,
+            ),
+            (&[("accept-language", "ru")], Locale::Ru),
+            (&[("accept-language", "en-US,en;q=0.9")], Locale::En),
+            (&[("cookie", "vpnctl_lang=de")], Locale::En),
+            (&[("cookie", "vpnctl_lang")], Locale::En),
+            (
+                &[("cookie", "foo=bar; vpnctl_lang=ru; baz=qux")],
+                Locale::Ru,
+            ),
+            (
+                &[
+                    ("cookie", "other=123; vpnctl_lang=ru"),
+                    ("cookie", "vpnctl_lang=en"),
+                ],
+                Locale::Ru,
+            ),
+            (
+                &[("cookie", "foo=bar"), ("cookie", "vpnctl_lang=ru")],
+                Locale::Ru,
+            ),
+        ];
+        for (headers, expected) in request_cases {
+            assert_eq!(
+                Locale::from_request(&hm(headers)),
+                expected,
+                "from_request({headers:?})"
+            );
+        }
 
-    #[test]
-    fn cookie_wins_over_accept_language() {
-        assert_eq!(
-            Locale::from_request(&hm(&[
-                ("cookie", "vpnctl_lang=ru; other=foo"),
-                ("accept-language", "en-US,en;q=0.9"),
-            ])),
-            Locale::Ru
-        );
-        assert_eq!(
-            Locale::from_request(&hm(&[
-                ("cookie", "vpnctl_lang=en"),
-                ("accept-language", "ru-RU,ru;q=0.9"),
-            ])),
-            Locale::En
-        );
-    }
-
-    #[test]
-    fn accept_language_ru_picks_ru() {
-        assert_eq!(
-            Locale::from_request(&hm(&[("accept-language", "ru-RU,ru;q=0.9,en;q=0.8")])),
-            Locale::Ru
-        );
-        assert_eq!(
-            Locale::from_request(&hm(&[("accept-language", "ru")])),
-            Locale::Ru
-        );
-    }
-
-    #[test]
-    fn accept_language_en_picks_en() {
-        assert_eq!(
-            Locale::from_request(&hm(&[("accept-language", "en-US,en;q=0.9")])),
-            Locale::En
-        );
-    }
-
-    #[test]
-    fn unknown_cookie_value_falls_back_to_en() {
-        assert_eq!(
-            Locale::from_request(&hm(&[("cookie", "vpnctl_lang=de")])),
-            Locale::En
-        );
-    }
-
-    #[test]
-    fn malformed_cookie_doesnt_panic() {
-        assert_eq!(
-            Locale::from_request(&hm(&[("cookie", "vpnctl_lang")])),
-            Locale::En
-        );
-        assert_eq!(
-            Locale::from_request(&hm(&[("cookie", "foo=bar; vpnctl_lang=ru; baz=qux")])),
-            Locale::Ru
-        );
-    }
-
-    #[test]
-    fn multi_cookie_header_first_match() {
-        assert_eq!(
-            Locale::from_request(&hm(&[
-                ("cookie", "other=123; vpnctl_lang=ru"),
-                ("cookie", "vpnctl_lang=en"),
-            ])),
-            Locale::Ru
-        );
-        assert_eq!(
-            Locale::from_request(&hm(&[("cookie", "foo=bar"), ("cookie", "vpnctl_lang=ru"),])),
-            Locale::Ru
-        );
-    }
-
-    #[test]
-    fn tr_inline_helper_selects_by_locale() {
-        assert_eq!(tr(Locale::En, "Hello", "Привет"), "Hello");
-        assert_eq!(tr(Locale::Ru, "Hello", "Привет"), "Привет");
+        for (locale, expected) in [(Locale::En, "Hello"), (Locale::Ru, "Привет")] {
+            assert_eq!(tr(locale, "Hello", "Привет"), expected, "tr({locale:?})");
+        }
     }
 
     #[test]
@@ -409,45 +386,36 @@ mod tests {
     }
 
     #[test]
-    fn n_of_declines_english_by_one_vs_many() {
-        let f = |n| {
-            n_of(
-                Locale::En,
-                n,
-                "country",
-                "countries",
-                "страна",
-                "страны",
-                "стран",
-            )
-        };
-        assert_eq!(f(1), "1 country");
-        assert_eq!(f(2), "2 countries");
-        assert_eq!(f(0), "0 countries");
-    }
-
-    #[test]
-    fn n_of_declines_russian_three_forms_including_teens() {
-        let f = |n| {
-            n_of(
-                Locale::Ru,
-                n,
-                "country",
-                "countries",
-                "страна",
-                "страны",
-                "стран",
-            )
-        };
-        assert_eq!(f(1), "1 страна");
-        assert_eq!(f(2), "2 страны");
-        assert_eq!(f(4), "4 страны");
-        assert_eq!(f(5), "5 стран");
-        assert_eq!(f(11), "11 стран", "11 is teens → many, not one");
-        assert_eq!(f(12), "12 стран", "12 is teens → many, not few");
-        assert_eq!(f(21), "21 страна");
-        assert_eq!(f(22), "22 страны");
-        assert_eq!(f(111), "111 стран");
-        assert_eq!(f(33), "33 страны");
+    fn plural_declension_table() {
+        let cases: [(Locale, u64, &str); 13] = [
+            (Locale::En, 1, "1 country"),
+            (Locale::En, 2, "2 countries"),
+            (Locale::En, 0, "0 countries"),
+            (Locale::Ru, 1, "1 страна"),
+            (Locale::Ru, 2, "2 страны"),
+            (Locale::Ru, 4, "4 страны"),
+            (Locale::Ru, 5, "5 стран"),
+            (Locale::Ru, 11, "11 стран"),
+            (Locale::Ru, 12, "12 стран"),
+            (Locale::Ru, 21, "21 страна"),
+            (Locale::Ru, 22, "22 страны"),
+            (Locale::Ru, 111, "111 стран"),
+            (Locale::Ru, 33, "33 страны"),
+        ];
+        for (locale, n, expected) in cases {
+            assert_eq!(
+                n_of(
+                    locale,
+                    n,
+                    "country",
+                    "countries",
+                    "страна",
+                    "страны",
+                    "стран",
+                ),
+                expected,
+                "n_of({locale:?}, {n})"
+            );
+        }
     }
 }

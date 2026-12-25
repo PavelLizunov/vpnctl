@@ -420,74 +420,42 @@ PROBE_OK
     }
 
     #[test]
-    fn parses_ssh_client_ip_and_bans_yields_self_banned_true() {
-        let raw = "\
-SVC sing-box active
-SSH_CLIENT_IP 192.168.0.236
-BAN 192.168.0.236
-BAN 1.2.3.4
-PROBE_OK
-";
-        let p = parse_probe_output(raw).unwrap();
-        assert_eq!(p.probe_source_ip.as_deref(), Some("192.168.0.236"));
-        assert_eq!(
-            p.fail2ban_banned_ips,
-            Some(vec!["192.168.0.236".into(), "1.2.3.4".into()])
-        );
-        assert_eq!(
-            p.fail2ban_self_banned,
-            Some(true),
-            "our IP appears in the banned set → must fire"
-        );
-    }
-
-    #[test]
-    fn parses_bans_without_self_match_yields_self_banned_false() {
-        let raw = "\
-SVC sing-box active
-SSH_CLIENT_IP 192.168.0.236
-BAN 1.2.3.4
-BAN 5.6.7.8
-PROBE_OK
-";
-        let p = parse_probe_output(raw).unwrap();
-        assert_eq!(
-            p.fail2ban_self_banned,
-            Some(false),
-            "bans present but not our IP → operator-clear"
-        );
-    }
-
-    #[test]
-    fn parses_no_bans_with_ip_known_yields_self_banned_false() {
-        let raw = "\
-SVC sing-box active
-SSH_CLIENT_IP 192.168.0.236
-PROBE_OK
-";
-        let p = parse_probe_output(raw).unwrap();
-        assert_eq!(p.probe_source_ip.as_deref(), Some("192.168.0.236"));
-        assert_eq!(p.fail2ban_banned_ips, None);
-        assert_eq!(
-            p.fail2ban_self_banned, None,
-            "no BAN signal → no verdict (NOT a false 'clear')"
-        );
-    }
-
-    #[test]
-    fn parses_bans_without_ssh_client_yields_no_verdict() {
-        let raw = "\
-SVC sing-box active
-BAN 1.2.3.4
-PROBE_OK
-";
-        let p = parse_probe_output(raw).unwrap();
-        assert_eq!(p.probe_source_ip, None);
-        assert_eq!(p.fail2ban_banned_ips, Some(vec!["1.2.3.4".into()]));
-        assert_eq!(
-            p.fail2ban_self_banned, None,
-            "without our IP, cannot decide → no verdict"
-        );
+    fn fail2ban_self_ban_verdict_table() {
+        let source = "192.168.0.236";
+        for (ssh_ip, bans, expected_self) in [
+            (Some(source), &[source, "1.2.3.4"][..], Some(true)),
+            (Some(source), &["1.2.3.4", "5.6.7.8"], Some(false)),
+            (Some(source), &[], None),
+            (None, &["1.2.3.4"], None),
+        ] {
+            let mut raw = String::from("SVC sing-box active\n");
+            if let Some(ip) = ssh_ip {
+                raw.push_str(&format!("SSH_CLIENT_IP {ip}\n"));
+            }
+            for ban in bans {
+                raw.push_str(&format!("BAN {ban}\n"));
+            }
+            raw.push_str("PROBE_OK\n");
+            let p = parse_probe_output(&raw).unwrap();
+            assert_eq!(
+                p.probe_source_ip.as_deref(),
+                ssh_ip,
+                "ssh ip for {ssh_ip:?} bans={bans:?}"
+            );
+            let got_bans: Option<Vec<&str>> = p
+                .fail2ban_banned_ips
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            assert_eq!(
+                got_bans.as_deref(),
+                (!bans.is_empty()).then_some(bans),
+                "banned ips for {ssh_ip:?} bans={bans:?}"
+            );
+            assert_eq!(
+                p.fail2ban_self_banned, expected_self,
+                "verdict for {ssh_ip:?} bans={bans:?}"
+            );
+        }
     }
 
     #[test]
@@ -516,43 +484,26 @@ PROBE_OK
     }
 
     #[test]
-    fn disk_pct_calculation() {
-        let p = Probe {
-            disk_used_mib: Some(9876),
-            disk_total_mib: Some(20480),
-            ..Probe::default()
-        };
-        assert_eq!(p.disk_pct(), Some(48));
-    }
-
-    #[test]
-    fn disk_pct_handles_division_by_zero() {
-        let p = Probe {
-            disk_used_mib: Some(100),
-            disk_total_mib: Some(0),
-            ..Probe::default()
-        };
-        assert_eq!(p.disk_pct(), None);
-    }
-
-    #[test]
-    fn disk_pct_clamps_over_100() {
-        let p = Probe {
-            disk_used_mib: Some(110),
-            disk_total_mib: Some(100),
-            ..Probe::default()
-        };
-        assert_eq!(p.disk_pct(), Some(100));
-    }
-
-    #[test]
-    fn mem_used_pct_calculation() {
+    fn resource_pct_calculation_table() {
+        let disk_cases = [
+            (Some(9876), Some(20480), Some(48)),
+            (Some(100), Some(0), None),
+            (Some(110), Some(100), Some(100)),
+        ];
+        for (used, total, expected) in disk_cases {
+            let p = Probe {
+                disk_used_mib: used,
+                disk_total_mib: total,
+                ..Probe::default()
+            };
+            assert_eq!(p.disk_pct(), expected, "disk {used:?}/{total:?}");
+        }
         let p = Probe {
             mem_available_mib: Some(483),
             mem_total_mib: Some(960),
             ..Probe::default()
         };
-        assert_eq!(p.mem_used_pct(), Some(50));
+        assert_eq!(p.mem_used_pct(), Some(50), "mem used pct");
     }
 
     #[test]
@@ -623,55 +574,51 @@ PROBE_OK
     }
 
     #[test]
-    fn parses_kernel_versions_from_ver_lines() {
-        let raw = "\
-SVC sing-box active
-VER sing-box 1.13.12
-VER caddy 2.8.4
-PROBE_OK
-";
-        let p = parse_probe_output(raw).unwrap();
-        assert_eq!(
-            p.kernel_versions.get("sing-box").map(String::as_str),
-            Some("1.13.12")
-        );
-        assert_eq!(
-            p.kernel_versions.get("caddy").map(String::as_str),
-            Some("2.8.4")
-        );
-    }
-
-    #[test]
-    fn missing_ver_lines_yields_empty_map_not_error() {
-        let raw = "SVC sing-box active\nPROBE_OK\n";
-        let p = parse_probe_output(raw).unwrap();
-        assert!(
-            p.kernel_versions.is_empty(),
-            "no VER lines → empty map, not error"
-        );
-    }
-
-    #[test]
-    fn malformed_ver_lines_are_skipped() {
+    fn kernel_ver_lines_parsing_table() {
         let long = "x".repeat(33);
-        let raw = format!(
-            "\
-VER sing-box
-VER caddy 2.8.4 extra-banner-token
-VER bad {long}
-VER good 1.0.0
-PROBE_OK
-"
+        let malformed_raw = format!(
+            "VER sing-box\nVER caddy 2.8.4 extra-banner-token\nVER bad {long}\nVER good 1.0.0\nPROBE_OK\n"
         );
-        let p = parse_probe_output(&raw).unwrap();
-        assert_eq!(
-            p.kernel_versions.get("good").map(String::as_str),
-            Some("1.0.0")
-        );
-        assert!(!p.kernel_versions.contains_key("sing-box"));
-        assert!(!p.kernel_versions.contains_key("caddy"));
-        assert!(!p.kernel_versions.contains_key("bad"));
-        assert_eq!(p.kernel_versions.len(), 1);
+        let cases = [
+            (
+                "SVC sing-box active\nVER sing-box 1.13.12\nVER caddy 2.8.4\nPROBE_OK\n"
+                    .to_string(),
+                vec![("sing-box", "1.13.12"), ("caddy", "2.8.4")],
+                vec![],
+            ),
+            (
+                "SVC sing-box active\nPROBE_OK\n".to_string(),
+                vec![],
+                vec![],
+            ),
+            (
+                malformed_raw,
+                vec![("good", "1.0.0")],
+                vec!["sing-box", "caddy", "bad"],
+            ),
+        ];
+        for (raw, expected, absent) in cases {
+            let p = parse_probe_output(&raw).unwrap();
+            for (name, version) in &expected {
+                assert_eq!(
+                    p.kernel_versions.get(*name).map(String::as_str),
+                    Some(*version),
+                    "raw={raw:?} name={name:?}"
+                );
+            }
+            assert_eq!(
+                p.kernel_versions.len(),
+                expected.len(),
+                "raw={raw:?} versions={:?}",
+                p.kernel_versions
+            );
+            for name in &absent {
+                assert!(
+                    !p.kernel_versions.contains_key(*name),
+                    "raw={raw:?} unexpected {name:?}"
+                );
+            }
+        }
     }
 
     #[test]
