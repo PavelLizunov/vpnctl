@@ -2921,7 +2921,7 @@ async fn router_chat(
 #[tokio::test]
 async fn router_mode_remaps_alias_and_legacy_models_and_follows_model_switches() {
     const MODEL_A: &str = "Qwen4-35B-A3B-GSQ-RCO-Q3_K";
-    const MODEL_B: &str = "NemoChonk-Nano-95B-IQ3_S";
+    const MODEL_B: &str = "NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S";
     const MODEL_C: &str = "Fallback-Single-Model";
     const ALIAS: &str = "ninitux-ai";
     const LEGACY_QWEN: &str = "Qwen3.8-Flash-Next-UD-IQ2_XS";
@@ -2999,9 +2999,13 @@ async fn router_mode_remaps_alias_and_legacy_models_and_follows_model_switches()
     assert_eq!(sent.len(), 4);
     for (_, payload) in &sent {
         assert_eq!(payload["model"], MODEL_A);
-        // Legacy Qwen3.8 name from the client must NOT inject Qwen3.8 reasoning controls onto MODEL_A.
-        assert!(payload.get("chat_template_kwargs").is_none());
-        assert!(payload.get("reasoning_budget_tokens").is_none());
+        // Verified Qwen4 profile forces fast non-thinking answers for Suflyor.
+        assert_eq!(payload["reasoning_effort"], "none");
+        assert_eq!(
+            payload["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(payload["reasoning_budget_tokens"], 0);
     }
 
     // Forbidden routing fields are still rejected with 400.
@@ -3073,13 +3077,19 @@ async fn router_mode_remaps_alias_and_legacy_models_and_follows_model_switches()
             Some(json!({
                 "model": MODEL_A,
                 "messages": [{"role": "user", "content": "after switch"}],
+                "reasoning_effort": "high",
                 "stream": false,
             })),
         ))
         .await;
     assert_eq!(chat.status(), StatusCode::OK);
     assert_eq!(response_json(chat).await["model"], MODEL_B);
-    assert_eq!(router.chat_calls().last().unwrap().1["model"], MODEL_B);
+    let chat_calls = router.chat_calls();
+    let nemochonk_payload = &chat_calls.last().unwrap().1;
+    assert_eq!(nemochonk_payload["model"], MODEL_B);
+    assert_eq!(nemochonk_payload["reasoning_effort"], "none");
+    assert_eq!(nemochonk_payload["reasoning_budget_tokens"], 0);
+    assert!(nemochonk_payload.get("chat_template_kwargs").is_none());
 
     // Model switch where operator forgot to add the alias on the new sole model:
     // gateway still falls back cleanly to the single ready model instead of returning offline.
@@ -3100,7 +3110,7 @@ async fn router_mode_remaps_alias_and_legacy_models_and_follows_model_switches()
             CHAT_PATH,
             &token,
             Some(json!({
-                "model": ALIAS,
+                "model": LEGACY_QWEN,
                 "messages": [{"role": "user", "content": "after unaliased switch"}],
                 "stream": false,
             })),
@@ -3108,7 +3118,13 @@ async fn router_mode_remaps_alias_and_legacy_models_and_follows_model_switches()
         .await;
     assert_eq!(chat.status(), StatusCode::OK);
     assert_eq!(response_json(chat).await["model"], MODEL_C);
-    assert_eq!(router.chat_calls().last().unwrap().1["model"], MODEL_C);
+    let chat_calls = router.chat_calls();
+    let unverified_payload = &chat_calls.last().unwrap().1;
+    assert_eq!(unverified_payload["model"], MODEL_C);
+    // Legacy Qwen3.8 name from the client must NOT leak reasoning controls onto an unverified model.
+    assert!(unverified_payload.get("chat_template_kwargs").is_none());
+    assert!(unverified_payload.get("reasoning_budget_tokens").is_none());
+    assert!(unverified_payload.get("reasoning_effort").is_none());
 }
 
 #[tokio::test]

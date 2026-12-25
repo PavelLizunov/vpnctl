@@ -131,12 +131,18 @@ present the default is 2048. `n` is accepted only as an integer and forced to
 1; it is omitted when the client does not send it. The upstream body never
 contains `max_completion_tokens`.
 
-For the verified `Qwen3.8-Flash-Next-UD-IQ2_XS` profile (and its
-`qwen3.8-flash-next-iq2_xs` alias), the server always sends
-`chat_template_kwargs.enable_thinking=false` and `reasoning_budget_tokens=0`,
-regardless of the client body, so a short probe cannot spend the budget on
-hidden reasoning. No other model receives these fields without a fresh live
-verification.
+For verified fast-answer profiles, the server always overrides reasoning
+controls regardless of the client body so short Suflyor probes and turns answer
+immediately without spending tokens on hidden thinking (while leaving the
+upstream server's default effort untouched for non-Suflyor callers):
+- `Qwen3.8-Flash-Next-UD-IQ2_XS` / `qwen3.8-flash-next-iq2_xs`:
+  `chat_template_kwargs.enable_thinking=false` and `reasoning_budget_tokens=0`.
+- `NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S`: `reasoning_effort="none"` and
+  `reasoning_budget_tokens=0`.
+- `Qwen4-35B-A3B-GSQ-RCO-Q3_K`: `reasoning_effort="none"`,
+  `chat_template_kwargs.enable_thinking=false`, and `reasoning_budget_tokens=0`.
+
+No other model receives these injected fields without a fresh live verification.
 
 These top-level fields are rejected, never forwarded:
 `url`, `base_url`, `api_base`, `api_key`, `api-key`, `key`, `endpoint`,
@@ -376,9 +382,12 @@ assistant, NINA or VPNRouter buckets.
 - [ ] Chat bodies with a URL/API-key/backend field are rejected; arbitrary
       unknown fields are not forwarded; output tokens are capped.
 - [ ] Both `max_tokens` and `max_completion_tokens` normalize to one capped
-      `max_tokens`; `n` is forced to one; the verified Qwen3.8 Flash profile
-      always receives `enable_thinking=false` and `reasoning_budget_tokens=0`;
-      other models receive neither field.
+      `max_tokens`; `n` is forced to one; verified reasoning-disabled profiles
+      always force non-thinking controls (`enable_thinking=false` +
+      `reasoning_budget_tokens=0` for Qwen3.8 Flash; `reasoning_effort="none"`
+      + `reasoning_budget_tokens=0` for `NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S`;
+      all three for `Qwen4-35B-A3B-GSQ-RCO-Q3_K`); unverified models receive
+      none of these injected fields.
 - [ ] Response-header, non-stream body and SSE idle waits time out with 504 or a
       terminal `upstream_timeout` SSE event, release the admission permit and
       never retry inference.
