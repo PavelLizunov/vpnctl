@@ -13,7 +13,6 @@ use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::upstream::{ChatOutcome, P100, prepare_chat};
@@ -53,9 +52,6 @@ fn backend_routing_fields_are_rejected() {
 
 #[derive(Clone, Copy)]
 enum ChatMode {
-    HeadersDelay,
-    BodyDelay,
-    SseIdle,
     SseBackpressure,
 }
 
@@ -118,45 +114,6 @@ async fn mock_slots(State(_): State<MockState>) -> Json<Value> {
 async fn mock_chat(State(state): State<MockState>) -> Response {
     state.chats.fetch_add(1, Ordering::SeqCst);
     match state.mode {
-        ChatMode::HeadersDelay => {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            Json(json!({"model": MOCK_MODEL, "choices": []})).into_response()
-        }
-        ChatMode::BodyDelay => {
-            let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let _ = sender
-                    .send(Ok(Bytes::from_static(
-                        b"{\"model\":\"synthetic-p100-model\",\"choices\":[]}",
-                    )))
-                    .await;
-            });
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from_stream(ReceiverStream::new(receiver)))
-                .unwrap()
-        }
-        ChatMode::SseIdle => {
-            let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-            tokio::spawn(async move {
-                let _ = sender
-                    .send(Ok(Bytes::from_static(
-                        b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
-                    )))
-                    .await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let _ = sender
-                    .send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
-                    .await;
-            });
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .body(Body::from_stream(ReceiverStream::new(receiver)))
-                .unwrap()
-        }
         ChatMode::SseBackpressure => {
             let frame = Bytes::from(format!("data: {}\n\n", "x".repeat(32 * 1024)));
             let frames = (0..64).map(move |_| Ok::<_, std::io::Error>(frame.clone()));

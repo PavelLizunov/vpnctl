@@ -978,7 +978,6 @@ mod tests {
 
     use super::*;
 
-    const NONCE: &str = "10000000-0000-4000-8000-000000000001";
     const ATTEMPT: &str = "vpnctl-10000000000040008000000000000001";
 
     fn firewall() -> Value {
@@ -1050,22 +1049,6 @@ mod tests {
             );
             let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             Self { api, calls, task }
-        }
-
-        async fn approval(&self) -> OrderApproval {
-            OrderApproval {
-                nonce: NONCE.into(),
-                provider: ProviderKind::Clouding,
-                identity: self.api.identity().await.unwrap(),
-                request: request(),
-                quote: OrderQuote {
-                    amount: "0.00412".into(),
-                    currency: "EUR".into(),
-                    interval: "hourly".into(),
-                },
-                ssh_key_fingerprint: "fixture".into(),
-                ssh_jump: None,
-            }
         }
     }
 

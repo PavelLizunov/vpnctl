@@ -4,7 +4,6 @@ use std::{path::Path, path::PathBuf};
 
 use sqlx::{
     Row, SqlitePool,
-    migrate::Migrate,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use tempfile::TempDir;

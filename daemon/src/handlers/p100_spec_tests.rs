@@ -18,11 +18,9 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use vpnctl_core::{User, UserId};
@@ -129,21 +127,6 @@ impl StrataConfig {
         }
     }
 
-    fn busy() -> Self {
-        let mut config = Self::available();
-        config.slots = Reply::ok(json!([{"id": 0, "is_processing": true}]));
-        config
-    }
-
-    fn unknown() -> Self {
-        let mut config = Self::available();
-        config.slots = Reply {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            body: json!({"error": "synthetic slot failure"}),
-        };
-        config
-    }
-
     fn streaming() -> Self {
         let mut config = Self::available();
         config.chat = ChatMode::Sse {
@@ -184,10 +167,6 @@ impl MockStrata {
 
     fn base(&self) -> &str {
         &self.base
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.inner.calls.lock().unwrap().clone()
     }
 
     fn chat_calls(&self) -> Vec<(HeaderMap, Value)> {

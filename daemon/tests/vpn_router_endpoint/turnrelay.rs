@@ -74,10 +74,6 @@ impl Fixture {
         Self { _dir: dir, state }
     }
 
-    async fn add_server(&self, sid: &str, address: &str, label: &str, relay: bool) {
-        seed_server(&self.state, sid, address, label, relay).await;
-    }
-
     async fn configure_relay(&self, publish_targets: &str) {
         self.configure_relay_for("de", publish_targets).await;
     }

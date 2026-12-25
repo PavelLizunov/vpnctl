@@ -7,7 +7,6 @@ mod spec {
     use p256::ecdsa::Signature;
     use serde::Deserialize;
     use serde_json::{Value, json};
-    use sha2::Digest;
     use vpnctld::corp_policy::{PolicyPayload, verify_envelope};
 
     #[derive(Debug, Deserialize)]

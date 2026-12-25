@@ -73,7 +73,6 @@ fn receipt() -> ProviderIds {
 
 enum SendMode {
     Accepted,
-    Ambiguous,
     Interrupted,
 }
 
@@ -141,7 +140,6 @@ impl OrderProvider for FakeProvider<'_> {
         self.entered.notify_one();
         match self.send_mode {
             SendMode::Accepted => Ok(receipt()),
-            SendMode::Ambiguous => Err(SubmitError::Ambiguous),
             SendMode::Interrupted => pending().await,
         }
     }

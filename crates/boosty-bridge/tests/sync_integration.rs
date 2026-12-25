@@ -3,7 +3,7 @@
 use boosty_api::api_client::ApiClient;
 use serde_json::json;
 use vpnctl_boosty_bridge::{ApplyMode, sync_from_settings_at, sync_once, sync_once_with_policy};
-use vpnctl_core::{Server, User, UserId};
+use vpnctl_core::{User, UserId};
 use vpnctl_inventory::{BoostySettings, SqliteInventory};
 
 fn subscriber(id: i64, name: &str, status: &str) -> serde_json::Value {

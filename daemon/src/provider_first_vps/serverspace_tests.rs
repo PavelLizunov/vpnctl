@@ -52,21 +52,9 @@ impl Step {
         }
     }
 
-    fn with_status(mut self, status: StatusCode) -> Self {
-        self.status = status;
-        self
-    }
-
     fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
         self.response_header = Some((name, value));
         self
-    }
-
-    fn delete(path: &'static str, status: StatusCode, body: impl Into<String>) -> Self {
-        Self {
-            method: Method::DELETE,
-            ..Self::get(path, body).with_status(status)
-        }
     }
 
     fn post(

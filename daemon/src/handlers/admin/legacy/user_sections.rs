@@ -18,8 +18,6 @@ pub(crate) use self::traffic::{
     DEFAULT_TRAFFIC_THRESHOLD_PCT, live_vpn_stats_section, user_traffic_limit_section,
 };
 
-#[cfg(test)]
-pub(super) use self::origins::classify_reserved_ip;
 pub(super) use self::traffic::{
     VpnSparklineWindow, pick_vpn_sparkline_window, window_picker_section,
 };

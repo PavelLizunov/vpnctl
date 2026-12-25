@@ -1312,10 +1312,6 @@ mod tests {
         fn direct_calls(&self) -> usize {
             self.direct_calls.load(Ordering::SeqCst)
         }
-
-        fn jump_calls(&self) -> usize {
-            self.jump_calls.load(Ordering::SeqCst)
-        }
     }
 
     impl HostKeyProbe for FixtureProbe {

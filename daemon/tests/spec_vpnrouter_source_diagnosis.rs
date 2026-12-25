@@ -74,7 +74,6 @@ async fn isolate_with_catalog(
 
     let mut key_directory = None;
     let upstream = match gateway {
-        Gateway::Missing => None,
         Gateway::Fixture(responses) => {
             let upstream = Upstream::start(responses).await;
             command.env(
@@ -111,7 +110,6 @@ fn write_key(command: &mut Command, directory: &mut Option<TempDir>) {
 }
 
 enum Gateway {
-    Missing,
     Fixture(Vec<(StatusCode, Value)>),
 }
 

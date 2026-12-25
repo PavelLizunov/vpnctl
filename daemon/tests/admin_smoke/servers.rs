@@ -4,7 +4,7 @@ use axum::http::{Request, StatusCode};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use vpnctl_core::{KernelId, Server, ServerId, UserId};
+use vpnctl_core::{ServerId, UserId};
 use vpnctld::router;
 
 use super::common::*;

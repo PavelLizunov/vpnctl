@@ -9,9 +9,7 @@ use vpnctl_inventory::{NodeHealthRow, SqliteInventory};
 
 use super::diff::*;
 use super::fingerprint_drift::*;
-use super::poller::*;
 use super::remediation::*;
-use super::specialized_checks::*;
 
 #[allow(clippy::too_many_arguments)]
 fn row(

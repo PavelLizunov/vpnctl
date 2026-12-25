@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 
+use axum::Router;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::Response;
-use axum::{Router, routing::post};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use vpnctl_core::{User, UserId};

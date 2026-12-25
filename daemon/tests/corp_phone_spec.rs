@@ -7,7 +7,6 @@ mod contract {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     use serde_json::{Value, json};
-    use sha2::Digest;
     use vpnctld::corp_policy::{PhonePayload, PhoneRule, PolicySigningKey, verify_phone_envelope};
 
     fn payload(rules: Vec<PhoneRule>) -> PhonePayload {
