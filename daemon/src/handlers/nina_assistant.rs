@@ -279,75 +279,6 @@ fn upstream_retry_after(response: &reqwest::Response) -> u64 {
         })
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod request_tests {
-    use super::*;
-
-    #[test]
-    fn only_the_opencode_go_request_has_its_session_and_thinking_options() {
-        let report = Report {
-            schema: 1,
-            state: "active".into(),
-            enabled: Some(true),
-            checks: Vec::new(),
-        };
-        let gateway = Gateway::new(OPENCODE_GO, DEEPSEEK_FLASH, "synthetic-key").unwrap();
-        let first = gateway.request(&report).unwrap().build().unwrap();
-        let second = gateway.request(&report).unwrap().build().unwrap();
-        assert_eq!(first.headers()[header::USER_AGENT], "NINA-Assistant/1.0");
-        assert_ne!(
-            first.headers()["x-opencode-session"],
-            second.headers()["x-opencode-session"]
-        );
-        let body: Value =
-            serde_json::from_slice(first.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert_eq!(body["model"], DEEPSEEK_FLASH);
-        assert_eq!(body["thinking"]["type"], "disabled");
-
-        let other = Gateway::new(
-            "https://synthetic.example/chat/completions",
-            DEEPSEEK_FLASH,
-            "synthetic-key",
-        )
-        .unwrap();
-        let request = other.request(&report).unwrap().build().unwrap();
-        assert!(!request.headers().contains_key("x-opencode-session"));
-        let body: Value =
-            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert!(body.get("thinking").is_none());
-
-        let other = Gateway::new(OPENCODE_GO, "synthetic-model", "synthetic-key").unwrap();
-        let request = other.request(&report).unwrap().build().unwrap();
-        assert!(request.headers().contains_key("x-opencode-session"));
-        let body: Value =
-            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert!(body.get("thinking").is_none());
-    }
-
-    #[test]
-    fn open_code_flash_explanations_must_identify_the_model() {
-        let gateway = Gateway::new(OPENCODE_GO, DEEPSEEK_FLASH, "synthetic-key").unwrap();
-        let mut response = json!({"choices":[{"message":{"content":"Explanation"}}]});
-        assert!(
-            gateway
-                .decode_explanation(response.to_string().as_bytes(), "synthetic-subscriber")
-                .is_err()
-        );
-        response["model"] = json!("synthetic-other-model");
-        assert!(
-            gateway
-                .decode_explanation(response.to_string().as_bytes(), "synthetic-subscriber")
-                .is_err()
-        );
-        response["model"] = json!(DEEPSEEK_FLASH);
-        let reply = gateway
-            .decode_explanation(response.to_string().as_bytes(), "synthetic-subscriber")
-            .unwrap();
-        assert_eq!(reply["explanation"], "Explanation");
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
@@ -511,4 +442,73 @@ pub(super) async fn read_report<T: DeserializeOwned>(
 pub(super) fn limit_account(state: &AppState, bucket: &[u8], user_id: &str) -> Result<()> {
     limits::acquire(&state.rate_limiter, bucket, user_id, 6)
         .map_err(|retry| ApiError::Quota(Some(retry)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_opencode_go_request_has_its_session_and_thinking_options() {
+        let report = Report {
+            schema: 1,
+            state: "active".into(),
+            enabled: Some(true),
+            checks: Vec::new(),
+        };
+        let gateway = Gateway::new(OPENCODE_GO, DEEPSEEK_FLASH, "synthetic-key").unwrap();
+        let first = gateway.request(&report).unwrap().build().unwrap();
+        let second = gateway.request(&report).unwrap().build().unwrap();
+        assert_eq!(first.headers()[header::USER_AGENT], "NINA-Assistant/1.0");
+        assert_ne!(
+            first.headers()["x-opencode-session"],
+            second.headers()["x-opencode-session"]
+        );
+        let body: Value =
+            serde_json::from_slice(first.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["model"], DEEPSEEK_FLASH);
+        assert_eq!(body["thinking"]["type"], "disabled");
+
+        let other = Gateway::new(
+            "https://synthetic.example/chat/completions",
+            DEEPSEEK_FLASH,
+            "synthetic-key",
+        )
+        .unwrap();
+        let request = other.request(&report).unwrap().build().unwrap();
+        assert!(!request.headers().contains_key("x-opencode-session"));
+        let body: Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert!(body.get("thinking").is_none());
+
+        let other = Gateway::new(OPENCODE_GO, "synthetic-model", "synthetic-key").unwrap();
+        let request = other.request(&report).unwrap().build().unwrap();
+        assert!(request.headers().contains_key("x-opencode-session"));
+        let body: Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn open_code_flash_explanations_must_identify_the_model() {
+        let gateway = Gateway::new(OPENCODE_GO, DEEPSEEK_FLASH, "synthetic-key").unwrap();
+        let mut response = json!({"choices":[{"message":{"content":"Explanation"}}]});
+        assert!(
+            gateway
+                .decode_explanation(response.to_string().as_bytes(), "synthetic-subscriber")
+                .is_err()
+        );
+        response["model"] = json!("synthetic-other-model");
+        assert!(
+            gateway
+                .decode_explanation(response.to_string().as_bytes(), "synthetic-subscriber")
+                .is_err()
+        );
+        response["model"] = json!(DEEPSEEK_FLASH);
+        let reply = gateway
+            .decode_explanation(response.to_string().as_bytes(), "synthetic-subscriber")
+            .unwrap();
+        assert_eq!(reply["explanation"], "Explanation");
+    }
 }
