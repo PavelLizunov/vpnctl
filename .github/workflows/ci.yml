@@ -453,7 +453,7 @@ jobs:
           }
           for profile in default test dev; do
             export CARGO_TARGET_DIR
-            CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/bench.XXXXXXXX")
+            CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/bench.XXXXXXXX")/target
             args=()
             expected=0
             if [[ "$profile" != default ]]; then
