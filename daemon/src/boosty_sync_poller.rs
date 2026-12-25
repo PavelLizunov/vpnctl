@@ -296,6 +296,13 @@ mod tests {
             .without_time()
             .with_writer(std::fs::File::create(&log).unwrap())
             .finish();
+        // With one dispatcher alive, tracing caches a callsite as disabled when a
+        // parallel test without a subscriber reaches it first.
+        let _second = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
         const PRIVATE: &str = "https://fixture.invalid/roster?code=PROVIDER_SENTINEL";
         async {
             note_sync_failure(

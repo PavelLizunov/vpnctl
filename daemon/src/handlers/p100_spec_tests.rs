@@ -1447,4 +1447,29 @@ async fn only_the_owner_can_decide_and_the_decision_is_idempotent() {
         status_body(&fixture, &other).await["request_state"],
         "pending"
     );
+
+    let other_code = telegram_code(other_request["telegram_url"].as_str().unwrap());
+    assert_eq!(
+        start_chat(&fixture, 35, 556, &other_code).await,
+        StatusCode::OK
+    );
+    let other_card = owner_cards(&fixture.telegram_api).pop().unwrap();
+    let other_approve = callback_by(&other_card, "approve");
+    let other_id = other_approve.rsplit(':').next().unwrap();
+    for (update_id, from, state) in [(36, 999, "pending"), (37, TELEGRAM_OWNER_ID, "approved")] {
+        let mut command = start_update(update_id, from, "");
+        command["message"]["text"] = json!(format!("/approve {other_id}"));
+        assert_eq!(
+            fixture
+                .webhook(webhook_request(Some(TELEGRAM_SECRET), &command))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_body(&fixture, &other).await["request_state"],
+            state,
+            "/approve from {from}"
+        );
+    }
 }
