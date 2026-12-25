@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 667 (421 prod / 246 test)
-- **Total Rust LOC:** 294,725 (160,176 prod / 134,549 test)
+- **Total Rust LOC:** 296,057 (160,874 prod / 135,183 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -23,15 +23,15 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,903 (20) | 2,668 (9) | **11,571** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 20 tests | 6,132 (29) | 8,249 (20) | **14,381** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 106,531 (249) | 81,655 (121) | **188,186** |
-| **Total** | | | | **160,176 (421)** | **134,549 (246)** | **294,725** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 107,229 (249) | 82,289 (121) | **189,518** |
+| **Total** | | | | **160,874 (421)** | **135,183 (246)** | **296,057** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
 | `daemon/tests/admin_smoke/settings_integrations.rs` | 4,627 | `daemon` | Test |
-| `daemon/src/handlers/p100_spec_tests.rs` | 2,635 | `daemon` | Test |
+| `daemon/src/handlers/p100_spec_tests.rs` | 3,269 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
 | `crates/inventory/tests/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |

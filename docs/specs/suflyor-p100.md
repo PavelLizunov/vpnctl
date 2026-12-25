@@ -80,6 +80,9 @@ same token.
 Base path: `/api/v1/suflyor/p100/v1`.
 
 - `GET /models` returns `{"object":"list","data":[{"id":<model>,"object":"model",…}]}`.
+  In router mode with `VPNCTLD_P100_MODEL_ALIAS` set to a value distinct from
+  the active model, the list includes the active model first followed by the
+  configured alias.
 - `POST /chat/completions` accepts a normal chat-completions object and sends
   exactly one upstream request.
 
@@ -96,8 +99,10 @@ The body is capped at 256 KiB. Allowed top-level model parameters are
 `stream_options`, `temperature`, `tool_choice`, `tools`, `top_logprobs`,
 `top_p`, `verbosity` and `web_search_options`. `messages` must be a non-empty
 array and `stream` must be a boolean. In pinned mode, the request's `model`
-must match the configured model when present. In active mode, the gateway
-fills in the selected model. Both `max_tokens` and `max_completion_tokens` are
+must match the configured model when present. In active and router modes, any
+valid client-supplied `model` (including the configured server alias or a
+previously cached model name) is transparently remapped to the active model
+rather than failing with 400/404. Both `max_tokens` and `max_completion_tokens` are
 accepted, normalized to one `max_tokens` value (the smaller if both are
 present), reject zero/non-integers, and are clamped to 4096; if neither is
 present the default is 2048. `n` is accepted only as an integer and forced to
@@ -230,6 +235,45 @@ VPNCTLD_P100_ACTIVE_LLAMA_URLS="http://127.0.0.1:18090 http://127.0.0.1:18091"
   listing and chat with an existing token. Verify that two healthy workers or
   zero loaded workers do not receive a chat request.
 
+### Router mode (`llama-swap`)
+
+To decouple `vpnctld` and its private SSH tunnel from per-worker ports
+(`18090`, `18091`, `18094`, …), point the gateway at the stable router
+entrypoint (for example `llama-swap` on `:8080` forwarded to a local loopback
+port):
+
+```sh
+VPNCTLD_P100_ROUTER_URL=http://127.0.0.1:18080
+# Optional stable server alias configured on the router (e.g. aliases: [ninitux-ai]).
+VPNCTLD_P100_MODEL_ALIAS=ninitux-ai
+```
+
+Leave `VPNCTLD_P100_LLAMA_URL`, `VPNCTLD_P100_MODEL` and
+`VPNCTLD_P100_ACTIVE_LLAMA_URLS` unset in this mode; mixing modes disables
+routing. `VPNCTLD_P100_MODEL_ALIAS` requires `VPNCTLD_P100_ROUTER_URL` and must
+satisfy the model-ID rules; `VPNCTLD_P100_LLAMA_KEY_FILE` remains optional.
+
+- Read-only discovery: probe `GET /running` (and `GET /v1/models` when an alias
+  is configured) first. Never call `/upstream/<model>/…` when no model is
+  `ready` in `/running`, so status checks never start or swap a model.
+- Model selection:
+  - When `VPNCTLD_P100_MODEL_ALIAS` matches a unique canonical model in
+    `/v1/models` (via `meta.llamaswap.aliases` or exact `id`), require that
+    model to be `ready` in `/running`; otherwise report `offline`.
+  - When the router has no entry matching the alias (or no alias is set), fall
+    back to the single `ready` model in `/running`. Zero ready models report
+    `offline`; multiple ambiguous ready models report `unknown`.
+  - Reject unsafe model segments (`.`, `..`, `?`, `#`, `%`, `\`, empty
+    segments) as `unknown` before constructing `/upstream/<model>/…`.
+- Capacity and dispatch: probe `/upstream/<model>/health` and
+  `/upstream/<model>/slots` on the router for the selected ready model using
+  the same health/slot/four-stream rules as direct worker mode. `/status` and
+  `/connect` report the real active model ID; `/v1/models` returns the active
+  model ID (plus the configured alias when distinct); `/v1/chat/completions`
+  accepts the active model ID, the alias, any valid legacy cached model ID, or
+  an omitted `model` and forwards the live active model ID to
+  `/v1/chat/completions` on the router.
+
 Public ingress must route the `/api/v1/suflyor/p100/` prefix to vpnctld,
 preserve `Authorization`, `X-Vpnctl-Identity` and the trusted `X-Real-IP`, keep
 the body limits above, disable buffering for SSE, and not cache any response.
@@ -285,6 +329,12 @@ assistant, NINA or VPNRouter buckets.
       status/connect without credentials and for the webhook without its secret.
 - [ ] Telegram `request_state` is returned in status and never gates connect;
       `/request` and webhook remain owned by the bot module.
+- [ ] Router mode (`VPNCTLD_P100_ROUTER_URL` + optional `VPNCTLD_P100_MODEL_ALIAS`)
+      discovers the active model via `/running` + `/v1/models`, never probes
+      `/upstream/<model>/…` when no model is `ready`, reports the real active
+      model in status/connect, lists the active model and alias in `/v1/models`,
+      transparently remaps legacy client model names and the alias on
+      `/v1/chat/completions`, and survives a live model switch on the router.
 - [ ] No live Telegram message or production ingress change is part of this
       work.
 
@@ -293,6 +343,8 @@ assistant, NINA or VPNRouter buckets.
 - `crate::handlers::p100::P100::for_tests(base: &str, model: &str) -> Arc<P100>`
   builds a gateway against a loopback mock upstream. Assign it to
   `state.p100`.
+- `P100::router_for_tests(base: &str, alias: Option<&str>) -> Arc<P100>`
+  builds a router-mode gateway against a loopback mock `llama-swap` router.
 - `P100::for_tests_with_timeouts(base, model, headers, nonstream, sse_idle)`
   provides the controlled timeout seam used by the short timeout tests.
 - `P100::hold_admission_for_tests() -> Admission` occupies one local slot

@@ -17,7 +17,10 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::upstream::{
-    ChatOutcome, DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS, P100, prepare_chat,
+    CapacityState, ChatOutcome, DEFAULT_MAX_OUTPUT_TOKENS, EnvConfig, FetchError, LlamaSwapMeta,
+    MAX_OUTPUT_TOKENS, P100, RouterModelEntry, RouterModelMeta, RouterModelsPayload,
+    RouterSelection, RunningEntry, RunningPayload, is_safe_router_model, prepare_chat,
+    select_router_model,
 };
 
 const MOCK_MODEL: &str = "synthetic-p100-model";
@@ -408,4 +411,235 @@ async fn sse_backpressure_releases_admission_while_the_client_keeps_the_body_ope
         "downstream timeout must terminate with a stream error instead of clean EOF"
     );
     assert_eq!(mock.chats(), 1);
+}
+
+#[test]
+fn router_model_segment_validation_rejects_traversal_and_special_chars() {
+    for valid in [
+        "Muse-Glimmer-1.5-30B-INT4-Projection",
+        "ninitux-ai",
+        "org/model-v1.5:q4",
+    ] {
+        assert!(is_safe_router_model(valid), "expected valid: {valid}");
+    }
+    for invalid in [
+        "",
+        " ",
+        ".",
+        "..",
+        "../admin",
+        "org/../secret",
+        "org/./model",
+        "/leading",
+        "trailing/",
+        "double//slash",
+        "model?query=1",
+        "model#frag",
+        "model%2fescaped",
+        "back\\slash",
+        "bad\nline",
+        &"a".repeat(129),
+    ] {
+        assert!(
+            !is_safe_router_model(invalid),
+            "expected invalid: {invalid}"
+        );
+    }
+}
+
+fn router_models(entries: &[(&str, &[&str])]) -> RouterModelsPayload {
+    RouterModelsPayload {
+        data: entries
+            .iter()
+            .map(|(id, aliases)| RouterModelEntry {
+                id: (*id).to_owned(),
+                meta: (!aliases.is_empty()).then(|| RouterModelMeta {
+                    llamaswap: Some(LlamaSwapMeta {
+                        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+                    }),
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn running_models(entries: &[(&str, &str)]) -> RunningPayload {
+    RunningPayload {
+        running: entries
+            .iter()
+            .map(|(model, state)| RunningEntry {
+                model: (*model).to_owned(),
+                state: (*state).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
+    // Empty or non-ready states are always offline.
+    assert_eq!(
+        select_router_model(&running_models(&[]), None, Some("ninitux-ai")),
+        RouterSelection::Offline
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "starting"), ("ModelB", "stopping")]),
+            None,
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Offline
+    );
+
+    // Unsafe ready model segment fails closed to unknown.
+    assert_eq!(
+        select_router_model(&running_models(&[("../evil", "ready")]), None, None),
+        RouterSelection::Unknown
+    );
+
+    // Single ready model without alias.
+    assert_eq!(
+        select_router_model(&running_models(&[("ModelA", "ready")]), None, None),
+        RouterSelection::Selected("ModelA".to_owned())
+    );
+
+    // Multiple ready models without alias is ambiguous.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready"), ("Embed", "ready")]),
+            None,
+            None,
+        ),
+        RouterSelection::Unknown
+    );
+
+    // Alias disambiguates among multiple ready models, including when
+    // includeAliasesInList exposes a separate entry for the alias itself.
+    let models = router_models(&[
+        ("ModelA", &["ninitux-ai", "legacy-model"]),
+        ("ninitux-ai", &[]),
+        ("Embed", &[]),
+    ]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready"), ("Embed", "ready")]),
+            Some(Ok(&models)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Selected("ModelA".to_owned())
+    );
+
+    // Alias mapped to an unloaded model reports offline even if another model is running.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("Embed", "ready")]),
+            Some(Ok(&models)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Offline
+    );
+
+    // Literal model ID equal to the alias also works without meta.llamaswap.aliases.
+    let direct = router_models(&[("ninitux-ai", &[])]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ninitux-ai", "ready")]),
+            Some(Ok(&direct)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Selected("ninitux-ai".to_owned())
+    );
+
+    // When the alias is absent on the router, fall back to a unique ready model.
+    let without_alias = router_models(&[("NewModel", &[])]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("NewModel", "ready")]),
+            Some(Ok(&without_alias)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Selected("NewModel".to_owned())
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("NewModel", "ready"), ("Embed", "ready")]),
+            Some(Ok(&without_alias)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Unknown
+    );
+
+    // Duplicate alias mapping across two models is ambiguous.
+    let duplicate_alias =
+        router_models(&[("ModelA", &["ninitux-ai"]), ("ModelB", &["ninitux-ai"])]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready")]),
+            Some(Ok(&duplicate_alias)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Unknown
+    );
+
+    // Failed /v1/models lookup fails closed unless the single ready model literally equals the alias.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready")]),
+            Some(Err(FetchError::Transport)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Unknown
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ninitux-ai", "ready")]),
+            Some(Err(FetchError::Transport)),
+            Some("ninitux-ai"),
+        ),
+        RouterSelection::Selected("ninitux-ai".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn router_env_config_rejects_conflicts_and_dangling_alias() {
+    let conflict_with_active = P100::from_config(EnvConfig {
+        router_url: Some("http://127.0.0.1:18080".to_owned()),
+        active_urls: Some("http://127.0.0.1:18090".to_owned()),
+        ..EnvConfig::default()
+    });
+    assert_eq!(
+        conflict_with_active.capacity().await.state,
+        CapacityState::Offline
+    );
+    assert!(conflict_with_active.models().await.is_err());
+
+    let conflict_with_pinned = P100::from_config(EnvConfig {
+        router_url: Some("http://127.0.0.1:18080".to_owned()),
+        pinned_model: Some("legacy-model".to_owned()),
+        ..EnvConfig::default()
+    });
+    assert_eq!(
+        conflict_with_pinned.capacity().await.state,
+        CapacityState::Offline
+    );
+    assert!(conflict_with_pinned.models().await.is_err());
+
+    let dangling_alias = P100::from_config(EnvConfig {
+        active_urls: Some("http://127.0.0.1:18090".to_owned()),
+        model_alias: Some("ninitux-ai".to_owned()),
+        ..EnvConfig::default()
+    });
+    assert_eq!(
+        dangling_alias.capacity().await.state,
+        CapacityState::Offline
+    );
+    assert!(dangling_alias.models().await.is_err());
+
+    let invalid_alias = P100::from_config(EnvConfig {
+        router_url: Some("http://127.0.0.1:18080".to_owned()),
+        model_alias: Some("bad alias with spaces".to_owned()),
+        ..EnvConfig::default()
+    });
+    assert_eq!(invalid_alias.capacity().await.state, CapacityState::Offline);
+    assert!(invalid_alias.models().await.is_err());
 }

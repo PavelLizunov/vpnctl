@@ -2633,3 +2633,637 @@ async fn concurrent_start_updates_bind_one_chat_and_produce_one_owner_card() {
     assert_eq!(after.iter().sum::<usize>(), 3);
     assert!(after.contains(&2) && after.contains(&1));
 }
+
+#[derive(Clone)]
+struct RouterWorkerState {
+    aliases: Vec<String>,
+    running_state: Option<String>,
+    health: Reply,
+    slots: Reply,
+}
+
+struct MockRouterInner {
+    workers: Mutex<Vec<(String, RouterWorkerState)>>,
+    calls: Mutex<Vec<String>>,
+    chats: Mutex<Vec<ChatRecord>>,
+    stream_chat: Mutex<bool>,
+}
+
+struct MockLlamaSwap {
+    base: String,
+    inner: Arc<MockRouterInner>,
+    server: JoinHandle<()>,
+}
+
+impl MockLlamaSwap {
+    async fn start(workers: Vec<(String, RouterWorkerState)>) -> Self {
+        let inner = Arc::new(MockRouterInner {
+            workers: Mutex::new(workers),
+            calls: Mutex::new(Vec::new()),
+            chats: Mutex::new(Vec::new()),
+            stream_chat: Mutex::new(false),
+        });
+        let app = Router::new()
+            .route("/health", get(router_root_health))
+            .route("/running", get(router_running))
+            .route("/v1/models", get(router_models_list))
+            .route("/upstream/{*tail}", get(router_upstream))
+            .route("/v1/chat/completions", post(router_chat))
+            .with_state(Arc::clone(&inner));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            base,
+            inner,
+            server,
+        }
+    }
+
+    fn base(&self) -> &str {
+        &self.base
+    }
+
+    fn set_workers(&self, workers: Vec<(String, RouterWorkerState)>) {
+        *self.inner.workers.lock().unwrap() = workers;
+    }
+
+    fn set_stream_chat(&self, stream: bool) {
+        *self.inner.stream_chat.lock().unwrap() = stream;
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.inner.calls.lock().unwrap().clone()
+    }
+
+    fn clear_calls(&self) {
+        self.inner.calls.lock().unwrap().clear();
+    }
+
+    fn chat_calls(&self) -> Vec<(HeaderMap, Value)> {
+        self.inner
+            .chats
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| (record.headers.clone(), record.payload.clone()))
+            .collect()
+    }
+}
+
+impl Drop for MockLlamaSwap {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn router_worker(aliases: &[&str], running_state: Option<&str>, slots: Value) -> RouterWorkerState {
+    RouterWorkerState {
+        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+        running_state: running_state.map(str::to_owned),
+        health: Reply::ok(json!({"status": "ok"})),
+        slots: Reply::ok(slots),
+    }
+}
+
+async fn router_root_health(State(inner): State<Arc<MockRouterInner>>) -> Response {
+    inner.calls.lock().unwrap().push("GET /health".to_owned());
+    (StatusCode::OK, "OK").into_response()
+}
+
+async fn router_running(State(inner): State<Arc<MockRouterInner>>) -> Response {
+    inner.calls.lock().unwrap().push("GET /running".to_owned());
+    let running: Vec<Value> = inner
+        .workers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(model, state)| {
+            state.running_state.as_ref().map(|run_state| {
+                json!({
+                    "model": model,
+                    "state": run_state,
+                    "proxy": "http://127.0.0.1:18094",
+                    "ttl": 0,
+                })
+            })
+        })
+        .collect();
+    Json(json!({"running": running})).into_response()
+}
+
+async fn router_models_list(State(inner): State<Arc<MockRouterInner>>) -> Response {
+    inner
+        .calls
+        .lock()
+        .unwrap()
+        .push("GET /v1/models".to_owned());
+    let data: Vec<Value> = inner
+        .workers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(model, state)| {
+            json!({
+                "id": model,
+                "object": "model",
+                "owned_by": "llama-swap",
+                "meta": {
+                    "llamaswap": {
+                        "aliases": state.aliases,
+                        "type": "model",
+                        "upstream": "llama-server",
+                    }
+                },
+                "status": {
+                    "value": if state.running_state.as_deref() == Some("ready") { "loaded" } else { "unloaded" }
+                }
+            })
+        })
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
+}
+
+async fn router_upstream(
+    State(inner): State<Arc<MockRouterInner>>,
+    Path(tail): Path<String>,
+) -> Response {
+    let tail = tail.trim_start_matches('/');
+    inner
+        .calls
+        .lock()
+        .unwrap()
+        .push(format!("GET /upstream/{tail}"));
+    let Some((model, leaf)) = tail.rsplit_once('/') else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let workers = inner.workers.lock().unwrap();
+    let Some((_, worker)) = workers.iter().find(|(id, _)| id == model) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"src": "llama-swap", "error": {"code": "not_found"}})),
+        )
+            .into_response();
+    };
+    match leaf {
+        "health" => json_reply(worker.health.clone()),
+        "slots" => json_reply(worker.slots.clone()),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn router_chat(
+    State(inner): State<Arc<MockRouterInner>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    inner
+        .calls
+        .lock()
+        .unwrap()
+        .push("POST /v1/chat/completions".to_owned());
+    let requested = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let matched_model = {
+        let workers = inner.workers.lock().unwrap();
+        workers.iter().find_map(|(id, state)| {
+            (id == &requested || state.aliases.iter().any(|alias| alias == &requested))
+                .then(|| id.clone())
+        })
+    };
+    let Some(active_model) = matched_model else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"src": "llama-swap", "error": {"code": "not_found"}})),
+        )
+            .into_response();
+    };
+    inner.chats.lock().unwrap().push(ChatRecord {
+        headers,
+        payload: payload.clone(),
+    });
+    let stream = *inner.stream_chat.lock().unwrap()
+        && payload.get("stream").and_then(Value::as_bool) == Some(true);
+    if stream {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(4);
+        let _ = sender
+            .send(Ok(Bytes::from(format!(
+                "data: {{\"id\":\"synthetic\",\"model\":\"{active_model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"OK\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            ))))
+            .await;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(ReceiverStream::new(receiver)))
+            .unwrap();
+    }
+    Json(json!({
+        "id": "synthetic-router-completion",
+        "object": "chat.completion",
+        "model": active_model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": format!("answered by {active_model}")},
+            "finish_reason": "stop",
+        }],
+    }))
+    .into_response()
+}
+
+#[tokio::test]
+async fn router_mode_remaps_alias_and_legacy_models_and_follows_model_switches() {
+    const MODEL_A: &str = "Muse-Glimmer-1.5-30B-INT4-Projection";
+    const MODEL_B: &str = "NextGen-40B-Q4";
+    const MODEL_C: &str = "Fallback-Single-Model";
+    const ALIAS: &str = "ninitux-ai";
+    const LEGACY_QWEN: &str = "Qwen3.8-Flash-Next-UD-IQ2_XS";
+
+    let router = MockLlamaSwap::start(vec![(
+        MODEL_A.to_owned(),
+        router_worker(
+            &[ALIAS, "Qwen4-35B-A3B-UD-Q4_K_XL-Heretic-v2-Pi-Agent-v3"],
+            Some("ready"),
+            json!([{"id": 0, "is_processing": false}]),
+        ),
+    )])
+    .await;
+    let router_base = router.base().to_owned();
+    let fixture = Fixture::with_p100(StrataConfig::offline(), |_| {
+        P100::router_for_tests(&router_base, Some(ALIAS))
+    })
+    .await;
+    let user = fixture.user(1, false).await;
+    let [(identity, credential), _] = credentials(&user);
+
+    // Status reports the real active model name from the router.
+    let status = status_body(&fixture, &user).await;
+    assert_eq!(status["state"], "available");
+    assert_eq!(status["model"], MODEL_A);
+    assert_eq!(status["request_state"], "none");
+
+    // Connect issues one stable token and returns the active model.
+    let connect = fixture
+        .gateway(p100_request(CONNECT_PATH, identity, credential))
+        .await;
+    assert_eq!(connect.status(), StatusCode::OK);
+    let connect_json = response_json(connect).await;
+    assert_eq!(connect_json["model"], MODEL_A);
+    let token = connect_json["access_token"].as_str().unwrap().to_owned();
+    assert_p100_token(&token);
+
+    // /v1/models lists the active model first and also advertises the stable server alias.
+    let models = fixture
+        .gateway(token_request(Method::GET, MODELS_PATH, &token, None))
+        .await;
+    assert_eq!(models.status(), StatusCode::OK);
+    let models_json = response_json(models).await;
+    let model_ids: Vec<&str> = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(model_ids, vec![MODEL_A, ALIAS]);
+
+    // Legacy client model name, stable alias, active model, and omitted model all remap to MODEL_A.
+    for client_model in [Some(LEGACY_QWEN), Some(ALIAS), Some(MODEL_A), None] {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "ping"}],
+            "stream": false,
+        });
+        if let Some(model) = client_model {
+            body["model"] = json!(model);
+        }
+        let chat = fixture
+            .gateway(token_request(Method::POST, CHAT_PATH, &token, Some(body)))
+            .await;
+        assert_eq!(chat.status(), StatusCode::OK, "model={client_model:?}");
+        let chat_json = response_json(chat).await;
+        assert_eq!(chat_json["model"], MODEL_A);
+        assert_eq!(
+            chat_json["choices"][0]["message"]["content"],
+            format!("answered by {MODEL_A}")
+        );
+    }
+    let sent = router.chat_calls();
+    assert_eq!(sent.len(), 4);
+    for (_, payload) in &sent {
+        assert_eq!(payload["model"], MODEL_A);
+        // Legacy Qwen3.8 name from the client must NOT inject Qwen3.8 reasoning controls onto MODEL_A.
+        assert!(payload.get("chat_template_kwargs").is_none());
+        assert!(payload.get("reasoning_budget_tokens").is_none());
+    }
+
+    // Forbidden routing fields are still rejected with 400.
+    let forbidden = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(json!({
+                "model": ALIAS,
+                "messages": [{"role": "user", "content": "hi"}],
+                "url": "http://127.0.0.1:9/bad",
+            })),
+        ))
+        .await;
+    assert_eq!(forbidden.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(router.chat_calls().len(), 4);
+
+    // Streaming chat with a legacy client model works end-to-end and releases admission.
+    router.set_stream_chat(true);
+    let stream_resp = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(json!({
+                "model": LEGACY_QWEN,
+                "messages": [{"role": "user", "content": "stream"}],
+                "stream": true,
+            })),
+        ))
+        .await;
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let stream_body = response_text(stream_resp).await;
+    assert!(stream_body.contains(MODEL_A), "{stream_body}");
+    assert!(stream_body.contains("[DONE]"), "{stream_body}");
+    wait_for_admission(&fixture, 0).await;
+    router.set_stream_chat(false);
+
+    // Live model switch on Strata (MODEL_A -> MODEL_B with ninitux-ai moved to MODEL_B):
+    // no vpnctld restart, same token, old cached client model names keep working.
+    router.set_workers(vec![(
+        MODEL_B.to_owned(),
+        router_worker(
+            &[ALIAS],
+            Some("ready"),
+            json!([
+                {"id": 0, "is_processing": false},
+                {"id": 1, "is_processing": false}
+            ]),
+        ),
+    )]);
+    let status = status_body(&fixture, &user).await;
+    assert_eq!(status["state"], "available");
+    assert_eq!(status["model"], MODEL_B);
+    let connect = fixture
+        .gateway(p100_request(CONNECT_PATH, identity, credential))
+        .await;
+    assert_eq!(connect.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(connect).await,
+        json!({"model": MODEL_B, "access_token": token})
+    );
+    let chat = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(json!({
+                "model": MODEL_A,
+                "messages": [{"role": "user", "content": "after switch"}],
+                "stream": false,
+            })),
+        ))
+        .await;
+    assert_eq!(chat.status(), StatusCode::OK);
+    assert_eq!(response_json(chat).await["model"], MODEL_B);
+    assert_eq!(router.chat_calls().last().unwrap().1["model"], MODEL_B);
+
+    // Model switch where operator forgot to add the alias on the new sole model:
+    // gateway still falls back cleanly to the single ready model instead of returning offline.
+    router.set_workers(vec![(
+        MODEL_C.to_owned(),
+        router_worker(
+            &[],
+            Some("ready"),
+            json!([{"id": 0, "is_processing": false}]),
+        ),
+    )]);
+    let status = status_body(&fixture, &user).await;
+    assert_eq!(status["state"], "available");
+    assert_eq!(status["model"], MODEL_C);
+    let chat = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(json!({
+                "model": ALIAS,
+                "messages": [{"role": "user", "content": "after unaliased switch"}],
+                "stream": false,
+            })),
+        ))
+        .await;
+    assert_eq!(chat.status(), StatusCode::OK);
+    assert_eq!(response_json(chat).await["model"], MODEL_C);
+    assert_eq!(router.chat_calls().last().unwrap().1["model"], MODEL_C);
+}
+
+#[tokio::test]
+async fn router_mode_never_wakes_unloaded_models_and_enforces_honest_capacity() {
+    const MODEL_A: &str = "Muse-Glimmer-1.5-30B-INT4-Projection";
+    const AUX_MODEL: &str = "Aux-Embed-Model";
+    const ALIAS: &str = "ninitux-ai";
+
+    // Start with zero running models: status must report offline and NEVER call /upstream/*.
+    let router = MockLlamaSwap::start(vec![(
+        MODEL_A.to_owned(),
+        router_worker(&[ALIAS], None, json!([{"id": 0, "is_processing": false}])),
+    )])
+    .await;
+    let router_base = router.base().to_owned();
+    let fixture = Fixture::with_p100(StrataConfig::offline(), |_| {
+        P100::router_for_tests(&router_base, Some(ALIAS))
+    })
+    .await;
+    let user = fixture.user(1, false).await;
+    let [(identity, credential), _] = credentials(&user);
+    let token = fixture.inventory.issue_p100_token(&user.id).await.unwrap();
+
+    let status = status_body(&fixture, &user).await;
+    assert_eq!(status["state"], "offline");
+    assert_eq!(status["model"], "");
+    assert_eq!(
+        fixture
+            .gateway(token_request(Method::GET, MODELS_PATH, &token, None))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        fixture
+            .gateway(token_request(
+                Method::POST,
+                CHAT_PATH,
+                &token,
+                Some(chat_body(false)),
+            ))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("GET /upstream/") && !call.starts_with("POST ")),
+        "unloaded router must never call /upstream/* or chat: {:?}",
+        router.calls()
+    );
+
+    // Loading state ("starting") also reports offline without touching /upstream/*.
+    router.clear_calls();
+    router.set_workers(vec![(
+        MODEL_A.to_owned(),
+        router_worker(
+            &[ALIAS],
+            Some("starting"),
+            json!([{"id": 0, "is_processing": false}]),
+        ),
+    )]);
+    assert_eq!(status_body(&fixture, &user).await["state"], "offline");
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("GET /upstream/")),
+        "starting model must never be probed on /upstream/*: {:?}",
+        router.calls()
+    );
+
+    // Alias points to stopped MODEL_A while AUX_MODEL is running: stay offline, do not route to AUX_MODEL.
+    router.clear_calls();
+    router.set_workers(vec![
+        (
+            MODEL_A.to_owned(),
+            router_worker(&[ALIAS], None, json!([{"id": 0, "is_processing": false}])),
+        ),
+        (
+            AUX_MODEL.to_owned(),
+            router_worker(
+                &[],
+                Some("ready"),
+                json!([{"id": 0, "is_processing": false}]),
+            ),
+        ),
+    ]);
+    assert_eq!(status_body(&fixture, &user).await["state"], "offline");
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("GET /upstream/")),
+        "unloaded aliased model must never probe /upstream/*: {:?}",
+        router.calls()
+    );
+
+    // Both MODEL_A (aliased to ninitux-ai) and AUX_MODEL running: alias selects MODEL_A cleanly.
+    router.clear_calls();
+    router.set_workers(vec![
+        (
+            MODEL_A.to_owned(),
+            router_worker(
+                &[ALIAS],
+                Some("ready"),
+                json!([{"id": 0, "is_processing": false}]),
+            ),
+        ),
+        (
+            AUX_MODEL.to_owned(),
+            router_worker(
+                &[],
+                Some("ready"),
+                json!([{"id": 0, "is_processing": false}]),
+            ),
+        ),
+    ]);
+    let status = status_body(&fixture, &user).await;
+    assert_eq!(status["state"], "available");
+    assert_eq!(status["model"], MODEL_A);
+    assert!(
+        router
+            .calls()
+            .iter()
+            .any(|call| call == &format!("GET /upstream/{MODEL_A}/slots"))
+    );
+    assert!(router.calls().iter().all(|call| !call.contains(AUX_MODEL)));
+
+    // Without an alias, two ready models are ambiguous (unknown) and never probed on /upstream/*.
+    let unaliased_base = router.base().to_owned();
+    let unaliased = Fixture::with_p100(StrataConfig::offline(), |_| {
+        P100::router_for_tests(&unaliased_base, None)
+    })
+    .await;
+    let unaliased_user = unaliased.user(2, false).await;
+    router.clear_calls();
+    let ambiguous = status_body(&unaliased, &unaliased_user).await;
+    assert_eq!(ambiguous["state"], "unknown");
+    assert_eq!(ambiguous["model"], "");
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("GET /upstream/"))
+    );
+
+    // Busy single-slot worker returns busy on status and 409 p100_busy on connect.
+    router.set_workers(vec![(
+        MODEL_A.to_owned(),
+        router_worker(
+            &[ALIAS],
+            Some("ready"),
+            json!([{"id": 0, "is_processing": true}]),
+        ),
+    )]);
+    let busy_status = status_body(&fixture, &user).await;
+    assert_eq!(busy_status["state"], "busy");
+    assert_eq!(busy_status["model"], MODEL_A);
+    let busy_connect = fixture
+        .gateway(p100_request(CONNECT_PATH, identity, credential))
+        .await;
+    assert_eq!(busy_connect.status(), StatusCode::CONFLICT);
+    assert_eq!(busy_connect.headers()["retry-after"].to_str().unwrap(), "5");
+
+    // Missing/empty slots on an otherwise healthy ready model report unknown in status,
+    // keep /v1/models working, and reject connect/chat with 503 p100_unknown.
+    router.set_workers(vec![(
+        MODEL_A.to_owned(),
+        router_worker(&[ALIAS], Some("ready"), json!([])),
+    )]);
+    let unknown_status = status_body(&fixture, &user).await;
+    assert_eq!(unknown_status["state"], "unknown");
+    assert_eq!(unknown_status["model"], MODEL_A);
+    let models = fixture
+        .gateway(token_request(Method::GET, MODELS_PATH, &token, None))
+        .await;
+    assert_eq!(models.status(), StatusCode::OK);
+    let models_json = response_json(models).await;
+    assert_eq!(models_json["data"][0]["id"], MODEL_A);
+    assert_eq!(models_json["data"][1]["id"], ALIAS);
+    assert_eq!(
+        fixture
+            .gateway(p100_request(CONNECT_PATH, identity, credential))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        fixture
+            .gateway(token_request(
+                Method::POST,
+                CHAT_PATH,
+                &token,
+                Some(chat_body(false)),
+            ))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}

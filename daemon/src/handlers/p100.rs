@@ -33,7 +33,9 @@ use std::time::Duration;
 
 const URL_ENV: &str = "VPNCTLD_P100_LLAMA_URL";
 const ACTIVE_URLS_ENV: &str = "VPNCTLD_P100_ACTIVE_LLAMA_URLS";
+const ROUTER_URL_ENV: &str = "VPNCTLD_P100_ROUTER_URL";
 const MODEL_ENV: &str = "VPNCTLD_P100_MODEL";
+const MODEL_ALIAS_ENV: &str = "VPNCTLD_P100_MODEL_ALIAS";
 const KEY_FILE_ENV: &str = "VPNCTLD_P100_LLAMA_KEY_FILE";
 
 use axum::body::{Body, BodyDataStream, Bytes};
@@ -278,18 +280,22 @@ async fn models(State(state): State<AppState>, request: Request) -> Response {
     {
         return openai_error(&error);
     }
-    let model = match state.p100.model().await {
-        Ok(model) => model,
+    let models = match state.p100.models().await {
+        Ok(models) => models,
         Err(error) => return openai_error(&error),
     };
+    let created = chrono::Utc::now().timestamp();
     Json(ModelList {
         object: "list",
-        data: vec![ModelCard {
-            id: model,
-            object: "model",
-            created: chrono::Utc::now().timestamp(),
-            owned_by: "suflyor",
-        }],
+        data: models
+            .into_iter()
+            .map(|id| ModelCard {
+                id,
+                object: "model",
+                created,
+                owned_by: "suflyor",
+            })
+            .collect(),
     })
     .into_response()
 }
