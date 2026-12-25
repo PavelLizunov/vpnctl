@@ -130,7 +130,7 @@ fn h1_h2_metadata_and_inbound_defaults() {
 
 #[test]
 fn h2_server_inbound_cert_paths_table() {
-    let cases: [(Option<(&str, &str)>, &str, &str); 2] = [
+    let cases = [
         (None, "/etc/sing-box/cert.pem", "/etc/sing-box/key.pem"),
         (
             Some(("/srv/keys/h2.crt", "/srv/keys/h2.key")),
