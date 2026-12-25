@@ -260,7 +260,8 @@ pub(crate) async fn receive(State(state): State<AppState>, request: Request) -> 
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let admitted_day = current_utc_day();
+    let admitted_secs = state.auto_hints.now();
+    let admitted_day = admitted_secs.div_euclid(86_400);
     let body = request.into_body();
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -276,7 +277,23 @@ pub(crate) async fn receive(State(state): State<AppState>, request: Request) -> 
     } else {
         None
     };
-    let network = observed_network_label(&state.geo, peer_ip, fleet_ips.as_ref());
+    let observed = observed_network(&state.geo, peer_ip, fleet_ips.as_ref());
+    if let Some((_, Some(asn))) = &observed {
+        state.auto_hints.observe(
+            admitted_secs,
+            super::auto_hints::Source::Manual,
+            *asn,
+            &report.node,
+            &report.protocol,
+            &report.route,
+            match report.result {
+                ResultKind::Verified => Some(true),
+                ResultKind::Failed => Some(false),
+                ResultKind::Unverified => None,
+            },
+        );
+    }
+    let network = observed.map(|(label, _)| label);
     state
         .vpnrouter_quality
         .record(admitted_day, &report, server_id, network.as_deref());
@@ -292,11 +309,11 @@ async fn resolve_known_node(state: &AppState, node: &str) -> Option<ServerId> {
     matches.next().is_none().then_some(server.id)
 }
 
-fn observed_network_label(
+fn observed_network(
     geo: &crate::geoip::GeoLookup,
     peer_ip: Option<IpAddr>,
     fleet_ips: Option<&HashSet<IpAddr>>,
-) -> Option<String> {
+) -> Option<(String, Option<u32>)> {
     let ip = eligible_network_peer(peer_ip?, fleet_ips)?;
     let info = geo.lookup(ip)?;
     let region = geo.lookup_region(ip);
@@ -323,7 +340,7 @@ fn observed_network_label(
         return None;
     }
     let label = truncate_label(&parts.join(" · "));
-    (!label.is_empty()).then_some(label)
+    (!label.is_empty()).then_some((label, info.asn))
 }
 
 fn current_utc_day() -> i64 {
@@ -438,11 +455,11 @@ mod tests {
         let mut fleet = HashSet::new();
         fleet.insert(fleet_ip);
         assert!(
-            observed_network_label(&geo, Some(fleet_ip), Some(&fleet)).is_none(),
+            observed_network(&geo, Some(fleet_ip), Some(&fleet)).is_none(),
             "fleet egress must not get network detail"
         );
-        assert!(observed_network_label(&geo, Some(client_ip), Some(&fleet)).is_none());
-        assert!(observed_network_label(&geo, None, Some(&fleet)).is_none());
+        assert!(observed_network(&geo, Some(client_ip), Some(&fleet)).is_none());
+        assert!(observed_network(&geo, None, Some(&fleet)).is_none());
         assert_eq!(
             crate::real_ip::resolve_real_ip_with(&HeaderMap::new(), client_ip, &[fleet_ip]),
             client_ip

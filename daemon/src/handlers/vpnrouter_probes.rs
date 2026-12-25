@@ -2,7 +2,9 @@
 //! Aggregates are bounded, UTC-daily, in-memory only, and never store raw
 //! client IP addresses, credentials, device IDs, or per-probe histories.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -363,7 +365,7 @@ pub(crate) async fn receive(State(state): State<AppState>, request: Request) -> 
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let admitted_secs = current_utc_secs();
+    let admitted_secs = state.auto_hints.now();
     let body = request.into_body();
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -379,7 +381,25 @@ pub(crate) async fn receive(State(state): State<AppState>, request: Request) -> 
     } else {
         None
     };
-    let network = observed_network_label(&state.geo, peer_ip, fleet_ips.as_ref());
+    let observed = peer_ip
+        .and_then(|ip| eligible_network_peer(ip, fleet_ips.as_ref()))
+        .and_then(|ip| state.geo.lookup(ip));
+    if let Some(asn) = observed.as_ref().and_then(|info| info.asn) {
+        state.auto_hints.observe(
+            admitted_secs,
+            super::auto_hints::Source::Probe,
+            asn,
+            &probe.node,
+            probe.protocol.as_str(),
+            probe.route.as_str(),
+            match probe.result {
+                ResultKind::Verified => Some(true),
+                ResultKind::Failed => Some(false),
+                ResultKind::Unverified => None,
+            },
+        );
+    }
+    let network = observed.as_ref().and_then(format_network_label);
     state
         .vpnrouter_probes
         .record_at(admitted_secs, &probe, server_id, network.as_deref());
@@ -427,15 +447,6 @@ fn format_network_label(info: &crate::geoip::GeoInfo) -> Option<String> {
     }
     let label = truncate_label(&parts.join(" · "));
     (!label.is_empty()).then_some(label)
-}
-
-fn observed_network_label(
-    geo: &crate::geoip::GeoLookup,
-    peer_ip: Option<IpAddr>,
-    fleet_ips: Option<&HashSet<IpAddr>>,
-) -> Option<String> {
-    let ip = eligible_network_peer(peer_ip?, fleet_ips)?;
-    format_network_label(&geo.lookup(ip)?)
 }
 
 fn current_utc_secs() -> i64 {

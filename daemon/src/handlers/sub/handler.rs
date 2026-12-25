@@ -105,14 +105,9 @@ pub(crate) async fn get(
         }
     };
 
-    let is_egress = match sec_peer_ip {
-        Some(addr) if !addr.is_unspecified() => state
-            .inv
-            .is_known_server_address(&addr.to_string())
-            .await
-            .unwrap_or(false),
-        _ => false,
-    };
+    let (is_egress, provider) =
+        crate::handlers::auto_hints::subscription_peer(&state, request.headers(), sec_peer_ip)
+            .await;
     let per_ip_ip = crate::handlers::vpn_router::ip_to_throttle(sec_peer_ip, is_egress);
 
     if let Some(addr) = per_ip_ip {
@@ -304,28 +299,37 @@ pub(crate) async fn get(
         .map(|p| crate::real_ip::collect_tls_fingerprints(request.headers(), p))
         .unwrap_or((None, None));
 
+    let sing_box = |(uid, cfg): (_, serde_json::Value)| {
+        let mut issued = Vec::new();
+        if provider.is_some()
+            && let Some(profiles) = cfg.get("outbounds").and_then(serde_json::Value::as_array)
+        {
+            issued = crate::handlers::auto_hints::issued::from_profiles(profiles);
+        }
+        (uid, cfg.to_string(), "application/json", issued)
+    };
     let render_res = match sub_format {
         SubFormat::V2Ray => render_v2ray_subscription(&state, &user, ua.as_deref())
             .await
-            .map(|(uid, body)| (uid, body, "text/plain; charset=utf-8")),
+            .map(|(uid, body)| (uid, body, "text/plain; charset=utf-8", Vec::new())),
         SubFormat::SingBox { stock_only } => {
             let current_callsigns = state.current_subscription_callsigns
                 || (ua.as_deref().is_some_and(is_vpnrouter_client_ua)
                     && has_client_capability(request.headers(), CALLSIGN_REFRESH_CAPABILITY));
             render_singbox(&state, &user, stock_only, ua.as_deref(), current_callsigns)
                 .await
-                .map(|(uid, cfg)| (uid, cfg.to_string(), "application/json"))
+                .map(sing_box)
         }
         SubFormat::SingBoxTun => render_device_profile(&state, &user, ua.as_deref())
             .await
-            .map(|(uid, cfg)| (uid, cfg.to_string(), "application/json")),
-        SubFormat::Mihomo => render_mihomo(&state, &user, ua.as_deref())
+            .map(sing_box),
+        SubFormat::Mihomo => render_mihomo(&state, &user, ua.as_deref(), provider.is_some())
             .await
-            .map(|(uid, yaml)| (uid, yaml, "text/yaml")),
+            .map(|(uid, yaml, entries)| (uid, yaml, "text/yaml", entries)),
     };
 
     match render_res {
-        Ok((user_id, body, content_type)) => {
+        Ok((user_id, body, content_type, issued)) => {
             let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
             let _ = crate::access_log::try_enqueue(
                 &state.access_log_tx,
@@ -345,7 +349,7 @@ pub(crate) async fn get(
                 },
             );
 
-            (
+            let response = (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, content_type),
@@ -354,7 +358,8 @@ pub(crate) async fn get(
                 ],
                 body,
             )
-                .into_response()
+                .into_response();
+            state.auto_hints.attach(provider, response, || issued)
         }
         Err(SubError::NotFound) => (StatusCode::NOT_FOUND, "unknown token\n").into_response(),
         Err(SubError::Internal(msg)) => {

@@ -7,7 +7,9 @@ clients start off. Consent belongs to the local device, outside imported
 profiles. Explain the payload and destination before enabling and keep a
 visible off switch. No diagnostic probes are started by the reporter.
 Count reports, never infer users, censorship, availability, or replacement
-decisions. No report may affect routing, access, billing or alerts.
+decisions. Reports do not change managed routes, access, billing or alerts. Recent
+aggregate outcomes may guide the order of client connectivity checks under
+the [Auto hints contract](provider-auto-hints.md).
 
 ## Interface and data
 
