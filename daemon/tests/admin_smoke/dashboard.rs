@@ -1479,29 +1479,7 @@ async fn dashboard_tab_labels_copy_contract() {
         ("sharing", "shield", "Sharing risk", "Риск расшаривания"),
     ] {
         for (html, label) in [(&en, en_label), (&ru, ru_label)] {
-            let tabs = html
-                .split_once(r#"class="ed-tabs""#)
-                .unwrap()
-                .1
-                .split_once("</div>")
-                .unwrap()
-                .0;
-            let link = tabs
-                .split_once(&format!(r#"href="/admin/{slug}""#))
-                .unwrap()
-                .1
-                .split_once("</a>")
-                .unwrap()
-                .0;
-            assert!(
-                link.contains(&format!(r#"<use href="/admin/assets/icons.svg#{icon}""#)),
-                "{slug}: tab icon missing"
-            );
-            assert_eq!(
-                link.split_once("</svg>").unwrap().1.trim(),
-                label,
-                "{slug}: tab label drifted"
-            );
+            assert_tab_link(html, "/admin", slug, icon, label);
         }
     }
 }
@@ -1645,4 +1623,83 @@ async fn kernel_quality_release_renders_dashboard_ranking_and_detail() {
     assert!(!mixed.contains("Источник замеров"));
     assert!(mixed.contains("Контроллер VPN"));
     assert!(mixed.contains("Lab &lt;&amp;&gt; Point"));
+}
+
+#[tokio::test]
+async fn live_fleet_distinguishes_unverified_hops_and_failed_control() {
+    use vpnctl_inventory::{
+        AssuranceStage, AssuranceState, ProtocolAssuranceSample, VpnStatsDelta,
+    };
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir).await;
+    let app = router(s.clone());
+    let empty = fetch_html(app.clone(), "/admin/live/snapshot").await;
+    assert!(empty.contains("No VPN servers yet."));
+    seed(&s.inv, 3, 0, &[]).await;
+    let entry = ServerId("s0".into());
+    let exit = ServerId("s1".into());
+    let direct = ServerId("s2".into());
+    s.inv
+        .set_server_display_name(&entry, Some("North Mobile"))
+        .await
+        .unwrap();
+    s.inv
+        .set_server_hoster(&entry, "Example & Co")
+        .await
+        .unwrap();
+    s.inv
+        .set_client_detour_via_as("test", &exit, Some(&entry))
+        .await
+        .unwrap();
+    s.inv
+        .record_vpn_stats(
+            &exit,
+            &[VpnStatsDelta {
+                user_id: Some(UserId("private-account".into())),
+                upload_bytes: 200,
+                download_bytes: 100,
+                active_connections: 671,
+            }],
+        )
+        .await
+        .unwrap();
+    for sid in [exit.clone(), direct.clone()] {
+        s.inv
+            .record_protocol_assurance_sample(&ProtocolAssuranceSample {
+                ts: chrono::Utc::now(),
+                server_id: sid.clone(),
+                protocol_id: vpnctl_core::ProtocolId("vless+reality".into()),
+                client_kind: "client-route".into(),
+                stage: AssuranceStage::Transfer,
+                state: AssuranceState::Verified,
+                latency_ms: None,
+                failure_code: (sid == direct).then(|| "client_route_unknown".into()),
+            })
+            .await
+            .unwrap();
+    }
+    let html = fetch_html(app.clone(), "/admin/live").await;
+    for label in [
+        "Live servers",
+        "Profile via North Mobile",
+        "Full path untested",
+        "Example &amp; Co",
+        "Control failed",
+        "300 B",
+        "Partial totals",
+        "No fresh exit report",
+    ] {
+        assert!(html.contains(label), "{label}");
+    }
+    assert!(!html.contains("private-account"));
+    assert!(!html.contains("Data passed"));
+    assert!(!html.contains(">671<"));
+    let ru = fetch_html_with_cookie(app.clone(), "/admin/live/snapshot", "vpnctl_lang=ru").await;
+    assert!(ru.contains("Сбой контроля") && ru.contains("Через хоп"));
+    assert!(!ru.contains("<html"));
+    assert!(
+        fetch_html(app, "/admin/")
+            .await
+            .contains("href=\"/admin/live\"")
+    );
 }

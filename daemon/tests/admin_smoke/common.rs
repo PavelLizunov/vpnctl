@@ -178,6 +178,33 @@ pub(crate) async fn fetch_html_with_cookie(app: axum::Router, path: &str, cookie
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+pub(crate) fn assert_tab_link(html: &str, base: &str, slug: &str, icon: &str, label: &str) {
+    let tabs = html
+        .split_once(r#"class="ed-tabs""#)
+        .unwrap()
+        .1
+        .split_once("</div>")
+        .unwrap()
+        .0;
+    let href = format!(r#"href="{base}/{slug}""#);
+    let link = tabs
+        .split_once(&href)
+        .unwrap_or_else(|| panic!("{href}: tab link missing"))
+        .1
+        .split_once("</a>")
+        .unwrap()
+        .0;
+    assert!(
+        link.contains(&format!(r#"<use href="/admin/assets/icons.svg#{icon}""#)),
+        "{slug}: tab icon missing"
+    );
+    assert_eq!(
+        link.split_once("</svg>").unwrap().1.trim(),
+        label,
+        "{slug}: tab label drifted"
+    );
+}
+
 pub(crate) fn assert_summary_stat(html: &str, value: &str, label: &str) {
     let needle = format!("<b>{value}</b> {label}");
     assert!(

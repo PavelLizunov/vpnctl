@@ -1,24 +1,24 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::SocketAddr;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use tower::ServiceExt;
-use vpnctl_core::{User, UserId};
-use vpnctl_inventory::SqliteInventory;
+use vpnctl_core::User;
 
+use super::assistant_spec_support::{
+    Fixture, IDENTITY, assert_no_store, body_limit_cases, credentials, request_at, response_text,
+};
 use super::nina_assistant::Gateway;
 use super::suflyor_assistant::router;
 
-const IDENTITY: &str = "x-vpnctl-identity";
 const PATH: &str = "/api/v1/assistant/suflyor";
 const DIAGNOSE_PATH: &str = "/api/v1/assistant/diagnose";
 const COMPLETIONS_PATH: &str = "/synthetic/chat/completions";
@@ -33,58 +33,15 @@ const CHOICES: [&str; 4] = [
     "strata_sq15",
     "connect_server",
 ];
+const USER_ID_PREFIX: &str = "synthetic-suflyor-user-";
+const SUBSCRIPTION_PREFIX: &str = "synthetic-suflyor-subscription_";
 
-struct Fixture {
-    app: Router,
-    inventory: SqliteInventory,
-    writer: tokio::task::JoinHandle<()>,
-    _directory: tempfile::TempDir,
+async fn make_fixture(gateway: Option<Gateway>) -> Fixture {
+    make_fixture_with_routes(router(gateway)).await
 }
 
-impl Fixture {
-    async fn new(gateway: Option<Gateway>) -> Self {
-        Self::with_routes(router(gateway)).await
-    }
-
-    async fn with_routes(routes: Router<crate::app::AppState>) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let inventory = SqliteInventory::open(&directory.path().join("inventory.db"))
-            .await
-            .unwrap();
-        let registry = Arc::new(crate::app::build_registry().unwrap());
-        let (state, writer) = crate::app::make_app_state_for_tests(inventory.clone(), registry);
-        Self {
-            app: routes.with_state(state),
-            inventory,
-            writer,
-            _directory: directory,
-        }
-    }
-
-    async fn user(&self, number: u32, disabled: bool) -> User {
-        let user = User {
-            id: UserId(format!("synthetic-suflyor-user-{number}")),
-            uuid: vpnctl_crypto::gen_uuid(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: Some(subscription_token(number)),
-            vpn_router_device_id: Some(format!("{number:032x}")),
-            disabled,
-        };
-        self.inventory.add_user(&user).await.unwrap();
-        user
-    }
-
-    async fn send(&self, request: Request<Body>) -> Response {
-        self.app.clone().oneshot(request).await.unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.writer.abort();
-    }
+async fn make_fixture_with_routes(routes: Router<crate::app::AppState>) -> Fixture {
+    Fixture::with_routes(routes, USER_ID_PREFIX, SUBSCRIPTION_PREFIX).await
 }
 
 struct Upstream {
@@ -136,7 +93,7 @@ impl Drop for Upstream {
 }
 
 fn subscription_token(number: u32) -> String {
-    format!("synthetic-suflyor-subscription_{number}")
+    format!("{SUBSCRIPTION_PREFIX}{number}")
 }
 
 fn completion(content: &Value) -> (StatusCode, Value) {
@@ -210,29 +167,12 @@ fn with_field(mut body: Value, field: &str, value: Value) -> Value {
     body
 }
 
-fn credentials(user: &User) -> [(&str, &str); 2] {
-    [
-        ("subscription", user.sub_token.as_deref().unwrap()),
-        ("device", user.vpn_router_device_id.as_deref().unwrap()),
-    ]
-}
-
 fn request(identity: &str, credential: &str, body: String) -> Request<Body> {
-    Request::post(PATH)
-        .header(CONTENT_TYPE, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {credential}"))
-        .header(IDENTITY, identity)
-        .body(Body::from(body))
-        .unwrap()
+    request_at(PATH, identity, credential, body)
 }
 
 fn diagnose_request(identity: &str, credential: &str, body: String) -> Request<Body> {
-    Request::post(DIAGNOSE_PATH)
-        .header(CONTENT_TYPE, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {credential}"))
-        .header(IDENTITY, identity)
-        .body(Body::from(body))
-        .unwrap()
+    request_at(DIAGNOSE_PATH, identity, credential, body)
 }
 
 fn nina_report() -> Value {
@@ -249,22 +189,6 @@ fn nina_report() -> Value {
             { "id": "public_ipv4", "ok": true }
         ]
     })
-}
-
-fn assert_no_store(response: &Response) {
-    let value = response.headers().get(CACHE_CONTROL).unwrap();
-    assert!(
-        value
-            .to_str()
-            .unwrap()
-            .split(',')
-            .any(|part| part.trim() == "no-store")
-    );
-}
-
-async fn response_text(response: Response) -> String {
-    let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
 }
 
 fn assert_completion(
@@ -346,7 +270,7 @@ async fn assert_upstream_rejected_as_gateway_error(
     upstream_response: (StatusCode, Value),
 ) {
     let (upstream, gateway) = Upstream::start(upstream_response).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture
@@ -364,7 +288,7 @@ async fn assert_upstream_rejected_as_gateway_error(
 
 #[tokio::test]
 async fn unconfigured_provider_is_unavailable() {
-    let fixture = Fixture::new(None).await;
+    let fixture = make_fixture(None).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
 
@@ -388,7 +312,7 @@ async fn legacy_zen_configuration_returns_service_unavailable() {
         GATEWAY_KEY,
     )
     .unwrap();
-    let fixture = Fixture::new(super::suflyor_assistant::go_gateway(Some(old))).await;
+    let fixture = make_fixture(super::suflyor_assistant::go_gateway(Some(old))).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture
@@ -400,7 +324,7 @@ async fn legacy_zen_configuration_returns_service_unavailable() {
 
 #[tokio::test]
 async fn authentication_denies_missing_malformed_unknown_and_disabled_credentials() {
-    let fixture = Fixture::new(None).await;
+    let fixture = make_fixture(None).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let disabled = fixture.user(0xbc, true).await;
     let [(subscription, token), (device, device_id)] = credentials(&user);
@@ -485,7 +409,7 @@ async fn authentication_denies_missing_malformed_unknown_and_disabled_credential
 async fn disabled_accounts_are_forbidden_for_both_identities() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xbc, true).await;
     let body = setup_body().to_string();
 
@@ -503,7 +427,7 @@ async fn disabled_accounts_are_forbidden_for_both_identities() {
 async fn both_identity_forms_share_the_six_request_account_quota() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let other_user = fixture.user(0xbc, false).await;
     let body = setup_body().to_string();
@@ -546,7 +470,7 @@ async fn both_identity_forms_share_the_six_request_account_quota() {
 async fn source_quota_limits_requests_by_peer_before_authentication() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let body = setup_body().to_string();
 
     for index in 0..=120 {
@@ -576,19 +500,12 @@ async fn source_quota_limits_requests_by_peer_before_authentication() {
 async fn body_limit_is_exactly_2048_bytes() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let compact = setup_body().to_string();
-    assert!(compact.len() < 2048);
 
-    for (length, status) in [
-        (2048, StatusCode::OK),
-        (2049, StatusCode::PAYLOAD_TOO_LARGE),
-    ] {
-        let mut body = compact.clone();
-        body.push_str(&" ".repeat(length - compact.len()));
-        assert_eq!(body.len(), length);
+    for (body, status) in body_limit_cases(&compact) {
         let response = fixture.send(request(identity, credential, body)).await;
         assert_eq!(response.status(), status);
         assert_no_store(&response);
@@ -602,7 +519,7 @@ async fn body_limit_is_exactly_2048_bytes() {
 async fn invalid_setup_requests_are_rejected_before_the_provider() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let valid = setup_body();
     let mut cases: Vec<(&str, Value)> = vec![
         (
@@ -724,7 +641,7 @@ async fn invalid_profile_requests_are_rejected_before_the_provider() {
         &json!({"name": "Guide", "context": "Synthetic context."}),
     ))
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let valid = profile_body("Install Suflyor.");
     let mut cases: Vec<(&str, Value)> = vec![
         ("empty description", profile_body("")),
@@ -788,7 +705,7 @@ async fn invalid_profile_requests_are_rejected_before_the_provider() {
 async fn invalid_requests_do_not_consume_the_account_quota() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
 
@@ -811,7 +728,7 @@ async fn sibling_credentials_are_rejected_in_profile_input_for_both_identities()
         &json!({"name": "Guide", "context": "Synthetic context."}),
     ))
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
 
     for (identity, credential) in credentials(&user) {
@@ -844,7 +761,7 @@ async fn sibling_credentials_in_model_output_are_gateway_errors() {
             &json!({"name": "Guide", "context": format!("Use {sibling}.")}),
         ))
         .await;
-        let fixture = Fixture::new(Some(gateway)).await;
+        let fixture = make_fixture(Some(gateway)).await;
         let _user = fixture.user(USER_NUMBER, false).await;
         let response = fixture
             .send(request(
@@ -867,7 +784,7 @@ async fn sibling_credentials_in_model_output_are_gateway_errors() {
 async fn setup_memory_values_accept_zero_and_the_maximum() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let bodies: Vec<(Value, i32, i32)> = [(0, 4096), (4096, 0)]
@@ -910,7 +827,7 @@ async fn setup_memory_values_accept_zero_and_the_maximum() {
 async fn both_identities_receive_a_typed_choice_that_was_offered() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "connect_server"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let body = setup_request_body(&["use_installed", "connect_server"]);
     let expected = json!({"schema": 1, "result": {"choice": "connect_server"}});
@@ -947,7 +864,7 @@ async fn both_identities_receive_a_typed_profile_from_the_trimmed_description() 
         "context": "Use the setup assistant.\nAsk about VRAM.",
     });
     let (upstream, gateway) = Upstream::start(completion(&reply)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let body = profile_body("  Install\tSuflyor.\nAsk about VRAM.  ");
     let expected = json!({"schema": 1, "result": reply});
@@ -986,7 +903,7 @@ async fn profile_description_bounds_use_trimmed_utf8_bytes() {
             &json!({"name": "Guide", "context": "Synthetic context."}),
         ))
         .await;
-        let fixture = Fixture::new(Some(gateway)).await;
+        let fixture = make_fixture(Some(gateway)).await;
         let user = fixture.user(USER_NUMBER, false).await;
         let [(identity, credential), _] = credentials(&user);
         let response = fixture
@@ -1009,7 +926,7 @@ async fn profile_description_bounds_use_trimmed_utf8_bytes() {
         &json!({"name": "Guide", "context": "Synthetic context."}),
     ))
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     for (index, description) in [
         "a".repeat(769),
         "\u{e9}".repeat(385),
@@ -1097,7 +1014,7 @@ async fn profile_output_accepts_the_exact_utf8_limits() {
         json!({"name": "\u{e9}".repeat(48), "context": "\u{e9}".repeat(768)}),
     ] {
         let (upstream, gateway) = Upstream::start(completion(&content)).await;
-        let fixture = Fixture::new(Some(gateway)).await;
+        let fixture = make_fixture(Some(gateway)).await;
         let user = fixture.user(USER_NUMBER, false).await;
         let [(identity, credential), _] = credentials(&user);
         let response = fixture
@@ -1139,7 +1056,7 @@ async fn output_crlf_is_normalized_and_trimmed_before_limits() {
         ),
     ] {
         let (_upstream, gateway) = Upstream::start(completion(&content)).await;
-        let fixture = Fixture::new(Some(gateway)).await;
+        let fixture = make_fixture(Some(gateway)).await;
         let user = fixture.user(USER_NUMBER, false).await;
         let [(identity, credential), _] = credentials(&user);
         let response = fixture
@@ -1164,7 +1081,7 @@ async fn input_crlf_is_normalized_before_forwarding() {
         &json!({"name": "Guide", "context": "Synthetic context."}),
     ))
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture
@@ -1219,7 +1136,7 @@ async fn upstream_throttling_is_preserved_without_falling_back() {
         json!({"error": PRIVATE_ERROR}),
     ))
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture
@@ -1238,7 +1155,7 @@ async fn upstream_throttling_is_preserved_without_falling_back() {
 async fn plan_returns_a_typed_result_and_one_completion_per_accepted_request() {
     let reply = plan_reply(&[1, 0], false, "keep");
     let (upstream, gateway) = Upstream::start(completion(&reply)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let body = plan_body().to_string();
     let expected = json!({"schema": 2, "result": reply});
@@ -1267,7 +1184,7 @@ async fn plan_returns_a_typed_result_and_one_completion_per_accepted_request() {
 async fn plan_goal_controls_requested_screenshot_and_answer_style_changes() {
     let reply = plan_reply(&[0], true, "short");
     let (upstream, gateway) = Upstream::start(completion(&reply)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let body = plan_request_body(
@@ -1324,7 +1241,7 @@ async fn plan_candidate_count_bounds_accept_one_and_thirty_two() {
     for (count, order) in [(1_usize, vec![0_usize]), (32, vec![31, 0, 15, 7])] {
         let reply = plan_reply(&order, false, "keep");
         let (upstream, gateway) = Upstream::start(completion(&reply)).await;
-        let fixture = Fixture::new(Some(gateway)).await;
+        let fixture = make_fixture(Some(gateway)).await;
         let user = fixture.user(USER_NUMBER, false).await;
         let [(identity, credential), _] = credentials(&user);
         let candidates: Vec<Value> = (0..count)
@@ -1346,7 +1263,7 @@ async fn plan_candidate_count_bounds_accept_one_and_thirty_two() {
 #[tokio::test]
 async fn invalid_plan_requests_are_rejected_before_the_provider() {
     let (upstream, gateway) = Upstream::start(completion(&plan_reply(&[0], false, "keep"))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let valid = plan_body();
     let many: Vec<Value> = (0..33).map(|_| plan_candidate("strata", "M", 42)).collect();
     let mut cases: Vec<(&str, Value)> = vec![
@@ -1490,7 +1407,7 @@ async fn invalid_plan_requests_are_rejected_before_the_provider() {
 async fn earlier_schema_one_setup_and_profile_still_work() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture
@@ -1509,7 +1426,7 @@ async fn earlier_schema_one_setup_and_profile_still_work() {
         &json!({"name": "Guide", "context": "Synthetic context."}),
     ))
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture
@@ -1537,7 +1454,7 @@ async fn sibling_products_do_not_consume_suflyor_quota() {
     let (upstream, gateway) =
         Upstream::start(completion(&json!({"choice": "use_installed"}))).await;
     let app = router(Some(gateway.clone())).merge(super::nina_assistant::router(Some(gateway)));
-    let fixture = Fixture::with_routes(app).await;
+    let fixture = make_fixture_with_routes(app).await;
     let user = fixture.user(USER_NUMBER, false).await;
     let [(identity, credential), _] = credentials(&user);
 

@@ -38,6 +38,7 @@ pub struct AppState {
     pub(crate) boosty_roster_url: Arc<str>,
     pub(crate) boosty_dashboard_url: Option<reqwest::Url>,
     pub(crate) dnstt_check_runner: Option<std::path::PathBuf>,
+    pub(crate) vpnrouter_probes: Arc<crate::handlers::vpnrouter_probes::ProbeStore>,
     pub(crate) vpnrouter_quality: Arc<crate::handlers::vpnrouter_quality::QualityStore>,
 }
 
@@ -236,6 +237,7 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         boosty_roster_url: Arc::from(crate::boosty_bandwidth::ROSTER_URL),
         boosty_dashboard_url,
         dnstt_check_runner,
+        vpnrouter_probes: Arc::new(crate::handlers::vpnrouter_probes::ProbeStore::new()),
         vpnrouter_quality: Arc::new(crate::handlers::vpnrouter_quality::QualityStore::new()),
     };
     drop(crate::corp_egress::spawn_refresh(state.clone()));
@@ -277,6 +279,7 @@ pub fn make_app_state_with_rate_limiter(
             boosty_roster_url: Arc::from("http://127.0.0.1:0/api/v1/roster"),
             boosty_dashboard_url: None,
             dnstt_check_runner: None,
+            vpnrouter_probes: Arc::new(crate::handlers::vpnrouter_probes::ProbeStore::new()),
             vpnrouter_quality: Arc::new(crate::handlers::vpnrouter_quality::QualityStore::new()),
         },
         handle,

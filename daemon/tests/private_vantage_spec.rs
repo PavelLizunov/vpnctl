@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 #[path = "admin_smoke/common.rs"]
 #[allow(dead_code)]
 mod common;
@@ -20,18 +23,10 @@ async fn private_checks_admin_auth_csrf_and_empty_state() {
     const USER: &str = "private-checks-spec";
     const PASSWORD: &str = "test-only-not-a-deployed-password";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "private_checks_admin_auth_csrf_and_empty_state",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated private checks spec failed");
+        crate::isolated::run(
+            "private_checks_admin_auth_csrf_and_empty_state",
+            &mut crate::isolated::admin(CHILD, USER, PASSWORD),
+        );
         return;
     }
 

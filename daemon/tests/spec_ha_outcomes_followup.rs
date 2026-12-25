@@ -54,6 +54,10 @@ mod tests {
         fn run(&self, request: &[u8]) -> Value {
             let input = self.root.join("request.json");
             let output = self.root.join("response.json");
+            // A successful process with no matching test must not reuse a previous reply.
+            if output.try_exists().unwrap() {
+                fs::remove_file(&output).unwrap();
+            }
             fs::write(&input, request).unwrap();
             let result = Command::new(std::env::current_exe().unwrap())
                 .args([

@@ -17,7 +17,10 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::upstream::{
-    ChatOutcome, DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS, P100, prepare_chat,
+    CapacityState, ChatOutcome, DEFAULT_MAX_OUTPUT_TOKENS, EnvConfig, FetchError, LlamaSwapMeta,
+    MAX_OUTPUT_TOKENS, P100, RouterModelEntry, RouterModelMeta, RouterModelsPayload,
+    RouterSelection, RunningEntry, RunningPayload, is_safe_router_model, prepare_chat,
+    select_router_model,
 };
 
 const MOCK_MODEL: &str = "synthetic-p100-model";
@@ -164,10 +167,49 @@ fn verified_qwen_flash_always_disables_reasoning() {
         json!({"enable_thinking": false})
     );
     assert_eq!(prepared.body["reasoning_budget_tokens"], 0);
+    assert!(prepared.body.get("reasoning_effort").is_none());
 
     let other = prepare_chat(json!({"messages": messages()}), "other-model").unwrap();
     assert!(other.body.get("chat_template_kwargs").is_none());
     assert!(other.body.get("reasoning_budget_tokens").is_none());
+    assert!(other.body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn verified_strata_models_force_reasoning_effort_none() {
+    const NEMOCHONK: &str = "NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S";
+    const QWEN4: &str = "Qwen4-35B-A3B-GSQ-RCO-Q3_K";
+
+    let nemochonk = prepare_chat(
+        json!({
+            "messages": messages(),
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": 999,
+        }),
+        NEMOCHONK,
+    )
+    .unwrap();
+    assert_eq!(nemochonk.body["reasoning_effort"], "none");
+    assert_eq!(nemochonk.body["reasoning_budget_tokens"], 0);
+    assert!(nemochonk.body.get("chat_template_kwargs").is_none());
+
+    let qwen4 = prepare_chat(
+        json!({
+            "messages": messages(),
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": 3072,
+        }),
+        QWEN4,
+    )
+    .unwrap();
+    assert_eq!(qwen4.body["reasoning_effort"], "none");
+    assert_eq!(
+        qwen4.body["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
+    assert_eq!(qwen4.body["reasoning_budget_tokens"], 0);
 }
 
 #[derive(Clone, Copy)]
@@ -408,4 +450,311 @@ async fn sse_backpressure_releases_admission_while_the_client_keeps_the_body_ope
         "downstream timeout must terminate with a stream error instead of clean EOF"
     );
     assert_eq!(mock.chats(), 1);
+}
+
+#[test]
+fn router_model_segment_validation_rejects_traversal_and_special_chars() {
+    for valid in [
+        "Muse-Glimmer-1.5-30B-INT4-Projection",
+        "ninitux-ai",
+        "org/model-v1.5:q4",
+    ] {
+        assert!(is_safe_router_model(valid), "expected valid: {valid}");
+    }
+    for invalid in [
+        "",
+        " ",
+        ".",
+        "..",
+        "../admin",
+        "org/../secret",
+        "org/./model",
+        "/leading",
+        "trailing/",
+        "double//slash",
+        "model?query=1",
+        "model#frag",
+        "model%2fescaped",
+        "back\\slash",
+        "bad\nline",
+        &"a".repeat(129),
+    ] {
+        assert!(
+            !is_safe_router_model(invalid),
+            "expected invalid: {invalid}"
+        );
+    }
+}
+
+fn router_models(entries: &[(&str, &[&str])]) -> RouterModelsPayload {
+    RouterModelsPayload {
+        data: entries
+            .iter()
+            .map(|(id, aliases)| RouterModelEntry {
+                id: (*id).to_owned(),
+                meta: (!aliases.is_empty()).then(|| RouterModelMeta {
+                    llamaswap: Some(LlamaSwapMeta {
+                        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+                        kind: Some("model".to_owned()),
+                        slots: None,
+                    }),
+                    slots: None,
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn running_models(entries: &[(&str, &str)]) -> RunningPayload {
+    RunningPayload {
+        running: entries
+            .iter()
+            .map(|(model, state)| RunningEntry {
+                model: (*model).to_owned(),
+                state: (*state).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
+    let empty: Vec<String> = Vec::new();
+    // Empty or non-ready states are always offline.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[]),
+            None,
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Offline
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "starting"), ("ModelB", "stopping")]),
+            None,
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Offline
+    );
+
+    // Unsafe ready model segment fails closed to unknown.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("../evil", "ready")]),
+            None,
+            None,
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Unknown
+    );
+
+    // Single ready model without alias.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready")]),
+            None,
+            None,
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Selected("ModelA".to_owned())
+    );
+
+    // Multiple ready models without alias is ambiguous.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready"), ("Embed", "ready")]),
+            None,
+            None,
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Unknown
+    );
+
+    // Alias disambiguates among multiple ready models, including when
+    // includeAliasesInList exposes a separate entry for the alias itself.
+    let models = router_models(&[
+        ("ModelA", &["ninitux-ai", "legacy-model"]),
+        ("ninitux-ai", &[]),
+        ("Embed", &[]),
+    ]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready"), ("Embed", "ready")]),
+            Some(Ok(&models)),
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Selected("ModelA".to_owned())
+    );
+
+    // Excluded model (e.g. Glimmer) is ignored even when running; when another
+    // eligible model is running, it becomes the active model cleanly.
+    let excluded = vec!["Muse-Glimmer-1.5-30B-INT4-Projection".to_owned()];
+    let with_glimmer = router_models(&[
+        ("Qwen4-35B-A3B-GSQ-RCO-Q3_K", &["ninitux-ai"]),
+        ("NemoChonk-Nano-95B-IQ3_S", &[]),
+        ("Muse-Glimmer-1.5-30B-INT4-Projection", &[]),
+    ]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("Muse-Glimmer-1.5-30B-INT4-Projection", "ready")]),
+            Some(Ok(&with_glimmer)),
+            Some("ninitux-ai"),
+            &empty,
+            &excluded,
+        ),
+        RouterSelection::Offline
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("NemoChonk-Nano-95B-IQ3_S", "ready")]),
+            Some(Ok(&with_glimmer)),
+            Some("ninitux-ai"),
+            &empty,
+            &excluded,
+        ),
+        RouterSelection::Selected("NemoChonk-Nano-95B-IQ3_S".to_owned())
+    );
+
+    // Literal model ID equal to the alias also works without meta.llamaswap.aliases.
+    let direct = router_models(&[("ninitux-ai", &[])]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ninitux-ai", "ready")]),
+            Some(Ok(&direct)),
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Selected("ninitux-ai".to_owned())
+    );
+
+    // When the alias is absent on the router, fall back to a unique ready model.
+    let without_alias = router_models(&[("NewModel", &[])]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("NewModel", "ready")]),
+            Some(Ok(&without_alias)),
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Selected("NewModel".to_owned())
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("NewModel", "ready"), ("Embed", "ready")]),
+            Some(Ok(&without_alias)),
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Unknown
+    );
+
+    // Duplicate alias mapping across two simultaneously ready models is ambiguous.
+    let duplicate_alias =
+        router_models(&[("ModelA", &["ninitux-ai"]), ("ModelB", &["ninitux-ai"])]);
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready"), ("ModelB", "ready")]),
+            Some(Ok(&duplicate_alias)),
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Unknown
+    );
+
+    // Failed /v1/models lookup fails closed unless the single ready model literally equals the alias.
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ModelA", "ready")]),
+            Some(Err(FetchError::Transport)),
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Unknown
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("ninitux-ai", "ready")]),
+            Some(Err(FetchError::Transport)),
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
+        RouterSelection::Selected("ninitux-ai".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn router_env_config_rejects_conflicts_and_dangling_alias() {
+    let cases = [
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            active_urls: Some("http://127.0.0.1:18090".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            pinned_model: Some("legacy-model".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            active_urls: Some("http://127.0.0.1:18090".to_owned()),
+            model_alias: Some("ninitux-ai".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            model_alias: Some("bad alias with spaces".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            allowed_models: Some("../escape".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            excluded_models: Some("bad?query".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            swap_policy: Some("always".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            swap_cooldown_secs: Some("99999".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            swap_timeout_secs: Some("5".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            active_urls: Some("http://127.0.0.1:18090".to_owned()),
+            swap_policy: Some("on_demand".to_owned()),
+            ..EnvConfig::default()
+        },
+    ];
+    for cfg in cases {
+        let p100 = P100::from_config(cfg);
+        assert_eq!(p100.capacity().await.state, CapacityState::Offline);
+        assert!(p100.models().await.is_err());
+    }
 }

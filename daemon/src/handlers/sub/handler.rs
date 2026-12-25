@@ -8,7 +8,7 @@ use serde::Deserialize;
 use vpnctl_core::User;
 
 use super::mihomo::render_mihomo;
-use super::singbox::render_singbox;
+use super::singbox::{render_device_profile, render_singbox};
 use super::v2ray::render_v2ray_subscription;
 use crate::app::AppState;
 use crate::handlers::vpn_router::{
@@ -24,12 +24,14 @@ struct SubQuery {
 
 enum FormatSelector {
     SingBox,
+    SingBoxTun,
     Mihomo,
 }
 
 enum SubFormat {
     V2Ray,
     SingBox { stock_only: bool },
+    SingBoxTun,
     Mihomo,
 }
 
@@ -280,6 +282,7 @@ pub(crate) async fn get(
         Ok(Query(query)) => match query.format.as_deref() {
             None => None,
             Some("sing-box") => Some(FormatSelector::SingBox),
+            Some("sing-box-tun") => Some(FormatSelector::SingBoxTun),
             Some("mihomo") => Some(FormatSelector::Mihomo),
             Some(_) => {
                 return (StatusCode::BAD_REQUEST, "invalid format selector\n").into_response();
@@ -289,6 +292,7 @@ pub(crate) async fn get(
     };
 
     let sub_format = match format_selector {
+        Some(FormatSelector::SingBoxTun) => SubFormat::SingBoxTun,
         Some(FormatSelector::Mihomo) => SubFormat::Mihomo,
         Some(FormatSelector::SingBox) => SubFormat::SingBox { stock_only: true },
         None if default_mihomo => SubFormat::Mihomo,
@@ -312,6 +316,9 @@ pub(crate) async fn get(
                 .await
                 .map(|(uid, cfg)| (uid, cfg.to_string(), "application/json"))
         }
+        SubFormat::SingBoxTun => render_device_profile(&state, &user, ua.as_deref())
+            .await
+            .map(|(uid, cfg)| (uid, cfg.to_string(), "application/json")),
         SubFormat::Mihomo => render_mihomo(&state, &user, ua.as_deref())
             .await
             .map(|(uid, yaml)| (uid, yaml, "text/yaml")),

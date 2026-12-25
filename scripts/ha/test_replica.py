@@ -49,6 +49,30 @@ class SnapshotTests(unittest.TestCase):
     def create(self, generation=1):
         return self.store.create(self.source, self.identities, generation, 100)
 
+    def test_restart_cleans_incomplete_chunk_index_and_snapshot(self):
+        self.create()
+        self.store.describe(1)
+        index = self.store.root / ".chunks-1.json"
+        before = index.read_bytes()
+        pending = self.store.root / ".pending-index"
+        pending.write_bytes(b'{"manifest":')
+        staging = self.store.root / ".pending-snapshot"
+        staging.mkdir()
+        (staging / "partial").write_bytes(b"fixture")
+        restarted = replica.SnapshotStore(self.store.root, "fixture-build", 1)
+        self.assertFalse(pending.exists())
+        self.assertFalse(staging.exists())
+        self.assertEqual(index.read_bytes(), before)
+        restarted.verify(1, 100, 0)
+
+    def test_restart_rejects_pending_symlink(self):
+        link = self.store.root / ".pending-link"
+        link.symlink_to(self.source)
+        with self.assertRaises(replica.SnapshotError):
+            replica.SnapshotStore(self.store.root, "fixture-build", 1)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(self.source.is_file())
+
     def test_interrupted_retirement_preserves_latest_and_recovers_on_restart(self):
         for generation in range(1, 5):
             self.create(generation)

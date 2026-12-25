@@ -1,6 +1,23 @@
 use serde_json::json;
 use vpnctl_core::{CoreError, Protocol, ProtocolId, RenderCtx, Result, User};
 
+/// Guest listener and default client-facing UDP port.
+pub const HYSTERIA2_PORT: u16 = 8444;
+
+/// Parse the client-facing UDP port for a provider forwarding to Hysteria2.
+/// A missing override preserves the guest listener and the legacy client port.
+pub fn hysteria2_public_port(raw: &str) -> Result<u16> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(HYSTERIA2_PORT);
+    }
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port != 0 && value.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| CoreError::Render("Hysteria2 public port must be in 1–65535".into()))
+}
+
 #[derive(Debug, Default)]
 pub struct Hysteria2;
 
@@ -16,7 +33,7 @@ impl Protocol for Hysteria2 {
     }
 
     fn listen_ports(&self) -> &'static [(&'static str, u16)] {
-        &[("udp", 8444)]
+        &[("udp", HYSTERIA2_PORT)]
     }
 
     fn dpi_risk(&self) -> vpnctl_core::DpiRisk {
@@ -47,7 +64,7 @@ impl Protocol for Hysteria2 {
             "type": "hysteria2",
             "tag": "hy2-in",
             "listen": "::",
-            "listen_port": 8444,
+            "listen_port": HYSTERIA2_PORT,
             "users": users_json,
             "tls": {
                 "enabled": true,
@@ -114,11 +131,12 @@ impl Protocol for Hysteria2 {
                 user.id.0
             ))
         })?;
+        let public_port = hysteria2_public_port(ctx.or_default("hysteria2.public_port", ""))?;
         let mut out = json!({
             "type": "hysteria2",
             "tag": "hy2-out",
             "server": ctx.server.address,
-            "server_port": 8444,
+            "server_port": public_port,
             "password": pw,
             "tls": crate::tls::quic_client_tls(ctx)
         });

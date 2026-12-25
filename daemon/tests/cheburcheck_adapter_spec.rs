@@ -655,13 +655,41 @@ mod spec {
         assert_eq!(fixture.requests().len(), 2);
     }
 
+    // Keep real time for the socket handshake. Once the fixture has written
+    // its response, Tokio can advance directly to the client's own deadline.
+    async fn stalled_check(fixture: &HttpFixture, responses: usize, budget: u64) -> Report {
+        use tokio::time::{self, Instant, timeout};
+
+        let client = Client::for_base_url(&fixture.base_url).expect("loopback client");
+        let start = Instant::now();
+        let mut check = tokio::spawn(async move { client.check(target()).await });
+        let ready = async {
+            while fixture.written() < responses {
+                time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut check => panic!("check ended before the server stalled"),
+            result = timeout(Duration::from_secs(5), ready) => result.expect("server did not receive the request"),
+        }
+        time::pause();
+        let report = timeout(Duration::from_secs(budget + 5), check)
+            .await
+            .expect("client deadline missing")
+            .expect("client task");
+        let elapsed = start.elapsed();
+        time::resume();
+        assert!(
+            (Duration::from_secs(budget)..Duration::from_secs(budget + 5)).contains(&elapsed),
+            "expected a {budget}s request deadline, got {elapsed:?}"
+        );
+        report
+    }
+
     #[tokio::test]
     async fn stalled_lookup_times_out_without_starting_a_probe() {
         let fixture = HttpFixture::with_responses(vec![HttpResponse::stall_before_headers()]);
-        let client = Client::for_base_url(&fixture.base_url).expect("loopback client");
-        let report = tokio::time::timeout(Duration::from_secs(20), client.check(target()))
-            .await
-            .expect("lookup timeout completes within a bounded wall-clock deadline");
+        let report = stalled_check(&fixture, 1, 12).await;
         let failure = report.failure.as_ref().expect("stalled lookup failure");
         assert_eq!(failure.code, FailureCode::Timeout);
         assert_eq!(failure.retry_after_secs, None);
@@ -696,10 +724,7 @@ mod spec {
             ),
             HttpResponse::stream_then_stall("Content-Type: text/event-stream\r\n", partial),
         ]);
-        let client = Client::for_base_url(&fixture.base_url).expect("loopback client");
-        let report = tokio::time::timeout(Duration::from_secs(75), client.check(target()))
-            .await
-            .expect("probe timeout completes within a bounded wall-clock deadline");
+        let report = stalled_check(&fixture, 2, 65).await;
         let failure = report.failure.as_ref().expect("stalled probe failure");
         assert_eq!(failure.code, FailureCode::Timeout);
         assert_eq!(failure.retry_after_secs, None);

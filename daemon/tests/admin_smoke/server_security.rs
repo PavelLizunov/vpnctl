@@ -152,19 +152,11 @@ async fn security_routes_require_auth_and_check_redirects_only_from_same_origin(
     const PASSWORD: &str = "test-only-not-a-deployed-password";
     let dir = TempDir::new().unwrap();
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "server_security::security_routes_require_auth_and_check_redirects_only_from_same_origin",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .env("VPNCTLD_DEPLOY_KEY", dir.path().join("absent-deploy-key"))
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated security updates smoke failed");
+        crate::isolated::run(
+            "server_security::security_routes_require_auth_and_check_redirects_only_from_same_origin",
+            crate::isolated::admin(CHILD, USER, PASSWORD)
+                .env("VPNCTLD_DEPLOY_KEY", dir.path().join("absent-deploy-key")),
+        );
         return;
     }
 

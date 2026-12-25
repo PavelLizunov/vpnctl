@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 #[path = "admin_smoke/common.rs"]
 #[allow(dead_code)]
 mod common;
@@ -19,18 +22,10 @@ async fn manual_private_sweep_requires_admin_and_same_origin() {
     const USER: &str = "private-sources-spec";
     const PASSWORD: &str = "test-only-not-a-deployed-password";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "manual_private_sweep_requires_admin_and_same_origin",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated private sources spec failed");
+        crate::isolated::run(
+            "manual_private_sweep_requires_admin_and_same_origin",
+            &mut crate::isolated::admin(CHILD, USER, PASSWORD),
+        );
         return;
     }
 

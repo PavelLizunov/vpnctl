@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -53,7 +53,8 @@ impl HttpResponse {
 
 pub(crate) struct HttpFixture {
     pub(crate) base_url: String,
-    requests: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<Option<String>>>>,
+    written: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -82,62 +83,81 @@ impl HttpFixture {
 
     pub(crate) fn from_handler<F>(blocked: bool, response: F) -> Self
     where
-        F: Fn(&str, usize) -> HttpResponse + Send + 'static,
+        F: Fn(&str, usize) -> HttpResponse + Send + Sync + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback fixture");
         listener.set_nonblocking(true).expect("nonblocking fixture");
         let base_url = format!("http://{}", listener.local_addr().expect("fixture address"));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let written = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(!blocked));
         let worker_requests = Arc::clone(&requests);
+        let worker_written = Arc::clone(&written);
         let worker_stop = Arc::clone(&stop);
         let worker_release = Arc::clone(&release);
         let thread = thread::spawn(move || {
-            while !worker_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut socket, _)) => {
-                        socket
-                            .set_read_timeout(Some(Duration::from_millis(250)))
-                            .expect("request timeout");
-                        socket
-                            .set_write_timeout(Some(Duration::from_millis(250)))
-                            .expect("response timeout");
-                        let request = read_request(&mut socket);
-                        let index = {
-                            let mut requests =
-                                worker_requests.lock().expect("record fixture request");
-                            let index = requests.len();
-                            requests.push(request.clone());
-                            index
-                        };
-                        while !worker_release.load(Ordering::SeqCst)
-                            && !worker_stop.load(Ordering::SeqCst)
-                        {
+            thread::scope(|scope| {
+                while !worker_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut socket, _)) => {
+                            socket
+                                .set_read_timeout(Some(Duration::from_millis(250)))
+                                .expect("request timeout");
+                            socket
+                                .set_write_timeout(Some(Duration::from_millis(250)))
+                                .expect("response timeout");
+                            let requests = &worker_requests;
+                            let written = &worker_written;
+                            let stop = &worker_stop;
+                            let release = &worker_release;
+                            let response = &response;
+                            // Scripted responses follow accept order, even when a later
+                            // connection finishes sending its headers first.
+                            let index = {
+                                let mut requests =
+                                    requests.lock().expect("reserve fixture request");
+                                let index = requests.len();
+                                requests.push(None);
+                                index
+                            };
+                            scope.spawn(move || {
+                                let request = read_request(&mut socket);
+                                requests.lock().expect("record fixture request")[index] =
+                                    Some(request.clone());
+                                while !release.load(Ordering::SeqCst)
+                                    && !stop.load(Ordering::SeqCst)
+                                {
+                                    thread::sleep(Duration::from_millis(2));
+                                }
+                                if stop.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let response = response(&request, index);
+                                let wrote_response = socket.write_all(&response.bytes).is_ok();
+                                if wrote_response {
+                                    written.fetch_add(1, Ordering::SeqCst);
+                                }
+                                while response.stall
+                                    && wrote_response
+                                    && !stop.load(Ordering::SeqCst)
+                                {
+                                    thread::sleep(Duration::from_millis(2));
+                                }
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
                         }
-                        if worker_stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let response = response(&request, index);
-                        let wrote_response = socket.write_all(&response.bytes).is_ok();
-                        while response.stall
-                            && wrote_response
-                            && !worker_stop.load(Ordering::SeqCst)
-                        {
-                            thread::sleep(Duration::from_millis(2));
-                        }
+                        Err(error) => panic!("accept loopback request: {error}"),
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(error) => panic!("accept loopback request: {error}"),
                 }
-            }
+            })
         });
         Self {
             base_url,
             requests,
+            written,
             stop,
             release,
             thread: Some(thread),
@@ -145,7 +165,17 @@ impl HttpFixture {
     }
 
     pub(crate) fn requests(&self) -> Vec<String> {
-        self.requests.lock().expect("fixture requests").clone()
+        self.requests
+            .lock()
+            .expect("fixture requests")
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn written(&self) -> usize {
+        self.written.load(Ordering::SeqCst)
     }
 
     pub(crate) fn release(&self) {

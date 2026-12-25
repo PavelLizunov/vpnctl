@@ -57,7 +57,7 @@ existing path), standard WebPKI roots, 15 seconds work and two seconds cleanup.
 Use explicit rustls ring CryptoProvider and standard certificate/hostname/time
 verification; no process-global crypto-provider mutation. Missing/unusable
 runtime is unavailable and cannot enable access; startup otherwise continues.
-The repository pins the XHTTP-capable runtime at `1.14.7-vpnctl.1`.
+The repository pins the XHTTP-capable runtime at `1.14.10-vpnctl.2`.
 
 ## Exact configuration and ownership
 

@@ -126,6 +126,7 @@ fn inventory_files_are_private_under_permissive_umask() {
                 );
             }
             inv.close().await;
+            std::fs::write(root.join("checked-permissions"), b"done").unwrap();
         });
         return;
     }
@@ -152,6 +153,11 @@ fn inventory_files_are_private_under_permissive_umask() {
             "{:?}\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("checked-permissions")).unwrap(),
+            b"done",
+            "child did not check inventory permissions under umask {mask}"
         );
     }
 }

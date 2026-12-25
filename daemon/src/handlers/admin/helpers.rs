@@ -32,6 +32,26 @@ impl ServerNames {
     }
 }
 
+#[cfg(test)]
+impl ServerNames {
+    pub(crate) fn for_tests<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .map(|(id, name)| {
+                    (
+                        vpnctl_core::ServerId(id.to_owned()),
+                        ServerName {
+                            effective: name.to_owned(),
+                            configured: Some(name.to_owned()),
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
 pub(crate) async fn server_names(
     inv: &vpnctl_inventory::SqliteInventory,
     servers: &[vpnctl_core::Server],

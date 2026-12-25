@@ -2,79 +2,37 @@
 
 use std::sync::{Arc, mpsc};
 
-use axum::body::{Body, to_bytes};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::body::Body;
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
 use axum::http::{HeaderMap, Request, StatusCode};
-use axum::response::Response;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
-use vpnctl_core::{User, UserId};
-use vpnctl_inventory::SqliteInventory;
+use vpnctl_core::User;
 
+use super::assistant_spec_support::{
+    Fixture, assert_no_store, body_limit_cases, credentials, padded_body, request_at, response_text,
+};
 use super::nina_assistant::Gateway;
 use super::vpnrouter_assistant::{router, router_with_catalog};
 use super::vpnrouter_source_catalog::{CatalogStatus, SourceCatalog};
 
-const IDENTITY: &str = "x-vpnctl-identity";
 const PATH: &str = "/api/v1/assistant/vpnrouter/plan";
 const STEP_PATH: &str = "/api/v1/assistant/vpnrouter/step";
 const SOURCE_PATH: &str = "/api/v1/assistant/vpnrouter/source-diagnosis";
 const MODEL: &str = "synthetic-vpnrouter-model";
 const GATEWAY_KEY: &str = "synthetic-vpnrouter-server-key";
 
-struct Fixture {
-    app: Router,
-    inventory: SqliteInventory,
-    writer: tokio::task::JoinHandle<()>,
-    _directory: tempfile::TempDir,
+const USER_ID_PREFIX: &str = "synthetic-vpnrouter-user-";
+const SUBSCRIPTION_PREFIX: &str = "synthetic-vpnrouter-subscription_";
+
+async fn make_fixture(gateway: Option<Gateway>) -> Fixture {
+    make_fixture_with_routes(router(gateway)).await
 }
 
-impl Fixture {
-    async fn new(gateway: Option<Gateway>) -> Self {
-        Self::with_routes(router(gateway)).await
-    }
-
-    async fn with_routes(routes: Router<crate::app::AppState>) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let inventory = SqliteInventory::open(&directory.path().join("inventory.db"))
-            .await
-            .unwrap();
-        let registry = Arc::new(crate::app::build_registry().unwrap());
-        let (state, writer) = crate::app::make_app_state_for_tests(inventory.clone(), registry);
-        Self {
-            app: routes.with_state(state),
-            inventory,
-            writer,
-            _directory: directory,
-        }
-    }
-
-    async fn user(&self, number: u32, disabled: bool) -> User {
-        let user = User {
-            id: UserId(format!("synthetic-vpnrouter-user-{number}")),
-            uuid: vpnctl_crypto::gen_uuid(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: Some(format!("synthetic-vpnrouter-subscription_{number}")),
-            vpn_router_device_id: Some(format!("{number:032x}")),
-            disabled,
-        };
-        self.inventory.add_user(&user).await.unwrap();
-        user
-    }
-
-    async fn send(&self, request: Request<Body>) -> Response {
-        self.app.clone().oneshot(request).await.unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.writer.abort();
-    }
+async fn make_fixture_with_routes(routes: Router<crate::app::AppState>) -> Fixture {
+    Fixture::with_routes(routes, USER_ID_PREFIX, SUBSCRIPTION_PREFIX).await
 }
 
 struct Upstream {
@@ -139,40 +97,8 @@ fn completion(inner: &Value) -> Value {
     json!({"choices": [{"message": {"content": inner.to_string()}}]})
 }
 
-fn credentials(user: &User) -> [(&str, &str); 2] {
-    [
-        ("subscription", user.sub_token.as_deref().unwrap()),
-        ("device", user.vpn_router_device_id.as_deref().unwrap()),
-    ]
-}
-
 fn request(identity: &str, credential: &str, body: String) -> Request<Body> {
     request_at(PATH, identity, credential, body)
-}
-
-fn request_at(path: &str, identity: &str, credential: &str, body: String) -> Request<Body> {
-    Request::post(path)
-        .header(CONTENT_TYPE, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {credential}"))
-        .header(IDENTITY, identity)
-        .body(Body::from(body))
-        .unwrap()
-}
-
-fn assert_no_store(response: &Response) {
-    let value = response.headers().get(CACHE_CONTROL).unwrap();
-    assert!(
-        value
-            .to_str()
-            .unwrap()
-            .split(',')
-            .any(|part| part.trim() == "no-store")
-    );
-}
-
-async fn response_text(response: Response) -> String {
-    let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
 }
 
 fn assert_upstream_request(headers: &HeaderMap, payload: &Value, expected: &Value, user: &User) {
@@ -208,7 +134,7 @@ fn assert_upstream_request(headers: &HeaderMap, payload: &Value, expected: &Valu
 
 async fn assert_valid_result(inner: Value, target_available: bool, locale: &str, expected: Value) {
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&inner)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xcd, false).await;
     let [(identity, credential), _] = credentials(&user);
     let body = plan_body(locale, "Clarify the app.", target_available);
@@ -231,7 +157,7 @@ async fn assert_valid_result(inner: Value, target_available: bool, locale: &str,
 async fn assert_bad_model(upstream_body: Value, target_available: bool) {
     let (upstream, gateway) = Upstream::start(StatusCode::OK, upstream_body).await;
 
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xce, false).await;
     let [(identity, credential), _] = credentials(&user);
     let body = plan_body("en", "Route only Chrome through the VPN.", target_available);
@@ -253,7 +179,7 @@ async fn valid_plan_reaches_the_model_for_both_identities() {
         completion(&json!({"operation": "route_only_app"})),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let goal = "Route only\tChrome\nthrough the VPN.";
     let expected = json!({"schema": 1, "result": {"operation": "route_only_app"}});
@@ -285,7 +211,7 @@ async fn disabled_accounts_are_forbidden_for_both_identities() {
         completion(&json!({"operation": "route_only_app"})),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xbc, true).await;
     let body = plan_body("en", "Route only Chrome through the VPN.", true);
 
@@ -306,7 +232,7 @@ async fn both_identity_forms_share_the_six_request_account_quota() {
         completion(&json!({"operation": "route_only_app"})),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let body = plan_body("en", "Route only Chrome through the VPN.", true);
     let identities = credentials(&user);
@@ -336,20 +262,18 @@ async fn body_limit_is_exactly_2048_bytes() {
         completion(&json!({"operation": "route_only_app"})),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let [(identity, credential), _] = credentials(&user);
     let compact = plan_body("en", "Route only Chrome through the VPN.", true).to_string();
     assert!(compact.len() < 2048);
 
-    let at_limit = format!("{compact:<2048}");
-    assert_eq!(at_limit.len(), 2048);
+    let at_limit = padded_body(&compact, 2048);
     let response = fixture.send(request(identity, credential, at_limit)).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_no_store(&response);
 
-    let over_limit = format!("{compact:<2049}");
-    assert_eq!(over_limit.len(), 2049);
+    let over_limit = padded_body(&compact, 2049);
     let response = fixture
         .send(request(identity, credential, over_limit))
         .await;
@@ -365,7 +289,7 @@ async fn invalid_plan_requests_are_rejected_before_the_model() {
         completion(&json!({"operation": "route_only_app"})),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let valid = plan_body("en", "Route only Chrome through the VPN.", true);
 
     let mut unknown_field = valid.clone();
@@ -421,7 +345,7 @@ async fn goal_bounds_use_trimmed_utf8_bytes() {
         completion(&json!({"operation": "route_only_app"})),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let [(identity, credential), _] = credentials(&user);
     let max_goal = "\u{e9}".repeat(384);
@@ -464,7 +388,7 @@ async fn goal_cannot_echo_the_caller_credential() {
         completion(&json!({"operation": "route_only_app"})),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
 
     for (identity, credential) in credentials(&user) {
@@ -534,7 +458,7 @@ async fn provider_failures_are_hidden() {
         json!({"error": PRIVATE_ERROR}),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let [(identity, credential), _] = credentials(&user);
     let body = plan_body("en", "Route only Chrome through the VPN.", true);
@@ -552,7 +476,7 @@ async fn provider_failures_are_hidden() {
 
 #[tokio::test]
 async fn a_valid_request_without_a_gateway_is_unavailable() {
-    let fixture = Fixture::new(None).await;
+    let fixture = make_fixture(None).await;
     let user = fixture.user(0xab, false).await;
     let [(identity, credential), _] = credentials(&user);
     let body = plan_body("en", "Route only Chrome through the VPN.", true);
@@ -588,7 +512,7 @@ fn step_body() -> Value {
 async fn step_requires_an_enabled_subscription_or_device_identity() {
     let (upstream, gateway) =
         Upstream::start(StatusCode::OK, completion(&json!({"operation": "finish"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let disabled = fixture.user(0xd1, true).await;
     let body = step_body().to_string();
     for (identity, credential) in credentials(&disabled) {
@@ -611,7 +535,7 @@ async fn step_requires_an_enabled_subscription_or_device_identity() {
 async fn step_forwards_only_the_public_request_and_returns_a_typed_action_for_both_identities() {
     let action = json!({"operation": "act", "id": 2, "value": true});
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&action)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xd2, false).await;
     let mut body = step_body();
     body["goal"] = json!("Change the mode");
@@ -646,7 +570,7 @@ async fn step_forwards_only_the_public_request_and_returns_a_typed_action_for_bo
 async fn step_selects_action_instructions_only_when_the_desired_state_toggle_is_available() {
     let action = json!({"operation": "act", "id": 2, "value": true});
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&action)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xd2, false).await;
     let [(identity, credential), _] = credentials(&user);
 
@@ -686,7 +610,7 @@ async fn step_selects_action_instructions_only_when_the_desired_state_toggle_is_
 
 async fn assert_step_result(action: Value, status: StatusCode) {
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&action)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xd3, false).await;
     let [_, (identity, credential)] = credentials(&user);
     let response = fixture
@@ -754,7 +678,7 @@ async fn step_rejects_unadvertised_controls_and_invalid_action_values() {
 async fn step_checks_the_inventory_before_forwarding_and_keeps_v1_on_plan() {
     let (upstream, gateway) =
         Upstream::start(StatusCode::OK, completion(&json!({"operation": "finish"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xd4, false).await;
     let [(identity, credential), _] = credentials(&user);
 
@@ -822,18 +746,12 @@ async fn step_checks_the_inventory_before_forwarding_and_keeps_v1_on_plan() {
 async fn step_body_limit_is_exactly_2048_bytes() {
     let (upstream, gateway) =
         Upstream::start(StatusCode::OK, completion(&json!({"operation": "finish"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xd5, false).await;
     let [(identity, credential), _] = credentials(&user);
     let compact = step_body().to_string();
-    assert!(compact.len() < 2048);
 
-    for (length, status) in [
-        (2048, StatusCode::OK),
-        (2049, StatusCode::PAYLOAD_TOO_LARGE),
-    ] {
-        let body = format!("{compact:<length$}");
-        assert_eq!(body.len(), length);
+    for (body, status) in body_limit_cases(&compact) {
         let response = fixture
             .send(request_at(STEP_PATH, identity, credential, body))
             .await;
@@ -847,7 +765,7 @@ async fn step_body_limit_is_exactly_2048_bytes() {
 async fn step_and_plan_share_the_account_quota_across_identity_forms() {
     let (upstream, gateway) =
         Upstream::start(StatusCode::OK, completion(&json!({"operation": "finish"}))).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xd6, false).await;
     let [(subscription, token), (device, device_id)] = credentials(&user);
     let body = step_body();
@@ -884,7 +802,7 @@ async fn step_does_not_echo_an_escaped_gateway_credential() {
         json!({"choices": [{"message": {"content": content}}]}),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xdf, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture
@@ -923,7 +841,7 @@ fn diagnosis_reply(summary: &str) -> Value {
 
 async fn step_model_reply(body: Value, reply: Value, status: StatusCode) -> String {
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&reply)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xe8, false).await;
     let [_, (identity, credential)] = credentials(&user);
     let response = fixture
@@ -949,7 +867,7 @@ async fn assert_crash_step_bad_request(case: &str, body: Value) {
         completion(&diagnosis_reply("Synthetic unused diagnosis.")),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xe9, false).await;
     let [_, (identity, credential)] = credentials(&user);
     let response = fixture
@@ -973,7 +891,7 @@ async fn step_accepts_crash_diagnosis_for_both_identities_and_forwards_the_evide
     let summary = "The VPN service stopped after a routing failure.";
     let reply = diagnosis_reply(summary);
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&reply)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xe0, false).await;
     let body = crash_step_body();
     let expected = json!({"schema": 2, "result": reply});
@@ -1005,7 +923,7 @@ async fn step_accepts_every_advertised_crash_value() {
     let summary = "Synthetic crash diagnosis.";
     let reply = diagnosis_reply(summary);
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&reply)).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let expected = json!({"schema": 2, "result": reply});
     let faults = [
         "unknown",
@@ -1209,7 +1127,7 @@ async fn step_diagnosis_summary_cannot_echo_account_credentials() {
         };
         let (upstream, gateway) =
             Upstream::start(StatusCode::OK, completion(&diagnosis_reply(&summary))).await;
-        let fixture = Fixture::new(Some(gateway)).await;
+        let fixture = make_fixture(Some(gateway)).await;
         let user = fixture.user(number, false).await;
         let [subscription_pair, device_pair] = credentials(&user);
         let (identity, credential) = if index == 0 {
@@ -1263,7 +1181,7 @@ async fn step_diagnosis_summary_cannot_hide_the_gateway_credential() {
         json!({"choices": [{"message": {"content": content}}]}),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xeb, false).await;
     let [_, (identity, credential)] = credentials(&user);
     let response = fixture
@@ -1322,7 +1240,7 @@ async fn registered_build_binds_the_provider_prompt_and_reply_to_selected_source
         (forged, StatusCode::BAD_GATEWAY),
     ] {
         let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&answer)).await;
-        let app = Fixture::with_routes(router_with_catalog(
+        let app = make_fixture_with_routes(router_with_catalog(
             Some(gateway),
             CatalogStatus::Ready(Arc::clone(&catalog)),
         ))
@@ -1399,7 +1317,7 @@ async fn registered_build_binds_the_provider_prompt_and_reply_to_selected_source
         json!({"path":"VPNRouter.App/Program.cs","first":10,"last":10,"text":"return Start();"});
     answer["citations"] = json!([{"path":source["path"],"first":10,"last":10}]);
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion(&answer)).await;
-    let app = Fixture::with_routes(router_with_catalog(
+    let app = make_fixture_with_routes(router_with_catalog(
         Some(gateway),
         CatalogStatus::Ready(catalog),
     ))
@@ -1490,7 +1408,7 @@ async fn source_diagnosis_catalog_gateway_and_secret_source_failures_skip_the_pr
         completion(&json!({"operation": "source_diagnosis"})),
     )
     .await;
-    let fixture = Fixture::with_routes(router_with_catalog(
+    let fixture = make_fixture_with_routes(router_with_catalog(
         Some(gateway),
         CatalogStatus::Unavailable,
     ))
@@ -1500,7 +1418,7 @@ async fn source_diagnosis_catalog_gateway_and_secret_source_failures_skip_the_pr
 
     let catalog = source_catalog("return ReadSettings();");
     let fixture =
-        Fixture::with_routes(router_with_catalog(None, CatalogStatus::Ready(catalog))).await;
+        make_fixture_with_routes(router_with_catalog(None, CatalogStatus::Ready(catalog))).await;
     assert_source_unavailable(&fixture, 0xdc1, "gateway unavailable").await;
 
     let catalog = source_catalog(&format!("return \"{GATEWAY_KEY}\";"));
@@ -1509,7 +1427,7 @@ async fn source_diagnosis_catalog_gateway_and_secret_source_failures_skip_the_pr
         completion(&json!({"operation": "source_diagnosis"})),
     )
     .await;
-    let fixture = Fixture::with_routes(router_with_catalog(
+    let fixture = make_fixture_with_routes(router_with_catalog(
         Some(gateway),
         CatalogStatus::Ready(catalog),
     ))
@@ -1536,7 +1454,7 @@ async fn source_diagnosis_hides_known_build_provider_failures() {
     .enumerate()
     {
         let (upstream, gateway) = Upstream::start(status, upstream_body).await;
-        let fixture = Fixture::with_routes(router_with_catalog(
+        let fixture = make_fixture_with_routes(router_with_catalog(
             Some(gateway),
             CatalogStatus::Ready(Arc::clone(&catalog)),
         ))
@@ -1577,7 +1495,7 @@ async fn source_diagnosis_blocks_alternate_account_credentials_before_forwarding
     {
         let catalog = source_catalog(&format!("return \"{alternate}\";"));
         let (upstream, gateway) = Upstream::start(StatusCode::OK, json!({})).await;
-        let fixture = Fixture::with_routes(router_with_catalog(
+        let fixture = make_fixture_with_routes(router_with_catalog(
             Some(gateway),
             CatalogStatus::Ready(catalog),
         ))
@@ -1617,7 +1535,7 @@ async fn busy_diagnoses_preserve_the_other_account_slot_and_recover() {
         })),
         Some((Arc::clone(&entered), Arc::clone(&release))),
     ).await;
-    let fixture = Fixture::with_routes(router_with_catalog(
+    let fixture = make_fixture_with_routes(router_with_catalog(
         Some(gateway),
         CatalogStatus::Ready(source_catalog("return ReadSettings();")),
     ))

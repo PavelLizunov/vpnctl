@@ -249,7 +249,13 @@ class SnapshotStore:
             with self._locked(True):
                 for path in self.root.iterdir():
                     if path.name.startswith((".pending-", ".retired-")):
-                        shutil.rmtree(_path(path))
+                        path = _path(path)
+                        # A killed atomic_json writer leaves a pending chunk index
+                        # file alongside the pending snapshot directories.
+                        if path.name.startswith(".pending-") and stat.S_ISREG(path.lstat().st_mode):
+                            path.unlink()
+                        else:
+                            shutil.rmtree(path)
                 _fsync_directory(self.root)
 
     @contextmanager

@@ -14,8 +14,19 @@ fn route_label(route: &str, lang: Locale) -> &'static str {
     }
 }
 
-pub(super) fn panel(mut rows: Vec<QualityRow>, names: &ServerNames, lang: Locale) -> Markup {
-    rows.retain(|row| names.get(&row.server_id).is_some());
+pub(super) fn panel(
+    mut rows: Vec<QualityRow>,
+    servers: &[vpnctl_core::Server],
+    names: &ServerNames,
+    lang: Locale,
+) -> Markup {
+    let by_id: std::collections::HashMap<_, _> = servers.iter().map(|s| (&s.id, s)).collect();
+    rows.retain(|row| {
+        names.get(&row.server_id).is_some()
+            && by_id.get(&row.server_id).is_some_and(|server| {
+                crate::handlers::vpnrouter_reports::address_matches(server, &row.node)
+            })
+    });
     rows.sort_by(|a, b| {
         b.failed
             .cmp(&a.failed)
@@ -112,7 +123,7 @@ mod tests {
             ),
             (Locale::En, "VPNRouter connection reports", "No reports yet"),
         ] {
-            let view = panel(Vec::new(), &ServerNames::default(), lang).into_string();
+            let view = panel(Vec::new(), &[], &ServerNames::default(), lang).into_string();
             assert!(view.contains(title) && view.contains(prompt));
             assert!(view.contains(r##"href="#fleet-current-path""##));
             assert!(!view.contains("data-quality-node"));

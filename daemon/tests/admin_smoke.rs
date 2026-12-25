@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 #[path = "admin_smoke/common.rs"]
 mod common;
 
@@ -13,6 +16,8 @@ mod dashboard_path;
 mod deploy_actions;
 #[path = "admin_smoke/grants.rs"]
 mod grants;
+#[path = "admin_smoke/hysteria2_device.rs"]
+mod hysteria2_device;
 #[path = "admin_smoke/icon_fixtures.rs"]
 mod icon_fixtures;
 #[path = "admin_smoke/monitoring.rs"]

@@ -24,7 +24,7 @@ longer depends on observing every connection snapshot.
 ## Acquire / Build
 
 Downloads the checksum-pinned Linux archive from sing-box-vpnctl
-`v1.14.7-vpnctl.1` (revision `12e8aa8e90add2b2cbbf6eb5a4667bf9ffabce58`).
+`v1.14.10-vpnctl.2` (revision `fb52f9a067a0989d941ddb1281fa58da9bad149e`).
 The release includes TrustTunnel, Mieru, Soar, and CONNECT-UDP and excludes
 NaiveProxy outbound and Cronet. CI and the candidate workflow use these published binaries.
 CI also exercises the pinned source build.
@@ -42,12 +42,12 @@ FORCE_BUILD=1 OUT=/tmp/sing-box ./build.sh
 
 Archive pins by target:
 
-- `x86_64` (default): `sing-box-1.14.7-vpnctl.1-linux-amd64.tar.gz` (SHA256: `d806b49984a2e889a067cfc586bc3fdbcfbbc1a4811209c6872ce769c20f5a67`)
-- `aarch64` / `arm64`: `sing-box-1.14.7-vpnctl.1-linux-arm64.tar.gz` (SHA256: `24d2c7926c4fbeb21aef69ca0d8de7c3ce4313a0400306fbe614f2d742e235e8`)
-- `armv7`: `sing-box-1.14.7-vpnctl.1-linux-armv7.tar.gz` (SHA256: `6811da844fb3044cbf5683c48154b4bc2cd0514c79933a14930b5c0d13ec7f6c`)
+- `x86_64` (default): `sing-box-1.14.10-vpnctl.2-linux-amd64.tar.gz` (SHA256: `c4af41501f155d889cc4cd229bdad2d452a8fce504254448c495f0e553534e12`)
+- `aarch64` / `arm64`: `sing-box-1.14.10-vpnctl.2-linux-arm64.tar.gz` (SHA256: `f5d65dbbfa96b2e92bfb692894bbdd0af9ff4dae20fc80a069e56bbf3a6b60c7`)
+- `armv7`: `sing-box-1.14.10-vpnctl.2-linux-armv7.tar.gz` (SHA256: `369875974420238fe3b0934b01dd6ecec1e6377798423cc870b854783608fa9c`)
 
 Both modes produce a static Linux binary for the selected architecture. The
-source build uses the release's Linux tags and reports `1.14.7-vpnctl.1+12e8aa8e`.
+source build uses Go 1.26.12 and the release's Linux tags (including `http2legacy`) and reports `1.14.10-vpnctl.2+fb52f9a0`.
 The script checks the revision and feature tags when the host can execute
 the target binary. The release supports per-user bandwidth overrides through
 the managed Stats API. AWG 3.1 client delivery requires a managed build with

@@ -9,6 +9,10 @@ use vpnctld::router;
 
 use super::common::*;
 
+#[path = "../common/form_encode.rs"]
+mod form_encode_helper;
+use form_encode_helper::form_encode;
+
 #[tokio::test]
 async fn admin_users_empty_state_quotes_cli() {
     let dir = TempDir::new().unwrap();
@@ -1333,19 +1337,6 @@ async fn sharing_page_invalid_or_empty_filters_stay_readable() {
 }
 
 // ---- user admin-note contract -------------------------------------------------
-
-fn form_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b'~' => {
-                encoded.push(char::from(byte));
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
-}
 
 async fn post_form(app: &axum::Router, path: &str, body: &str) -> (StatusCode, Option<String>) {
     let resp = app

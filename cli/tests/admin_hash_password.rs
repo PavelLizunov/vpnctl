@@ -19,11 +19,7 @@ fn hash_password_round_trip_verifies_with_same_plaintext() {
         String::from_utf8_lossy(&output.stderr)
     );
     let phc = String::from_utf8(output.stdout).unwrap();
-    let parsed = PasswordHash::new(phc.trim()).unwrap();
-    assert_eq!(parsed.algorithm.as_str(), "argon2id");
-    Argon2::default()
-        .verify_password(b"hunter2", &parsed)
-        .expect("must verify the original plaintext");
+    let parsed = verify_argon2id_phc(&phc, b"hunter2");
     Argon2::default()
         .verify_password(b"wrong-pw", &parsed)
         .expect_err("must reject a different plaintext");
@@ -60,9 +56,15 @@ fn hash_password_from_stdin_round_trip_verifies_without_line_ending() {
     );
     assert!(output.stderr.is_empty());
     let phc = String::from_utf8(output.stdout).unwrap();
+    verify_argon2id_phc(&phc, b"hunter2");
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn verify_argon2id_phc<'a>(phc: &'a str, plaintext: &[u8]) -> PasswordHash<'a> {
     let parsed = PasswordHash::new(phc.trim()).unwrap();
     assert_eq!(parsed.algorithm.as_str(), "argon2id");
     Argon2::default()
-        .verify_password(b"hunter2", &parsed)
-        .expect("must verify the stdin password without the line ending");
+        .verify_password(plaintext, &parsed)
+        .expect("must verify the original plaintext");
+    parsed
 }

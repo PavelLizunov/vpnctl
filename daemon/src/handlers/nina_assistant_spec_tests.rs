@@ -1,73 +1,31 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::SocketAddr;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
-use axum::response::Response;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
-use tower::ServiceExt;
-use vpnctl_core::{User, UserId};
-use vpnctl_inventory::SqliteInventory;
 
+use super::assistant_spec_support::{
+    Fixture, IDENTITY, assert_no_store, credentials, padded_body, request_at, response_text,
+};
 use super::nina_assistant::{Gateway, router};
 
-const IDENTITY: &str = "x-vpnctl-identity";
 const MODEL: &str = "synthetic-diagnostic-model";
 const GATEWAY_KEY: &str = "synthetic-server-key";
 const EXPLANATION: &str = "DNS resolved, but HTTPS to YouTube failed.";
 
-struct Fixture {
-    app: Router,
-    inventory: SqliteInventory,
-    writer: tokio::task::JoinHandle<()>,
-    _directory: tempfile::TempDir,
-}
-
-impl Fixture {
-    async fn new(gateway: Option<Gateway>) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let inventory = SqliteInventory::open(&directory.path().join("inventory.db"))
-            .await
-            .unwrap();
-        let registry = Arc::new(crate::app::build_registry().unwrap());
-        let (state, writer) = crate::app::make_app_state_for_tests(inventory.clone(), registry);
-        Self {
-            app: router(gateway).with_state(state),
-            inventory,
-            writer,
-            _directory: directory,
-        }
-    }
-
-    async fn user(&self, number: u32, disabled: bool) -> User {
-        let user = User {
-            id: UserId(format!("synthetic-user-{number}")),
-            uuid: vpnctl_crypto::gen_uuid(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: Some(format!("synthetic-subscription_{number}")),
-            vpn_router_device_id: Some(format!("{number:032x}")),
-            disabled,
-        };
-        self.inventory.add_user(&user).await.unwrap();
-        user
-    }
-
-    async fn send(&self, request: Request<Body>) -> Response {
-        self.app.clone().oneshot(request).await.unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.writer.abort();
-    }
+async fn make_fixture(gateway: Option<Gateway>) -> Fixture {
+    Fixture::with_routes(
+        router(gateway),
+        "synthetic-user-",
+        "synthetic-subscription_",
+    )
+    .await
 }
 
 struct Upstream {
@@ -126,25 +84,8 @@ fn completion() -> Value {
     json!({"choices": [{"message": {"content": EXPLANATION}}]})
 }
 
-fn credentials(user: &User) -> [(&str, &str); 2] {
-    [
-        ("subscription", user.sub_token.as_deref().unwrap()),
-        ("device", user.vpn_router_device_id.as_deref().unwrap()),
-    ]
-}
-
 fn request(identity: &str, credential: &str, body: String) -> Request<Body> {
-    Request::post("/api/v1/assistant/diagnose")
-        .header(CONTENT_TYPE, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {credential}"))
-        .header(IDENTITY, identity)
-        .body(Body::from(body))
-        .unwrap()
-}
-
-async fn response_text(response: Response) -> String {
-    let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
+    request_at("/api/v1/assistant/diagnose", identity, credential, body)
 }
 
 #[test]
@@ -164,23 +105,18 @@ fn gateway_accepts_https_and_limits_plain_http_to_loopback() {
 #[tokio::test]
 async fn both_credentials_return_an_explanation_and_forward_only_the_report() {
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion()).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let report = report();
     let report_json = report.to_string();
-    let body = format!("{report_json:<2048}");
+    let body = padded_body(&report_json, 2048);
 
     for (identity, credential) in credentials(&user) {
         let response = fixture
             .send(request(identity, credential, body.clone()))
             .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let cache_control = response.headers()[CACHE_CONTROL].to_str().unwrap();
-        assert!(
-            cache_control
-                .split(',')
-                .any(|part| part.trim() == "no-store")
-        );
+        assert_no_store(&response);
         let result: Value = serde_json::from_str(&response_text(response).await).unwrap();
         assert_eq!(result, json!({"schema": 1, "explanation": EXPLANATION}));
 
@@ -215,7 +151,7 @@ async fn both_credentials_return_an_explanation_and_forward_only_the_report() {
 
 #[tokio::test]
 async fn authentication_denies_missing_malformed_unknown_and_disabled_credentials() {
-    let fixture = Fixture::new(None).await;
+    let fixture = make_fixture(None).await;
     let user = fixture.user(0xab, false).await;
     let disabled = fixture.user(0xbc, true).await;
     let [(subscription, token), (device, device_id)] = credentials(&user);
@@ -299,7 +235,7 @@ async fn authentication_denies_missing_malformed_unknown_and_disabled_credential
 #[tokio::test]
 async fn both_credentials_share_six_requests_without_consuming_another_users_quota() {
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion()).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let other_user = fixture.user(0xbc, false).await;
     let body = report().to_string();
@@ -337,7 +273,7 @@ async fn both_credentials_share_six_requests_without_consuming_another_users_quo
 
 #[tokio::test]
 async fn unauthenticated_requests_are_limited_by_their_peer() {
-    let fixture = Fixture::new(None).await;
+    let fixture = make_fixture(None).await;
     for index in 0..=120 {
         let mut request = request("subscription", "synthetic-unknown", "{}".into());
         request
@@ -356,7 +292,7 @@ async fn unauthenticated_requests_are_limited_by_their_peer() {
 #[tokio::test]
 async fn invalid_reports_and_oversized_json_never_reach_the_gateway() {
     let (upstream, gateway) = Upstream::start(StatusCode::OK, completion()).await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let valid = report();
     let mut invalid = Vec::new();
     for (key, value) in [
@@ -404,7 +340,7 @@ async fn invalid_reports_and_oversized_json_never_reach_the_gateway() {
         .send(request(
             identity,
             credential,
-            format!("{report_json:<2049}"),
+            padded_body(&report_json, 2049),
         ))
         .await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -422,7 +358,7 @@ async fn gateway_errors_preserve_throttling_and_hide_the_upstream_body() {
     ] {
         let (upstream, gateway) =
             Upstream::start(upstream_status, json!({"error": PRIVATE_ERROR})).await;
-        let fixture = Fixture::new(Some(gateway)).await;
+        let fixture = make_fixture(Some(gateway)).await;
         let user = fixture.user(0xab, false).await;
         let [(identity, credential), _] = credentials(&user);
         let response = fixture
@@ -446,7 +382,7 @@ async fn a_successful_explanation_is_bounded() {
         json!({"choices": [{"message": {"content": content}}]}),
     )
     .await;
-    let fixture = Fixture::new(Some(gateway)).await;
+    let fixture = make_fixture(Some(gateway)).await;
     let user = fixture.user(0xab, false).await;
     let [(identity, credential), _] = credentials(&user);
     let response = fixture

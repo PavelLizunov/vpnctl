@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ -z "${SING_BOX:-}" ]; then
+    SING_BOX=$(command -v sing-box || echo /usr/lib/vpnrouter-headless/runtime/sing-box)
+fi
+test -x "$SING_BOX" || { echo "Set SING_BOX to an executable sing-box path" >&2; exit 1; }
+export SING_BOX
+exec unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec python3 -I -B -u lab/integration.py'

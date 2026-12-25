@@ -555,29 +555,7 @@ async fn server_detail_tab_labels_copy_contract() {
         ("setup", "settings-2", "Setup", "Настройка"),
     ] {
         for (html, label) in [(&en, en_label), (&ru, ru_label)] {
-            let tabs = html
-                .split_once(r#"class="ed-tabs""#)
-                .unwrap()
-                .1
-                .split_once("</div>")
-                .unwrap()
-                .0;
-            let link = tabs
-                .split_once(&format!(r#"href="/admin/servers/s0/{slug}""#))
-                .unwrap()
-                .1
-                .split_once("</a>")
-                .unwrap()
-                .0;
-            assert!(
-                link.contains(&format!(r#"<use href="/admin/assets/icons.svg#{icon}""#)),
-                "{slug}: tab icon missing"
-            );
-            assert_eq!(
-                link.split_once("</svg>").unwrap().1.trim(),
-                label,
-                "{slug}: tab label drifted"
-            );
+            assert_tab_link(html, "/admin/servers/s0", slug, icon, label);
         }
     }
 }

@@ -1156,6 +1156,7 @@ mod tests {
                 assert!(!public_key_path(&transport.key_path).exists());
                 assert!(!dir.join("missing-parent").exists());
             }
+            std::fs::write(dir.join("checked-case"), case).unwrap();
             return;
         }
         for case in [
@@ -1187,7 +1188,11 @@ mod tests {
             }
             let output = child.output().unwrap();
             assert!(
-                output.status.success(),
+                output.status.success()
+                    && std::fs::read_to_string(dir.path().join("checked-case"))
+                        .ok()
+                        .as_deref()
+                        == Some(case),
                 "{case}: {}{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)

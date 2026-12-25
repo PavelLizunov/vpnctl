@@ -354,18 +354,10 @@ async fn turnrelay_config_requires_admin_auth_and_same_origin() {
     const USER: &str = "turnrelay-test-operator";
     const PASSWORD: &str = "fixture-only-password";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "server_detail::turnrelay_settings::turnrelay_config_requires_admin_auth_and_same_origin",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated TurnRelay auth smoke failed");
+        crate::isolated::run(
+            "server_detail::turnrelay_settings::turnrelay_config_requires_admin_auth_and_same_origin",
+            &mut crate::isolated::admin(CHILD, USER, PASSWORD),
+        );
         return;
     }
 

@@ -256,26 +256,44 @@ async fn setup_granted_server(
     inv
 }
 
-#[tokio::test]
-async fn user_disable_enable_reports_only_pending_granted_deploys() {
-    use vpnctl_core::{ServerId, UserId};
-    let temp = TempDir::new("pending-deploys");
-    let inv = setup_granted_server(&temp, &["trojan"]).await;
-    let mut second = inv
-        .get_server(&ServerId("node".into()))
+async fn add_server_copies(
+    inv: &vpnctl_inventory::SqliteInventory,
+    template_id: &str,
+    user: &vpnctl_core::UserId,
+    servers: &[(&str, &str, bool)],
+) {
+    use vpnctl_core::ServerId;
+    let template = inv
+        .get_server(&ServerId(template_id.into()))
         .await
         .unwrap()
         .unwrap();
-    second.id = ServerId("second".into());
-    second.address = "203.0.113.11".into();
-    inv.add_server(&second).await.unwrap();
-    inv.grant(&UserId("alice".into()), &second.id)
-        .await
-        .unwrap();
-    let mut unrelated = second.clone();
-    unrelated.id = ServerId("unrelated".into());
-    unrelated.address = "203.0.113.12".into();
-    inv.add_server(&unrelated).await.unwrap();
+    for (id, address, granted) in servers {
+        let mut server = template.clone();
+        server.id = ServerId((*id).into());
+        server.address = (*address).into();
+        inv.add_server(&server).await.unwrap();
+        if *granted {
+            inv.grant(user, &server.id).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn user_disable_enable_reports_only_pending_granted_deploys() {
+    use vpnctl_core::UserId;
+    let temp = TempDir::new("pending-deploys");
+    let inv = setup_granted_server(&temp, &["trojan"]).await;
+    add_server_copies(
+        &inv,
+        "node",
+        &UserId("alice".into()),
+        &[
+            ("second", "203.0.113.11", true),
+            ("unrelated", "203.0.113.12", false),
+        ],
+    )
+    .await;
 
     for (action, disabled) in [("disable", true), ("enable", false)] {
         let help = command(&temp, ["user", action, "--help"]).output().unwrap();
@@ -325,30 +343,23 @@ async fn user_disable_enable_reports_only_pending_granted_deploys() {
 
 #[tokio::test]
 async fn user_disable_enable_deploys_only_pending_granted_servers_and_reports_failures() {
-    use vpnctl_core::{ServerId, UserId};
+    use vpnctl_core::UserId;
 
     let temp = TempDir::new("user-immediate-deploy");
     // Unsupported protocols fail validation before any SSH connection.
     let inv = setup_granted_server(&temp, &[MISSING_PROTOCOL]).await;
     let uid = UserId("alice".into());
-    let template = inv
-        .get_server(&ServerId("node".into()))
-        .await
-        .unwrap()
-        .unwrap();
-    for (id, address, granted) in [
-        ("second", "203.0.113.11", true),
-        ("applied", "203.0.113.12", true),
-        ("unrelated", "203.0.113.13", false),
-    ] {
-        let mut server = template.clone();
-        server.id = ServerId(id.into());
-        server.address = address.into();
-        inv.add_server(&server).await.unwrap();
-        if granted {
-            inv.grant(&uid, &server.id).await.unwrap();
-        }
-    }
+    add_server_copies(
+        &inv,
+        "node",
+        &uid,
+        &[
+            ("second", "203.0.113.11", true),
+            ("applied", "203.0.113.12", true),
+            ("unrelated", "203.0.113.13", false),
+        ],
+    )
+    .await;
 
     for (action, disabled) in [("disable", true), ("enable", false)] {
         let audit_count = inv.recent_audit(100).await.unwrap().len();

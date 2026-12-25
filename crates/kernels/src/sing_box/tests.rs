@@ -208,9 +208,11 @@ fn sing_box_vpnctl_release_artifacts_and_sha256_constants_are_pinned() {
         SING_BOX_AMD64_SHA256, SING_BOX_ARM64_SHA256, SING_BOX_ARMV7_SHA256,
         SING_BOX_VPNCTL_VERSION,
     };
-    assert_eq!(SING_BOX_VPNCTL_VERSION, "1.14.7-vpnctl.1");
+    assert_eq!(SING_BOX_VPNCTL_VERSION, "1.14.10-vpnctl.2");
     let acquisition_script = include_str!("../../../../tools/singbox-attr-patch/build.sh");
     assert!(acquisition_script.contains(&format!("VERSION=\"{SING_BOX_VPNCTL_VERSION}\"")));
+    assert!(acquisition_script.contains("export GOTOOLCHAIN=go1.26.12"));
+    assert!(acquisition_script.contains(",http2legacy,"));
     let acquisition_readme = include_str!("../../../../tools/singbox-attr-patch/README.md");
     for digest in [
         SING_BOX_AMD64_SHA256,
@@ -228,15 +230,15 @@ fn sing_box_vpnctl_release_artifacts_and_sha256_constants_are_pinned() {
     }
     assert_eq!(
         SING_BOX_AMD64_SHA256,
-        "d806b49984a2e889a067cfc586bc3fdbcfbbc1a4811209c6872ce769c20f5a67"
+        "c4af41501f155d889cc4cd229bdad2d452a8fce504254448c495f0e553534e12"
     );
     assert_eq!(
         SING_BOX_ARM64_SHA256,
-        "24d2c7926c4fbeb21aef69ca0d8de7c3ce4313a0400306fbe614f2d742e235e8"
+        "f5d65dbbfa96b2e92bfb692894bbdd0af9ff4dae20fc80a069e56bbf3a6b60c7"
     );
     assert_eq!(
         SING_BOX_ARMV7_SHA256,
-        "6811da844fb3044cbf5683c48154b4bc2cd0514c79933a14930b5c0d13ec7f6c"
+        "369875974420238fe3b0934b01dd6ecec1e6377798423cc870b854783608fa9c"
     );
 }
 
@@ -886,9 +888,10 @@ fn setup_script_retains_install_log_and_logrotate_steps() {
 fn sing_box_setup_script_gates_install_on_min_version() {
     let s = SING_BOX_SETUP_SCRIPT.as_str();
     assert!(
-            s.contains(r#"[ "$(dpkg-query -W -f='${Status}' sing-box 2>/dev/null || true)" != "install ok installed" ]"#),
-            "gate must require exact dpkg-query status 'install ok installed' for sing-box: {s}"
-        );
+        s.contains(r#"SB_STATUS=$(dpkg-query -W -f='${Status}' sing-box 2>/dev/null || true)"#)
+            && s.contains(r#"[ "$SB_STATUS" != "install ok installed" ] && [ "$SB_STATUS" != "hold ok installed" ]"#),
+        "only fully installed packages, including the managed hold, qualify for the binary check"
+    );
     assert!(
         s.contains("[ ! -x /usr/bin/sing-box ]"),
         "gate must check for /usr/bin/sing-box executable: {s}"
@@ -1034,6 +1037,20 @@ fn sing_box_setup_script_gate_evaluation() {
         "SKIPPED",
         "installed package above min version must skip apt"
     );
+
+    assert_eq!(
+        run_gate("hold ok installed", true, SING_BOX_VPNCTL_VERSION),
+        "SKIPPED",
+        "redeploy of our managed build must not run apt"
+    );
+    for (status, exists, version) in [
+        ("hold ok installed", true, "1.13.7"),
+        ("hold ok installed", false, ""),
+        ("hold ok half-installed", true, "1.15.0"),
+        ("hold reinstreq installed", true, "1.15.0"),
+    ] {
+        assert_eq!(run_gate(status, exists, version), "TRIGGERED");
+    }
 
     assert_eq!(
         run_gate("", true, "1.15.0"),
@@ -2041,6 +2058,177 @@ esac
                 b""
             },
             "{mode}"
+        );
+    }
+}
+
+#[test]
+fn centos9_preflight_requires_prepared_unmanaged_sing_box() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = root.join("sing-box");
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+[ "$1" = version ] || exit 1
+echo "sing-box version $VERSION"
+[ "$FAIL" != api ] || exit 0
+echo "Tags: with_grpc,with_v2ray_api,with_quic"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let release = root.join("os-release");
+    std::fs::write(&release, "ID=\"centos\"\nVERSION_ID=\"9\"\n").unwrap();
+    // Exercise the real setup branch up to the shared TLS provisioning.
+    let setup = SING_BOX_SETUP_SCRIPT
+        .split_once(SING_BOX_TLS_PROVISION_SCRIPT)
+        .unwrap()
+        .0
+        .replace("/etc/os-release", release.to_str().unwrap())
+        .replace("/usr/bin/sing-box", binary.to_str().unwrap())
+        .replace("/var/lib/sing-box", work.to_str().unwrap())
+        .replace("/etc/sing-box", root.join("config").to_str().unwrap());
+    let mocks = r#"
+        systemctl() { [ "$*" = "cat sing-box" ] && [ "$FAIL" != unit ]; }
+        getent() { [ "$2" = sing-box ] && [ "$FAIL" != "$1" ]; }
+        stat() { if [ "$FAIL" = permissions ]; then echo 0:777; else echo 0:755; fi; }
+        rpm() {
+            if [ "$1" = -q ]; then
+                [ "$*" = "-q openssl logrotate fail2ban-server fail2ban-systemd python3-systemd" ] && [ "$FAIL" != packages ]
+                return
+            fi
+            [ "$FAIL" != owned ] || return 0
+            [ "$FAIL" != error ] || return 2
+            echo "file $2 is not owned by any package"
+            return 1
+        }
+        dpkg-query() { exit 1; }
+        apt-get() { exit 1; }
+        apt-mark() { exit 1; }
+    "#;
+    let run = |fail: &str, version: &str| {
+        std::process::Command::new("bash")
+            .args(["-c", &format!("{mocks}\n{setup}")])
+            .env("FAIL", fail)
+            .env("VERSION", version)
+            .output()
+            .unwrap()
+    };
+    for version in [SING_BOX_MIN_VERSION, SING_BOX_VPNCTL_VERSION] {
+        let out = run("", version);
+        assert!(out.status.success(), "{out:?}");
+    }
+    for failure in [
+        "unit",
+        "passwd",
+        "group",
+        "packages",
+        "permissions",
+        "owned",
+        "error",
+        "api",
+    ] {
+        assert!(
+            !run(failure, SING_BOX_VPNCTL_VERSION).status.success(),
+            "{failure}"
+        );
+    }
+    for version in ["1.13.9-vpnctl.1", "1.14.0-beta.3", "2.bad"] {
+        assert!(!run("", version).status.success(), "{version}");
+    }
+    std::fs::remove_dir(&work).unwrap();
+    assert!(!run("", SING_BOX_VPNCTL_VERSION).status.success());
+    std::fs::create_dir(&work).unwrap();
+    let original = root.join("original");
+    std::fs::rename(&binary, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &binary).unwrap();
+    assert!(!run("", SING_BOX_VPNCTL_VERSION).status.success());
+}
+
+#[test]
+fn managed_install_holds_package_only_outside_centos9() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (name, os_release, expect_hold) in [
+        ("ubuntu", "ID=ubuntu\nVERSION_ID=\"22.04\"\n", true),
+        ("centos9", "ID=\"centos\"\nVERSION_ID=\"9\"\n", false),
+        ("unquoted", "ID=centos\nVERSION_ID=9\n", false),
+        ("centos10", "ID=centos\nVERSION_ID=10\n", true),
+        ("other", "ID=rhel\nVERSION_ID=9\n", true),
+        ("unknown", "", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let live = root.join("usr/bin/sing-box");
+        let old = "#!/bin/sh\necho old-with_v2ray_api\n";
+        let new = "#!/bin/sh\necho new-with_v2ray_api\n";
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let os_release_path = root.join("etc/os-release");
+        std::fs::write(&os_release_path, os_release).unwrap();
+        let script = managed_install_fixture(root, new, "fixture helper")
+            .replace("/etc/os-release", os_release_path.to_str().unwrap());
+        std::fs::write(&live, old).unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let apt_log = root.join("apt.log");
+        let mocks = format!(
+            r#"
+            systemctl() {{
+                case "$*" in
+                    'is-active --quiet caddy-vlessws') return 3 ;;
+                    'is-active --quiet sing-box') return 0 ;;
+                    'restart sing-box') return 0 ;;
+                    'start sing-box') return 0 ;;
+                    *) return 1 ;;
+                esac
+            }}
+            apt-mark() {{ printf '%s\n' "$*" >> '{}'; return 0; }}
+            "#,
+            apt_log.display(),
+        );
+        let output = std::process::Command::new("bash")
+            .args(["-c", &format!("{mocks}\n{script}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let calls = std::fs::read_to_string(&apt_log).unwrap_or_default();
+        assert_eq!(
+            calls.trim() == "hold sing-box",
+            expect_hold,
+            "{name}: {calls:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), new);
+    }
+}
+
+#[test]
+fn centos9_shell_fragments_are_valid_posix_shell() {
+    let scripts = [
+        ("setup", sing_box_setup_script(Some(22))),
+        (
+            "artifacts",
+            install_managed_artifacts_script(
+                "/var/tmp/vpnctl-singbox-stage.Ab123x",
+                "sb-fixture-digest",
+                "sh-fixture-digest",
+            ),
+        ),
+        ("tls", SING_BOX_TLS_PROVISION_SCRIPT.to_string()),
+        ("tail", SING_BOX_SETUP_SCRIPT_TAIL.to_string()),
+    ];
+    for (name, script) in scripts {
+        let output = std::process::Command::new("sh")
+            .args(["-n", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

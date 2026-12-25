@@ -29,6 +29,11 @@ use vpnctl_protocols::VlessReality;
 use vpnctld::rate_limit::RateLimiter;
 use vpnctld::{AppState, router};
 
+#[path = "common/form_encode.rs"]
+mod form_encode_helper;
+
+use form_encode_helper::form_encode;
+
 const DEVICE_ID: &str = "a92b915032b48a2ed45ef72f4171e5f4";
 const OPEN_ONLY_DEVICE_ID: &str = "deadbeefdeadbeefdeadbeefdeadbeef";
 const REQUIRED_CORE: &str = "1.14.4-vpnctl.4";
@@ -141,19 +146,6 @@ async fn seed(dir: &TempDir) -> (AppState, String) {
     let (state, _writer) =
         vpnctld::make_app_state_with_rate_limiter(inv, Arc::new(registry), limiter);
     (state, sub_token)
-}
-
-fn form_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b'~' => {
-                encoded.push(char::from(byte));
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
 }
 
 async fn post_core_version(

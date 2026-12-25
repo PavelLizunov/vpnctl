@@ -734,17 +734,24 @@ fn backup_dir_from_env_honors_override_and_default() {
     ] {
         let expected = value.unwrap_or_else(|| std::ffi::OsStr::new(DEFAULT_BACKUP_DIR));
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let test = "backup::tests::backup_dir_from_env_honors_override_and_default";
         child
-            .args([
-                "--exact",
-                "backup::tests::backup_dir_from_env_honors_override_and_default",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--color=never", "--format=pretty"])
             .env(EXPECTED, expected);
         match value {
             Some(value) => child.env("VPNCTLD_BACKUP_DIR", value),
             None => child.env_remove("VPNCTLD_BACKUP_DIR"),
         };
-        assert!(child.status().unwrap().success());
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let passed = format!("test {test} ... ok");
+        assert!(
+            output.status.success()
+                && stdout.lines().any(|line| line == passed)
+                && stdout
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
+            "backup directory case {value:?} did not pass"
+        );
     }
 }

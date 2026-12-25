@@ -10,6 +10,7 @@
 //! holds back the other nodes.
 
 mod attr;
+mod mobile;
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -19,12 +20,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::{RwLock, RwLockReadGuard};
-use vpnctl_core::{PinnedJumpRoute, Server, ServerId, UserId};
+use vpnctl_core::{PinnedJumpRoute, Server, ServerId, SshTransport, UserId};
 use vpnctl_inventory::{SqliteInventory, VpnStatsDelta};
 
 use crate::clash_api::{ClashApiError, ClashClient, Snapshot};
 use crate::singbox_stats::{CumulativeSnapshot, StatsClient, StatsError};
-use crate::snapshot_cache::{SnapshotCache, TelemetryFailure};
+use crate::snapshot_cache::{MobileExits, SnapshotCache, TelemetryFailure};
 
 use attr::{Attribution, KnownUsers};
 
@@ -365,7 +366,7 @@ async fn sweep_server(
     read_deadline: Duration,
     round: u64,
 ) {
-    let (server, key_path, jump) = {
+    let (server, key_path, jump, mobile) = {
         let _cutover = ENDPOINT_CUTOVER.read().await;
         let Some(server) = pollable_server(inv, server_id).await else {
             return;
@@ -380,6 +381,7 @@ async fn sweep_server(
             );
             snapshot_cache.record_clash_failure(&server.id, TelemetryFailure::Configuration);
             snapshot_cache.record_stats_result(&server.id, Err(TelemetryFailure::Configuration));
+            snapshot_cache.clear_mobile_exits(&server.id);
             return;
         }
 
@@ -394,10 +396,17 @@ async fn sweep_server(
                 snapshot_cache.record_clash_failure(&server.id, TelemetryFailure::Configuration);
                 snapshot_cache
                     .record_stats_result(&server.id, Err(TelemetryFailure::Configuration));
+                snapshot_cache.clear_mobile_exits(&server.id);
                 return;
             }
         };
-        (server, key_path, jump)
+        let mobile = inv
+            .server_display_name(&server.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|name| mobile::is_mobile_callsign(&name));
+        (server, key_path, jump, mobile)
     };
     let target = PollTarget {
         server: &server,
@@ -438,7 +447,50 @@ async fn sweep_server(
             let reading = read_stats(&stats).await;
             persist_stats(inv, snapshot_cache, target, reading).await;
         },
+        async {
+            if mobile {
+                let reading = read_mobile_status(&ssh).await;
+                persist_mobile(inv, snapshot_cache, target, reading).await;
+            }
+        },
     );
+}
+
+async fn read_mobile_status(
+    ssh: &impl SshTransport,
+) -> Result<MobileExits, mobile::MobileStatusError> {
+    match ssh.exec(mobile::STATUS_COMMAND).await {
+        Ok(raw) => {
+            let parsed = mobile::parse_status(&raw);
+            if let Err(error) = &parsed {
+                tracing::warn!(
+                    target = "vpnctld::poller",
+                    %error,
+                    "Mobile status rejected"
+                );
+            }
+            parsed
+        }
+        Err(_) => {
+            tracing::warn!(target = "vpnctld::poller", "Mobile status read failed");
+            Err(mobile::MobileStatusError::Transport)
+        }
+    }
+}
+
+async fn persist_mobile(
+    inv: &SqliteInventory,
+    cache: &SnapshotCache,
+    target: PollTarget<'_>,
+    reading: Result<MobileExits, mobile::MobileStatusError>,
+) {
+    let Some(_guard) = target.persistence_guard(inv).await else {
+        return;
+    };
+    match reading {
+        Ok(exits) => cache.store_mobile_exits(target.server, exits),
+        Err(_) => cache.clear_mobile_exits(&target.server.id),
+    }
 }
 
 async fn persist_clash(
@@ -1236,5 +1288,67 @@ mod tests {
             (500, 1000),
             "the second identical read must not be billed again"
         );
+    }
+
+    #[tokio::test]
+    async fn mobile_evidence_is_stored_only_after_guard_and_cleared_on_error() {
+        let (_dir, inv) = inventory_with_server().await;
+        let cache = SnapshotCache::new();
+        let server = test_server("de");
+        let now = Utc::now();
+        let target = PollTarget {
+            server: &server,
+            jump: None,
+        };
+        let exits = MobileExits {
+            checked_at: now,
+            active: Some("Example".into()),
+            passed: vec!["Example".into()],
+            distribution: None,
+        };
+
+        persist_mobile(&inv, &cache, target, Ok(exits.clone())).await;
+        assert_eq!(cache.mobile_exits(&server, now), Some(exits));
+
+        persist_mobile(
+            &inv,
+            &cache,
+            target,
+            Err(mobile::MobileStatusError::Blocked),
+        )
+        .await;
+        assert!(cache.mobile_exits(&server, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn mobile_evidence_is_discarded_when_endpoint_moves_during_poll() {
+        let (_dir, inv) = inventory_with_server().await;
+        let cache = SnapshotCache::new();
+        let server = test_server("de");
+        let now = Utc::now();
+        inv.update_server_address(&server.id, "203.0.113.21", 22, &server.ssh_user)
+            .await
+            .unwrap();
+        let current = pollable_server(&inv, &server.id).await.unwrap();
+        let target = PollTarget {
+            server: &server,
+            jump: None,
+        };
+
+        persist_mobile(
+            &inv,
+            &cache,
+            target,
+            Ok(MobileExits {
+                checked_at: now,
+                active: Some("Example".into()),
+                passed: vec!["Example".into()],
+                distribution: None,
+            }),
+        )
+        .await;
+
+        assert!(cache.mobile_exits(&current, now).is_none());
+        assert!(cache.mobile_exits(&server, now).is_none());
     }
 }

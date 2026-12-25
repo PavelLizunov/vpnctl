@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+GATE_SCRIPT = ROOT / "scripts" / "ci-just-ci-gate.py"
+MUTANTS_SCRIPT = ROOT / "scripts" / "mutants-protocols.py"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gate = _load_module("ci_just_ci_gate", GATE_SCRIPT)
+mutants = _load_module("mutants_protocols", MUTANTS_SCRIPT)
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+
+
+def _all_green_needs(sha: str = SHA_A) -> dict[str, dict[str, object]]:
+    return {
+        job_id: {"result": "success", "outputs": {"checked_sha": sha}}
+        for job_id in gate.REQUIRED_JOBS
+    }
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _make_stub_cargo(path: Path, body: str) -> Path:
+    path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def _extract_job_block(workflow_text: str, job_id: str) -> str:
+    pattern = re.compile(
+        rf"^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(workflow_text)
+    if not match:
+        raise AssertionError(f"job {job_id!r} not found in ci.yml")
+    return match.group(0)
+
+
+class JustCiGateTest(unittest.TestCase):
+    def test_accepts_all_required_jobs_succeeding_on_exact_sha(self):
+        out = StringIO()
+        err = StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = gate.main([
+                "--expected-sha", SHA_A,
+                "--head-sha", SHA_A,
+                "--needs-json", json.dumps(_all_green_needs(SHA_A)),
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn("just ci exit_code=0", out.getvalue())
+        for job_id in gate.REQUIRED_JOBS:
+            self.assertIn(f"[OK]   {job_id}:", out.getvalue())
+
+    def test_rejects_skipped_cancelled_failed_and_empty_results(self):
+        for bad_result in ("skipped", "cancelled", "failure", "", None):
+            with self.subTest(bad_result=bad_result):
+                payload = _all_green_needs(SHA_A)
+                payload["controller-ha"]["result"] = bad_result
+                out = StringIO()
+                err = StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = gate.main([
+                        "--expected-sha", SHA_A,
+                        "--head-sha", SHA_A,
+                        "--needs-json", json.dumps(payload),
+                    ])
+                self.assertEqual(code, 1)
+                self.assertIn("just ci exit_code=1", out.getvalue())
+                self.assertIn("controller-ha", err.getvalue())
+
+    def test_rejects_missing_required_job(self):
+        payload = _all_green_needs(SHA_A)
+        del payload["deny"]
+        ok, _, errors = gate.evaluate_gate(
+            expected_sha=SHA_A,
+            head_sha=SHA_A,
+            needs_payload=payload,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("deny" in e for e in errors))
+
+    def test_rejects_mismatched_missing_or_malformed_job_sha(self):
+        for bad_sha in (SHA_B, "", None, "not-a-sha"):
+            with self.subTest(bad_sha=bad_sha):
+                payload = _all_green_needs(SHA_A)
+                payload["test"]["outputs"] = {"checked_sha": bad_sha}
+                ok, _, errors = gate.evaluate_gate(
+                    expected_sha=SHA_A,
+                    head_sha=SHA_A,
+                    needs_payload=payload,
+                )
+                self.assertFalse(ok)
+                self.assertTrue(any("test:" in e for e in errors))
+
+    def test_rejects_aggregator_head_sha_mismatch_and_invalid_json(self):
+        ok, _, errors = gate.evaluate_gate(
+            expected_sha=SHA_A,
+            head_sha=SHA_B,
+            needs_payload=_all_green_needs(SHA_A),
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("aggregator checkout SHA mismatch" in e for e in errors))
+
+        out = StringIO()
+        err = StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = gate.main([
+                "--expected-sha", SHA_A,
+                "--head-sha", SHA_A,
+                "--needs-json", "{broken",
+            ])
+        self.assertEqual(code, 1)
+        self.assertIn("just ci exit_code=1", out.getvalue())
+
+    def test_rejects_extra_unsuccessful_job_in_needs(self):
+        payload = _all_green_needs(SHA_A)
+        payload["extra-gate"] = {"result": "skipped", "outputs": {}}
+        ok, _, errors = gate.evaluate_gate(
+            expected_sha=SHA_A,
+            head_sha=SHA_A,
+            needs_payload=payload,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("extra-gate" in e for e in errors))
+
+    def test_record_sha_writes_output_only_on_exact_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "github_output"
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = gate.main([
+                    "--record-sha",
+                    "--expected-sha", SHA_A,
+                    "--head-sha", SHA_A,
+                    "--github-output", str(gh_out),
+                ])
+            self.assertEqual(code, 0)
+            self.assertEqual(gh_out.read_text(encoding="utf-8"), f"sha={SHA_A}\n")
+
+            gh_out_fail = Path(tmp) / "github_output_fail"
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = gate.main([
+                    "--record-sha",
+                    "--expected-sha", SHA_A,
+                    "--head-sha", SHA_B,
+                    "--github-output", str(gh_out_fail),
+                ])
+            self.assertEqual(code, 1)
+            self.assertFalse(gh_out_fail.exists())
+            self.assertIn("mismatch", err.getvalue())
+
+
+class MutantsProtocolsTest(unittest.TestCase):
+    def _init_repo_with_origin(self, root: Path) -> tuple[Path, Path, str, str]:
+        bare = root / "origin.git"
+        work = root / "work"
+        bare.mkdir()
+        work.mkdir()
+        _git(bare, "init", "--bare")
+        _git(work, "init", "-b", "main")
+        (work / "crates" / "protocols" / "src").mkdir(parents=True)
+        (work / "crates" / "protocols" / "src" / "lib.rs").write_text(
+            "pub fn answer() -> u32 { 42 }\n",
+            encoding="utf-8",
+        )
+        (work / "README.md").write_text("initial\n", encoding="utf-8")
+        _git(work, "add", ".")
+        _git(work, "commit", "-m", "base")
+        _git(work, "remote", "add", "origin", str(bare))
+        _git(work, "push", "-u", "origin", "main")
+        base_sha = _git(work, "rev-parse", "HEAD")
+
+        _git(work, "checkout", "-b", "feat/test")
+        (work / "crates" / "protocols" / "src" / "lib.rs").write_text(
+            "pub fn answer() -> u32 { 43 }\n",
+            encoding="utf-8",
+        )
+        _git(work, "add", ".")
+        _git(work, "commit", "-m", "touch protocol")
+        head_sha = _git(work, "rev-parse", "HEAD")
+        return work, bare, base_sha, head_sha
+
+    def test_pr_mode_generates_diff_file_and_runs_mutants_with_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _, base_sha, head_sha = self._init_repo_with_origin(root)
+            record = root / "cargo_calls.json"
+            stub = _make_stub_cargo(
+                root / "fake-cargo",
+                f"""
+import json, pathlib, sys
+args = sys.argv[1:]
+diff_idx = args.index("--in-diff") + 1
+diff_path = pathlib.Path(args[diff_idx])
+assert diff_path.is_file(), f"missing diff file: {{diff_path}}"
+diff_text = diff_path.read_text(encoding="utf-8")
+log_path = pathlib.Path({str(record)!r})
+calls = json.loads(log_path.read_text()) if log_path.exists() else []
+calls.append({{"args": args, "diff_len": len(diff_text), "has_hunk": "+pub fn answer() -> u32 {{ 43 }}" in diff_text}})
+log_path.write_text(json.dumps(calls))
+if "--list" in args:
+    print("crates/protocols/src/lib.rs:1:26: replace 43 with 0")
+    sys.exit(0)
+out_idx = args.index("--output") + 1
+out_dir = pathlib.Path(args[out_idx]) / "mutants.out"
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / "outcomes.json").write_text(json.dumps({{
+    "total_mutants": 1, "caught": 1, "missed": 0, "timeout": 0, "unviable": 0
+}}))
+sys.exit(0)
+""",
+            )
+            # Delete remote ref to prove the script fetches origin/main itself.
+            _git(work, "update-ref", "-d", "refs/remotes/origin/main")
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = mutants.run_mutants_workflow(
+                    cwd=work,
+                    ci_mode=True,
+                    explicit_base=None,
+                    working_tree=False,
+                    timeout_multiplier="3",
+                    no_shuffle=True,
+                    output_dir=None,
+                    cargo_bin=str(stub),
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_BASE_REF": "main",
+                        "VPNCTL_CI_SOURCE_SHA": head_sha,
+                    },
+                )
+            self.assertEqual(code, 0, err.getvalue())
+            calls = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(calls[0]["has_hunk"])
+            self.assertIn("--list", calls[0]["args"])
+            self.assertIn("--timeout-multiplier", calls[1]["args"])
+            self.assertIn("3", calls[1]["args"])
+            self.assertIn("--no-shuffle", calls[1]["args"])
+            self.assertIn(f"base={base_sha}", out.getvalue())
+            self.assertIn("caught=1 missed=0", out.getvalue())
+            # Temp diff file must be cleaned up after the run.
+            diff_arg = calls[0]["args"][calls[0]["args"].index("--in-diff") + 1]
+            self.assertFalse(Path(diff_arg).exists())
+
+    def test_propagates_missed_mutant_exit_code_without_swallowing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _, _, head_sha = self._init_repo_with_origin(root)
+            stub = _make_stub_cargo(
+                root / "fake-cargo",
+                """
+import sys
+if "--list" in sys.argv:
+    print("crates/protocols/src/lib.rs:1:26: replace 43 with 0")
+    sys.exit(0)
+sys.exit(2)
+""",
+            )
+            out = StringIO()
+            with redirect_stdout(out):
+                code = mutants.run_mutants_workflow(
+                    cwd=work,
+                    ci_mode=True,
+                    explicit_base=None,
+                    working_tree=False,
+                    timeout_multiplier="3",
+                    no_shuffle=True,
+                    output_dir=None,
+                    cargo_bin=str(stub),
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_BASE_REF": "main",
+                        "VPNCTL_CI_SOURCE_SHA": head_sha,
+                    },
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("mutants: exit_code=2", out.getvalue())
+
+    def test_skips_cleanly_when_zero_mutants_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _, _, _ = self._init_repo_with_origin(root)
+            calls_log = root / "calls.txt"
+            stub = _make_stub_cargo(
+                root / "fake-cargo",
+                f"""
+import pathlib, sys
+with open({str(calls_log)!r}, "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+sys.exit(0)
+""",
+            )
+            out = StringIO()
+            with redirect_stdout(out):
+                code = mutants.run_mutants_workflow(
+                    cwd=work,
+                    ci_mode=False,
+                    explicit_base="origin/main",
+                    working_tree=False,
+                    timeout_multiplier=None,
+                    no_shuffle=False,
+                    output_dir=None,
+                    cargo_bin=str(stub),
+                    env={"PATH": os.environ.get("PATH", "")},
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("0 candidate mutants", out.getvalue())
+            lines = calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("--list", lines[0])
+
+    def test_push_mode_uses_before_and_falls_back_on_zero_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _, base_sha, _ = self._init_repo_with_origin(root)
+            # Second commit on the feature branch so multi-commit push fallback
+            # prefers merge-base(origin/main, HEAD) over HEAD~1.
+            (work / "README.md").write_text("second commit\n", encoding="utf-8")
+            _git(work, "add", "README.md")
+            _git(work, "commit", "-m", "second")
+
+            resolved, desc = mutants.resolve_base_commit(
+                cwd=work,
+                ci_mode=True,
+                explicit_base=None,
+                env={"GITHUB_EVENT_NAME": "push", "PUSH_BEFORE": base_sha},
+            )
+            self.assertEqual(resolved, base_sha)
+            self.assertEqual(desc, "github.event.before")
+
+            resolved_zero, desc_zero = mutants.resolve_base_commit(
+                cwd=work,
+                ci_mode=True,
+                explicit_base=None,
+                env={"GITHUB_EVENT_NAME": "push", "PUSH_BEFORE": "0" * 40},
+            )
+            self.assertEqual(resolved_zero, base_sha)
+            self.assertEqual(desc_zero, "merge-base(origin/main, HEAD)")
+
+            # When origin/main is absent, fall back to HEAD~1 with a warning.
+            _git(work, "update-ref", "-d", "refs/remotes/origin/main")
+            parent_sha = _git(work, "rev-parse", "HEAD~1")
+            err = StringIO()
+            with redirect_stderr(err):
+                resolved_parent, desc_parent = mutants.resolve_base_commit(
+                    cwd=work,
+                    ci_mode=True,
+                    explicit_base=None,
+                    env={"GITHUB_EVENT_NAME": "push", "PUSH_BEFORE": "0" * 40},
+                )
+            self.assertEqual(resolved_parent, parent_sha)
+            self.assertEqual(desc_parent, "HEAD~1")
+            self.assertIn("falling back to HEAD~1", err.getvalue())
+
+    def test_summarize_outcomes_handles_top_level_list_and_object_schemas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "run1"
+            (out_dir / "mutants.out").mkdir(parents=True)
+            (out_dir / "mutants.out" / "outcomes.json").write_text(
+                json.dumps([
+                    {"scenario": "Baseline", "summary": "Success"},
+                    {"scenario": {"Mutant": {}}, "summary": "CaughtMutant"},
+                    {"scenario": {"Mutant": {}}, "summary": "MissedMutant"},
+                    {"scenario": {"Mutant": {}}, "summary": "Timeout"},
+                    {"scenario": {"Mutant": {}}, "summary": "Unviable"},
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                mutants.summarize_outcomes(out_dir),
+                "mutants: summary total_mutants=4 caught=1 missed=1 timeout=1 unviable=1",
+            )
+
+            out_dir_obj = Path(tmp) / "run2"
+            (out_dir_obj / "mutants.out").mkdir(parents=True)
+            (out_dir_obj / "mutants.out" / "outcomes.json").write_text(
+                json.dumps({
+                    "outcomes": [
+                        {"scenario": "Baseline", "summary": "Success"},
+                        {"scenario": {"Mutant": {}}, "summary": "CaughtMutant"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                mutants.summarize_outcomes(out_dir_obj),
+                "mutants: summary total_mutants=1 caught=1 missed=0 timeout=0 unviable=0",
+            )
+
+    def test_working_tree_mode_includes_uncommitted_edits_and_rejects_option_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _, base_sha, _ = self._init_repo_with_origin(root)
+            (work / "crates" / "protocols" / "src" / "lib.rs").write_text(
+                "pub fn answer() -> u32 { 99 }\n",
+                encoding="utf-8",
+            )
+            diff_bytes, files = mutants.generate_diff_bytes(
+                cwd=work,
+                base_sha=base_sha,
+                working_tree=True,
+            )
+            self.assertIn(b"+pub fn answer() -> u32 { 99 }", diff_bytes)
+            self.assertEqual(files, ["crates/protocols/src/lib.rs"])
+
+            with self.assertRaises(RuntimeError):
+                mutants.resolve_base_commit(
+                    cwd=work,
+                    ci_mode=False,
+                    explicit_base="--all",
+                    env={},
+                )
+
+    def test_ci_mode_rejects_missing_or_mismatched_head_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _, _, _ = self._init_repo_with_origin(root)
+            for expected, needle in (("", "missing or invalid"), (SHA_A, "SHA mismatch")):
+                with self.subTest(expected=expected):
+                    err = StringIO()
+                    with redirect_stderr(err):
+                        code = mutants.run_mutants_workflow(
+                            cwd=work,
+                            ci_mode=True,
+                            explicit_base=None,
+                            working_tree=False,
+                            timeout_multiplier=None,
+                            no_shuffle=False,
+                            output_dir=None,
+                            cargo_bin="cargo",
+                            env={
+                                "GITHUB_EVENT_NAME": "pull_request",
+                                "GITHUB_BASE_REF": "main",
+                                "VPNCTL_CI_SOURCE_SHA": expected,
+                            },
+                        )
+                    self.assertEqual(code, 1)
+                    self.assertIn(needle, err.getvalue())
+
+
+class CiWorkflowContractTest(unittest.TestCase):
+    def test_ci_yml_just_ci_aggregates_required_jobs_with_sha_checks(self):
+        text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        just_ci = _extract_job_block(text, "just-ci")
+        self.assertIn("name: just ci", just_ci)
+        self.assertIn(
+            "needs: [check, fmt, clippy, test, deny, controller-ha]",
+            just_ci,
+        )
+        self.assertIn("if: ${{ always() }}", just_ci)
+        self.assertIn("NEEDS_JSON: ${{ toJSON(needs) }}", just_ci)
+        self.assertIn("python3 scripts/ci-just-ci-gate.py", just_ci)
+        self.assertNotIn("dtolnay/rust-toolchain", just_ci)
+        self.assertIsNone(re.search(r"^\s+just ci\s*$", just_ci, re.MULTILINE))
+
+        for job_id in gate.REQUIRED_JOBS:
+            with self.subTest(job_id=job_id):
+                block = _extract_job_block(text, job_id)
+                self.assertIn(
+                    "checked_sha: ${{ steps.record-sha.outputs.sha }}",
+                    block,
+                )
+                self.assertIn("id: record-sha", block)
+                self.assertIn(
+                    "python3 scripts/ci-just-ci-gate.py --record-sha",
+                    block,
+                )
+                self.assertNotIn("continue-on-error: true", block)
+
+    def test_ci_yml_mutants_and_justfile_pass_diff_file_without_masking_errors(self):
+        ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        mutants_block = _extract_job_block(ci_text, "mutants")
+        self.assertIn("continue-on-error: true", mutants_block)
+        self.assertIn("PUSH_BEFORE: ${{ github.event.before }}", mutants_block)
+        self.assertIn(
+            "python3 scripts/mutants-protocols.py --ci --timeout-multiplier 3 --no-shuffle",
+            mutants_block,
+        )
+        self.assertNotIn("--in-diff origin/main", mutants_block)
+        self.assertNotIn("|| true", mutants_block)
+
+        just_text = (ROOT / "justfile").read_text(encoding="utf-8")
+        self.assertIn(
+            "ci: gc project-map-check bundle-css-check fmt-check ha-test clippy test deny",
+            just_text,
+        )
+        self.assertIn(
+            "mutants-protocols $BASE='origin/main':\n"
+            "    python3 scripts/mutants-protocols.py --base \"$BASE\" --working-tree",
+            just_text,
+        )
+        self.assertNotIn("--in-diff origin/main", just_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

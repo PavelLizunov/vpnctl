@@ -114,6 +114,21 @@ also run `just mutants-protocols` when the mutation tooling is installed
   byte-level regression tests that fail on a planted mutation. See
   `docs/specs/migration-compatibility.md`.
 
+## Mobile entrances and exits
+
+- Read [Mobile selection](docs/specs/mobile-selection.md) and the
+  [operations guide](scripts/mobile/README.md) before changing Mobile routing,
+  monitoring, inventory integration or failover. The suffix ` Mobile` marks an
+  ingress. Different protocols on one physical exit still count as one exit.
+- For each account keep all entrances' primary and reserve exits disjoint,
+  including during failover. Never assign an auto-recreated server as a new
+  exit or reserve. Drain existing healthy sessions under the documented rule.
+  Preserve required detours. If distinct verified exits run out, block the
+  unmatched profile. Never duplicate an exit or fall back to direct traffic.
+- Run `scripts/mobile/test`. For routing changes also run the isolated lab,
+  verify account-level ownership and test HTTPS with a dedicated service
+  account. The dashboard alone cannot prove uniqueness.
+
 ## Secrets, live state, deploy
 
 - Do not expose live secrets or data (inventory, DB contents, subscription
@@ -146,6 +161,12 @@ also run `just mutants-protocols` when the mutation tooling is installed
   client-supplied value first. See `docs/specs/deployment.md`.
 
 ## Definition of done
+
+For durable operational automation, include the maintainable source, unit
+templates, tests, policy and recovery steps in the same reviewed project
+change. Keep secrets and live state out of Git. A local operations directory
+or a running service alone is insufficient. Report the repository revision,
+what is actually deployed, and any differences before closing the task.
 
 Scoped diff; the gates pass with recorded exit codes; target-specific checks
 proven or explicitly marked not-run; secret scan clean; pre-existing failures

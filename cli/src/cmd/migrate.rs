@@ -658,58 +658,48 @@ mod tests {
     }
 
     #[test]
-    fn no_changes_returns_all_false() {
-        let a = fake_server("1.2.3.4", 22, "root");
-        let b = fake_server("1.2.3.4", 22, "root");
-        let diff = AddressOverwriteDiff::compute(&a, &b);
-        assert!(!diff.addr_change);
-        assert!(!diff.port_change);
-        assert!(!diff.user_change);
-        assert!(!diff.any_changed());
-    }
-
-    #[test]
-    fn detects_address_change_in_isolation() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("203.0.113.7", 22, "root");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(diff.addr_change);
-        assert!(!diff.port_change);
-        assert!(!diff.user_change);
-        assert!(diff.any_changed());
-    }
-
-    #[test]
-    fn detects_ssh_port_change_in_isolation() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("198.51.100.5", 2222, "root");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(!diff.addr_change);
-        assert!(diff.port_change);
-        assert!(!diff.user_change);
-        assert!(diff.any_changed());
-    }
-
-    #[test]
-    fn detects_ssh_user_change_in_isolation() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("198.51.100.5", 22, "admin");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(!diff.addr_change);
-        assert!(!diff.port_change);
-        assert!(diff.user_change);
-        assert!(diff.any_changed());
-    }
-
-    #[test]
-    fn detects_combined_address_and_port_change() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("203.0.113.7", 2222, "root");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(diff.addr_change);
-        assert!(diff.port_change);
-        assert!(!diff.user_change);
-        assert!(diff.any_changed());
+    fn migration_change_detection_matrix() {
+        for (existing, planned, expected) in [
+            (
+                ("1.2.3.4", 22, "root"),
+                ("1.2.3.4", 22, "root"),
+                (false, false, false),
+            ),
+            (
+                ("198.51.100.5", 22, "root"),
+                ("203.0.113.7", 22, "root"),
+                (true, false, false),
+            ),
+            (
+                ("198.51.100.5", 22, "root"),
+                ("198.51.100.5", 2222, "root"),
+                (false, true, false),
+            ),
+            (
+                ("198.51.100.5", 22, "root"),
+                ("198.51.100.5", 22, "admin"),
+                (false, false, true),
+            ),
+            (
+                ("198.51.100.5", 22, "root"),
+                ("203.0.113.7", 2222, "root"),
+                (true, true, false),
+            ),
+        ] {
+            let existing = fake_server(existing.0, existing.1, existing.2);
+            let planned = fake_server(planned.0, planned.1, planned.2);
+            let diff = AddressOverwriteDiff::compute(&existing, &planned);
+            let actual = (diff.addr_change, diff.port_change, diff.user_change);
+            assert_eq!(
+                actual, expected,
+                "existing={existing:?}, planned={planned:?}"
+            );
+            assert_eq!(
+                diff.any_changed(),
+                expected.0 || expected.1 || expected.2,
+                "any_changed() for {expected:?}"
+            );
+        }
     }
 
     #[tokio::test]

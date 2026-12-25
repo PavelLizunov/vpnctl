@@ -36,30 +36,51 @@
 
 ## 2. Interface / Data Contract
 
-### Status and connect
+### Status, catalog and connect
 
-Both are `POST`, exactly `{}` (`application/json`, 4 KiB body cap), with
+All three are `POST` (`application/json`, 4 KiB body cap), with
 `Authorization: Bearer <credential>` and
 `X-Vpnctl-Identity: subscription|device` using the
 [NINA identity contract](nina-assistant.md). Unknown credentials are 401;
 disabled accounts are 403 `subscription_disabled`; a lapsed linked Boosty
 subscription is 403 `subscription_lapsed`.
 
-`POST /api/v1/suflyor/p100/status` returns 200:
+`POST /api/v1/suflyor/p100/status` accepts `{}` (or `{"include_models": true}`)
+and returns 200:
 
 ```json
 {"state":"available","model":"Qwen3.8-Flash-Next-UD-IQ2_XS","request_state":"none"}
 ```
 
-`state` is `available`, `busy`, `offline` or `unknown`. `model` is the observed
+When the body is `{}` (`include_models` omitted or `false`), the response
+contains ONLY `state`, `model` and `request_state` to preserve the
+response shape required by clients with `deny_unknown_fields`. When `{"include_models": true}` is
+sent (or when calling `POST /api/v1/suflyor/p100/catalog` with `{}`), the
+response additionally includes `models` (each item has `id`, `loaded`, `state`,
+`slots`, `idle_slots`), `swap_policy` (`"deny"` or `"on_demand"`), and
+`swap_cooldown_remaining_secs`.
+
+`state` is `available`, `busy`, `loading`, `offline` or `unknown`. During a swap,
+`model` identifies the loading target. Otherwise it reports the observed
 model (or the configured model when offline). `request_state` is
 `none|pending|approved|denied` from the Telegram module.
 
-`POST /api/v1/suflyor/p100/connect`:
+The released guided setup sends `User-Agent: Suflyor/0.1.0` and rejects new
+enum variants. For that exact client on the compact status route only, return
+`busy` with the target ID during loading. Extended status and the catalog
+always expose `loading`. This compatibility mapping never changes admission.
 
-- `available` → 200 `{"model":"…","access_token":"p100_v1_…"}`.
-- No idle upstream slot or no remaining gateway capacity → 409
-  `p100_busy` with `Retry-After: 5`.
+`POST /api/v1/suflyor/p100/connect` accepts `{}` (or `{"model":"<id>"}` for
+selecting a model from the router catalog):
+
+- `available` (or a currently swappable eligible model in `on_demand` mode) →
+  200 `{"model":"…","access_token":"p100_v1_…"}`.
+- No idle upstream slot, active/competing swap, swap cooldown, or no remaining
+  gateway capacity → 409 `p100_busy` with `Retry-After`.
+- Explicitly requested unloaded catalog model when `swap_policy` is `deny` →
+  409 `model_not_loaded`.
+- Explicitly requested excluded or unknown model on `connect` → 400
+  `model_not_available`.
 - `offline`/`unknown` or a missing/invalid upstream configuration → 503
   `p100_offline` / `p100_unknown`.
 - A valid subscription that has not connected before gets a token on the first
@@ -80,6 +101,9 @@ same token.
 Base path: `/api/v1/suflyor/p100/v1`.
 
 - `GET /models` returns `{"object":"list","data":[{"id":<model>,"object":"model",…}]}`.
+  In router mode, the list returns all Suflyor-eligible models from the router
+  (currently loaded model first, with optional `loaded`, `slots`, `idle_slots`
+  fields) followed by `VPNCTLD_P100_MODEL_ALIAS` when configured and distinct.
 - `POST /chat/completions` accepts a normal chat-completions object and sends
   exactly one upstream request.
 
@@ -96,20 +120,35 @@ The body is capped at 256 KiB. Allowed top-level model parameters are
 `stream_options`, `temperature`, `tool_choice`, `tools`, `top_logprobs`,
 `top_p`, `verbosity` and `web_search_options`. `messages` must be a non-empty
 array and `stream` must be a boolean. In pinned mode, the request's `model`
-must match the configured model when present. In active mode, the gateway
-fills in the selected model. Both `max_tokens` and `max_completion_tokens` are
+must match the configured model when present. In active mode, any valid
+client-supplied `model` is replaced with the live model. In router mode:
+- An explicitly requested Suflyor-eligible catalog model is routed to that exact
+  model (never silently collapsed into another model); if it is unloaded, it is
+  governed by `VPNCTLD_P100_SWAP_POLICY`.
+- An explicitly excluded model (e.g. `VPNCTLD_P100_EXCLUDED_MODELS`) is rejected
+  with `400 model_not_available`.
+- The configured server alias (`VPNCTLD_P100_MODEL_ALIAS`), an omitted `model`,
+  or any other legacy/unknown valid model name transparently remaps to the
+  currently loaded eligible model without ever waking an unloaded model.
+Both `max_tokens` and `max_completion_tokens` are
 accepted, normalized to one `max_tokens` value (the smaller if both are
 present), reject zero/non-integers, and are clamped to 4096; if neither is
 present the default is 2048. `n` is accepted only as an integer and forced to
 1; it is omitted when the client does not send it. The upstream body never
 contains `max_completion_tokens`.
 
-For the verified `Qwen3.8-Flash-Next-UD-IQ2_XS` profile (and its
-`qwen3.8-flash-next-iq2_xs` alias), the server always sends
-`chat_template_kwargs.enable_thinking=false` and `reasoning_budget_tokens=0`,
-regardless of the client body, so a short probe cannot spend the budget on
-hidden reasoning. No other model receives these fields without a fresh live
-verification.
+For verified fast-answer profiles, the server always overrides reasoning
+controls regardless of the client body so short Suflyor probes and turns answer
+immediately without spending tokens on hidden thinking (while leaving the
+upstream server's default effort untouched for non-Suflyor callers):
+- `Qwen3.8-Flash-Next-UD-IQ2_XS` / `qwen3.8-flash-next-iq2_xs`:
+  `chat_template_kwargs.enable_thinking=false` and `reasoning_budget_tokens=0`.
+- `NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S`: `reasoning_effort="none"` and
+  `reasoning_budget_tokens=0`.
+- `Qwen4-35B-A3B-GSQ-RCO-Q3_K`: `reasoning_effort="none"`,
+  `chat_template_kwargs.enable_thinking=false`, and `reasoning_budget_tokens=0`.
+
+No other model receives these injected fields without a fresh live verification.
 
 These top-level fields are rejected, never forwarded:
 `url`, `base_url`, `api_base`, `api_key`, `api-key`, `key`, `endpoint`,
@@ -122,7 +161,8 @@ configured model. `stream: true` requires the upstream to answer
 `X-Accel-Buffering: no`. The admission permit lives in the forwarding task and
 is released when the upstream ends, errors, or the client drops the body.
 
-Upstream waits are bounded: response headers 30 seconds, a non-stream body 120
+Upstream waits are bounded: response headers 30 seconds (180 by default for
+an on-demand model swap), a non-stream body 120
 seconds, and an SSE gap 60 seconds. A timeout releases its own admission
 permit, ends the body, and is never retried as another inference. A timed-out
 SSE stream receives one terminal `upstream_timeout` SSE data event before the
@@ -230,6 +270,85 @@ VPNCTLD_P100_ACTIVE_LLAMA_URLS="http://127.0.0.1:18090 http://127.0.0.1:18091"
   listing and chat with an existing token. Verify that two healthy workers or
   zero loaded workers do not receive a chat request.
 
+### Router mode (`llama-swap`)
+
+To decouple `vpnctld` and its private SSH tunnel from per-worker ports
+(`18090`, `18091`, `18094`, …) and support multiple models behind a single
+router, point the gateway at the stable router entrypoint (for example
+`llama-swap` on `:8080` forwarded to a local loopback port):
+
+```sh
+VPNCTLD_P100_ROUTER_URL=http://127.0.0.1:18080
+# Optional stable server alias configured on the router (e.g. aliases: [ninitux-ai]).
+VPNCTLD_P100_MODEL_ALIAS=ninitux-ai
+# Optional space-separated allowlist / denylist of llama-swap model IDs for Suflyor.
+VPNCTLD_P100_ALLOWED_MODELS="Qwen4-35B-A3B-GSQ-RCO-Q3_K NemoChonk-Nano-95B-IQ3_S"
+VPNCTLD_P100_EXCLUDED_MODELS="Muse-Glimmer-1.5-30B-INT4-Projection"
+# Optional client-triggered model swap policy: "deny" (default) or "on_demand".
+VPNCTLD_P100_SWAP_POLICY=on_demand
+# Optional minimum seconds between model swaps (default: 180; 0..=3600).
+VPNCTLD_P100_SWAP_COOLDOWN_SECS=180
+# Optional upstream response-header timeout in seconds for an on-demand swap (default: 180; 30..=600).
+VPNCTLD_P100_SWAP_TIMEOUT_SECS=180
+```
+
+Leave `VPNCTLD_P100_LLAMA_URL`, `VPNCTLD_P100_MODEL` and
+`VPNCTLD_P100_ACTIVE_LLAMA_URLS` unset in this mode; mixing modes disables
+routing. All router-only options require `VPNCTLD_P100_ROUTER_URL`; invalid
+values disable the gateway with a warning naming only the env variable.
+`VPNCTLD_P100_LLAMA_KEY_FILE` remains optional.
+
+- Read-only discovery: probe `GET /running` and `GET /v1/models` first. Never
+  call `/upstream/<model>/…` for an unloaded or starting model, so status and
+  catalog checks never start or swap a model.
+- Catalog and filtering:
+  - Build the Suflyor catalog from canonical models in `GET /v1/models`
+    (ignoring synthetic alias entries where `meta.llamaswap.type == "alias"`).
+  - Apply `VPNCTLD_P100_ALLOWED_MODELS` (when non-empty) and exclude
+    `VPNCTLD_P100_EXCLUDED_MODELS`. Excluded models never appear in status,
+    catalog, `/v1/models` or connect, and explicit chat requests for an excluded
+    model return `400 model_not_available`.
+  - For the loaded eligible model, report real live `slots` and `idle_slots`
+    from `/upstream/<model>/slots` (bounded by `MAX_STREAMS = 4`). For
+    unloaded eligible models, report configured `slots` from
+    `meta.llamaswap.slots` (or `meta.slots`) when present and `idle_slots: null`.
+  - Reject unsafe model segments (`.`, `..`, `?`, `#`, `%`, `\`, empty
+    segments) before constructing `/upstream/<model>/…`.
+- Active model selection:
+  - When exactly one Suflyor-eligible model is `ready` in `/running`, that
+    model is the active model (so switching between eligible models never breaks
+    status or legacy clients).
+  - When multiple Suflyor-eligible models are `ready` simultaneously, use
+    `VPNCTLD_P100_MODEL_ALIAS` (matched via `meta.llamaswap.aliases` or exact
+    `id`) to select the primary model; if unresolved or ambiguous, report
+    `unknown`.
+  - During a local swap, report `loading` and the requested model even while
+    the old worker is still ready or the running list is temporarily empty.
+    Without a local swap, a single eligible `starting` model is reported as
+    `loading` only if no eligible model is ready. Never probe starting workers.
+  - Without a swap or eligible startup, zero ready eligible models means
+    `offline` and an empty model. Excluded workers cannot signal loading.
+- Client model selection and anti-thrash swap policy:
+  - Legacy client model names, `VPNCTLD_P100_MODEL_ALIAS`, and omitted `model`
+    transparently remap to the currently loaded eligible model without waking
+    any unloaded model (`503 p100_offline` if none is loaded).
+  - An explicit eligible catalog model that is already loaded dispatches
+    directly under that model's real slot capacity (e.g. 4 for Qwen4, 1 for
+    NemoChonk).
+  - An explicit eligible catalog model that is unloaded is NEVER silently
+    collapsed to another model:
+    - Under `swap_policy = deny`: returns `409 model_not_loaded`.
+    - Under `swap_policy = on_demand`: permitted ONLY when (1) zero local
+      Suflyor streams are active, (2) no swap is already in flight, (3) the
+      swap cooldown since the last swap has elapsed, and (4) every currently
+      running model on `llama-swap` (including excluded models) is `ready` with
+      zero busy slots (`is_processing == false`). Any guard failure returns
+      `409 p100_busy` with `Retry-After`.
+    - A permitted swap holds a single-flight swap guard and exclusive admission
+      permit until upstream response headers arrive (bounded by
+      `VPNCTLD_P100_SWAP_TIMEOUT_SECS`) and records the cooldown timestamp via
+      RAII on completion, timeout, or cancellation.
+
 Public ingress must route the `/api/v1/suflyor/p100/` prefix to vpnctld,
 preserve `Authorization`, `X-Vpnctl-Identity` and the trusted `X-Real-IP`, keep
 the body limits above, disable buffering for SSE, and not cache any response.
@@ -268,15 +387,21 @@ assistant, NINA or VPNRouter buckets.
       inference request even while the token row remains.
 - [ ] Capacity maps transport/health/slot/model failures to honest
       `offline`/`unknown`, never `available`.
+- [ ] Both status formats and the catalog report the swap target during
+      loading, then the ready model. Check compact legacy clients, excluded
+      workers and genuine offline status separately.
 - [ ] Non-stream completion returns valid JSON with the configured model;
       `stream: true` produces real SSE chunks, and dropping the client body
       releases the admission permit.
 - [ ] Chat bodies with a URL/API-key/backend field are rejected; arbitrary
       unknown fields are not forwarded; output tokens are capped.
 - [ ] Both `max_tokens` and `max_completion_tokens` normalize to one capped
-      `max_tokens`; `n` is forced to one; the verified Qwen3.8 Flash profile
-      always receives `enable_thinking=false` and `reasoning_budget_tokens=0`;
-      other models receive neither field.
+      `max_tokens`; `n` is forced to one; verified reasoning-disabled profiles
+      always force non-thinking controls (`enable_thinking=false` +
+      `reasoning_budget_tokens=0` for Qwen3.8 Flash; `reasoning_effort="none"`
+      + `reasoning_budget_tokens=0` for `NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S`;
+      all three for `Qwen4-35B-A3B-GSQ-RCO-Q3_K`); unverified models receive
+      none of these injected fields.
 - [ ] Response-header, non-stream body and SSE idle waits time out with 504 or a
       terminal `upstream_timeout` SSE event, release the admission permit and
       never retry inference.
@@ -285,6 +410,14 @@ assistant, NINA or VPNRouter buckets.
       status/connect without credentials and for the webhook without its secret.
 - [ ] Telegram `request_state` is returned in status and never gates connect;
       `/request` and webhook remain owned by the bot module.
+- [ ] Router mode (`VPNCTLD_P100_ROUTER_URL` + optional alias, allow/exclude
+      lists, and swap policy) discovers models via `/running` + `/v1/models`,
+      never wakes unloaded models on status/catalog/alias/legacy traffic, keeps
+      `POST /status {}` byte-compatible while exposing the eligible catalog via
+      `{"include_models": true}` and `/catalog`, excludes filtered models,
+      preserves explicit client model selection without collapsing to another
+      model, and enforces non-preemption + single-flight + cooldown anti-thrash
+      guards on `on_demand` swaps.
 - [ ] No live Telegram message or production ingress change is part of this
       work.
 
@@ -293,6 +426,10 @@ assistant, NINA or VPNRouter buckets.
 - `crate::handlers::p100::P100::for_tests(base: &str, model: &str) -> Arc<P100>`
   builds a gateway against a loopback mock upstream. Assign it to
   `state.p100`.
+- `P100::router_for_tests(base: &str, alias: Option<&str>) -> Arc<P100>`
+  builds a router-mode gateway against a loopback mock `llama-swap` router.
+- `P100::router_with_options_for_tests(...)` builds a router-mode gateway with
+  explicit allowlist, denylist, swap policy, cooldown, and swap timeout.
 - `P100::for_tests_with_timeouts(base, model, headers, nonstream, sse_idle)`
   provides the controlled timeout seam used by the short timeout tests.
 - `P100::hold_admission_for_tests() -> Admission` occupies one local slot

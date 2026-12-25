@@ -292,6 +292,10 @@ mod tests {
 
     use super::*;
 
+    fn parse_cli(args: &[&str], what: &str) -> Cli {
+        Cli::try_parse_from(args.iter().copied()).unwrap_or_else(|error| panic!("{what}: {error}"))
+    }
+
     #[test]
     fn server_creation_defaults_to_only_reality_and_preserves_explicit_protocols() {
         for base in [
@@ -370,16 +374,18 @@ mod tests {
     }
 
     #[test]
-    fn server_secret_accepts_leading_hyphen_value() {
-        let cli = Cli::try_parse_from([
-            "vpnctl",
-            "server",
-            "secret",
-            "srv",
-            "tuic.password",
-            "-AbCdef",
-        ])
-        .expect("leading-`-` secret value must parse, not be mistaken for a flag");
+    fn leading_hyphen_secret_values_parsing_table() {
+        let cli = parse_cli(
+            &[
+                "vpnctl",
+                "server",
+                "secret",
+                "srv",
+                "tuic.password",
+                "-AbCdef",
+            ],
+            "leading-`-` secret value must parse, not be mistaken for a flag",
+        );
         match cli.cmd {
             Cmd::Server {
                 cmd: cmd::server::ServerCmd::Secret { server, key, value },
@@ -388,23 +394,22 @@ mod tests {
                 assert_eq!(key, "tuic.password");
                 assert_eq!(value, "-AbCdef", "value must bind verbatim");
             }
-            other => panic!("expected `server secret`, got {other:?}"),
+            _ => panic!("expected `server secret`"),
         }
-    }
 
-    #[test]
-    fn user_add_accepts_leading_hyphen_tuic_password_and_uuid() {
-        let cli = Cli::try_parse_from([
-            "vpnctl",
-            "user",
-            "add",
-            "alex-laptop",
-            "--tuic-password",
-            "-_pw0",
-            "--uuid",
-            "-deadbeef",
-        ])
-        .expect("leading-`-` --tuic-password / --uuid must parse");
+        let cli = parse_cli(
+            &[
+                "vpnctl",
+                "user",
+                "add",
+                "alex-laptop",
+                "--tuic-password",
+                "-_pw0",
+                "--uuid",
+                "-deadbeef",
+            ],
+            "leading-`-` --tuic-password / --uuid must parse",
+        );
         match cli.cmd {
             Cmd::User {
                 cmd:
@@ -419,45 +424,41 @@ mod tests {
                 assert_eq!(tuic_password.as_deref(), Some("-_pw0"));
                 assert_eq!(uuid.as_deref(), Some("-deadbeef"));
             }
-            other => panic!("expected `user add`, got {other:?}"),
+            _ => panic!("expected `user add`"),
         }
-    }
 
-    #[test]
-    fn bootstrap_accepts_leading_hyphen_root_password() {
-        let cli = Cli::try_parse_from([
-            "vpnctl",
-            "bootstrap",
-            "node-01",
-            "--address",
-            "203.0.113.10",
-            "--root-password",
-            "-rootpw",
-        ])
-        .expect("leading-`-` --root-password must parse");
+        let cli = parse_cli(
+            &[
+                "vpnctl",
+                "bootstrap",
+                "node-01",
+                "--address",
+                "203.0.113.10",
+                "--root-password",
+                "-rootpw",
+            ],
+            "leading-`-` --root-password must parse",
+        );
         match cli.cmd {
-            Cmd::Bootstrap(args) => {
-                assert_eq!(args.root_password, "-rootpw");
-            }
-            other => panic!("expected `bootstrap`, got {other:?}"),
+            Cmd::Bootstrap(args) => assert_eq!(args.root_password, "-rootpw"),
+            _ => panic!("expected `bootstrap`"),
         }
-    }
 
-    #[test]
-    fn admin_hash_password_accepts_leading_hyphen() {
-        let cli = Cli::try_parse_from([
-            "vpnctl",
-            "admin",
-            "hash-password",
-            "--password",
-            "-secretpw",
-        ])
-        .expect("leading-`-` --password must parse");
+        let cli = parse_cli(
+            &[
+                "vpnctl",
+                "admin",
+                "hash-password",
+                "--password",
+                "-secretpw",
+            ],
+            "leading-`-` --password must parse",
+        );
         match cli.cmd {
             Cmd::Admin {
                 cmd: AdminCmd::HashPassword { password },
             } => assert_eq!(password.as_deref(), Some("-secretpw")),
-            other => panic!("expected `admin hash-password`, got {other:?}"),
+            _ => panic!("expected `admin hash-password`"),
         }
     }
 
@@ -475,9 +476,11 @@ mod tests {
     }
 
     #[test]
-    fn update_kernels_single_server_binds_positional() {
-        let cli = Cli::try_parse_from(["vpnctl", "update-kernels", "de"])
-            .expect("`update-kernels de` must parse");
+    fn update_kernels_clap_parsing_table() {
+        let cli = parse_cli(
+            &["vpnctl", "update-kernels", "de"],
+            "`update-kernels de` must parse",
+        );
         match cli.cmd {
             Cmd::UpdateKernels { server, all, key } => {
                 assert_eq!(server.as_deref(), Some("de"));
@@ -486,12 +489,11 @@ mod tests {
             }
             other => panic!("expected `update-kernels`, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn update_kernels_all_flag_parses() {
-        let cli = Cli::try_parse_from(["vpnctl", "update-kernels", "--all"])
-            .expect("`update-kernels --all` must parse");
+        let cli = parse_cli(
+            &["vpnctl", "update-kernels", "--all"],
+            "`update-kernels --all` must parse",
+        );
         match cli.cmd {
             Cmd::UpdateKernels { server, all, .. } => {
                 assert!(server.is_none());
@@ -499,12 +501,11 @@ mod tests {
             }
             other => panic!("expected `update-kernels`, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn update_kernels_binds_key_flag() {
-        let cli = Cli::try_parse_from(["vpnctl", "update-kernels", "de", "--key", "/x"])
-            .expect("`update-kernels de --key /x` must parse");
+        let cli = parse_cli(
+            &["vpnctl", "update-kernels", "de", "--key", "/x"],
+            "`update-kernels de --key /x` must parse",
+        );
         match cli.cmd {
             Cmd::UpdateKernels { server, key, .. } => {
                 assert_eq!(server.as_deref(), Some("de"));
@@ -515,21 +516,15 @@ mod tests {
     }
 
     #[test]
-    fn update_kernels_target_neither_is_rejected() {
+    fn resolve_update_target_table() {
         let err = resolve_update_target(None, false)
             .expect_err("neither server nor --all must be rejected");
         assert!(err.to_string().contains("--all"), "got: {err}");
-    }
 
-    #[test]
-    fn update_kernels_target_both_is_rejected() {
         let err = resolve_update_target(Some("de".into()), true)
             .expect_err("server + --all must be rejected");
         assert!(err.to_string().contains("not both"), "got: {err}");
-    }
 
-    #[test]
-    fn update_kernels_target_maps_single_and_all() {
         match resolve_update_target(Some("de".into()), false).expect("single ok") {
             cmd::update_kernels::UpdateTarget::One(id) => assert_eq!(id, "de"),
             other => panic!("expected One, got {other:?}"),
@@ -541,40 +536,26 @@ mod tests {
     }
 
     #[test]
-    fn render_cli_parses_without_kernel() {
-        let cli = Cli::try_parse_from(["vpnctl", "render", "de"]).expect("`render de` must parse");
-        match cli.cmd {
-            Cmd::Render { server, kernel } => {
-                assert_eq!(server, "de");
-                assert!(kernel.is_none());
+    fn render_cli_kernel_flag_parsing_table() {
+        for (args, expected) in [
+            (&["vpnctl", "render", "de"][..], None),
+            (
+                &["vpnctl", "render", "de", "--kernel", "sing-box"][..],
+                Some("sing-box"),
+            ),
+            (
+                &["vpnctl", "render", "de", "-k", "amneziawg"][..],
+                Some("amneziawg"),
+            ),
+        ] {
+            let cli = parse_cli(args, "render command must parse");
+            match cli.cmd {
+                Cmd::Render { server, kernel } => {
+                    assert_eq!(server, "de", "args={args:?}");
+                    assert_eq!(kernel.as_deref(), expected, "args={args:?}");
+                }
+                other => panic!("expected `render`, got {other:?} for {args:?}"),
             }
-            other => panic!("expected `render`, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn render_cli_parses_with_long_kernel() {
-        let cli = Cli::try_parse_from(["vpnctl", "render", "de", "--kernel", "sing-box"])
-            .expect("`render de --kernel sing-box` must parse");
-        match cli.cmd {
-            Cmd::Render { server, kernel } => {
-                assert_eq!(server, "de");
-                assert_eq!(kernel.as_deref(), Some("sing-box"));
-            }
-            other => panic!("expected `render`, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn render_cli_parses_with_short_kernel() {
-        let cli = Cli::try_parse_from(["vpnctl", "render", "de", "-k", "amneziawg"])
-            .expect("`render de -k amneziawg` must parse");
-        match cli.cmd {
-            Cmd::Render { server, kernel } => {
-                assert_eq!(server, "de");
-                assert_eq!(kernel.as_deref(), Some("amneziawg"));
-            }
-            other => panic!("expected `render`, got {other:?}"),
         }
     }
 }

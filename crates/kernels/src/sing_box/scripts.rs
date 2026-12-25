@@ -2,19 +2,62 @@ use vpnctl_core::shell::single_quote;
 use vpnctl_core::{CoreError, Result};
 
 pub const SING_BOX_MIN_VERSION: &str = "1.14.0";
-pub const SING_BOX_VPNCTL_VERSION: &str = "1.14.7-vpnctl.1";
+pub const SING_BOX_VPNCTL_VERSION: &str = "1.14.10-vpnctl.2";
 pub const SING_BOX_AMD64_SHA256: &str =
-    "d806b49984a2e889a067cfc586bc3fdbcfbbc1a4811209c6872ce769c20f5a67";
+    "c4af41501f155d889cc4cd229bdad2d452a8fce504254448c495f0e553534e12";
 pub const SING_BOX_ARM64_SHA256: &str =
-    "24d2c7926c4fbeb21aef69ca0d8de7c3ce4313a0400306fbe614f2d742e235e8";
+    "f5d65dbbfa96b2e92bfb692894bbdd0af9ff4dae20fc80a069e56bbf3a6b60c7";
 pub const SING_BOX_ARMV7_SHA256: &str =
-    "6811da844fb3044cbf5683c48154b4bc2cd0514c79933a14930b5c0d13ec7f6c";
+    "369875974420238fe3b0934b01dd6ecec1e6377798423cc870b854783608fa9c";
 
 pub(super) const DEFAULT_SING_BOX_ARTIFACT: &str = "/opt/vpnctl/node-artifacts/sing-box";
 pub(super) const DEFAULT_STATS_HELPER_ARTIFACT: &str =
     "/opt/vpnctl/node-artifacts/singbox-stats-helper";
 pub(super) const CREATE_REMOTE_ARTIFACT_STAGE: &str =
     "umask 077\nmktemp -d /var/tmp/vpnctl-singbox-stage.XXXXXX";
+
+// Both SSH scripts run in independent shells. Never infer the platform
+// from missing APT tools on a damaged Debian node.
+const NODE_PLATFORM_DETECTION_SCRIPT: &str = r#"PLATFORM=debian
+if [ -r /etc/os-release ]; then
+    OS_ID=$(awk -F= '$1 == "ID" { gsub(/"/, "", $2); print $2; exit }' /etc/os-release)
+    OS_VERSION_ID=$(awk -F= '$1 == "VERSION_ID" { gsub(/"/, "", $2); print $2; exit }' /etc/os-release)
+    if [ "$OS_ID" = centos ] && [ "$OS_VERSION_ID" = 9 ]; then
+        PLATFORM=centos9
+    fi
+fi
+"#;
+
+const CENTOS9_PREFLIGHT_SCRIPT: &str = r#"        # This is not a package installer. The operator supplies a systemd
+        # unit and an unpackaged build, managed from here by artifact digest.
+        systemctl cat sing-box >/dev/null
+        getent passwd sing-box >/dev/null
+        getent group sing-box >/dev/null
+        rpm -q openssl logrotate fail2ban-server fail2ban-systemd python3-systemd >/dev/null || {
+            echo "prepare the CentOS sing-box dependencies before deployment" >&2
+            exit 1
+        }
+        if [ -L /var/lib/sing-box ] || [ ! -d /var/lib/sing-box ] ||
+           [ -L /usr/bin/sing-box ] || [ ! -f /usr/bin/sing-box ] ||
+           [ ! -x /usr/bin/sing-box ] || [ "$(stat -c '%u:%a' /usr/bin/sing-box)" != 0:755 ]; then
+            echo "expected a prepared work directory and root-owned 0755 sing-box" >&2
+            exit 1
+        fi
+        # A failed query alone does not demonstrate that RPM has no claim on the file.
+        if owner=$(LC_ALL=C rpm -qf /usr/bin/sing-box 2>&1) ||
+           [ "$owner" != "file /usr/bin/sing-box is not owned by any package" ]; then
+            echo "cannot confirm that sing-box is outside RPM ownership" >&2
+            exit 1
+        fi
+        version=$(/usr/bin/sing-box version)
+        current=$(printf '%s\n' "$version" | awk '/^sing-box version /{print $3; exit}')
+        if ! printf '%s\n' "$current" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-vpnctl\.[0-9]+)?$' ||
+           ! printf '%s\n%s\n' "$floor" "$current" | LC_ALL=C sort -VC ||
+           ! printf '%s\n' "$version" | grep -Eq '(^|[ ,])with_v2ray_api([ ,]|$)'; then
+            echo "expected sing-box >= $floor with V2Ray API support" >&2
+            exit 1
+        fi
+"#;
 
 pub(super) fn remote_artifact_stage(output: &str) -> Result<&str> {
     let path = output.trim();
@@ -41,7 +84,7 @@ pub(super) fn install_managed_artifacts_script(
     sh_digest: &str,
 ) -> String {
     format!(
-        "set -eu\nUPLOAD_STAGE={}\nSB_DIGEST={}\nSH_DIGEST={}\n{INSTALL_MANAGED_ARTIFACTS_SCRIPT_BODY}",
+        "set -eu\nUPLOAD_STAGE={}\nSB_DIGEST={}\nSH_DIGEST={}\n{NODE_PLATFORM_DETECTION_SCRIPT}{INSTALL_MANAGED_ARTIFACTS_SCRIPT_BODY}",
         single_quote(directory),
         single_quote(sb_digest),
         single_quote(sh_digest),
@@ -154,7 +197,9 @@ elif ! systemctl is-active --quiet sing-box; then
     systemctl start sing-box
 fi
 systemctl is-active --quiet sing-box
-apt-mark hold sing-box >/dev/null
+if [ "$PLATFORM" != centos9 ]; then
+    apt-mark hold sing-box >/dev/null
+fi
 success=1
 cleanup_stages
 trap - EXIT HUP INT TERM
@@ -178,49 +223,59 @@ pub(super) static SING_BOX_SETUP_SCRIPT: std::sync::LazyLock<String> = std::sync
         echo "refusing symlink at /etc/sing-box" >&2
         exit 1
     fi
+{platform}
     NEED=0
     REINSTALL=0
-    if [ "$(dpkg-query -W -f='${{Status}}' sing-box 2>/dev/null || true)" != "install ok installed" ]; then
-        NEED=1
-    elif [ ! -x /usr/bin/sing-box ]; then
-        NEED=1
-        REINSTALL=1
-    else
-        CUR=$(/usr/bin/sing-box version 2>/dev/null | awk '/version/{{print $3; exit}}')
-        # Upgrade when the installed version is BELOW the declared floor.
-        dpkg --compare-versions "$CUR" ge "{min}" || NEED=1
-    fi
-    if [ "$NEED" = 1 ]; then
-        apt-mark unhold sing-box >/dev/null 2>&1 || true
-        apt-get update -qq
-        apt-get install -y --no-install-recommends \
-            curl gpg ca-certificates
-        install -d -m 0755 /usr/share/keyrings
-        KEYRING_TMP="/usr/share/keyrings/sagernet.gpg.tmp.$$"
-        trap 'rm -f "$KEYRING_TMP"' EXIT
-        curl -fsSL https://sing-box.app/gpg.key \
-            | gpg --dearmor --yes -o "$KEYRING_TMP"
-        test -s "$KEYRING_TMP"
-        gpg --no-default-keyring --keyring "$KEYRING_TMP" --list-keys >/dev/null 2>&1
-        chmod 0644 "$KEYRING_TMP"
-        mv "$KEYRING_TMP" /usr/share/keyrings/sagernet.gpg
-        trap - EXIT
-        echo "deb [signed-by=/usr/share/keyrings/sagernet.gpg] https://deb.sagernet.org/ * *" \
-            > /etc/apt/sources.list.d/sagernet.list
-        apt-get update -qq
-        if [ "$REINSTALL" = 1 ]; then
-            apt-get install -y --reinstall sing-box
+    if [ "$PLATFORM" = centos9 ]; then
+        floor="{min}"
+{preflight}    else
+        # Managed artifact installation holds this package. A normal user grant
+        # must not trigger APT again just because the selection is now "hold".
+        SB_STATUS=$(dpkg-query -W -f='${{Status}}' sing-box 2>/dev/null || true)
+        if [ "$SB_STATUS" != "install ok installed" ] && [ "$SB_STATUS" != "hold ok installed" ]; then
+            NEED=1
+        elif [ ! -x /usr/bin/sing-box ]; then
+            NEED=1
+            REINSTALL=1
         else
-            apt-get install -y sing-box
+            CUR=$(/usr/bin/sing-box version 2>/dev/null | awk '/version/{{print $3; exit}}')
+            # Upgrade when the installed version is BELOW the declared floor.
+            dpkg --compare-versions "$CUR" ge "{min}" || NEED=1
         fi
-        # Post-install floor verification on canonical /usr/bin/sing-box.
-        CUR=$(/usr/bin/sing-box version 2>/dev/null | awk '/version/{{print $3; exit}}')
-        dpkg --compare-versions "$CUR" ge "{min}" || {{
-            echo "sing-box still <{min} after install (have '$CUR') — floor unreachable from this repo" >&2
-            exit 1
-        }}
+        if [ "$NEED" = 1 ]; then
+            apt-mark unhold sing-box >/dev/null 2>&1 || true
+            apt-get update -qq
+            apt-get install -y --no-install-recommends \
+                curl gpg ca-certificates
+            install -d -m 0755 /usr/share/keyrings
+            KEYRING_TMP="/usr/share/keyrings/sagernet.gpg.tmp.$$"
+            trap 'rm -f "$KEYRING_TMP"' EXIT
+            curl -fsSL https://sing-box.app/gpg.key \
+                | gpg --dearmor --yes -o "$KEYRING_TMP"
+            test -s "$KEYRING_TMP"
+            gpg --no-default-keyring --keyring "$KEYRING_TMP" --list-keys >/dev/null 2>&1
+            chmod 0644 "$KEYRING_TMP"
+            mv "$KEYRING_TMP" /usr/share/keyrings/sagernet.gpg
+            trap - EXIT
+            echo "deb [signed-by=/usr/share/keyrings/sagernet.gpg] https://deb.sagernet.org/ * *" \
+                > /etc/apt/sources.list.d/sagernet.list
+            apt-get update -qq
+            if [ "$REINSTALL" = 1 ]; then
+                apt-get install -y --reinstall sing-box
+            else
+                apt-get install -y sing-box
+            fi
+            # Post-install floor verification on canonical /usr/bin/sing-box.
+            CUR=$(/usr/bin/sing-box version 2>/dev/null | awk '/version/{{print $3; exit}}')
+            dpkg --compare-versions "$CUR" ge "{min}" || {{
+                echo "sing-box still <{min} after install (have '$CUR') — floor unreachable from this repo" >&2
+                exit 1
+            }}
+        fi
     fi
 "#,
+            platform = NODE_PLATFORM_DETECTION_SCRIPT,
+            preflight = CENTOS9_PREFLIGHT_SCRIPT,
             min = SING_BOX_MIN_VERSION,
         );
         format!("{head}{SING_BOX_TLS_PROVISION_SCRIPT}{SING_BOX_SETUP_SCRIPT_TAIL}")
@@ -250,7 +305,9 @@ pub(super) const SING_BOX_TLS_PROVISION_SCRIPT: &str = r#"    # The service only
         trap 'rm -rf -- "$tls_stage"' EXIT
         trap 'exit 1' HUP INT TERM
         if [ ! -f /etc/sing-box/cert.pem ] || [ ! -f /etc/sing-box/key.pem ]; then
-            apt-get install -y --no-install-recommends openssl
+            if [ "$PLATFORM" != centos9 ]; then
+                apt-get install -y --no-install-recommends openssl
+            fi
             openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
                 -keyout "$tls_stage/key.pem" -out "$tls_stage/cert.pem" \
                 -subj '/CN=localhost'
@@ -296,7 +353,9 @@ pub(super) const SING_BOX_SETUP_SCRIPT_TAIL: &str = r#"    # Pre-create log file
     # /var/log (0775), so logrotate refuses the directory unless a
     # `su` directive is present. `su sing-box sing-box` is still wrong:
     # that user cannot create the rotated copy in root-owned /var/log.
-    apt-get install -y --no-install-recommends logrotate
+    if [ "$PLATFORM" != centos9 ]; then
+        apt-get install -y --no-install-recommends logrotate
+    fi
     # Remove stale backup files that logrotate's `include /etc/logrotate.d`
     # would parse as duplicate configs (dpkg conffile backups, editor
     # turds). Our own fragment is written via `cat >` (overwrite, no
@@ -340,13 +399,15 @@ LR
     # --no-install-recommends or prior to Debian 12 journald requirements) must
     # run apt-get to install/repair before fail2ban restarts with backend=systemd.
     # Package detection requires exact status 'install ok installed' for both.
-    if [ "$(dpkg-query -W -f='${Status}' fail2ban 2>/dev/null || true)" != "install ok installed" ] \
-        || [ "$(dpkg-query -W -f='${Status}' python3-systemd 2>/dev/null || true)" != "install ok installed" ]; then
-        # `apt-get update` here too: the sing-box block above only runs it
-        # when sing-box is ABSENT, so on a re-deploy (sing-box present,
-        # fail2ban or python3-systemd absent) the cache could be stale → 'Unable to locate'.
-        apt-get update -qq
-        apt-get install -y --no-install-recommends fail2ban python3-systemd
+    if [ "$PLATFORM" != centos9 ]; then
+        if [ "$(dpkg-query -W -f='${Status}' fail2ban 2>/dev/null || true)" != "install ok installed" ] \
+            || [ "$(dpkg-query -W -f='${Status}' python3-systemd 2>/dev/null || true)" != "install ok installed" ]; then
+            # `apt-get update` here too: the sing-box block above only runs it
+            # when sing-box is ABSENT, so on a re-deploy (sing-box present,
+            # fail2ban or python3-systemd absent) the cache could be stale → 'Unable to locate'.
+            apt-get update -qq
+            apt-get install -y --no-install-recommends fail2ban python3-systemd
+        fi
     fi
     # Include the connected inventory port: sshd -T does not see a daemon's
     # command-line -p override. Keep every configured port as well.
