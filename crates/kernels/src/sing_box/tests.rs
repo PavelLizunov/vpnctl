@@ -1304,38 +1304,42 @@ fn live_config_user_uuids_empty_on_unparseable_bytes() {
 }
 
 #[test]
-fn user_uuid_diff_empty_when_new_is_superset() {
-    let old = make_config(&["a", "b"]);
-    let new = make_config(&["a", "b", "c"]);
-    assert!(user_uuid_diff(&old, &new).unwrap().is_empty());
-}
-
-#[test]
-fn user_uuid_diff_lists_only_removed_uuids() {
-    let old = make_config(&["a", "b", "c"]);
-    let new = make_config(&["a", "c"]);
-    let lost = user_uuid_diff(&old, &new).unwrap();
-    assert_eq!(lost.len(), 1, "lost: {lost:?}");
-    assert!(lost.contains("b"));
-}
-
-#[test]
-fn user_uuid_diff_lists_the_pavel_2026_05_19_case() {
-    let live = make_config(&[
-        "f1c70219-0d27-4d9a-a145-0ffa00000e02",
-        "f1c70219-0d27-4d9a-a145-0ffa00000e01",
-    ]);
-    let rendered = make_config(&["f1c70219-0d27-4d9a-a145-0ffa00000e02"]);
-    let lost = user_uuid_diff(&live, &rendered).unwrap();
-    assert_eq!(lost.len(), 1);
-    assert!(lost.contains("f1c70219-0d27-4d9a-a145-0ffa00000e01"));
-}
-
-#[test]
-fn user_uuid_diff_empty_when_old_has_no_users() {
-    let old = b"{\"inbounds\":[]}".to_vec();
-    let new = make_config(&["a", "b"]);
-    assert!(user_uuid_diff(&old, &new).unwrap().is_empty());
+fn user_uuid_diff_cases() {
+    let cases = [
+        (
+            make_config(&["a", "b"]),
+            make_config(&["a", "b", "c"]),
+            None,
+        ),
+        (
+            make_config(&["a", "b", "c"]),
+            make_config(&["a", "c"]),
+            Some("b"),
+        ),
+        (
+            make_config(&[
+                "f1c70219-0d27-4d9a-a145-0ffa00000e02",
+                "f1c70219-0d27-4d9a-a145-0ffa00000e01",
+            ]),
+            make_config(&["f1c70219-0d27-4d9a-a145-0ffa00000e02"]),
+            Some("f1c70219-0d27-4d9a-a145-0ffa00000e01"),
+        ),
+        (
+            b"{\"inbounds\":[]}".to_vec(),
+            make_config(&["a", "b"]),
+            None,
+        ),
+    ];
+    for (old, new, removed) in cases {
+        let lost = user_uuid_diff(&old, &new).unwrap();
+        match removed {
+            None => assert!(lost.is_empty(), "lost: {lost:?}"),
+            Some(uuid) => {
+                assert_eq!(lost.len(), 1, "lost: {lost:?}");
+                assert!(lost.contains(uuid), "lost: {lost:?}");
+            }
+        }
+    }
 }
 
 fn cfg_with_inbound_ports(ports: &[u16]) -> Vec<u8> {
@@ -1347,66 +1351,76 @@ fn cfg_with_inbound_ports(ports: &[u16]) -> Vec<u8> {
 }
 
 #[test]
-fn reserved_ports_empty_list_is_noop() {
-    let cfg = cfg_with_inbound_ports(&[443, 8443]);
-    assert!(validate_config_excludes_ports(&cfg, &[]).is_ok());
-}
-
-#[test]
-fn reserved_ports_disjoint_passes() {
-    let cfg = cfg_with_inbound_ports(&[8443, 2083]);
-    assert!(validate_config_excludes_ports(&cfg, &[443]).is_ok());
-}
-
-#[test]
-fn reserved_ports_intersection_blocks() {
-    let cfg = cfg_with_inbound_ports(&[443, 8443]);
-    let err = validate_config_excludes_ports(&cfg, &[443])
-        .expect_err("reserved-port collision must error");
-    let msg = err.to_string();
-    assert!(msg.contains("443"), "error must mention port 443: {msg}");
-}
-
-#[test]
-fn reserved_ports_multiple_collisions_listed() {
-    let cfg = cfg_with_inbound_ports(&[443, 2053, 2096, 8443]);
-    let err = validate_config_excludes_ports(&cfg, &[443, 2053, 2096])
-        .expect_err("multi-port collision must error");
-    let msg = err.to_string();
-    assert!(msg.contains("[443, 2053, 2096]"), "msg = {msg}");
-}
-
-#[test]
-fn reserved_ports_malformed_config_fails_closed() {
-    let err = validate_config_excludes_ports(b"not-json", &[443])
-        .expect_err("malformed config with non-empty reserved list must fail closed");
-    let msg = err.to_string();
-    assert!(msg.contains("parse"), "msg = {msg}");
-}
-
-#[test]
-fn reserved_ports_no_inbounds_array_is_safe() {
-    let cfg = serde_json::to_vec(&serde_json::json!({"outbounds": []})).unwrap();
-    assert!(validate_config_excludes_ports(&cfg, &[443]).is_ok());
-}
-
-#[test]
-fn reserved_ports_listen_port_missing_is_safe() {
-    let cfg = serde_json::to_vec(&serde_json::json!({
-        "inbounds": [{"type": "vless"}, {"type": "tuic", "listen_port": 8443}]
-    }))
-    .unwrap();
-    assert!(validate_config_excludes_ports(&cfg, &[443]).is_ok());
-}
-
-#[test]
-fn reserved_ports_listen_port_non_u16_skipped() {
-    let cfg = serde_json::to_vec(&serde_json::json!({
-        "inbounds": [{"listen_port": 999_999}, {"listen_port": 443}]
-    }))
-    .unwrap();
-    let err = validate_config_excludes_ports(&cfg, &[443]).expect_err("443 collides");
-    assert!(err.to_string().contains("443"));
+fn reserved_ports_validation_matrix() {
+    let cases = [
+        (
+            "empty reserved list is noop",
+            cfg_with_inbound_ports(&[443, 8443]),
+            vec![],
+            None,
+        ),
+        (
+            "disjoint reserved ports pass",
+            cfg_with_inbound_ports(&[8443, 2083]),
+            vec![443],
+            None,
+        ),
+        (
+            "intersection blocks",
+            cfg_with_inbound_ports(&[443, 8443]),
+            vec![443],
+            Some("443"),
+        ),
+        (
+            "multiple collisions listed",
+            cfg_with_inbound_ports(&[443, 2053, 2096, 8443]),
+            vec![443, 2053, 2096],
+            Some("[443, 2053, 2096]"),
+        ),
+        (
+            "malformed config fails closed",
+            b"not-json".to_vec(),
+            vec![443],
+            Some("parse"),
+        ),
+        (
+            "no inbounds array is safe",
+            serde_json::to_vec(&serde_json::json!({"outbounds": []})).unwrap(),
+            vec![443],
+            None,
+        ),
+        (
+            "listen_port missing is safe",
+            serde_json::to_vec(&serde_json::json!({
+                "inbounds": [{"type": "vless"}, {"type": "tuic", "listen_port": 8443}]
+            }))
+            .unwrap(),
+            vec![443],
+            None,
+        ),
+        (
+            "listen_port non-u16 skipped",
+            serde_json::to_vec(&serde_json::json!({
+                "inbounds": [{"listen_port": 999_999}, {"listen_port": 443}]
+            }))
+            .unwrap(),
+            vec![443],
+            Some("443"),
+        ),
+    ];
+    for (name, cfg, reserved, expected_error) in cases {
+        match expected_error {
+            None => assert!(
+                validate_config_excludes_ports(&cfg, &reserved).is_ok(),
+                "{name}"
+            ),
+            Some(needle) => {
+                let err = validate_config_excludes_ports(&cfg, &reserved).expect_err(name);
+                let msg = err.to_string();
+                assert!(msg.contains(needle), "{name}: {msg}");
+            }
+        }
+    }
 }
 
 #[test]

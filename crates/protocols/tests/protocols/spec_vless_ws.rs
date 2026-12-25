@@ -47,23 +47,19 @@ fn secrets() -> HashMap<String, String> {
 }
 
 #[test]
-fn id_is_vless_ws() {
-    assert_eq!(VlessWs::new().id(), ProtocolId("vless-ws".into()));
-}
-
-#[test]
-fn listen_ports_is_empty() {
-    assert!(VlessWs::new().listen_ports().is_empty());
-}
-
-#[test]
-fn dpi_risk_is_strong() {
-    assert_eq!(VlessWs::new().dpi_risk(), DpiRisk::Strong);
-}
-
-#[test]
-fn appears_in_sing_box_sub_is_true() {
-    assert!(VlessWs::new().appears_in_sing_box_sub());
+fn vless_ws_metadata_contract() {
+    let p = VlessWs::new();
+    assert_eq!(p.id(), ProtocolId("vless-ws".into()), "protocol id");
+    assert!(
+        p.listen_ports().is_empty(),
+        "vless-ws has no static listen port; got {:?}",
+        p.listen_ports()
+    );
+    assert_eq!(p.dpi_risk(), DpiRisk::Strong, "dpi_risk");
+    assert!(
+        p.appears_in_sing_box_sub(),
+        "vless-ws must appear in sing-box subscriptions"
+    );
 }
 
 #[test]
@@ -255,6 +251,27 @@ fn share_link_is_byte_exact() {
          &sni={DOMAIN}&host={DOMAIN}&path=%2F{PATH_SECRET}&fp=chrome#alice"
     );
     assert_eq!(link, expected);
+
+    // A short UUID and a configured ACME address must not change the encoding.
+    let legacy_srv = Server {
+        id: ServerId("de".into()),
+        address: "198.51.100.93".into(),
+        ssh_port: 2222,
+        kernels: vec![],
+        ..srv()
+    };
+    let mut legacy_sec = secrets();
+    legacy_sec.insert("vlessws.acme_email".into(), "admin@ninitux.top".into());
+    legacy_sec.insert("vlessws.domain".into(), "de.ninitux.top".into());
+    legacy_sec.insert("vlessws.path".into(), "Ab3x9Zq2Kp7Lm".into());
+    let legacy_ctx = RenderCtx::new(&legacy_srv, &legacy_sec);
+    let mut legacy_user = user("alice");
+    legacy_user.uuid = "u-1".into();
+    let legacy_link = VlessWs::new()
+        .share_link(&legacy_ctx, &legacy_user)
+        .unwrap();
+    let legacy_expected = "vless://u-1@de.ninitux.top:8443?encryption=none&type=ws&security=tls&sni=de.ninitux.top&host=de.ninitux.top&path=%2FAb3x9Zq2Kp7Lm&fp=chrome#alice";
+    assert_eq!(legacy_link, legacy_expected, "legacy fixture byte exact");
 }
 
 #[test]
@@ -316,10 +333,16 @@ fn envelope_client_and_link_reference_the_same_path_secret() {
     let p = VlessWs::new();
 
     let env = p.server_inbound(&ctx, &[user("alice")]).unwrap();
+    let env_empty = p.server_inbound(&ctx, &[]).unwrap();
     let cfg = p.client_config(&ctx, &user("alice")).unwrap();
     let link = p.share_link(&ctx, &user("alice")).unwrap();
 
     assert_eq!(env["path"].as_str(), Some("/ZxQ_99"));
+    assert_eq!(
+        env_empty["path"].as_str(),
+        Some("/ZxQ_99"),
+        "empty user list must still render the shared path"
+    );
     assert_eq!(cfg["transport"]["path"].as_str(), Some("/ZxQ_99"));
     assert!(link.contains("path=%2FZxQ_99"), "got {link}");
 }

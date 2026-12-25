@@ -39,17 +39,10 @@ fn ctx_with<'a>(server: &'a Server, secrets: &'a HashMap<String, String>) -> Ren
 }
 
 #[test]
-fn tr1_id_is_trojan() {
-    assert_eq!(Trojan::new().id(), ProtocolId("trojan".into()));
-}
+fn tr1_tr2_metadata_constants_and_inbound_shape() {
+    assert_eq!(Trojan::new().id(), ProtocolId("trojan".into()), "id");
+    assert_eq!(TROJAN_PORT, 8643, "literal TROJAN_PORT");
 
-#[test]
-fn tr1_port_constant_is_8643() {
-    assert_eq!(TROJAN_PORT, 8643);
-}
-
-#[test]
-fn tr2_server_inbound_shape() {
     let s = srv();
     let secrets = HashMap::new();
     let ctx = ctx_with(&s, &secrets);
@@ -68,41 +61,37 @@ fn tr2_server_inbound_shape() {
 }
 
 #[test]
-fn tr2_uses_default_cert_paths_when_secrets_absent() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let v = Trojan::new()
-        .server_inbound(&ctx, &[user("alice", Some("pw"))])
-        .unwrap();
-    assert_eq!(
-        v.pointer("/tls/certificate_path").and_then(Value::as_str),
-        Some("/etc/sing-box/cert.pem")
-    );
-    assert_eq!(
-        v.pointer("/tls/key_path").and_then(Value::as_str),
-        Some("/etc/sing-box/key.pem")
-    );
-}
-
-#[test]
-fn tr2_overrides_cert_paths_via_tuic_secrets() {
-    let s = srv();
-    let mut secrets = HashMap::new();
-    secrets.insert("tuic.cert_path".into(), "/srv/c.pem".into());
-    secrets.insert("tuic.key_path".into(), "/srv/k.pem".into());
-    let ctx = ctx_with(&s, &secrets);
-    let v = Trojan::new()
-        .server_inbound(&ctx, &[user("alice", Some("pw"))])
-        .unwrap();
-    assert_eq!(
-        v.pointer("/tls/certificate_path").and_then(Value::as_str),
-        Some("/srv/c.pem")
-    );
-    assert_eq!(
-        v.pointer("/tls/key_path").and_then(Value::as_str),
-        Some("/srv/k.pem")
-    );
+fn tr2_cert_paths_table() {
+    let cases = [
+        (None, "/etc/sing-box/cert.pem", "/etc/sing-box/key.pem"),
+        (
+            Some(("/srv/c.pem", "/srv/k.pem")),
+            "/srv/c.pem",
+            "/srv/k.pem",
+        ),
+    ];
+    for (cert_override, expected_cert, expected_key) in cases {
+        let s = srv();
+        let mut secrets = HashMap::new();
+        if let Some((cert_path, key_path)) = cert_override {
+            secrets.insert("tuic.cert_path".into(), cert_path.into());
+            secrets.insert("tuic.key_path".into(), key_path.into());
+        }
+        let ctx = ctx_with(&s, &secrets);
+        let v = Trojan::new()
+            .server_inbound(&ctx, &[user("alice", Some("pw"))])
+            .unwrap();
+        assert_eq!(
+            v.pointer("/tls/certificate_path").and_then(Value::as_str),
+            Some(expected_cert),
+            "certificate_path for {cert_override:?}"
+        );
+        assert_eq!(
+            v.pointer("/tls/key_path").and_then(Value::as_str),
+            Some(expected_key),
+            "key_path for {cert_override:?}"
+        );
+    }
 }
 
 #[test]

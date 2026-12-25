@@ -61,19 +61,36 @@ fn server_secrets() -> HashMap<String, String> {
     s
 }
 
-#[test]
-fn wg_id_is_wireguard() {
-    assert_eq!(WireGuard::new().id(), ProtocolId("wireguard".into()));
+fn legacy_server() -> Server {
+    Server {
+        id: ServerId("vps1".into()),
+        address: "198.51.100.42".into(),
+        kernels: vec![KernelId("sing-box".into())],
+        ..srv()
+    }
+}
+
+fn legacy_secrets() -> HashMap<String, String> {
+    HashMap::from([(
+        "wireguard.server_public_key".into(),
+        "Qhh7nQwL+0fH3iZ8VAEcvVNlEMU8r9SiH3LzAh6Kj3o=".into(),
+    )])
+}
+
+fn legacy_user(name: &str) -> User {
+    User {
+        uuid: "11111111-1111-1111-1111-111111111111".into(),
+        wireguard_private: Some("0000000000000000000000000000000000000000000=".into()),
+        sub_token: Some("st".into()),
+        ..user(name, Some(PUBKEY_A))
+    }
 }
 
 #[test]
-fn wg_constants_match_spec() {
+fn wg_metadata_constants_and_envelope() {
+    assert_eq!(WireGuard::new().id(), ProtocolId("wireguard".into()));
     assert_eq!(WIREGUARD_PORT, 51820);
     assert!(CLIENT_PRIVKEY_PLACEHOLDER.contains("PASTE"));
-}
-
-#[test]
-fn wg_server_inbound_envelope_top_level_keys() {
     let s = srv();
     let secrets = server_secrets();
     let ctx = RenderCtx::new(&s, &secrets);
@@ -389,52 +406,67 @@ fn wg_share_link_byte_stable_across_runs() {
 
 #[test]
 fn wg_client_config_peer_derived_address_by_index() {
-    let s = srv();
-    let secrets = server_secrets();
-    let u1 = user("alice", Some(PUBKEY_A));
-    let u2 = user("bob", Some(PUBKEY_B));
-    let u3 = user("charlie", Some(PUBKEY_A));
-    let peers = vec![u1.clone(), u2.clone(), u3.clone()];
-    let ctx = RenderCtx::with_peers(&s, &secrets, &peers);
-    let p = WireGuard::new();
-
-    let cfg1 = p.client_config(&ctx, &u1).unwrap();
-    assert_eq!(
-        cfg1.pointer("/interface/address_cidr")
-            .and_then(Value::as_str),
-        Some("10.66.0.2/32")
-    );
-
-    let cfg2 = p.client_config(&ctx, &u2).unwrap();
-    assert_eq!(
-        cfg2.pointer("/interface/address_cidr")
-            .and_then(Value::as_str),
-        Some("10.66.0.3/32")
-    );
-
-    let cfg3 = p.client_config(&ctx, &u3).unwrap();
-    assert_eq!(
-        cfg3.pointer("/interface/address_cidr")
-            .and_then(Value::as_str),
-        Some("10.66.0.4/32")
-    );
+    for (server, secrets, users) in [
+        (
+            srv(),
+            server_secrets(),
+            [
+                user("alice", Some(PUBKEY_A)),
+                user("bob", Some(PUBKEY_B)),
+                user("charlie", Some(PUBKEY_A)),
+            ],
+        ),
+        // Peers with the same public key still have distinct IDs.
+        (
+            legacy_server(),
+            legacy_secrets(),
+            ["alex", "brian", "clara"].map(legacy_user),
+        ),
+    ] {
+        let peers = users.clone();
+        let ctx = RenderCtx::with_peers(&server, &secrets, &peers);
+        for (user, expected) in users
+            .iter()
+            .zip(["10.66.0.2/32", "10.66.0.3/32", "10.66.0.4/32"])
+        {
+            let cfg = WireGuard::new().client_config(&ctx, user).unwrap();
+            assert_eq!(
+                cfg.pointer("/interface/address_cidr")
+                    .and_then(Value::as_str),
+                Some(expected),
+                "peer {}",
+                user.id.0
+            );
+        }
+    }
 }
 
 #[test]
 fn wg_client_config_missing_user_from_peers_returns_render_error() {
-    let s = srv();
-    let secrets = server_secrets();
-    let u1 = user("alice", Some(PUBKEY_A));
-    let u_unknown = user("stranger", Some(PUBKEY_B));
-    let peers = [u1];
-    let ctx = RenderCtx::with_peers(&s, &secrets, &peers);
-    let err = WireGuard::new()
-        .client_config(&ctx, &u_unknown)
-        .unwrap_err();
-    assert!(
-        matches!(err, vpnctl_core::CoreError::Render(_)),
-        "expected CoreError::Render when user is missing from non-empty peers, got {err:?}"
-    );
+    for (server, secrets, peer, stranger) in [
+        (
+            srv(),
+            server_secrets(),
+            user("alice", Some(PUBKEY_A)),
+            user("stranger", Some(PUBKEY_B)),
+        ),
+        // A matching public key alone must not grant access.
+        (
+            legacy_server(),
+            legacy_secrets(),
+            legacy_user("alex"),
+            legacy_user("stranger"),
+        ),
+    ] {
+        let peers = [peer];
+        let ctx = RenderCtx::with_peers(&server, &secrets, &peers);
+        let err = WireGuard::new().client_config(&ctx, &stranger).unwrap_err();
+        assert!(
+            matches!(err, vpnctl_core::CoreError::Render(_)),
+            "expected CoreError::Render for missing user on {}, got {err:?}",
+            server.id.0
+        );
+    }
 }
 
 #[test]

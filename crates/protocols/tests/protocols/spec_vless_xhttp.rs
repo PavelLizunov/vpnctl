@@ -58,23 +58,19 @@ fn missing_secret_key(err: &CoreError) -> Option<&str> {
 }
 
 #[test]
-fn id_is_vless_plus_xhttp() {
-    assert_eq!(VlessXhttp::new().id(), ProtocolId("vless+xhttp".into()));
-}
-
-#[test]
-fn listen_ports_is_tcp_9443() {
-    assert_eq!(VlessXhttp::new().listen_ports(), &[("tcp", 9443)]);
-}
-
-#[test]
-fn port_constant_is_9443() {
-    assert_eq!(VLESS_XHTTP_PORT, 9443);
-}
-
-#[test]
-fn dpi_risk_is_strong() {
-    assert_eq!(VlessXhttp::new().dpi_risk(), DpiRisk::Strong);
+fn vless_xhttp_metadata_and_constants() {
+    assert_eq!(
+        VlessXhttp::new().id(),
+        ProtocolId("vless+xhttp".into()),
+        "protocol id"
+    );
+    assert_eq!(
+        VlessXhttp::new().listen_ports(),
+        &[("tcp", 9443)],
+        "listen_ports"
+    );
+    assert_eq!(VLESS_XHTTP_PORT, 9443, "literal VLESS_XHTTP_PORT");
+    assert_eq!(VlessXhttp::new().dpi_risk(), DpiRisk::Strong, "dpi_risk");
 }
 
 #[test]
@@ -189,33 +185,19 @@ fn server_inbound_zero_users_yields_empty_clients_array_not_null_or_error() {
 }
 
 #[test]
-fn server_inbound_missing_private_key_is_missing_secret_error() {
+fn server_inbound_missing_required_secrets_table() {
     let s = srv();
-    let mut sec = secrets();
-    sec.remove("vless.private_key");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new().server_inbound(&ctx, &[]).unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vless.private_key"));
-}
-
-#[test]
-fn server_inbound_missing_short_id_is_missing_secret_error() {
-    let s = srv();
-    let mut sec = secrets();
-    sec.remove("vless.short_id");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new().server_inbound(&ctx, &[]).unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vless.short_id"));
-}
-
-#[test]
-fn server_inbound_missing_path_secret_is_missing_secret_error() {
-    let s = srv();
-    let mut sec = secrets();
-    sec.remove("vlessxhttp.path");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new().server_inbound(&ctx, &[]).unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vlessxhttp.path"));
+    for key in ["vless.private_key", "vless.short_id", "vlessxhttp.path"] {
+        let mut sec = secrets();
+        sec.remove(key);
+        let ctx = RenderCtx::new(&s, &sec);
+        let err = VlessXhttp::new().server_inbound(&ctx, &[]).unwrap_err();
+        assert_eq!(
+            missing_secret_key(&err),
+            Some(key),
+            "server_inbound missing {key}: {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -343,39 +325,21 @@ fn client_config_happy_path_full_shape() {
 }
 
 #[test]
-fn client_config_missing_public_key_is_missing_secret_error() {
+fn client_config_missing_required_secrets_table() {
     let s = srv();
-    let mut sec = secrets();
-    sec.remove("vless.public_key");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new()
-        .client_config(&ctx, &user("alice"))
-        .unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vless.public_key"));
-}
-
-#[test]
-fn client_config_missing_short_id_is_missing_secret_error() {
-    let s = srv();
-    let mut sec = secrets();
-    sec.remove("vless.short_id");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new()
-        .client_config(&ctx, &user("alice"))
-        .unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vless.short_id"));
-}
-
-#[test]
-fn client_config_missing_path_secret_is_missing_secret_error() {
-    let s = srv();
-    let mut sec = secrets();
-    sec.remove("vlessxhttp.path");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new()
-        .client_config(&ctx, &user("alice"))
-        .unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vlessxhttp.path"));
+    for key in ["vless.public_key", "vless.short_id", "vlessxhttp.path"] {
+        let mut sec = secrets();
+        sec.remove(key);
+        let ctx = RenderCtx::new(&s, &sec);
+        let err = VlessXhttp::new()
+            .client_config(&ctx, &user("alice"))
+            .unwrap_err();
+        assert_eq!(
+            missing_secret_key(&err),
+            Some(key),
+            "client_config missing {key}: {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -519,25 +483,19 @@ fn share_link_sni_and_mode_overridden_by_secrets() {
 }
 
 #[test]
-fn share_link_missing_public_key_is_missing_secret_error() {
+fn share_link_missing_required_secrets_table() {
     let s = srv();
-    let mut sec = secrets();
-    sec.remove("vless.public_key");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new()
-        .share_link(&ctx, &user("alice"))
-        .unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vless.public_key"));
-}
-
-#[test]
-fn share_link_missing_path_secret_is_missing_secret_error() {
-    let s = srv();
-    let mut sec = secrets();
-    sec.remove("vlessxhttp.path");
-    let ctx = RenderCtx::new(&s, &sec);
-    let err = VlessXhttp::new()
-        .share_link(&ctx, &user("alice"))
-        .unwrap_err();
-    assert_eq!(missing_secret_key(&err), Some("vlessxhttp.path"));
+    for key in ["vless.public_key", "vlessxhttp.path"] {
+        let mut sec = secrets();
+        sec.remove(key);
+        let ctx = RenderCtx::new(&s, &sec);
+        let err = VlessXhttp::new()
+            .share_link(&ctx, &user("alice"))
+            .unwrap_err();
+        assert_eq!(
+            missing_secret_key(&err),
+            Some(key),
+            "share_link missing {key}: {err:?}"
+        );
+    }
 }
