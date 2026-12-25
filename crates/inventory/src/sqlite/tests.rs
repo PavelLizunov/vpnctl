@@ -3,7 +3,6 @@
 mod wg_addressing;
 
 use super::*;
-use serde_json::json;
 use tempfile::tempdir;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
 
