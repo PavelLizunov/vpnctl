@@ -63,7 +63,7 @@ fn a1_a2_metadata_constants_and_inbound_shape() {
 
 #[test]
 fn a2_server_inbound_cert_paths_table() {
-    let cases: [(Option<(&str, &str)>, &str, &str); 2] = [
+    let cases = [
         (None, "/etc/sing-box/cert.pem", "/etc/sing-box/key.pem"),
         (
             Some(("/srv/keys/anytls.crt", "/srv/keys/anytls.key")),

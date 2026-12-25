@@ -410,23 +410,25 @@ fn disabled_users_are_rejected() {
 #[test]
 fn share_link_is_url_safe_json_and_byte_stable() {
     let server = server();
-    let secrets = deployed_secrets();
-    let first = TurnRelay
-        .share_link(&RenderCtx::new(&server, &secrets), &user(false))
-        .unwrap();
-    let second = TurnRelay
-        .share_link(&RenderCtx::new(&server, &secrets), &user(false))
-        .unwrap();
-    assert_eq!(first, second);
-    let rest = first.strip_prefix("turnrelay://").unwrap();
-    let (payload, fragment) = rest.split_once('#').unwrap();
-    assert_eq!(fragment, "de%20TurnRelay%20~alice");
-    let profile: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
-    assert_eq!(profile["id"], "turnrelay-de");
-    assert_eq!(profile["provider"], "static");
-    assert_eq!(profile["server_type"], "exit");
-    assert_eq!(profile["server_fingerprint"], FINGERPRINT);
+    let repeated = "ab".repeat(32);
+    assert_ne!(FINGERPRINT, repeated.as_str());
+    for fingerprint in [FINGERPRINT, repeated.as_str()] {
+        let mut secrets = deployed_secrets();
+        secrets.insert("observed.turnrelay.cert_sha256".into(), fingerprint.into());
+        let ctx = RenderCtx::new(&server, &secrets);
+        let first = TurnRelay.share_link(&ctx, &user(false)).unwrap();
+        let second = TurnRelay.share_link(&ctx, &user(false)).unwrap();
+        assert_eq!(first, second);
+        let rest = first.strip_prefix("turnrelay://").unwrap();
+        let (payload, fragment) = rest.split_once('#').unwrap();
+        assert_eq!(fragment, "de%20TurnRelay%20~alice");
+        let profile: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert_eq!(profile["id"], "turnrelay-de");
+        assert_eq!(profile["provider"], "static");
+        assert_eq!(profile["server_type"], "exit");
+        assert_eq!(profile["server_fingerprint"], fingerprint);
+    }
 }
 
 #[test]
