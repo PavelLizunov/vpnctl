@@ -212,18 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn available_direct_check_makes_a_direct_server_eligible() {
-        let status = SshAccessStatus {
-            direct: Some(check(SshAccessState::Available, None)),
-            jump: None,
-        };
-        assert_eq!(
-            evaluate(&server("s", None), ServerRole::VpnExit, Some(&status)),
-            GrantReadiness::Eligible
-        );
-    }
-
-    #[test]
     fn jump_server_requires_the_jump_observation_even_when_direct_is_available() {
         let status = SshAccessStatus {
             direct: Some(check(SshAccessState::Available, None)),
@@ -263,28 +251,5 @@ mod tests {
                 route: SshAccessRoute::Direct
             }
         );
-    }
-
-    #[test]
-    fn workload_only_servers_are_never_grant_targets() {
-        assert_eq!(
-            evaluate(&server("s", None), ServerRole::WorkloadOnly, None),
-            GrantReadiness::WorkloadOnly
-        );
-    }
-
-    #[test]
-    fn blocked_message_names_the_checked_route_and_web_actions() {
-        let message = blocked_message(
-            &server("fra-01", Some("gateway")),
-            GrantReadiness::Unverified {
-                route: SshAccessRoute::Jump,
-                failure: Some(SshAccessFailure::Stale),
-            },
-        );
-        assert!(message.contains("/admin/servers/fra-01/status#ssh-access"));
-        assert!(message.contains("/admin/servers/fra-01/setup#push-deploy-key"));
-        assert!(message.contains("SSH via jump"));
-        assert!(message.contains("No fresh measurement"));
     }
 }

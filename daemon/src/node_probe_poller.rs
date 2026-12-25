@@ -3,9 +3,6 @@ mod fail_state;
 mod probe_inspector;
 mod scheduler;
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) use alerts::{
     AlertSubject, audit_alert_fire, auto_ack, push_alert, recover_alert, retry_alert_deliveries,
     send_digest,

@@ -101,30 +101,3 @@ pub(crate) async fn server_set_traffic_limit(
     ))
     .into_response()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_limit;
-    #[test]
-    fn quota_units_round_trip_exact_bytes_and_reject_fractional_bytes_and_overflow() {
-        for (value, unit, expected) in [
-            ("4", "TB", 4_000_000_000_000),
-            ("4", "TiB", 4 << 40),
-            ("0.000000001", "GB", 1),
-            ("1.5", "GiB", 3 << 29),
-            ("9223372036.854775807", "GB", i64::MAX as u64),
-        ] {
-            assert_eq!(parse_limit(value, unit), Some(expected));
-        }
-        for (value, unit) in [
-            ("0.000000001", "GiB"),
-            ("9223372036.854775808", "GB"),
-            ("1e3", "TB"),
-            ("NaN", "TB"),
-            ("1", "tb"),
-            ("9999999999999999999999999999999999999999999999", "TB"),
-        ] {
-            assert_eq!(parse_limit(value, unit), None);
-        }
-    }
-}

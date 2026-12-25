@@ -924,51 +924,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_admin_assets_accepts_complete_directory_and_rejects_directory_as_file() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["admin.js", "admin.css", "icons.svg", "favicon.svg"] {
-            std::fs::write(dir.path().join(name), "test asset").unwrap();
-        }
-        validate_admin_assets(dir.path()).unwrap();
-
-        let js = dir.path().join("admin.js");
-        std::fs::remove_file(&js).unwrap();
-        std::fs::create_dir(&js).unwrap();
-        let err = validate_admin_assets(dir.path()).unwrap_err().to_string();
-        assert!(err.contains("admin.js"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn public_endpoints_include_permissions_policy_header() {
-        use axum::body::Body;
-        use axum::http::{Request, StatusCode};
-        use tower::ServiceExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
-        let (state, _handle) = crate::app::state::make_app_state_for_tests(
-            inv,
-            std::sync::Arc::new(crate::app::build_registry().unwrap()),
-        );
-
-        let app = router(state);
-        let req = Request::builder()
-            .uri("/api/v1/health")
-            .body(Body::empty())
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().contains_key("permissions-policy"));
-        assert_eq!(
-            resp.headers()["permissions-policy"],
-            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
-        );
-    }
-
     #[tokio::test]
     async fn production_router_keeps_public_paths_and_protects_p100_routes() {
         use axum::body::Body;

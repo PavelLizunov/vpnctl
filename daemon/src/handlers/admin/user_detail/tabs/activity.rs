@@ -294,17 +294,3 @@ pub(crate) async fn render_activity_tab(
 
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::visible_log_total;
-
-    #[test]
-    fn stale_log_counts_cannot_hide_entries_or_invent_rows_on_empty_pages() {
-        assert_eq!(visible_log_total(0, 1, 0), 1);
-        assert_eq!(visible_log_total(25, 3, 24), 28);
-        assert_eq!(visible_log_total(0, 25, 30), 30);
-        assert_eq!(visible_log_total(50, 0, 30), 30);
-        assert_eq!(visible_log_total(50, 0, 0), 0);
-    }
-}

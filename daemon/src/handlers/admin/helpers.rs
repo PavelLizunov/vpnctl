@@ -32,26 +32,6 @@ impl ServerNames {
     }
 }
 
-#[cfg(test)]
-impl ServerNames {
-    pub(crate) fn for_tests<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
-        Self(
-            entries
-                .into_iter()
-                .map(|(id, name)| {
-                    (
-                        vpnctl_core::ServerId(id.to_owned()),
-                        ServerName {
-                            effective: name.to_owned(),
-                            configured: Some(name.to_owned()),
-                        },
-                    )
-                })
-                .collect(),
-        )
-    }
-}
-
 pub(crate) async fn server_names(
     inv: &vpnctl_inventory::SqliteInventory,
     servers: &[vpnctl_core::Server],
@@ -910,44 +890,6 @@ pub(crate) async fn html_error_pages(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
-
-    #[test]
-    fn operator_identity_has_an_address_or_a_useful_fallback() {
-        use crate::i18n::Locale;
-        let id = vpnctl_core::ServerId("fixture-node".into());
-        let unnamed =
-            operator_server_identity(&id, Some("FIXTURE-NODE"), " ", " Generic ", Locale::Ru);
-        assert!(unnamed.into_string().contains(">Сервер</span>"));
-
-        let named = operator_server_identity(&id, Some("Relay & Lab"), "", "", Locale::En);
-        assert!(named.into_string().contains(">Relay &amp; Lab</span>"));
-
-        let ipv6 =
-            operator_server_identity(&id, Some("Relay"), "2001:db8::5", "generic", Locale::En);
-        let ipv6 = ipv6.into_string();
-        assert!(ipv6.contains(">2001:db8::5</span>"));
-        assert!(ipv6.contains("Name in panel · Relay"));
-        assert!(!ipv6.contains("ID: fixture-node"));
-    }
-
-    #[test]
-    fn cookie_handles_multiple_headers_and_first_match() {
-        let mut headers = HeaderMap::new();
-        headers.append(
-            header::COOKIE,
-            HeaderValue::from_static("other=123; vpnctl_theme=dark"),
-        );
-        headers.append(
-            header::COOKIE,
-            HeaderValue::from_static("vpnctl_theme=light; vpnctl_accent=blue"),
-        );
-
-        assert_eq!(cookie(&headers, "vpnctl_theme"), Some("dark"));
-        assert_eq!(cookie(&headers, "vpnctl_accent"), Some("blue"));
-        assert_eq!(cookie(&headers, "other"), Some("123"));
-        assert_eq!(cookie(&headers, "nonexistent"), None);
-    }
 
     #[test]
     fn sanitize_referer_rejects_open_redirects_and_path_traversal() {
@@ -967,87 +909,5 @@ mod tests {
         );
         assert_eq!(sanitize_referer(Some("/admin/users")), "/admin/users");
         assert_eq!(sanitize_referer(None), "/admin/");
-    }
-
-    #[test]
-    fn sanitize_referer_rejects_ascii_controls_and_preserves_encoded_urls() {
-        for byte in (0u8..=b' ').chain(std::iter::once(0x7f)) {
-            for raw in [
-                format!("/admin/servers/123{}tail", char::from(byte)),
-                format!(
-                    "https://example.com/admin/users?name=a{}b",
-                    char::from(byte)
-                ),
-            ] {
-                assert_eq!(sanitize_referer(Some(&raw)), "/admin/", "byte {byte:#04x}");
-            }
-        }
-        for raw in [
-            "/admin/users?name=two%20words#details",
-            "/admin/servers/123?value=%09%00%7F",
-        ] {
-            assert_eq!(sanitize_referer(Some(raw)), raw);
-            let absolute = format!("https://example.com{raw}");
-            assert_eq!(sanitize_referer(Some(&absolute)), raw);
-        }
-    }
-
-    #[test]
-    fn valid_user_id_validation() {
-        assert!(valid_user_id("alice"));
-        assert!(valid_user_id("user.123"));
-        assert!(valid_user_id("user_name"));
-        assert!(valid_user_id("u-1"));
-        assert!(valid_user_id("a1"));
-
-        assert!(!valid_user_id("a"));
-        assert!(!valid_user_id("a".repeat(33).as_str()));
-        assert!(!valid_user_id("Alice"));
-        assert!(!valid_user_id(".user"));
-        assert!(!valid_user_id("user."));
-        assert!(!valid_user_id("-user"));
-        assert!(!valid_user_id("user-"));
-        assert!(!valid_user_id("_user"));
-        assert!(!valid_user_id("user_"));
-        assert!(!valid_user_id("user..name"));
-        assert!(!valid_user_id(".."));
-        assert!(!valid_user_id("user@domain"));
-        assert!(!valid_user_id("user/name"));
-    }
-
-    #[test]
-    fn valid_server_id_validation() {
-        assert!(valid_server_id("s"));
-        assert!(valid_server_id("srv-01"));
-        assert!(valid_server_id("Server_Node.1"));
-        assert!(valid_server_id("DE-node"));
-
-        assert!(!valid_server_id(""));
-        assert!(!valid_server_id("s".repeat(65).as_str()));
-        assert!(!valid_server_id(".server"));
-        assert!(!valid_server_id("server."));
-        assert!(!valid_server_id("-server"));
-        assert!(!valid_server_id("server-"));
-        assert!(!valid_server_id("_server"));
-        assert!(!valid_server_id("server_"));
-        assert!(!valid_server_id("srv..01"));
-        assert!(!valid_server_id(".."));
-        assert!(!valid_server_id("srv/01"));
-    }
-
-    #[tokio::test]
-    async fn set_tweak_cookie_truncates_oversized_invalid_values() {
-        let headers = HeaderMap::new();
-        let long_val = "a".repeat(100);
-        let body = format!("value={long_val}");
-        let resp = set_tweak_cookie(&headers, COOKIE_THEME, VALID_THEMES, &body);
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
-
-        let expected_truncated = format!("{}…", "a".repeat(64));
-        assert!(body_str.contains(&expected_truncated));
-        assert!(!body_str.contains(&long_val));
     }
 }

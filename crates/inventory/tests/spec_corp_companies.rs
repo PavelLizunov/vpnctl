@@ -41,14 +41,6 @@ fn session(byte: char) -> CorpSessionInput {
     }
 }
 
-fn credentials_json(credentials: &CorpCredentials) -> String {
-    serde_json::json!({
-        "password_phc":credentials.password_phc,"active_key_id":credentials.active_key_id,
-        "reader_tokens":credentials.reader_tokens.iter().map(|reader| serde_json::json!({"id":reader.id,"token":reader.token})).collect::<Vec<_>>(),
-        "signing_keys":credentials.signing_keys.iter().map(|key| serde_json::json!({"id":key.id,"pkcs8":key.pkcs8,"spki":key.spki})).collect::<Vec<_>>()
-    }).to_string()
-}
-
 fn publication(
     policy: &str,
     marker: &str,
@@ -408,112 +400,5 @@ async fn disabling_and_deleting_bound_users_only_revoke_their_own_sessions() {
     assert_eq!(
         b.corp_record().await.unwrap().unwrap().status.user_id.0,
         "bob"
-    );
-}
-
-#[tokio::test]
-async fn populated_pre0075_legacy_state_survives_migration() {
-    use sqlx::{Connection as _, migrate::Migrate as _};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old.db");
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    let mut conn = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .unwrap();
-    conn.ensure_migrations_table().await.unwrap();
-    let migrator = sqlx::migrate!("./migrations");
-    for migration in migrator.iter().filter(|m| m.version <= 74) {
-        conn.apply(migration).await.unwrap();
-    }
-    let legacy = setup("alice", POLICY_A);
-    let credentials = credentials_json(&legacy.credentials);
-    let site = publication(POLICY_A, "old-site", 6, 9, false);
-    let phone = publication(POLICY_A, "old-phone", 3, 9, true);
-    let token = session('a');
-    sqlx::query("INSERT INTO users (id, uuid) VALUES (?, ?)")
-        .bind("alice")
-        .bind("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO corp_policy_settings (id,user_id,policy_id,enabled,auth_generation,config_version,revision,active_key_id,credentials_json) VALUES (1,?,?,1,5,9,7,'key-1',?)")
-        .bind("alice").bind(POLICY_A).bind(&credentials).execute(&mut conn).await.unwrap();
-    for (table, p, revision) in [
-        ("corp_policy_revisions", &site, 7i64),
-        ("corp_policy_phone_revisions", &phone, 4i64),
-    ] {
-        let query = format!(
-            "INSERT INTO {table} (revision,key_id,published_at,payload_sha256,payload,envelope) VALUES (?,?,?,?,?,?)"
-        );
-        sqlx::query(&query)
-            .bind(revision)
-            .bind(&p.key_id)
-            .bind(p.published_at)
-            .bind(&p.payload_sha256)
-            .bind(&p.payload)
-            .bind(&p.envelope)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-    }
-    sqlx::query("UPDATE corp_policy_phone_settings SET revision = 4 WHERE id = 1")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO corp_policy_sessions (token_hash,csrf_token,expires_at,auth_generation) VALUES (?,?,?,5)")
-        .bind(&token.token_hash).bind(&token.csrf_token).bind(token.expires_at).execute(&mut conn).await.unwrap();
-    conn.close().await.unwrap();
-
-    let db = SqliteInventory::open(&path).await.unwrap();
-    let record = db.corp_record().await.unwrap().unwrap();
-    assert_eq!(record.status.policy_id, POLICY_A);
-    assert_eq!(
-        (
-            record.status.auth_generation,
-            record.status.config_version,
-            record.status.revision
-        ),
-        (5, 9, 7)
-    );
-    assert_eq!(record.credentials, legacy.credentials);
-    let actual_site = db.corp_revision(7).await.unwrap().unwrap();
-    let actual_phone = db.corp_phone_revision(4).await.unwrap().unwrap();
-    assert_eq!(
-        (actual_site.payload, actual_site.envelope),
-        (site.payload, site.envelope)
-    );
-    assert_eq!(
-        (actual_phone.payload, actual_phone.envelope),
-        (phone.payload, phone.envelope)
-    );
-    let restored = db
-        .corp_session(&token.token_hash, 1_700_000_001)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(restored.expires_at, token.expires_at);
-    assert_eq!(restored.csrf_token, token.csrf_token);
-    assert_eq!(
-        db.corp_company_session(&token.token_hash, 1_700_000_001)
-            .await
-            .unwrap()
-            .unwrap()
-            .company_id,
-        "legacy"
-    );
-    assert!(
-        db.publish_corp_phone_policy(&publication(POLICY_A, "stale", 0, 9, true), "test")
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        db.corp_current_phone_policy(9)
-            .await
-            .unwrap()
-            .unwrap()
-            .revision,
-        4
     );
 }

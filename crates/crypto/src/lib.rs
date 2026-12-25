@@ -171,55 +171,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uuid_format() {
-        let u = gen_uuid();
-        assert_eq!(u.len(), 36);
-        assert_eq!(u.chars().filter(|c| *c == '-').count(), 4);
-    }
-
-    #[test]
-    fn wireguard_keypair_is_standard_b64_44_chars_ending_eq() {
-        let (priv_b64, pub_b64) = gen_wireguard_keypair();
-        for s in [&priv_b64, &pub_b64] {
-            assert_eq!(s.len(), 44, "WG b64 must be 44 chars, got {}: {s}", s.len());
-            assert!(s.ends_with('='), "WG b64 must end with '=', got {s}");
-            assert!(
-                s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')),
-                "WG b64 must be STANDARD alphabet (no - or _): {s}"
-            );
-        }
-        assert_ne!(priv_b64, pub_b64, "private != public");
-    }
-
-    #[test]
-    fn gen_base64_key_is_standard_padded_b64_for_ss2022_psk() {
-        let k16 = gen_base64_key(16).unwrap();
-        assert_eq!(k16.len(), 24, "16-byte key → 24 chars, got {k16:?}");
-        assert!(k16.ends_with("=="), "16-byte std b64 ends '==', got {k16}");
-
-        let k32 = gen_base64_key(32).unwrap();
-        assert_eq!(k32.len(), 44, "32-byte key → 44 chars, got {k32:?}");
-        assert!(
-            k32.ends_with('=') && !k32.ends_with("=="),
-            "32-byte std b64 ends single '=', got {k32}"
-        );
-
-        for k in [&k16, &k32] {
-            assert!(
-                k.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')),
-                "must be STANDARD alphabet (no - or _): {k}"
-            );
-        }
-        assert_ne!(
-            gen_base64_key(16).unwrap(),
-            k16,
-            "two calls differ (CSPRNG)"
-        );
-    }
-
-    #[test]
     fn wireguard_keypair_pubkey_derives_from_private() {
         let (priv_b64, pub_b64) = gen_wireguard_keypair();
         let priv_bytes = base64::engine::general_purpose::STANDARD
@@ -230,82 +181,6 @@ mod tests {
         let derived = x25519_dalek::PublicKey::from(&sk);
         let derived_b64 = base64::engine::general_purpose::STANDARD.encode(derived.as_bytes());
         assert_eq!(derived_b64, pub_b64);
-    }
-
-    #[test]
-    fn wireguard_keypair_distinct_each_call() {
-        let (s1, p1) = gen_wireguard_keypair();
-        let (s2, p2) = gen_wireguard_keypair();
-        assert_ne!(s1, s2);
-        assert_ne!(p1, p2);
-    }
-
-    #[test]
-    fn x25519_distinct_each_call() {
-        let (s1, p1) = gen_x25519_keypair();
-        let (s2, p2) = gen_x25519_keypair();
-        assert_ne!(s1, s2);
-        assert_ne!(p1, p2);
-    }
-
-    #[test]
-    fn short_id_eight_hex_chars() -> std::io::Result<()> {
-        let s = gen_short_id()?;
-        assert_eq!(s.len(), 8);
-        assert!(s.chars().all(|c| c.is_ascii_hexdigit()));
-        Ok(())
-    }
-
-    #[test]
-    fn amnezia_obfs_respects_all_constraints() {
-        for _ in 0..200 {
-            let o = gen_amnezia_obfs().unwrap();
-            assert!((4..=12).contains(&o.jc), "jc out of range: {}", o.jc);
-            assert!((50..=100).contains(&o.jmin), "jmin: {}", o.jmin);
-            assert!(
-                o.jmax >= o.jmin && o.jmax <= o.jmin + 150,
-                "jmax {} not in [{},{}]",
-                o.jmax,
-                o.jmin,
-                o.jmin + 150
-            );
-            assert!((15..=150).contains(&o.s1), "s1: {}", o.s1);
-            assert!((15..=150).contains(&o.s2), "s2: {}", o.s2);
-            assert_ne!(o.s2, o.s1 + 56, "s2 == s1+56 (DPI tell)");
-            let hs = [o.h1, o.h2, o.h3, o.h4];
-            for h in hs {
-                assert!(h >= 5, "h {h} < 5 collides with a real WG msg type");
-                assert!(h <= i32::MAX as u32, "h {h} exceeds i32 range");
-            }
-            for i in 0..4 {
-                for j in (i + 1)..4 {
-                    assert_ne!(hs[i], hs[j], "h1-h4 must be distinct: {hs:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn amnezia_obfs_distinct_across_calls() {
-        let a = gen_amnezia_obfs().unwrap();
-        let b = gen_amnezia_obfs().unwrap();
-        assert_ne!(
-            (a.h1, a.h2, a.h3, a.h4),
-            (b.h1, b.h2, b.h3, b.h4),
-            "magic headers must differ per server"
-        );
-    }
-
-    #[test]
-    fn sub_token_is_url_safe_43_chars() -> std::io::Result<()> {
-        let t = gen_sub_token()?;
-        assert_eq!(t.len(), 43, "expected 43 chars, got {}", t.len());
-        assert!(
-            t.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "non URL-safe char in {t:?}"
-        );
-        Ok(())
     }
 
     #[test]

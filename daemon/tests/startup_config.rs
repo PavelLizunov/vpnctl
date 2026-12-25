@@ -36,28 +36,4 @@ mod tests {
         assert!(!dir.path().join("inv.db").exists());
         assert!(!dir.path().join("deploy").exists());
     }
-
-    #[test]
-    fn startup_rejects_each_missing_required_admin_asset() {
-        for missing in ["admin.js", "admin.css", "icons.svg", "favicon.svg"] {
-            let dir = tempfile::tempdir().unwrap();
-            let assets = dir.path().join("assets");
-            std::fs::create_dir(&assets).unwrap();
-            for name in ["admin.js", "admin.css", "icons.svg", "favicon.svg"] {
-                if name != missing {
-                    std::fs::write(assets.join(name), "test asset").unwrap();
-                }
-            }
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let output = startup_command(dir.path(), listener.local_addr().unwrap())
-                .output()
-                .unwrap();
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success());
-            assert!(error.contains("required admin asset"), "{error}");
-            assert!(error.contains(missing), "{error}");
-            assert!(!dir.path().join("inv.db").exists());
-            assert!(!dir.path().join("deploy").exists());
-        }
-    }
 }

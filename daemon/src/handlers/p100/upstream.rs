@@ -860,28 +860,6 @@ impl P100 {
         }
     }
 
-    pub(crate) fn follow_active_for_tests(urls: &[&str]) -> Arc<Self> {
-        let upstreams = urls
-            .iter()
-            .map(|url| Upstream::new(url, None))
-            .collect::<anyhow::Result<Vec<_>>>();
-        match upstreams {
-            Ok(upstreams) => Self::new(upstreams, None, Timeouts::default()),
-            Err(_) => Self::disabled(),
-        }
-    }
-
-    /// Occupy the local admission slot without touching the upstream.
-    #[allow(dead_code)]
-    pub(crate) async fn hold_admission_for_tests(&self) -> Admission {
-        loop {
-            if let Ok(admission) = self.reserve(1) {
-                return admission;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
     #[allow(dead_code)]
     pub(crate) fn active_streams_for_tests(&self) -> usize {
         self.active.load(Ordering::Relaxed)

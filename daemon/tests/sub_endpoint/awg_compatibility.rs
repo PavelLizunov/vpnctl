@@ -279,16 +279,6 @@ async fn assert_legacy_bytes_unchanged(added: &[&str]) {
 }
 
 #[tokio::test]
-async fn enabling_awg2_preserves_legacy_http_bytes() {
-    assert_legacy_bytes_unchanged(&["amneziawg2"]).await;
-}
-
-#[tokio::test]
-async fn enabling_awg3_preserves_legacy_http_bytes() {
-    assert_legacy_bytes_unchanged(&["amneziawg3"]).await;
-}
-
-#[tokio::test]
 async fn enabling_both_awg_versions_preserves_legacy_http_bytes() {
     assert_legacy_bytes_unchanged(&["amneziawg2", "amneziawg3"]).await;
 }

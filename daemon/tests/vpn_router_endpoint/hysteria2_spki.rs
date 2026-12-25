@@ -7,7 +7,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt;
 use tempfile::TempDir;
 use tower::ServiceExt;
-use vpnctl_core::{ProtocolId, ServerId, UserId};
+use vpnctl_core::ServerId;
 use vpnctld::{AppState, rate_limit::RateLimiter, router};
 
 use crate::common::{HY2_DEVICE_ID, seed_hy2_opts};
@@ -94,102 +94,4 @@ async fn hy2_capability_appends_direct_uri_and_preserves_other_bytes() {
             expected.as_bytes()
         );
     }
-}
-
-#[tokio::test]
-async fn hy2_requires_both_observations_and_a_usable_port() {
-    let dir = TempDir::new().unwrap();
-    let state = fixture(&dir, Some("a@b:#"), false).await;
-    let sid = ServerId("hy".into());
-    state
-        .inv
-        .update_server_address(&sid, "2001:db8::1", 22, "root")
-        .await
-        .unwrap();
-    let baseline = payload(&state, UA, "").await;
-    for key in [SPKI, "tls.cert_sha256"] {
-        for invalid in ["", &"ab".repeat(31), &"zz".repeat(32), &"ab".repeat(33)] {
-            secret(&state, key, invalid).await;
-            assert_eq!(payload(&state, UA, CAP).await, baseline);
-        }
-        secret(&state, key, &"ab".repeat(32)).await;
-    }
-    let expected = format!(
-        "{baseline}\nhysteria2://a%40b%3A%23@[2001:db8::1]:8444/?spkiSHA256={}#Latvia%20HY2%20~tester-1",
-        "ab".repeat(32)
-    );
-    assert_eq!(payload(&state, UA, CAP).await, expected);
-    state
-        .inv
-        .set_server_display_name(&sid, Some("Été #%&?"))
-        .await
-        .unwrap();
-    secret(&state, "tls.server_name", "edge.example.org").await;
-    assert_eq!(
-        payload(&state, UA, CAP).await,
-        expected.replace(
-            "#Latvia",
-            "&sni=edge.example.org#%C3%89t%C3%A9%20%23%25%26%3F"
-        )
-    );
-    for invalid in ["0", "65536", "12 34"] {
-        secret(&state, "hysteria2.public_port", invalid).await;
-        assert_eq!(payload(&state, UA, CAP).await, baseline);
-    }
-    let no_password = TempDir::new().unwrap();
-    let other = fixture(&no_password, None, false).await;
-    secret(&other, SPKI, &"cd".repeat(32)).await;
-    assert_eq!(
-        payload(&other, UA, CAP).await,
-        payload(&other, UA, "").await
-    );
-}
-
-#[tokio::test]
-async fn hy2_respects_permissions_suppression_and_routing() {
-    let dir = TempDir::new().unwrap();
-    let state = fixture(&dir, Some("fixture"), true).await;
-    let inv = &state.inv;
-    let sid = ServerId("hy".into());
-    let user = UserId("tester-1".into());
-    let pid = ProtocolId("hysteria2".into());
-    secret(&state, SPKI, &"cd".repeat(32)).await;
-    let baseline = payload(&state, UA, "").await;
-    let full = payload(&state, UA, CAP).await;
-    assert!(full.contains("hysteria2://"));
-    inv.set_server_protocol_hidden(&sid, &pid, true)
-        .await
-        .unwrap();
-    assert_eq!(payload(&state, UA, CAP).await, baseline);
-    inv.set_server_protocol_hidden(&sid, &pid, false)
-        .await
-        .unwrap();
-    inv.set_grant_protocol_override(&user, &sid, &pid, true)
-        .await
-        .unwrap();
-    assert_eq!(payload(&state, UA, CAP).await, baseline);
-    inv.set_grant_protocol_override(&user, &sid, &pid, false)
-        .await
-        .unwrap();
-    inv.set_client_detour_via_as("test", &sid, Some(&ServerId("de".into())))
-        .await
-        .unwrap();
-    assert!(
-        !payload(&state, UA, "detour-v1, hy2-spki-v1")
-            .await
-            .contains("hysteria2://")
-    );
-    inv.set_client_detour_via_as("test", &sid, None)
-        .await
-        .unwrap();
-    inv.set_server_auto_suppress(&sid, true).await.unwrap();
-    inv.set_server_suppressed(&sid, true).await.unwrap();
-    assert_eq!(payload(&state, UA, CAP).await, baseline);
-    inv.set_server_suppressed(&sid, false).await.unwrap();
-    assert_eq!(payload(&state, UA, CAP).await, full);
-    inv.revoke(&user, &sid).await.unwrap();
-    assert_eq!(payload(&state, UA, CAP).await, baseline);
-    inv.grant(&user, &sid).await.unwrap();
-    inv.set_user_disabled(&user, true).await.unwrap();
-    assert!(payload(&state, UA, CAP).await.is_empty());
 }

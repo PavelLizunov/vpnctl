@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use tempfile::TempDir;
 use vpnctl_core::{KernelId, Server, ServerId, User, UserId};
-use vpnctl_inventory::{SqliteInventory, VpnStatsDelta};
+use vpnctl_inventory::SqliteInventory;
 
 pub(crate) fn db_path(dir: &TempDir) -> PathBuf {
     dir.path().join("inventory.db")
@@ -55,14 +55,5 @@ pub(crate) fn user(id: &str) -> User {
         sub_token: None,
         vpn_router_device_id: None,
         disabled: false,
-    }
-}
-
-pub(crate) fn ud(uid: Option<&str>, up: u64, down: u64, conns: u32) -> VpnStatsDelta {
-    VpnStatsDelta {
-        user_id: uid.map(|s| UserId(s.to_string())),
-        upload_bytes: up,
-        download_bytes: down,
-        active_connections: conns,
     }
 }

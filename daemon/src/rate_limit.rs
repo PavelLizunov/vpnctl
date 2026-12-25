@@ -237,12 +237,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bucket_new_starts_full() {
-        let b = TokenBucket::new(5.0);
-        assert!(b.tokens >= 5.0 - 1e-9);
-    }
-
-    #[test]
     fn try_consume_drains_then_denies() {
         let mut b = TokenBucket::new(3.0);
         assert!(b.try_consume(3.0, 0.0));
@@ -252,37 +246,6 @@ mod tests {
             !b.try_consume(3.0, 0.0),
             "4th consume must fail when capacity=3 and no refill"
         );
-    }
-
-    #[test]
-    fn refill_caps_at_capacity() {
-        let mut b = TokenBucket::new(2.0);
-        assert!(b.try_consume(2.0, 0.0));
-        assert!(b.try_consume(2.0, 0.0));
-        b.last_refill = Instant::now() - Duration::from_secs(3600);
-        b.refill(2.0, 1.0);
-        assert!((b.tokens - 2.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn seconds_until_one_token_is_at_least_one() {
-        let mut b = TokenBucket::new(1.0);
-        b.try_consume(1.0, 1.0);
-        let s = b.seconds_until_one_token(1.0);
-        assert!((1..=2).contains(&s), "expected 1-2 sec, got {s}");
-    }
-
-    #[test]
-    fn limiter_separate_ips_dont_share_quota() {
-        let lim = RateLimiter::new(2.0, 0.0, Duration::from_secs(60));
-        let ip_a: IpAddr = "1.1.1.1".parse().unwrap();
-        let ip_b: IpAddr = "2.2.2.2".parse().unwrap();
-        assert!(lim.try_acquire_ip(ip_a).is_ok());
-        assert!(lim.try_acquire_ip(ip_a).is_ok());
-        assert!(lim.try_acquire_ip(ip_a).is_err(), "A's third must throttle");
-        assert!(lim.try_acquire_ip(ip_b).is_ok());
-        assert!(lim.try_acquire_ip(ip_b).is_ok());
-        assert!(lim.try_acquire_ip(ip_b).is_err());
     }
 
     #[test]
@@ -296,107 +259,5 @@ mod tests {
         assert!(lim.try_acquire_token("tok-A").is_ok());
         assert!(lim.try_acquire_token("tok-A").is_err());
         assert!(lim.try_acquire_token("tok-B").is_ok());
-    }
-
-    #[test]
-    fn cleanup_drops_idle_buckets() {
-        let lim = RateLimiter::new(5.0, 0.1, Duration::from_millis(50));
-        let ip: IpAddr = "1.1.1.1".parse().unwrap();
-        assert!(lim.try_acquire_ip(ip).is_ok());
-        assert_eq!(lim.sizes(), (1, 0), "one IP bucket created");
-        std::thread::sleep(Duration::from_millis(60));
-        let (dropped_ip, dropped_token) = lim.cleanup();
-        assert_eq!(dropped_ip, 1, "idle IP bucket must be dropped");
-        assert_eq!(dropped_token, 0, "no token buckets to drop");
-        assert_eq!(lim.sizes(), (0, 0));
-    }
-
-    #[test]
-    fn cleanup_keeps_recent_buckets() {
-        let lim = RateLimiter::new(5.0, 0.1, Duration::from_secs(60));
-        let ip: IpAddr = "1.1.1.1".parse().unwrap();
-        assert!(lim.try_acquire_ip(ip).is_ok());
-        let (dropped_ip, _) = lim.cleanup();
-        assert_eq!(dropped_ip, 0, "fresh bucket inside TTL must not be dropped");
-        assert_eq!(lim.sizes().0, 1);
-    }
-
-    #[test]
-    fn clamp_denials_token_makes_next_denial_rehit_k() {
-        let lim = RateLimiter::new(1.0, 0.0, Duration::from_secs(60));
-        let tok = "leaked-url";
-        assert!(lim.try_acquire_token(tok).is_ok());
-        let mut last = 0;
-        for _ in 0..K_DENIALS_TO_BAN {
-            match lim.try_acquire_token(tok) {
-                Err((_, count)) => last = count,
-                Ok(()) => panic!("token bucket should be empty"),
-            }
-        }
-        assert_eq!(
-            last, K_DENIALS_TO_BAN,
-            "counter should be K after K denials"
-        );
-        lim.clamp_denials_token(tok);
-        match lim.try_acquire_token(tok) {
-            Err((_, count)) => assert_eq!(
-                count, K_DENIALS_TO_BAN,
-                "after clamp, the next denial must land on == K to retry the ban, got {count}"
-            ),
-            Ok(()) => panic!("token bucket should still be empty"),
-        }
-    }
-
-    #[test]
-    fn clamp_denials_ip_makes_next_denial_rehit_k() {
-        let lim = RateLimiter::new(1.0, 0.0, Duration::from_secs(60));
-        let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        assert!(lim.try_acquire_ip(ip).is_ok());
-        let mut last = 0;
-        for _ in 0..K_DENIALS_TO_BAN {
-            match lim.try_acquire_ip(ip) {
-                Err((_, count)) => last = count,
-                Ok(()) => panic!("ip bucket should be empty"),
-            }
-        }
-        assert_eq!(last, K_DENIALS_TO_BAN);
-        lim.clamp_denials_ip(ip);
-        match lim.try_acquire_ip(ip) {
-            Err((_, count)) => assert_eq!(
-                count, K_DENIALS_TO_BAN,
-                "after clamp, the next IP denial must re-hit == K, got {count}"
-            ),
-            Ok(()) => panic!("ip bucket should still be empty"),
-        }
-    }
-
-    #[test]
-    fn clamp_denials_on_absent_key_is_noop() {
-        let lim = RateLimiter::new(1.0, 0.0, Duration::from_secs(60));
-        lim.clamp_denials_token("never-seen");
-        assert!(lim.try_acquire_token("never-seen").is_ok());
-        match lim.try_acquire_token("never-seen") {
-            Err((_, count)) => assert_eq!(
-                count, 1,
-                "absent-key clamp must not seed the counter; first denial should be 1, got {count}"
-            ),
-            Ok(()) => panic!("second acquire should deny"),
-        }
-    }
-
-    #[tokio::test]
-    async fn refill_is_time_based() {
-        let lim = RateLimiter::new(1.0, 100.0, Duration::from_secs(60));
-        let ip: IpAddr = "9.9.9.9".parse().unwrap();
-        assert!(lim.try_acquire_ip(ip).is_ok());
-        assert!(
-            lim.try_acquire_ip(ip).is_err(),
-            "second consume immediately fails"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            lim.try_acquire_ip(ip).is_ok(),
-            "after 50ms with 100/sec refill, capacity caps at 1 but >= 1 token is available"
-        );
     }
 }

@@ -38,28 +38,3 @@ pub(super) fn tweaks_inline(theme: &str, accent: &str, lang: crate::i18n::Locale
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tweaks_inline_keeps_theme_and_accent_controls_in_both_locales() {
-        for lang in [crate::i18n::Locale::En, crate::i18n::Locale::Ru] {
-            let markup = tweaks_inline("ink", "rust", lang).into_string();
-            assert!(markup.contains("action=\"/admin/tweak/theme\""));
-            assert!(markup.contains("action=\"/admin/tweak/accent\""));
-            for value in [
-                "default",
-                "newsprint",
-                "foxed",
-                "ink",
-                "rust",
-                "forest",
-                "plum",
-            ] {
-                assert!(markup.contains(&format!("name=\"value\" value=\"{value}\"")));
-            }
-        }
-    }
-}

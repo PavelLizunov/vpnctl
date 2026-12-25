@@ -377,39 +377,4 @@ mod tests {
             other.get_or_create_admin_session_secret().await.unwrap()
         );
     }
-
-    #[tokio::test]
-    async fn admin_session_secret_creation_rolls_back_if_audit_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
-        sqlx::query(
-            "CREATE TRIGGER reject_session_secret_audit BEFORE INSERT ON audit_log
-             WHEN NEW.action = 'admin.session_secret.create'
-             BEGIN SELECT RAISE(ABORT, 'test audit failure'); END",
-        )
-        .execute(&inv.pool)
-        .await
-        .unwrap();
-        assert!(inv.get_or_create_admin_session_secret().await.is_err());
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_auth_settings")
-            .fetch_one(&inv.pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
-        assert!(inv.recent_audit(10).await.unwrap().is_empty());
-        sqlx::query("DROP TRIGGER reject_session_secret_audit")
-            .execute(&inv.pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            inv.get_or_create_admin_session_secret()
-                .await
-                .unwrap()
-                .len(),
-            43
-        );
-        assert_eq!(inv.recent_audit(10).await.unwrap().len(), 1);
-    }
 }

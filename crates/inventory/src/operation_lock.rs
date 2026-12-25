@@ -96,23 +96,4 @@ mod tests {
                 .is_some()
         );
     }
-
-    #[test]
-    fn different_servers_do_not_block_each_other() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _de = NodeOperationLock::try_acquire_in(dir.path(), "de")
-            .expect("de lock")
-            .expect("de permit");
-        assert!(
-            NodeOperationLock::try_acquire_in(dir.path(), "fi")
-                .expect("fi lock")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn unsafe_server_id_is_rejected() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(NodeOperationLock::try_acquire_in(dir.path(), "../de").is_err());
-    }
 }

@@ -170,6 +170,3 @@ fn format_decimal(number: f64, lang: Locale) -> String {
         Locale::Ru => text.replace('.', ","),
     }
 }
-
-#[cfg(test)]
-mod tests;

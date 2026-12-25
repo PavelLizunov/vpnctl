@@ -20,5 +20,5 @@
 
 ## 2026-10-25 - Error-page back link and grant-route ID validation are settled
 **Vulnerability:** The HTML error page built its back link from `Referer` with its own parser instead of `sanitize_referer`; several PRs proposed format validation of user/server IDs on grant, revoke and access-CSV routes.
-**Learning:** The error page now uses `sanitize_referer` (test: `admin_form_error_back_link_rejects_traversal_referer`). ID format checks on those routes add nothing: every handler looks the ID up in the inventory and answers 404 for an unknown one, and `valid_user_id` / `valid_server_id` are creation-time rules for the web form only, so applying them to existing routes would lock out IDs created by the CLI, migration or Boosty paths.
+**Learning:** The error page now uses `sanitize_referer` (test: `sanitize_referer_rejects_open_redirects_and_path_traversal`). ID format checks on those routes add nothing: every handler looks the ID up in the inventory and answers 404 for an unknown one, and `valid_user_id` / `valid_server_id` are creation-time rules for the web form only, so applying them to existing routes would lock out IDs created by the CLI, migration or Boosty paths.
 **Prevention:** Do not re-propose path-ID format validation on routes that resolve the ID through the inventory; propose it only with a reproducible wrong behaviour.

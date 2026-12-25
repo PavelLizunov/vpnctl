@@ -2,8 +2,8 @@
 
 ## 1. Intent & Invariants
 
-- What: every code change passes independent review before commit and
-  spec-derived tests before acceptance; CI is blocking after push. Agents are isolated:
+- What: every code change passes independent review before commit. Tests
+  follow the [Tests rule](../../AGENTS.md#tests); CI is blocking after push. Agents are isolated:
   they see only what is pasted into their prompt — brief them like a new
   colleague, never refer to "the discussion above".
 - Invariants:
@@ -24,14 +24,16 @@ Review and prepare the candidate before committing.
    logged, missing host-key verification, weak randomness; (4) duplication —
    for every new function ≥ 20 lines, grep the repo for near-duplicates, report
    HIGH if one exists (extract a shared helper, don't inline both); (5) test
-   coverage — new public function without an error-path test; (6) library
+   coverage — a failure that would harm people, money, data, privacy or
+   access, or stop the service, and that no existing test catches; (6) library
    misuse vs official russh/sqlx/tokio/clap patterns. Output: a single JSON
    array `[{severity, file, issue, fix}]`, ≤ 300 words. Do NOT comment on
    style/formatting, doc completeness, naming taste, or micro-optimisations.
-2. **test-writer-agent** (new public functions/APIs) — writes Rust tests from
+2. **test-writer-agent** (new public APIs that meet the
+   [Tests rule](../../AGENTS.md#tests)) — writes Rust tests from
    the spec alone: signatures + "must" rules + behavior contract; each test
-   gets fresh state/tempdir; names describe the spec rule; cover happy path,
-   one expected-failure path, one boundary edge per function; no "call and
+   gets fresh state/tempdir; names describe the spec rule; cover only the
+   serious failure; prove each test fails when the guard is broken; no "call and
    assert no panic" tests; `#[allow(clippy::unwrap_used, clippy::expect_used)]`
    on the test module only.
 3. **Validation** — run `cargo fmt --all` before committing. Push the task
@@ -63,7 +65,7 @@ GitHub Actions is the required PR gate. A draft PR can run build and test
 checks that have not run on a HomeLab worker.
 
 1. Work in a dedicated task branch and worktree. Complete independent review
-   and write any required spec-tests before committing code.
+   and write any spec-tests the Tests rule requires before committing code.
 2. Run `cargo fmt --all`, `cargo fmt --all -- --check`, `git diff --check`,
    generated-file checks, and gitleaks on the diff. These must pass locally.
    Record deferred build and test checks with their reasons.
@@ -93,7 +95,8 @@ wait.
 
 - [ ] Independent review ran for code and configuration changes. Critical and
       important findings were fixed.
-- [ ] Spec-tests written for new public APIs and run in-session.
+- [ ] Tests added only under the [Tests rule](../../AGENTS.md#tests), and shown
+      to fail when the protected behavior is broken.
 - [ ] The five canonical Cargo checks and applicable `just ci` checks pass on
       the exact candidate in GitHub Actions. Record HomeLab results when run.
 - [ ] After push, CI watched to completion; green before the next commit.

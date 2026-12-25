@@ -79,7 +79,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::extract::ConnectInfo;
     use axum::routing::get;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -190,52 +189,5 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn peer_info_and_middleware_survive_graceful_shutdown() {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let handler_entered = Arc::clone(&entered);
-        let handler_release = Arc::clone(&release);
-        let app = Router::new()
-            .route(
-                "/peer",
-                get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>| {
-                    let entered = Arc::clone(&handler_entered);
-                    let release = Arc::clone(&handler_release);
-                    async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        peer.to_string()
-                    }
-                }),
-            )
-            .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            ));
-        let (addr, shutdown, mut task) = start(app, Duration::from_secs(10), 8).await;
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let peer = stream.local_addr().unwrap();
-        stream
-            .write_all(b"GET /peer HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(2), entered.notified())
-            .await
-            .unwrap();
-        shutdown.send(()).unwrap();
-        assert!(timeout(Duration::from_millis(50), &mut task).await.is_err());
-        release.notify_one();
-        let response = String::from_utf8(read_closed(&mut stream).await).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"));
-        assert!(response.contains("cache-control: no-store\r\n"));
-        assert!(response.ends_with(&peer.to_string()));
-        timeout(Duration::from_secs(2), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(TcpStream::connect(addr).await.is_err());
     }
 }

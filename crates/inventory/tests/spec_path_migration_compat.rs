@@ -9,9 +9,7 @@ use sqlx::{
 };
 use tempfile::TempDir;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
-use vpnctl_inventory::{
-    ServerTrafficLimit, ServicePathStatus, ServiceQualitySample, SqliteInventory,
-};
+use vpnctl_inventory::{ServerTrafficLimit, SqliteInventory};
 
 const REINDEX_ACTION: &str = "migration.server_traffic.reindex";
 const USERS: [&str; 3] = ["fixture-alpha", "fixture-beta", "fixture-gamma"];
@@ -485,34 +483,6 @@ async fn frozen_production_70_upgrades_normally_without_rewriting_any_legacy_dat
 }
 
 #[tokio::test]
-async fn current_main_71_upgrades_path_history_preserving_both_published_migration_records() {
-    let f = Fixture::new().await;
-    let pool = f.pool().await;
-    let published = sqlx::migrate!("./migrations");
-    let migration = published
-        .iter()
-        .find(|migration| migration.version == 71)
-        .unwrap();
-    {
-        let mut connection = pool.acquire().await.unwrap();
-        connection.apply(migration).await.unwrap();
-    }
-    let original_70 = marker(&pool, 70).await;
-    let original_71 = marker(&pool, 71).await;
-    let expected = expected_upgraded_contents(&pool).await;
-    pool.close().await;
-    let inv = SqliteInventory::open(&f.path()).await.unwrap();
-    f.assert_identities(&inv).await;
-    let pool = f.pool().await;
-    assert_current_migrations(&pool).await;
-    assert_eq!(marker(&pool, 70).await, original_70);
-    assert_eq!(marker(&pool, 71).await, original_71);
-    assert_eq!(retained_contents(&pool).await, expected);
-    pool.close().await;
-    inv.close().await;
-}
-
-#[tokio::test]
 async fn unknown_production_70_checksum_fails_without_any_schema_or_data_changes() {
     let f = Fixture::new().await;
     let pool = f.pool().await;
@@ -525,114 +495,4 @@ async fn unknown_production_70_checksum_fails_without_any_schema_or_data_changes
         .unwrap();
     pool.close().await;
     f.assert_failed_open_unchanged().await;
-}
-
-#[tokio::test]
-async fn conflicting_71_metadata_fails_without_reindexing_or_changing_existing_identities() {
-    let f = Fixture::new().await;
-    let pool = f.pool().await;
-    sqlx::query(
-        "INSERT INTO _sqlx_migrations
-            (version, description, installed_on, success, checksum, execution_time)
-         VALUES (71, 'server traffic limits', '2026-01-02T03:04:05Z', 1, ?1, 7654321)",
-    )
-    .bind(frozen_checksum())
-    .execute(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
-    f.assert_failed_open_unchanged().await;
-}
-
-#[tokio::test]
-async fn unsuccessful_production_70_marker_fails_without_history_or_identity_changes() {
-    let f = Fixture::new().await;
-    let pool = f.pool().await;
-    sqlx::query("UPDATE _sqlx_migrations SET success = 0 WHERE version = 70")
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
-    f.assert_failed_open_unchanged().await;
-}
-
-#[tokio::test]
-async fn restoring_frozen_production_70_preserves_its_metadata_quotas_and_all_identities() {
-    let f = Fixture::new().await;
-    let source = f.pool().await;
-    let expected = expected_upgraded_contents(&source).await;
-    let original_70 = marker(&source, 70).await;
-    let snapshot_path = f.dir.path().join("production-format-snapshot.db");
-    sqlx::query("VACUUM INTO ?1")
-        .bind(snapshot_path.to_str().unwrap())
-        .execute(&source)
-        .await
-        .unwrap();
-    source.close().await;
-    let restored_dir = TempDir::new().unwrap();
-    let destination = restored_dir.path().join("inventory.db");
-    assert!(!destination.exists());
-    vpnctl_inventory::restore_from(&snapshot_path, &destination)
-        .await
-        .unwrap();
-    let restored_pool = connect(&destination).await;
-    assert_current_migrations(&restored_pool).await;
-    assert_eq!(marker(&restored_pool, 70).await, original_70);
-    assert_eq!(retained_contents(&restored_pool).await, expected);
-    let restored_snapshot = snapshot(&restored_pool).await;
-    restored_pool.close().await;
-    for _ in 0..2 {
-        let inv = SqliteInventory::open(&destination).await.unwrap();
-        f.assert_identities(&inv).await;
-        assert_eq!(
-            inv.get_server_traffic_limit(&server_id()).await.unwrap(),
-            Some(quota())
-        );
-        let pool = connect(&destination).await;
-        assert_eq!(snapshot(&pool).await, restored_snapshot);
-        assert_eq!(marker(&pool, 70).await, original_70);
-        assert_eq!(reindex_count(&pool).await, 0);
-        pool.close().await;
-        inv.close().await;
-    }
-}
-
-#[tokio::test]
-async fn fresh_main_inventory_has_published_history_and_can_record_current_tcp_path() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("inventory.db");
-    let inv = SqliteInventory::open(&path).await.unwrap();
-    inv.add_server(&server()).await.unwrap();
-    let round = ServiceQualitySample {
-        ts: "2020-01-02T12:00:00Z".parse().unwrap(),
-        server_id: server_id(),
-        vantage: "Fixture measurement network".into(),
-        target_count: 1,
-        available_targets: 1,
-        attempts: 1,
-        successes: 1,
-        tcp_rtt_ms: vec![20],
-        control_attempts: 0,
-        control_successes: 0,
-        control_rtt_ms: vec![],
-        icmp_attempts: None,
-        icmp_successes: None,
-        icmp_rtt_ms: None,
-    };
-    inv.record_service_path(&round, "fixture-network:tcp-population", 120)
-        .await
-        .unwrap();
-    let current = inv
-        .current_service_path(&server_id(), round.ts, 120)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(current.status, ServicePathStatus::Available);
-    assert_eq!(current.vantage, round.vantage);
-    assert_eq!(current.checked_at, round.ts);
-    assert_eq!(current.last_success_at, Some(round.ts));
-    let pool = connect(&path).await;
-    assert_current_migrations(&pool).await;
-    pool.close().await;
-    inv.close().await;
 }

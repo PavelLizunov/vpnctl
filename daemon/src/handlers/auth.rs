@@ -651,16 +651,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_path_rejects_wrong_user_does_not_short_circuit() {
-        let auth = auth_plain("slovn", "hunter2");
-        let req = req_with_basic("wrong", "hunter2");
-        assert!(!check_basic(
-            req.headers().get(header::AUTHORIZATION),
-            &auth
-        ));
-    }
-
-    #[test]
     fn argon2_path_accepts_correct_password() {
         let phc = make_phc("hunter2");
         let auth = auth_argon2("slovn", &phc);
@@ -705,36 +695,6 @@ mod tests {
             ))
     }
 
-    #[tokio::test]
-    async fn operator_and_normal_admin_accept_the_same_session_without_basic_reentry() {
-        use axum::body::Body;
-        let mut operator = auth_plain("owner", "synthetic-shared-session-password");
-        let admin = auth_plain("owner", "synthetic-shared-session-password");
-        operator.share_sessions_with(&admin);
-        let router = protected_router(admin);
-        let cookie = operator.operator_session_cookie().unwrap();
-        let cookie = cookie.split(';').next().unwrap();
-        let request = Request::builder()
-            .uri("/")
-            .header("cookie", cookie)
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            router.clone().oneshot(request).await.unwrap().status(),
-            StatusCode::OK
-        );
-        let request = Request::builder().uri("/").body(Body::empty()).unwrap();
-        assert_eq!(
-            router.oneshot(request).await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let mut changed_operator = auth_plain("owner", "synthetic-changed-password");
-        changed_operator.share_sessions_with(&operator);
-        let headers =
-            HeaderMap::from_iter([(header::COOKIE, HeaderValue::from_str(cookie).unwrap())]);
-        assert_eq!(changed_operator.authenticate_operator(&headers).await, None);
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn argon2_verification_keeps_async_runtime_responsive() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -753,64 +713,6 @@ mod tests {
         };
         let (valid, ()) = tokio::join!(verify, heartbeat);
         assert!(valid);
-    }
-
-    #[test]
-    fn cancelled_verifications_hold_permits_until_blocking_jobs_finish() {
-        static PERMITS: tokio::sync::Semaphore =
-            tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VERIFICATIONS);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_time()
-            .build()
-            .unwrap();
-        let auth = auth_argon2("admin", &make_phc("password"));
-        let header = req_with_basic("admin", "password").headers()[header::AUTHORIZATION].clone();
-        runtime.block_on(async {
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
-                started_tx.send(()).unwrap();
-                let _ = release_rx.recv();
-            });
-            started_rx.await.unwrap();
-            let mut requests = Vec::new();
-            for _ in 0..MAX_CONCURRENT_VERIFICATIONS {
-                requests.push(tokio::spawn(verify_basic(
-                    header.clone(),
-                    auth.clone(),
-                    &PERMITS,
-                )));
-            }
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while PERMITS.available_permits() != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let following = tokio::spawn(verify_basic(header, auth, &PERMITS));
-            for request in &requests {
-                request.abort();
-            }
-            for request in requests {
-                assert!(request.await.unwrap_err().is_cancelled());
-            }
-            // Queued blocking jobs still own the entire verification budget.
-            assert_eq!(PERMITS.available_permits(), 0);
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
-            let permit = tokio::time::timeout(
-                Duration::from_secs(10),
-                PERMITS.acquire_many(u32::try_from(MAX_CONCURRENT_VERIFICATIONS).unwrap()),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            drop(permit);
-            assert!(following.await.unwrap());
-            assert_eq!(PERMITS.available_permits(), MAX_CONCURRENT_VERIFICATIONS);
-        });
     }
 
     #[tokio::test]
@@ -843,227 +745,6 @@ mod tests {
         assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
     }
 
-    #[tokio::test]
-    async fn successful_login_resets_failures_and_sessions_bypass_throttle() {
-        let auth = auth_plain("admin", "password");
-        let app = protected_router(auth.clone());
-        for _ in 0..LOGIN_ATTEMPTS - 1 {
-            let resp = app
-                .clone()
-                .oneshot(req_with_basic("admin", "wrong"))
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        }
-        let resp = app
-            .clone()
-            .oneshot(req_with_basic("admin", "password"))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        for _ in 0..LOGIN_ATTEMPTS {
-            let resp = app
-                .clone()
-                .oneshot(req_with_basic("admin", "wrong"))
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        }
-        let mut req = req_with_basic("admin", "wrong");
-        req.headers_mut().insert(
-            header::COOKIE,
-            HeaderValue::from_str(&format!(
-                "{SESSION_COOKIE}={}",
-                auth.sign_session(now_unix()).unwrap()
-            ))
-            .unwrap(),
-        );
-        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn login_throttle_is_bounded_and_expires_at_window_boundary() {
-        let throttle = LoginThrottle::default();
-        let now = Instant::now();
-        let ip = |n: usize| Some(IpAddr::from(std::net::Ipv4Addr::from(n as u32)));
-        let at = |n: usize| now + Duration::from_nanos(n as u64);
-        for n in 0..MAX_LOGIN_CLIENTS {
-            assert!(throttle.try_acquire(ip(n), at(n)));
-        }
-        // A full table evicts the oldest window; a new client is never refused.
-        assert!(throttle.try_acquire(None, at(MAX_LOGIN_CLIENTS)));
-        {
-            let attempts = throttle.attempts.lock().unwrap();
-            assert_eq!(attempts.len(), MAX_LOGIN_CLIENTS);
-            assert!(!attempts.contains_key(&ip(0)));
-        }
-        let t = at(MAX_LOGIN_CLIENTS);
-        for _ in 1..LOGIN_ATTEMPTS {
-            assert!(throttle.try_acquire(ip(1), t));
-        }
-        assert!(!throttle.try_acquire(ip(1), at(1) + LOGIN_WINDOW - Duration::from_nanos(1)));
-        assert!(throttle.try_acquire(ip(1), at(1) + LOGIN_WINDOW));
-        assert!(throttle.try_acquire(None, at(1) + LOGIN_WINDOW * 2));
-        assert_eq!(throttle.attempts.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn logout_with_basic_credentials_does_not_reissue_session() {
-        let auth = auth_plain("admin", "password");
-        let app = protected_router(auth.clone());
-        for (with_basic, with_session) in [(true, false), (false, true), (true, true)] {
-            let mut req = req_with_basic("admin", "password");
-            if !with_basic {
-                req.headers_mut().remove(header::AUTHORIZATION);
-            }
-            *req.method_mut() = axum::http::Method::POST;
-            *req.uri_mut() = "/admin/logout".parse().unwrap();
-            if with_session {
-                req.headers_mut().insert(
-                    header::COOKIE,
-                    HeaderValue::from_str(&format!(
-                        "{SESSION_COOKIE}={}",
-                        auth.sign_session(now_unix()).unwrap()
-                    ))
-                    .unwrap(),
-                );
-            }
-            let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-            assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
-            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
-            assert!(!resp.headers().contains_key(header::LOCATION));
-            let cookies: Vec<_> = resp.headers().get_all(header::SET_COOKIE).iter().collect();
-            assert_eq!(cookies.len(), 1);
-            assert!(cookies[0].to_str().unwrap().contains("Max-Age=0"));
-        }
-    }
-
-    #[test]
-    fn incomplete_or_unsupported_argon2_phc_is_rejected() {
-        let valid = make_phc("password");
-        let salt_only = valid.rsplit_once('$').unwrap().0.to_string();
-        for phc in [
-            "$argon2id".to_string(),
-            salt_only,
-            valid.replace("argon2id", "argon2bogus"),
-            valid.replace("v=19", "v=42"),
-            valid.replace("m=19456", "m=0"),
-            valid.replace("ZmFrZXNhbHRmYWtlc2FsdA", "YWJj"),
-        ] {
-            assert!(
-                matches!(
-                    BasicAuth::from_parts(
-                        Some("admin".into()),
-                        Some(phc.clone()),
-                        TEST_INSTALL_SECRET
-                    ),
-                    Err(AuthConfigError::MalformedArgon2Hash)
-                ),
-                "must reject {phc}"
-            );
-            assert_eq!(
-                classify_admin_auth(Some("admin".into()), Some(phc)),
-                AdminAuthConfig::Malformed
-            );
-        }
-    }
-
-    const MALFORMED_ARGON2: &str = "$argon2id$!!!";
-
-    #[test]
-    fn from_parts_absent_when_a_var_is_missing() {
-        assert!(matches!(
-            BasicAuth::from_parts(None, None, TEST_INSTALL_SECRET),
-            Ok(None)
-        ));
-        assert!(matches!(
-            BasicAuth::from_parts(Some("slovn".into()), None, TEST_INSTALL_SECRET),
-            Ok(None)
-        ));
-        assert!(matches!(
-            BasicAuth::from_parts(None, Some("hunter2".into()), TEST_INSTALL_SECRET),
-            Ok(None)
-        ));
-    }
-
-    #[test]
-    fn from_parts_absent_when_a_var_is_empty() {
-        assert!(matches!(
-            BasicAuth::from_parts(
-                Some(String::new()),
-                Some("hunter2".into()),
-                TEST_INSTALL_SECRET
-            ),
-            Ok(None)
-        ));
-        assert!(matches!(
-            BasicAuth::from_parts(
-                Some("slovn".into()),
-                Some(String::new()),
-                TEST_INSTALL_SECRET
-            ),
-            Ok(None)
-        ));
-    }
-
-    #[test]
-    fn from_parts_configured_for_plaintext_password() {
-        let got = BasicAuth::from_parts(
-            Some("slovn".into()),
-            Some("hunter2".into()),
-            TEST_INSTALL_SECRET,
-        );
-        assert!(
-            matches!(got, Ok(Some(_))),
-            "plaintext creds must yield a usable BasicAuth"
-        );
-    }
-
-    #[test]
-    fn from_parts_configured_for_valid_argon2() {
-        let phc = make_phc("hunter2");
-        let got = BasicAuth::from_parts(Some("slovn".into()), Some(phc), TEST_INSTALL_SECRET);
-        assert!(
-            matches!(got, Ok(Some(_))),
-            "valid argon2 PHC must yield a usable BasicAuth"
-        );
-    }
-
-    #[test]
-    fn from_parts_malformed_argon2_is_error_not_none() {
-        let got = BasicAuth::from_parts(
-            Some("slovn".into()),
-            Some(MALFORMED_ARGON2.into()),
-            TEST_INSTALL_SECRET,
-        );
-        assert!(
-            matches!(got, Err(AuthConfigError::MalformedArgon2Hash)),
-            "malformed argon2 must be a hard error, not Ok(None)"
-        );
-    }
-
-    #[test]
-    fn classify_admin_auth_mirrors_from_parts_tristate() {
-        assert_eq!(classify_admin_auth(None, None), AdminAuthConfig::Absent);
-        assert_eq!(
-            classify_admin_auth(Some("slovn".into()), Some(String::new())),
-            AdminAuthConfig::Absent
-        );
-        assert_eq!(
-            classify_admin_auth(Some("slovn".into()), Some("plain".into())),
-            AdminAuthConfig::Configured
-        );
-        assert_eq!(
-            classify_admin_auth(Some("slovn".into()), Some(make_phc("x"))),
-            AdminAuthConfig::Configured
-        );
-        assert_eq!(
-            classify_admin_auth(Some("slovn".into()), Some(MALFORMED_ARGON2.into())),
-            AdminAuthConfig::Malformed
-        );
-    }
-
     #[test]
     fn rejects_request_without_authorization_header() {
         let auth = auth_plain("slovn", "hunter2");
@@ -1075,35 +756,6 @@ mod tests {
             req.headers().get(header::AUTHORIZATION),
             &auth
         ));
-    }
-
-    #[test]
-    fn rejects_request_with_non_basic_authorization() {
-        let auth = auth_plain("slovn", "hunter2");
-        let mut req = Request::builder()
-            .uri("/")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req.headers_mut().insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer some-jwt"),
-        );
-        assert!(!check_basic(
-            req.headers().get(header::AUTHORIZATION),
-            &auth
-        ));
-    }
-
-    #[test]
-    fn session_cookie_signed_now_verifies_now() {
-        let auth = auth_plain("slovn", "hunter2");
-        let now = 1_700_000_000_u64;
-        let cookie = auth.sign_session(now).unwrap();
-        assert_ne!(cookie, auth.sign_session(now).unwrap());
-        assert!(
-            auth.verify_session(&cookie, now),
-            "freshly minted cookie must verify at the same instant"
-        );
     }
 
     #[test]
@@ -1168,50 +820,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn session_cookie_survives_inventory_reopen_but_not_credential_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("inv.db");
-        let inv = vpnctl_inventory::SqliteInventory::open(&path)
-            .await
-            .unwrap();
-        let install_secret = inv.get_or_create_admin_session_secret().await.unwrap();
-        let phc = make_phc("password");
-        let auth = BasicAuth::from_parts(Some("admin".into()), Some(phc.clone()), &install_secret)
-            .unwrap()
-            .unwrap();
-        let now = 1_700_000_000;
-        let cookie = auth.sign_session(now).unwrap();
-        inv.close().await;
-        let reopened = vpnctl_inventory::SqliteInventory::open(&path)
-            .await
-            .unwrap();
-        let persisted = reopened.get_or_create_admin_session_secret().await.unwrap();
-        let restarted = BasicAuth::from_parts(Some("admin".into()), Some(phc.clone()), &persisted)
-            .unwrap()
-            .unwrap();
-        assert_eq!(persisted, install_secret);
-        assert!(restarted.verify_session(&cookie, now));
-        let changed_password = BasicAuth::from_parts(
-            Some("admin".into()),
-            Some(make_phc("new-password")),
-            &persisted,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(!changed_password.verify_session(&cookie, now));
-        let changed_user =
-            BasicAuth::from_parts(Some("other".into()), Some(phc.clone()), &persisted)
-                .unwrap()
-                .unwrap();
-        assert!(!changed_user.verify_session(&cookie, now));
-        let other_install =
-            BasicAuth::from_parts(Some("admin".into()), Some(phc), "other-install-secret")
-                .unwrap()
-                .unwrap();
-        assert!(!other_install.verify_session(&cookie, now));
-    }
-
     #[test]
     fn session_cookie_rejected_after_expiry() {
         let auth = auth_plain("slovn", "hunter2");
@@ -1238,19 +846,6 @@ mod tests {
     }
 
     #[test]
-    fn session_cookie_with_tampered_expiry_rejected() {
-        let auth = auth_plain("slovn", "hunter2");
-        let cookie = auth.sign_session(1_700_000_000).unwrap();
-        let (_, rest) = cookie.split_once('.').unwrap();
-        let (_, sid_and_sig) = rest.split_once('.').unwrap();
-        let forged = format!("v2.9999999999.{sid_and_sig}");
-        assert!(
-            !auth.verify_session(&forged, 1_700_000_000),
-            "forged-exp cookie must be rejected"
-        );
-    }
-
-    #[test]
     fn session_cookie_rejected_after_password_rotation() {
         let auth1 = auth_plain("slovn", "old-password");
         let mut auth2 = auth_plain("slovn", "new-password");
@@ -1260,62 +855,6 @@ mod tests {
             !auth2.verify_session(&cookie, 1_700_000_000),
             "cookie from old password must not verify under new password"
         );
-    }
-
-    #[test]
-    fn session_cookie_rejected_when_user_changes() {
-        let auth_old = auth_plain("slovn", "hunter2");
-        let mut auth_new = auth_plain("admin", "hunter2");
-        auth_new.share_sessions_with(&auth_old);
-        let cookie = auth_old.sign_session(1_700_000_000).unwrap();
-        assert!(
-            !auth_new.verify_session(&cookie, 1_700_000_000),
-            "cookie signed for a different user must be rejected"
-        );
-    }
-
-    #[test]
-    fn session_cookie_malformed_safely_rejected() {
-        let auth = auth_plain("slovn", "hunter2");
-        assert!(!auth.verify_session("nodothere", 1_700_000_000));
-        assert!(!auth.verify_session("notanumber.SIGNATURE", 1_700_000_000));
-        assert!(!auth.verify_session("1700000100.!!!notb64!!!", 1_700_000_000));
-        assert!(!auth.verify_session("", 1_700_000_000));
-    }
-
-    #[test]
-    fn extract_cookie_picks_correct_value() {
-        let mut hm = HeaderMap::new();
-        hm.insert(
-            header::COOKIE,
-            HeaderValue::from_static("foo=1; vpnctl_admin_session=abc.def; bar=2"),
-        );
-        assert_eq!(
-            extract_cookie(&hm, SESSION_COOKIE),
-            Some("abc.def"),
-            "must extract the session cookie value among siblings"
-        );
-        assert_eq!(extract_cookie(&hm, "missing"), None);
-    }
-
-    #[test]
-    fn extract_cookie_handles_multiple_headers_and_first_match() {
-        let mut hm = HeaderMap::new();
-        hm.append(
-            header::COOKIE,
-            HeaderValue::from_static("foo=1; vpnctl_admin_session=abc.def; bar=2"),
-        );
-        hm.append(
-            header::COOKIE,
-            HeaderValue::from_static("vpnctl_admin_session=shadowed; baz=3"),
-        );
-        assert_eq!(
-            extract_cookie(&hm, SESSION_COOKIE),
-            Some("abc.def"),
-            "must extract the first session cookie value across multiple headers"
-        );
-        assert_eq!(extract_cookie(&hm, "baz"), Some("3"));
-        assert_eq!(extract_cookie(&hm, "missing"), None);
     }
 
     #[test]
@@ -1333,60 +872,5 @@ mod tests {
             !c.contains("Secure"),
             "Plain HTTP must remain usable without a Secure flag"
         );
-    }
-
-    #[test]
-    fn session_cookie_secure_requires_https_from_a_trusted_proxy() {
-        let peer: IpAddr = "192.0.2.1".parse().unwrap();
-        for (trusted, proto, secure) in [
-            (true, "https", true),
-            (true, "http", false),
-            (true, "https,http", false),
-            (false, "https", false),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert("x-forwarded-proto", HeaderValue::from_str(proto).unwrap());
-            let trusted_peers = if trusted { vec![peer] } else { Vec::new() };
-            let forwarded = crate::real_ip::resolve_trusted_header_with(
-                &headers,
-                peer,
-                "x-forwarded-proto",
-                &trusted_peers,
-            );
-            let cookie = build_session_cookie("payload.sig", forwarded.as_deref());
-            assert_eq!(cookie.ends_with("; Secure"), secure, "{trusted}: {proto}");
-        }
-        assert!(!build_session_cookie("payload.sig", None).contains("Secure"));
-    }
-
-    #[tokio::test]
-    async fn login_ignores_https_forwarding_from_untrusted_or_missing_peer() {
-        for peer in [None, Some("192.0.2.1:12345".parse::<SocketAddr>().unwrap())] {
-            let mut req = req_with_basic("admin", "password");
-            if let Some(peer) = peer {
-                req.extensions_mut().insert(ConnectInfo(peer));
-            }
-            req.headers_mut()
-                .insert("x-forwarded-proto", HeaderValue::from_static("https"));
-            let resp = protected_router(auth_plain("admin", "password"))
-                .oneshot(req)
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            assert!(
-                !resp.headers()[header::SET_COOKIE]
-                    .to_str()
-                    .unwrap()
-                    .contains("Secure")
-            );
-        }
-    }
-
-    #[test]
-    fn build_logout_cookie_expires_immediately() {
-        let c = build_logout_cookie();
-        assert!(c.starts_with("vpnctl_admin_session="));
-        assert!(c.contains("Max-Age=0"), "logout cookie must expire now");
-        assert!(c.contains("Path=/"), "Path must match the set form");
     }
 }

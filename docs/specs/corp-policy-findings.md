@@ -105,9 +105,9 @@ wraps. This is synthetic CI evidence, not live client rollout or production proo
 Operator diff review disposition: one reviewer proposed reading more than 100
 history entries for signer retirement. Lead rejected that candidate against
 `sqlite/corp.rs:484-485`: each publication atomically prunes history to newest
-100; `corp_history` permits at most 100. Existing independent storage regression
-`history_keeps_newest_100_and_audit_failure_neither_advances_nor_prunes` pins this
-at 101 publications. The new operator code therefore reads all retained history.
+100; `corp_history` permits at most 100. An independent storage regression
+confirmed this at 101 publications; it was later removed with the test
+reduction. The new operator code therefore reads all retained history.
 The other reviewer confirmed the deleted-user setup ordering issue above; root
 corrects that ordering without changing the independent expected result.
 

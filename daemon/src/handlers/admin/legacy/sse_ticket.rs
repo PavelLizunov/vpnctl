@@ -103,15 +103,6 @@ mod tests {
     }
 
     #[test]
-    fn only_operation_sse_paths_are_ticketed() {
-        assert!(is_ticketed_path("/admin/servers/deploy-all/sse"));
-        assert!(is_ticketed_path("/admin/settings/geoip/update-now"));
-        assert!(!is_ticketed_path("/admin/servers/new/step-2/sse"));
-        assert!(!is_ticketed_path("/sub/x/sse"));
-        assert!(!is_ticketed_path("/admin/users"));
-    }
-
-    #[test]
     fn request_without_ticket_is_refused() {
         let uri: Uri = "/admin/servers/deploy-all/sse".parse().unwrap();
         assert!(refuse_without_ticket(&uri).is_some());

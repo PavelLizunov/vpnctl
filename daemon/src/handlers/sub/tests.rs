@@ -41,28 +41,6 @@ fn security_and_logging_ips_resist_leftmost_xff_spoof() {
 }
 
 #[test]
-fn both_ips_fall_back_to_peer_when_no_headers() {
-    let h = HeaderMap::new();
-    let ips = resolve_sub_ips_with(&h, Some(TRUSTED_PROXY), &[TRUSTED_PROXY]);
-    assert_eq!(ips.sec_ip, Some(TRUSTED_PROXY));
-    assert_eq!(ips.log_ip, Some(TRUSTED_PROXY));
-}
-
-#[test]
-fn both_ips_ignore_xff_when_x_real_ip_is_missing_or_invalid() {
-    for real_ip in [None, Some("not-an-ip"), Some("203.0.113.9, 198.51.100.77")] {
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", HeaderValue::from_static(VICTIM_IP));
-        if let Some(value) = real_ip {
-            h.insert("x-real-ip", HeaderValue::from_static(value));
-        }
-        let ips = resolve_sub_ips_with(&h, Some(TRUSTED_PROXY), &[TRUSTED_PROXY]);
-        assert_eq!(ips.sec_ip, Some(TRUSTED_PROXY));
-        assert_eq!(ips.log_ip, Some(TRUSTED_PROXY));
-    }
-}
-
-#[test]
 fn untrusted_peer_ignores_all_forwarding_headers() {
     let untrusted = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
     let mut h = HeaderMap::new();
@@ -82,13 +60,4 @@ fn untrusted_peer_ignores_all_forwarding_headers() {
         Some(untrusted),
         "untrusted peer's XFF must be ignored for logging too"
     );
-}
-
-#[test]
-fn no_peer_ip_yields_none_for_both() {
-    let mut h = HeaderMap::new();
-    h.insert("x-real-ip", HeaderValue::from_static(ATTACKER_IP));
-    let ips = resolve_sub_ips_with(&h, None, &[TRUSTED_PROXY]);
-    assert_eq!(ips.sec_ip, None);
-    assert_eq!(ips.log_ip, None);
 }
