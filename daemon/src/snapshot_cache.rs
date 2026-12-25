@@ -623,88 +623,74 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_by_destination_prefers_host_over_ip_and_sorts_by_total_bytes() {
-        let s = snap(vec![
-            conn("1.1.1.1", "8.8.8.8", "443", "youtube.com", "tcp", 100, 1000),
-            conn("1.1.1.1", "8.8.8.8", "443", "youtube.com", "tcp", 50, 500),
-            conn("1.1.1.1", "1.1.1.1", "53", "", "udp", 10, 20),
-        ]);
-        let top = aggregate_by_destination(&s, 10, &HashMap::new());
-        assert_eq!(top.len(), 2, "youtube.com:443 + 1.1.1.1:53");
-        assert_eq!(top[0].label, "youtube.com:443");
-        assert_eq!(top[0].conns, 2);
-        assert_eq!(top[0].upload, 150);
-        assert_eq!(top[0].download, 1500);
-        assert_eq!(top[1].label, "1.1.1.1:53");
-    }
-
-    #[test]
-    fn aggregate_by_destination_falls_back_to_ip_when_host_empty() {
-        let s = snap(vec![conn(
-            "1.1.1.1",
-            "172.217.16.142",
-            "443",
-            "",
-            "tcp",
-            10,
-            20,
-        )]);
-        let top = aggregate_by_destination(&s, 10, &HashMap::new());
-        assert_eq!(top[0].label, "172.217.16.142:443");
-    }
-
-    #[test]
-    fn aggregate_by_destination_uses_dns_ptr_cache_when_host_empty_and_cache_hit() {
-        let s = snap(vec![conn(
-            "1.1.1.1",
-            "35.217.1.178",
-            "50005",
-            "",
-            "udp",
-            100,
-            200,
-        )]);
-        let mut cache: HashMap<String, Option<String>> = HashMap::new();
-        cache.insert(
-            "35.217.1.178".to_string(),
-            Some("r3.googlevideo.com".to_string()),
-        );
-        let top = aggregate_by_destination(&s, 10, &cache);
-        assert_eq!(top.len(), 1);
-        assert_eq!(top[0].label, "r3.googlevideo.com:50005 (35.217.1.178)");
-    }
-
-    #[test]
-    fn aggregate_by_destination_skips_cache_when_negative_entry() {
-        let s = snap(vec![conn("1.1.1.1", "5.5.5.5", "443", "", "tcp", 10, 20)]);
-        let mut cache: HashMap<String, Option<String>> = HashMap::new();
-        cache.insert("5.5.5.5".to_string(), None);
-        let top = aggregate_by_destination(&s, 10, &cache);
-        assert_eq!(top[0].label, "5.5.5.5:443");
-    }
-
-    #[test]
-    fn aggregate_by_destination_uses_metadata_host_over_dns_cache() {
-        let s = snap(vec![conn(
-            "1.1.1.1",
-            "8.8.8.8",
-            "443",
-            "actually-sni.example.com",
-            "tcp",
-            10,
-            20,
-        )]);
-        let mut cache: HashMap<String, Option<String>> = HashMap::new();
-        cache.insert("8.8.8.8".to_string(), Some("dns.google".to_string()));
-        let top = aggregate_by_destination(&s, 10, &cache);
-        assert_eq!(top[0].label, "actually-sni.example.com:443");
-    }
-
-    #[test]
-    fn aggregate_by_destination_unknown_when_both_host_and_ip_empty() {
-        let s = snap(vec![conn("1.1.1.1", "", "", "", "tcp", 10, 20)]);
-        let top = aggregate_by_destination(&s, 10, &HashMap::new());
-        assert_eq!(top[0].label, "(unknown)");
+    fn aggregate_by_destination_table() {
+        let cases = [
+            (
+                vec![
+                    conn("1.1.1.1", "8.8.8.8", "443", "youtube.com", "tcp", 100, 1000),
+                    conn("1.1.1.1", "8.8.8.8", "443", "youtube.com", "tcp", 50, 500),
+                    conn("1.1.1.1", "1.1.1.1", "53", "", "udp", 10, 20),
+                ],
+                vec![],
+                vec![
+                    ("youtube.com:443", 2_u32, 150_u64, 1500_u64),
+                    ("1.1.1.1:53", 1, 10, 20),
+                ],
+            ),
+            (
+                vec![conn("1.1.1.1", "172.217.16.142", "443", "", "tcp", 10, 20)],
+                vec![],
+                vec![("172.217.16.142:443", 1, 10, 20)],
+            ),
+            (
+                vec![conn(
+                    "1.1.1.1",
+                    "35.217.1.178",
+                    "50005",
+                    "",
+                    "udp",
+                    100,
+                    200,
+                )],
+                vec![("35.217.1.178", Some("r3.googlevideo.com"))],
+                vec![("r3.googlevideo.com:50005 (35.217.1.178)", 1, 100, 200)],
+            ),
+            (
+                vec![conn("1.1.1.1", "5.5.5.5", "443", "", "tcp", 10, 20)],
+                vec![("5.5.5.5", None)],
+                vec![("5.5.5.5:443", 1, 10, 20)],
+            ),
+            (
+                vec![conn(
+                    "1.1.1.1",
+                    "8.8.8.8",
+                    "443",
+                    "actually-sni.example.com",
+                    "tcp",
+                    10,
+                    20,
+                )],
+                vec![("8.8.8.8", Some("dns.google"))],
+                vec![("actually-sni.example.com:443", 1, 10, 20)],
+            ),
+            (
+                vec![conn("1.1.1.1", "", "", "", "tcp", 10, 20)],
+                vec![],
+                vec![("(unknown)", 1, 10, 20)],
+            ),
+        ];
+        for (i, (conns, entries, expected)) in cases.into_iter().enumerate() {
+            let cache: HashMap<String, Option<String>> = entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+                .collect();
+            let top = aggregate_by_destination(&snap(conns), 10, &cache);
+            let got: Vec<_> = top
+                .iter()
+                .map(|r| (r.label.as_str(), r.conns, r.upload, r.download))
+                .collect();
+            assert_eq!(got, expected, "aggregate_by_destination case {i}");
+        }
     }
 
     #[test]
