@@ -26,12 +26,11 @@ jobs:
       - name: Select a pinned test revision
         id: select
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
           REQUEST: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
           [[ "$REQUEST" =~ ^v5-proof\ (w2a|w2b|w2c|w3|w4|w5|w6a|w6b)\ ([0-9a-f]{40})\ ([0-9a-f]{40})$ ]]
-          [[ "$BASE" == "${BASH_REMATCH[3]}" ]]
+          echo "base=${BASH_REMATCH[3]}" >> "$GITHUB_OUTPUT"
           echo "wave=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           echo "sha=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
@@ -44,24 +43,26 @@ jobs:
           ref: test/v5-${{ steps.select.outputs.wave }}
           path: candidate
           persist-credentials: false
-      - name: Check the head and detach
-        working-directory: candidate
+      # The draft event can report the base from when it was opened.
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/heads/main
+          path: before
+          persist-credentials: false
+      - name: Check both live branch tips against the requested revisions and detach
         env:
+          BEFORE: ${{ steps.select.outputs.base }}
           REVISION: ${{ steps.select.outputs.sha }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$REVISION"
-          git checkout --detach "$REVISION"
-      - uses: actions/checkout@v5
-        if: startsWith(steps.select.outputs.wave, 'w2')
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: before
-          persist-credentials: false
+          test "$(git -C before rev-parse HEAD)" = "$BEFORE"
+          test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
+          git -C before checkout --detach "$BEFORE"
+          git -C candidate checkout --detach "$REVISION"
       - uses: dtolnay/rust-toolchain@stable
       - name: Check exact names, counts, ignored tests and fault detection
         env:
-          BEFORE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ steps.select.outputs.base }}
           REVISION: ${{ steps.select.outputs.sha }}
           WAVE: ${{ steps.select.outputs.wave }}
         run: |
