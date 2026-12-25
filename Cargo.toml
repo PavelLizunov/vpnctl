@@ -51,3 +51,7 @@ print_stdout = "allow"  # CLI legitimately prints to stdout
 print_stderr = "allow"
 clone_on_ref_ptr = "warn"
 needless_pass_by_value = "warn"
+
+# Run the real password checks at release speed in tests only.
+[profile.test.package."argon2@0.5.3"]
+opt-level = 3
