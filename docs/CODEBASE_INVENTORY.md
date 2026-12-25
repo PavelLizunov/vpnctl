@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 557 (414 prod / 143 test)
-- **Total Rust LOC:** 154,356 (126,439 prod / 27,917 test)
+- **Total Rust LOC:** 154,392 (126,475 prod / 27,917 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -23,15 +23,15 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 4 tests, 1 examples | 4,727 (19) | 818 (6) | **5,545** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 16 tests | 4,732 (29) | 1,978 (16) | **6,710** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 2 tests | 2,710 (6) | 553 (3) | **3,263** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 27 tests | 86,755 (243) | 18,013 (77) | **104,768** |
-| **Total** | | | | **126,439 (414)** | **27,917 (143)** | **154,356** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 27 tests | 86,791 (243) | 18,013 (77) | **104,804** |
+| **Total** | | | | **126,475 (414)** | **27,917 (143)** | **154,392** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
+| `daemon/src/handlers/p100/upstream.rs` | 2,273 | `daemon` | Prod |
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
-| `daemon/src/handlers/p100/upstream.rs` | 2,237 | `daemon` | Prod |
 | `daemon/src/handlers/p100_spec_tests.rs` | 2,042 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,501 | `daemon` | Prod |

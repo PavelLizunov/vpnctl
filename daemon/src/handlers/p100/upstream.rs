@@ -36,11 +36,38 @@ const DEFAULT_SWAP_TIMEOUT_SECS: u64 = 120;
 const MIN_SWAP_TIMEOUT_SECS: u64 = 30;
 const MAX_SWAP_TIMEOUT_SECS: u64 = 600;
 
-/// The only model profiles whose chat template is known to accept these
-/// reasoning controls. Add another entry only after a live verification on the
-/// actual P100 profile; do not guess for arbitrary models.
-const VERIFIED_REASONING_MODELS: &[&str] =
-    &["Qwen3.8-Flash-Next-UD-IQ2_XS", "qwen3.8-flash-next-iq2_xs"];
+/// Reasoning-suppression controls verified live on the actual P100 profiles.
+/// Add another entry only after a live verification on the actual P100 profile;
+/// do not guess for arbitrary models.
+#[derive(Clone, Copy)]
+struct ReasoningDisableProfile {
+    model: &'static str,
+    reasoning_effort_none: bool,
+    disable_chat_template_thinking: bool,
+}
+
+const VERIFIED_REASONING_MODELS: &[ReasoningDisableProfile] = &[
+    ReasoningDisableProfile {
+        model: "Qwen3.8-Flash-Next-UD-IQ2_XS",
+        reasoning_effort_none: false,
+        disable_chat_template_thinking: true,
+    },
+    ReasoningDisableProfile {
+        model: "qwen3.8-flash-next-iq2_xs",
+        reasoning_effort_none: false,
+        disable_chat_template_thinking: true,
+    },
+    ReasoningDisableProfile {
+        model: "NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S",
+        reasoning_effort_none: true,
+        disable_chat_template_thinking: false,
+    },
+    ReasoningDisableProfile {
+        model: "Qwen4-35B-A3B-GSQ-RCO-Q3_K",
+        reasoning_effort_none: true,
+        disable_chat_template_thinking: true,
+    },
+];
 
 #[derive(Clone, Copy, Debug)]
 struct Timeouts {
@@ -1960,11 +1987,17 @@ impl PreparedChat {
     fn for_model(mut self, model: &str) -> Self {
         self.body
             .insert("model".to_owned(), Value::String(model.to_owned()));
-        if requires_reasoning_disabled(model) {
-            self.body.insert(
-                "chat_template_kwargs".to_owned(),
-                json!({"enable_thinking": false}),
-            );
+        if let Some(profile) = reasoning_disable_profile(model) {
+            if profile.reasoning_effort_none {
+                self.body
+                    .insert("reasoning_effort".to_owned(), json!("none"));
+            }
+            if profile.disable_chat_template_thinking {
+                self.body.insert(
+                    "chat_template_kwargs".to_owned(),
+                    json!({"enable_thinking": false}),
+                );
+            }
             self.body
                 .insert("reasoning_budget_tokens".to_owned(), json!(0));
         }
@@ -2102,8 +2135,11 @@ fn token_limit(value: &Value) -> Result<u64, P100Error> {
     Ok(limit.min(MAX_OUTPUT_TOKENS))
 }
 
-fn requires_reasoning_disabled(model: &str) -> bool {
-    VERIFIED_REASONING_MODELS.contains(&model)
+fn reasoning_disable_profile(model: &str) -> Option<ReasoningDisableProfile> {
+    VERIFIED_REASONING_MODELS
+        .iter()
+        .copied()
+        .find(|profile| profile.model == model)
 }
 
 fn upstream_error(status: StatusCode, response: &reqwest::Response) -> P100Error {
