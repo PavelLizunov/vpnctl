@@ -42,7 +42,7 @@ Two kinds of documents live here:
    |---|---|
    | `architecture.md` | Kernel × Protocol orthogonality, statelessness, lints |
    | `agent-workflow.md` | review-agent / test-writer-agent / CI gates |
-   | `admin-ui-quality.md` | six-layer UI methodology + `vpnctl admin:` copy contract |
+   | `admin-ui-quality.md` | six-layer UI methodology + `vpnctl admin:` copy rules |
    | `deployment.md` | prod host facts, musl build, deploy.sh, glibc constraint |
    | `abuse-detection.md` | three-layer visibility model |
    | `migration-compatibility.md` | byte-for-byte client compatibility |

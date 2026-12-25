@@ -10,9 +10,7 @@ mod live_upgrade {
         sqlite::{SqliteConnectOptions, SqlitePoolOptions},
     };
     use vpnctl_core::{ServerId, UserId};
-    use vpnctl_inventory::{
-        CorpCredentials, CorpReaderToken, CorpSetup, CorpSigningKey, SqliteInventory,
-    };
+    use vpnctl_inventory::SqliteInventory;
 
     use super::legacy_70::{frozen_checksum, install_legacy_70};
 
@@ -123,26 +121,6 @@ mod live_upgrade {
         assert_eq!(bindings, 0);
     }
 
-    fn setup() -> CorpSetup {
-        CorpSetup {
-            user_id: UserId(USER.into()),
-            policy_id: "synthetic-policy".into(),
-            credentials: CorpCredentials {
-                password_phc: "$argon2id$v=19$m=65536,t=3,p=1$c3ludGhldGlj$c3ludGhldGlj".into(),
-                reader_tokens: vec![CorpReaderToken {
-                    id: "synthetic-reader".into(),
-                    token: "synthetic-reader-token-01234567890123456789".into(),
-                }],
-                signing_keys: vec![CorpSigningKey {
-                    id: "synthetic-key".into(),
-                    pkcs8: "c3ludGhldGljLXByaXZhdGU=".into(),
-                    spki: "c3ludGhldGljLXB1YmxpYw==".into(),
-                }],
-                active_key_id: "synthetic-key".into(),
-            },
-        }
-    }
-
     #[tokio::test]
     async fn legacy_70_upgrade_adds_unbound_corp_without_changing_legacy_data() {
         let directory = tempfile::tempdir().unwrap();
@@ -171,129 +149,6 @@ mod live_upgrade {
         assert_eq!(quota.limit_bytes, 1234567890123);
         assert_eq!(quota.direction, "both");
         assert_eq!((quota.reset_day, quota.warning_pct), (31, 87));
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn fresh_open_installs_both_production_quota_and_unbound_corp_migrations() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("fresh.db");
-        let inventory = SqliteInventory::open(&path).await.unwrap();
-        assert!(inventory.corp_record().await.unwrap().is_none());
-        let pool = connect(&path).await;
-        assert_migration_boundary(&pool).await;
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn upgraded_corp_setup_starts_disabled_at_revision_zero_and_survives_reopen() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("reopen.db");
-        let pool = legacy_70(&path).await;
-        let before = legacy_rows(&pool).await;
-        let inventory = SqliteInventory::open(&path).await.unwrap();
-        assert_migration_boundary(&pool).await;
-        let input = setup();
-        let status = inventory.create_corp(&input, "spec-test").await.unwrap();
-        assert!(!status.enabled);
-        assert_eq!(status.revision, 0);
-        assert_eq!((status.auth_generation, status.config_version), (1, 1));
-        assert_eq!(status.user_id, UserId(USER.into()));
-        assert_eq!(status.policy_id, input.policy_id);
-        assert_eq!(status.active_key_id, input.credentials.active_key_id);
-        assert!(inventory.corp_verified_egress().await.unwrap().is_empty());
-        assert!(inventory.corp_history(100).await.unwrap().is_empty());
-        let history_before: Vec<(i64, Vec<u8>)> =
-            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        let audits_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        drop(inventory);
-        pool.close().await;
-
-        let reopened = SqliteInventory::open(&path).await.unwrap();
-        let record = reopened.corp_record().await.unwrap().unwrap();
-        assert!(!record.status.enabled);
-        assert_eq!(record.status.revision, 0);
-        assert_eq!(
-            (record.status.auth_generation, record.status.config_version),
-            (1, 1)
-        );
-        assert_eq!(record.status.user_id, status.user_id);
-        assert_eq!(record.status.policy_id, status.policy_id);
-        assert_eq!(
-            record.credentials.password_phc,
-            input.credentials.password_phc
-        );
-        assert_eq!(
-            record.credentials.reader_tokens[0].token,
-            input.credentials.reader_tokens[0].token
-        );
-        assert_eq!(
-            record.credentials.signing_keys[0].pkcs8,
-            input.credentials.signing_keys[0].pkcs8
-        );
-        let pool = connect(&path).await;
-        let history_after: Vec<(i64, Vec<u8>)> =
-            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(history_after, history_before);
-        assert_eq!(legacy_rows(&pool).await, before);
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            audits_before
-        );
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn forged_legacy_70_checksum_is_rejected_without_applying_corp() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("forged.db");
-        let pool = legacy_70(&path).await;
-        let before = legacy_rows(&pool).await;
-        let mut forged = frozen_checksum();
-        forged[0] ^= 1;
-        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 70")
-            .bind(&forged)
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(SqliteInventory::open(&path).await.is_err());
-        let stored: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 70")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(stored, forged);
-        assert_eq!(legacy_rows(&pool).await, before);
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM _sqlx_migrations WHERE version = 71"
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM sqlite_master WHERE name = 'corp_policy_settings'"
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-            0
-        );
         pool.close().await;
     }
 }

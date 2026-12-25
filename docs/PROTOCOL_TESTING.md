@@ -23,8 +23,8 @@ Skip a layer = ship a class of bug the others can't find. Time is
 | # | Layer | Catches | Actor | Time |
 |---|---|---|---|---|
 | 1 | `cargo build` + `cargo clippy --workspace -D warnings` | Type errors, dead code, `unwrap`/`expect`/`panic` outside tests, lint regressions | Claude (autonomous) | 30s |
-| 2 | In-module unit tests (`#[cfg(test)] mod tests`) | Pure-function correctness: percent-encoding sets, INI assembly, key-shape validators | Claude (autonomous) | 2–5 min |
-| 3 | Spec tests via `test-writer-agent` | Public-API contract: missing-secret errors, malformed-input rejection, byte-stability across runs, edge cases the author would skip | Claude orchestrates → independent agent writes (spec-only prompt, NO impl) → Claude runs | 10–15 min |
+| 2 | In-module unit tests, only under the [Tests rule](../AGENTS.md#tests) (`#[cfg(test)] mod tests`) | Pure-function correctness: percent-encoding sets, INI assembly, key-shape validators | Claude (autonomous) | 2–5 min |
+| 3 | Spec tests via `test-writer-agent`, only under the [Tests rule](../AGENTS.md#tests) | Public-API contract: missing-secret errors, malformed-input rejection, byte-stability across runs, edge cases the author would skip | Claude orchestrates → independent agent writes (spec-only prompt, NO impl) → Claude runs | 10–15 min |
 | 4 | `review-agent` on the diff | Logic bugs, race conditions, command injection in shell scripts, swallowed errors, audit-log gaps | Claude orchestrates → independent agent reviews | 5–10 min |
 | 5 | **Live deploy to staging** (`84.19.3.104:22`) | apt repo signing keys, log-file ownership, kernel-module DKMS rebuild, systemd race conditions — bugs from ENVIRONMENT assumptions that code review can't see | Claude SSH → server-side validation → handshake against `sing-box run -c client.json` looped back to itself | 15–30 min |
 | 6 | **Real-client smoke** (Pavel's phone, browser, AmneziaVPN app) | Client-side parser quirks, QR rendering, UA strings, share-link format compat across mobile + desktop apps | **Pavel** (Claude prepares the share-link + QR, Pavel scans + reports) | 5 min per client (Pavel time) |
@@ -85,7 +85,9 @@ This is where the lessons from the first real staging deploy
 
 ## Per-protocol checklist (apply for every new addition)
 
-Tick each item, in order. Skipping = leaving a bug class uncovered.
+Tick each item, in order. Layers 2 and 3 are conditional on the
+[Tests rule](../AGENTS.md#tests); skipping any other item leaves a bug class
+uncovered.
 
 ### A. Spec + design
 
@@ -132,18 +134,12 @@ Tick each item, in order. Skipping = leaving a bug class uncovered.
 ### C. Tests (the methodology layers above)
 
 - [ ] Layer 1: `cargo clippy --workspace --all-targets -- -D warnings` is clean.
-- [ ] Layer 2: in-module unit tests for any pure helper (validators,
-  encoders, parsers). At least 3 tests per helper.
-- [ ] Layer 3: `test-writer-agent` writes `tests/spec_<protocol>.rs`
-  with the spec-only prompt. The prompt template is in
-  `docs/specs/agent-workflow.md`. Coverage target:
-  * `<proto>_id_is_<name>` — pin the ProtocolId string
-  * `<proto>_server_inbound_default_<key>` — every default value
-  * `<proto>_server_inbound_override_<key>_via_secret` — each secret key
-  * `<proto>_server_inbound_missing_required_secret_returns_missing_secret_error` — every `ctx.require()`
-  * `<proto>_share_link_format_<feature>` — the share URI shape
-  * `<proto>_share_link_byte_stable_across_runs` — pin against HashMap-iteration order bugs
-  * `<proto>_share_link_special_chars_get_percent_encoded` — pin against unescaped URL injection
+- [ ] Layers 2 and 3: add tests only under the [Tests rule](../AGENTS.md#tests).
+  For a new protocol that usually means one byte-exact client artefact, one
+  check that a disabled or credential-less user is left out, and one injection
+  rejection for operator-supplied values. Spec-tests come from
+  `test-writer-agent` with the spec-only prompt in
+  `docs/specs/agent-workflow.md`.
 - [ ] Layer 4: `review-agent` on `git diff <base>..HEAD` with the
   template in `docs/specs/agent-workflow.md`. Fix `critical` + `important` inline.
 
@@ -286,7 +282,7 @@ Use these to size autonomous-mode burst plans.
 | Skipping live staging for "trivial" config changes | `sing-box: open /var/log/sing-box.log: permission denied` on first real deploy | First real staging deploy |
 | `sing-box check` returns 0 but service silently exits | Deploy "succeeds" while sing-box crash-loops; 10 min of "why isn't it working" | First real staging deploy; fix is the 8s `is-active` poll |
 | Trusting `cargo test` alone for a new public API | review-agent caught a per-user double-count bug in `clash_poller` that all 7 in-module tests missed | `ebb2d7f` commit message |
-| `HashMap` iteration for share-link assembly | Hypothetical (caught by spec test before shipping): `BTreeMap` or sort-then-emit is mandatory for byte-stable links | `wg_share_link_byte_stable_across_runs` test |
+| `HashMap` iteration for share-link assembly | Hypothetical (caught by spec test before shipping): `BTreeMap` or sort-then-emit is mandatory for byte-stable links | spec test written before shipping |
 | Including `:` in SS-2022 password without splitting method-encode + password-encode | First-run failure in agent-written spec test for Shadowsocks-2022 | `7708716` commit message |
 
 ---

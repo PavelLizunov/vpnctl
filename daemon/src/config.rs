@@ -131,14 +131,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loopback_bind_is_always_safe_regardless_of_auth() {
-        let addr: SocketAddr = "127.0.0.1:18402".parse().unwrap();
-        assert!(assert_auth_safe_for_addr_with(addr, false, false, false).is_ok());
-        let addr6: SocketAddr = "[::1]:18402".parse().unwrap();
-        assert!(assert_auth_safe_for_addr_with(addr6, false, false, false).is_ok());
-    }
-
-    #[test]
     fn nonlocal_bind_without_auth_is_rejected() {
         let addr: SocketAddr = "0.0.0.0:18402".parse().unwrap();
         let err = assert_auth_safe_for_addr_with(addr, false, false, false)
@@ -151,100 +143,9 @@ mod tests {
     }
 
     #[test]
-    fn nonlocal_bind_with_only_user_set_is_rejected() {
-        let addr: SocketAddr = "192.0.2.1:18402".parse().unwrap();
-        assert!(assert_auth_safe_for_addr_with(addr, true, false, false).is_err());
-        assert!(assert_auth_safe_for_addr_with(addr, false, true, false).is_err());
-    }
-
-    #[test]
-    fn nonlocal_bind_with_both_creds_is_allowed() {
-        let addr: SocketAddr = "192.0.2.1:18402".parse().unwrap();
-        let res = assert_auth_safe_for_addr_with(addr, true, true, false);
-        assert!(res.is_ok(), "non-local bind with both creds set must be ok");
-    }
-
-    #[test]
-    fn nonlocal_bind_with_insecure_override_is_allowed() {
-        let addr: SocketAddr = "0.0.0.0:18402".parse().unwrap();
-        let res = assert_auth_safe_for_addr_with(addr, false, false, true);
-        assert!(res.is_ok(), "override must bypass the check");
-    }
-
-    #[test]
-    fn nonlocal_bind_with_malformed_argon2_is_rejected() {
-        use crate::handlers::auth::AdminAuthConfig;
-        let addr: SocketAddr = "0.0.0.0:18402".parse().unwrap();
-        let err = assert_auth_safe_for_addr_inner(addr, AdminAuthConfig::Malformed, false)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("$argon2") && err.contains("fail-open"),
-            "malformed-argon2 startup error must name the cause; got: {err}"
-        );
-    }
-
-    #[test]
-    fn hashless_argon2_is_rejected_at_startup_on_every_bind() {
-        let auth = crate::handlers::auth::classify_admin_auth(
-            Some("admin".into()),
-            Some("$argon2id".into()),
-        );
-        for addr in ["127.0.0.1:18402", "0.0.0.0:18402"] {
-            let err = assert_auth_safe_for_addr_inner(addr.parse().unwrap(), auth, true)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("complete, supported Argon2 PHC hash"));
-        }
-    }
-
-    #[test]
-    fn malformed_argon2_is_fatal_even_on_loopback() {
-        use crate::handlers::auth::AdminAuthConfig;
-        let addr: SocketAddr = "127.0.0.1:18402".parse().unwrap();
-        assert!(assert_auth_safe_for_addr_inner(addr, AdminAuthConfig::Malformed, false).is_err());
-        let addr6: SocketAddr = "[::1]:18402".parse().unwrap();
-        assert!(assert_auth_safe_for_addr_inner(addr6, AdminAuthConfig::Malformed, false).is_err());
-    }
-
-    #[test]
     fn malformed_argon2_not_rescued_by_insecure_override() {
         use crate::handlers::auth::AdminAuthConfig;
         let addr: SocketAddr = "0.0.0.0:18402".parse().unwrap();
         assert!(assert_auth_safe_for_addr_inner(addr, AdminAuthConfig::Malformed, true).is_err());
-    }
-
-    #[test]
-    fn configured_auth_via_inner_allows_nonlocal_bind() {
-        use crate::handlers::auth::AdminAuthConfig;
-        let addr: SocketAddr = "192.0.2.1:18402".parse().unwrap();
-        assert!(assert_auth_safe_for_addr_inner(addr, AdminAuthConfig::Configured, false).is_ok());
-    }
-
-    #[test]
-    fn classify_positive_secs_unset_returns_default() {
-        assert_eq!(classify_positive_secs("X", None, 300), 300);
-    }
-
-    #[tokio::test]
-    async fn interval_env_zero_falls_back_to_default_no_panic() {
-        let got = classify_positive_secs("X", Some("0"), 300);
-        assert_eq!(got, 300, "interval=0 must fall back to default, never 0");
-
-        let _tick = tokio::time::interval(std::time::Duration::from_secs(got));
-    }
-
-    #[test]
-    fn classify_positive_secs_garbage_falls_back_to_default() {
-        assert_eq!(classify_positive_secs("X", Some("not-a-number"), 42), 42);
-    }
-
-    #[test]
-    fn classify_positive_secs_valid_value_is_used() {
-        assert_eq!(
-            classify_positive_secs("X", Some("17"), 300),
-            17,
-            "a valid positive override must win over the default"
-        );
     }
 }

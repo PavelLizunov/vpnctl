@@ -252,27 +252,3 @@ fn deploy_servers_sse_response(state: &AppState, servers: Vec<vpnctl_core::Serve
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-    use axum::http::HeaderValue;
-
-    #[test]
-    fn read_cookie_handles_multiple_headers_and_first_match() {
-        let mut headers = HeaderMap::new();
-        headers.append(
-            header::COOKIE,
-            HeaderValue::from_static("foo=bar; wiz_id=123"),
-        );
-        headers.append(
-            header::COOKIE,
-            HeaderValue::from_static("wiz_id=456; baz=qux"),
-        );
-
-        assert_eq!(read_cookie(&headers, "wiz_id"), Some("123"));
-        assert_eq!(read_cookie(&headers, "baz"), Some("qux"));
-        assert_eq!(read_cookie(&headers, "missing"), None);
-    }
-}

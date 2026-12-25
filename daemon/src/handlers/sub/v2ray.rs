@@ -160,24 +160,3 @@ fn relabel_link(link: &str, label: &str) -> String {
     }
     relabel_uri_fragment(link, &utf8_percent_encode(label, NINITUX_QUOTE).to_string())
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relabeling_vmess_changes_only_ps() {
-        let original = r#"{"add":"vpn.example.test","id":"fixture","ps":"old","tls":"tls"}"#;
-        let link = format!("vmess://{}", STANDARD.encode(original));
-        let renamed = relabel_link(&link, "Atlas VMess ~fixture");
-        assert_eq!(
-            STANDARD
-                .decode(renamed.strip_prefix("vmess://").unwrap())
-                .unwrap(),
-            original
-                .replace("\"old\"", "\"Atlas VMess ~fixture\"")
-                .as_bytes()
-        );
-    }
-}

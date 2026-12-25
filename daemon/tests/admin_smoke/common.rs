@@ -156,38 +156,6 @@ pub(crate) async fn fetch_html(app: axum::Router, path: &str) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-pub(crate) async fn fetch_html_with_cookie(app: axum::Router, path: &str, cookie: &str) -> String {
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(path)
-                .header("host", "localhost")
-                .header("cookie", cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "expected 200 from {path}, got {:?}",
-        resp.status()
-    );
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-pub(crate) fn assert_summary_stat(html: &str, value: &str, label: &str) {
-    let needle = format!("<b>{value}</b> {label}");
-    assert!(
-        html.contains(&needle),
-        "summary stat '{value} {label}' not found (looked for {needle:?})"
-    );
-}
-
-pub(crate) const TEST_NINITUX_DEVICE_ID: &str = "a92b915032b48a2ed45ef72f4171e5f4";
-
 pub(crate) fn mk_user(id: &str, disabled: bool) -> User {
     User {
         id: UserId(id.into()),
@@ -206,21 +174,6 @@ pub(crate) const SAME_ORIGIN_HOST: &str = "localhost";
 pub(crate) fn add_same_origin(req: axum::http::request::Builder) -> axum::http::request::Builder {
     req.header("host", SAME_ORIGIN_HOST)
         .header("origin", format!("http://{SAME_ORIGIN_HOST}"))
-}
-
-pub(crate) fn naive_server(id: &str) -> vpnctl_core::Server {
-    vpnctl_core::Server {
-        id: vpnctl_core::ServerId(id.into()),
-        address: "203.0.113.5".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![vpnctl_core::KernelId("caddy".into())],
-        enabled_protocols: vec![vpnctl_core::ProtocolId("naive".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    }
 }
 
 pub(crate) async fn body_of(
@@ -242,122 +195,6 @@ pub(crate) async fn body_of(
     let resp = app.oneshot(req.body(body).unwrap()).await.unwrap();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(bytes.to_vec()).expect("response body must be utf-8")
-}
-
-pub(crate) async fn enqueue_one_and_drain(
-    s: &vpnctld::AppState,
-    user_id: &str,
-    ip: &str,
-    device_class: Option<&str>,
-) {
-    let (tx, mut writer) = vpnctld::access_log::spawn_writer(s.inv.clone());
-    assert!(vpnctld::access_log::try_enqueue(
-        &tx,
-        vpnctld::access_log::AccessLogRecord {
-            user_id: vpnctl_core::UserId(user_id.to_string()),
-            ip: ip.to_string(),
-            ua: device_class.map(str::to_owned),
-            status: 200,
-            bytes: 0,
-            accept_language: None,
-            http_version: Some("HTTP/1.1".to_string()),
-            device_class: device_class.map(str::to_owned),
-            geo_country: None,
-            geo_asn: None,
-            tls_ja3: None,
-            tls_ja4: None,
-        },
-    ));
-    drop(tx);
-    match tokio::time::timeout(std::time::Duration::from_secs(10), &mut writer).await {
-        Ok(result) => result.expect("access-log writer must finish without panic"),
-        Err(_) => {
-            writer.abort();
-            let _ = writer.await;
-            panic!("access-log writer did not drain within 10 seconds");
-        }
-    }
-}
-
-pub(crate) async fn seed_dashboard_signals(inv: &SqliteInventory) {
-    inv.record_node_health(
-        &ServerId("s0".into()),
-        Some(true),
-        Some(true),
-        Some(4096),
-        Some(20480),
-        Some(2048),
-        Some(8192),
-        Some(120),
-        Some(r#"["tcp/443","udp/8443"]"#),
-        Some(1_048_576),
-        Some(r#"{"sing-box":"1.13.12","caddy":"2.8.4"}"#),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-
-    inv.insert_alert(
-        "disk_pressure",
-        Some(&ServerId("s0".into())),
-        "critical",
-        "disk above 90% on s0",
-        None,
-    )
-    .await
-    .unwrap();
-
-    inv.audit("admin", "user.create", Some("u0"), None)
-        .await
-        .unwrap();
-
-    for (ip, asn, cc) in [
-        ("203.0.113.10", "AS1111", "US"),
-        ("198.51.100.20", "AS2222", "DE"),
-        ("192.0.2.30", "AS3333", "RU"),
-    ] {
-        inv.log_sub_access_rich(
-            &UserId("u0".into()),
-            ip,
-            Some("curl/8.0"),
-            200,
-            1024,
-            None,
-            Some("HTTP/2"),
-            None,
-            Some(cc),
-            Some(asn),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    }
-
-    inv.record_user_ip_concurrency(&[(UserId("u0".into()), 3)])
-        .await
-        .unwrap();
-}
-
-pub(crate) fn pr_user_conn(src_ip: &str, src_port: &str) -> vpnctld::clash_api::Connection {
-    vpnctld::clash_api::Connection {
-        id: format!("c-{src_ip}-{src_port}"),
-        upload: 10,
-        download: 20,
-        start: "2026-06-14T18:00:00Z".into(),
-        metadata: vpnctld::clash_api::ConnectionMeta {
-            network: "tcp".into(),
-            destination_ip: "1.2.3.4".into(),
-            destination_port: "443".into(),
-            source_ip: src_ip.into(),
-            source_port: src_port.into(),
-            host: String::new(),
-            user: None,
-        },
-    }
 }
 
 pub(crate) async fn wait_for_autodeploy_rows(
@@ -389,50 +226,6 @@ pub(crate) async fn count_autodeploy_rows(inv: &SqliteInventory) -> usize {
         .count()
 }
 
-pub(crate) fn reality_naive_server(id: &str) -> vpnctl_core::Server {
-    vpnctl_core::Server {
-        id: vpnctl_core::ServerId(id.into()),
-        address: "203.0.113.9".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![
-            vpnctl_core::KernelId("caddy".into()),
-            vpnctl_core::KernelId("sing-box".into()),
-        ],
-        enabled_protocols: vec![
-            vpnctl_core::ProtocolId("naive".into()),
-            vpnctl_core::ProtocolId("vless+reality".into()),
-        ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    }
-}
-
-pub(crate) fn release_quality_sample(
-    server_id: &str,
-    minute: i64,
-    available: bool,
-) -> vpnctl_inventory::ServiceQualitySample {
-    vpnctl_inventory::ServiceQualitySample {
-        ts: chrono::Utc::now() - chrono::Duration::minutes(minute),
-        server_id: ServerId(server_id.into()),
-        vantage: "vpnctld control host".into(),
-        target_count: 1,
-        available_targets: u32::from(available),
-        attempts: 3,
-        successes: if available { 3 } else { 0 },
-        tcp_rtt_ms: if available { vec![20, 21, 22] } else { vec![] },
-        control_attempts: 3,
-        control_successes: 3,
-        control_rtt_ms: vec![5, 6, 7],
-        icmp_attempts: None,
-        icmp_successes: None,
-        icmp_rtt_ms: None,
-    }
-}
-
 /// Fetches a start ticket the way `admin.js` does and returns the ticketed
 /// SSE URI.
 pub(crate) async fn ticketed_sse_uri(app: &axum::Router, path: &str) -> String {
@@ -445,28 +238,4 @@ pub(crate) async fn ticketed_sse_uri(app: &axum::Router, path: &str) -> String {
     )
     .await;
     format!("{path}?ticket={}", ticket.trim())
-}
-
-pub(crate) async fn seed_nic_traffic(inv: &SqliteInventory, sid: &ServerId, rx: u64, tx: u64) {
-    for (rx, tx) in [(0, 0), (rx, tx)] {
-        inv.record_node_health(
-            sid,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("eth0"),
-            Some(rx),
-            Some(tx),
-            None,
-        )
-        .await
-        .unwrap();
-    }
 }

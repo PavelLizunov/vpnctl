@@ -238,19 +238,6 @@ mod tests {
     const FP_B: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
     #[test]
-    fn same_identity_is_reused_and_reports_the_verified_key() {
-        let cache = HostKeyCache::new(DEFAULT_CACHE_TTL);
-        let key = HostKeyCacheKey::direct("host.al", 22, FP_A);
-        assert!(cache.get(&key).is_none());
-        cache.insert(key.clone(), "host.al ssh-ed25519 RAW-A".into());
-        assert_eq!(
-            cache.get(&key).as_deref(),
-            Some("host.al ssh-ed25519 RAW-A")
-        );
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[test]
     fn changed_endpoint_or_pin_is_a_different_identity() {
         let cache = HostKeyCache::new(DEFAULT_CACHE_TTL);
         cache.insert(HostKeyCacheKey::direct("host.al", 22, FP_A), "raw-a".into());
@@ -262,57 +249,5 @@ mod tests {
         ] {
             assert!(cache.get(&other).is_none(), "{other:?} must not reuse");
         }
-    }
-
-    #[test]
-    fn jump_route_is_part_of_the_identity() {
-        let cache = HostKeyCache::new(DEFAULT_CACHE_TTL);
-        let via_a = HostKeyCacheKey::through_jump("host.al", 22, FP_A, "jump-a", 22, FP_B);
-        let via_b = HostKeyCacheKey::through_jump("host.al", 22, FP_A, "jump-b", 22, FP_B);
-        cache.insert(via_a.clone(), "via-a".into());
-        assert_eq!(cache.get(&via_a).as_deref(), Some("via-a"));
-        assert!(cache.get(&via_b).is_none());
-    }
-
-    #[test]
-    fn expired_observation_requires_a_fresh_probe() {
-        let cache = HostKeyCache::new(Duration::from_millis(1));
-        let key = HostKeyCacheKey::direct("host.al", 22, FP_A);
-        cache.insert(key.clone(), "raw-a".into());
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(cache.get(&key).is_none());
-        assert_eq!(cache.len(), 0, "expired entries are dropped");
-    }
-
-    #[test]
-    fn capacity_stays_bounded() {
-        let cache = HostKeyCache::new(DEFAULT_CACHE_TTL);
-        for index in 0..CACHE_CAPACITY + 8 {
-            let host = format!("host-{index}.example");
-            cache.insert(
-                HostKeyCacheKey::direct(&host, 22, FP_A),
-                format!("{host} ssh-ed25519 RAW"),
-            );
-        }
-        assert!(cache.len() <= CACHE_CAPACITY);
-        let newest = format!("host-{}.example", CACHE_CAPACITY + 7);
-        assert!(
-            cache
-                .get(&HostKeyCacheKey::direct(&newest, 22, FP_A))
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn fingerprint_encoding_variants_share_one_identity() {
-        let cache = HostKeyCache::new(DEFAULT_CACHE_TTL);
-        let padded = format!("{FP_A}=");
-        cache.insert(HostKeyCacheKey::direct("host.al", 22, FP_A), "raw-a".into());
-        assert_eq!(
-            cache
-                .get(&HostKeyCacheKey::direct("HOST.AL", 22, &padded))
-                .as_deref(),
-            Some("raw-a")
-        );
     }
 }

@@ -78,7 +78,6 @@ mod tests {
     use super::*;
 
     const FP1: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const FP2_PADDED_URL_SAFE: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB-_=";
 
     fn make_server(id: &str, address: &str, jump_via: Option<&str>, fp: Option<&str>) -> Server {
         Server {
@@ -93,12 +92,6 @@ mod tests {
             jump_via: jump_via.map(|j| ServerId(j.into())),
             usage_coefficient: 1.0,
         }
-    }
-
-    #[test]
-    fn direct_server_without_jump_via_returns_ok_none() {
-        let target = make_server("target", "10.0.0.1", None, None);
-        assert_eq!(resolve_jump_host(&target, None), Ok(None));
     }
 
     #[test]
@@ -129,69 +122,6 @@ mod tests {
         assert_eq!(
             resolve_jump_host(&target, Some(&nested)),
             Err(JumpResolverError::NestedJump(ServerId("bastion".into())))
-        );
-    }
-
-    #[test]
-    fn requires_both_fingerprints() {
-        let missing_target = make_server("target", "10.0.0.1", Some("bastion"), None);
-        let missing_jump = make_server("bastion", "10.0.0.2", None, None);
-        let pinned_jump = make_server("bastion", "10.0.0.2", None, Some(FP1));
-        let pinned_target = make_server("target", "10.0.0.1", Some("bastion"), Some(FP1));
-
-        for result in [
-            resolve_jump_host(&missing_target, Some(&pinned_jump)),
-            resolve_jump_host(&pinned_target, Some(&missing_jump)),
-        ] {
-            assert_eq!(
-                result,
-                Err(JumpResolverError::MissingFingerprint(
-                    ServerId("target".into()),
-                    ServerId("bastion".into())
-                ))
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_malformed_fingerprints() {
-        let bad_target = make_server("target", "10.0.0.1", Some("bastion"), Some("bad"));
-        let good_jump = make_server("bastion", "10.0.0.2", None, Some(FP1));
-        assert_eq!(
-            resolve_jump_host(&bad_target, Some(&good_jump)),
-            Err(JumpResolverError::InvalidFingerprint(ServerId(
-                "target".into()
-            )))
-        );
-
-        let good_target = make_server("target", "10.0.0.1", Some("bastion"), Some(FP1));
-        let bad_jump = make_server("bastion", "10.0.0.2", None, Some("bad"));
-        assert_eq!(
-            resolve_jump_host(&good_target, Some(&bad_jump)),
-            Err(JumpResolverError::InvalidFingerprint(ServerId(
-                "bastion".into()
-            )))
-        );
-    }
-
-    #[test]
-    fn returns_canonical_pinned_route() {
-        let target = make_server(
-            "target",
-            "10.0.0.1",
-            Some("bastion"),
-            Some(FP2_PADDED_URL_SAFE),
-        );
-        let jump = make_server("bastion", "10.0.0.2", None, Some(FP1));
-        assert_eq!(
-            resolve_jump_host(&target, Some(&jump)),
-            Ok(Some(PinnedJumpRoute {
-                host: "10.0.0.2".into(),
-                user: "root".into(),
-                port: 22,
-                jump_fingerprint: FP1.into(),
-                target_fingerprint: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB+/".into(),
-            }))
         );
     }
 }

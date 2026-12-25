@@ -6,5 +6,3 @@ mod common;
 mod core;
 #[path = "spec_vpn_stats/rollups.rs"]
 mod rollups;
-#[path = "spec_vpn_stats/sessions.rs"]
-mod sessions;

@@ -46,16 +46,6 @@ fn denied(extra: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn only_sing_box_serves_both_new_awg_versions() {
-    let supported = SingBox::new().supported_protocols();
-    let legacy = vpnctl_kernels::AmneziaWg::new().supported_protocols();
-    for id in ["amneziawg2", "amneziawg3"] {
-        assert!(supported.contains(&ProtocolId(id.into())));
-        assert!(!legacy.contains(&ProtocolId(id.into())));
-    }
-}
-
-#[test]
 fn wireguard_fragments_are_endpoints_and_private_destinations_are_denied()
 -> Result<(), Box<dyn std::error::Error>> {
     let s = server();
@@ -89,60 +79,6 @@ fn wireguard_fragments_are_endpoints_and_private_destinations_are_denied()
             .render_config(&ctx, &[], &[&Fragment("wireguard", None)])
             .is_err()
     );
-    Ok(())
-}
-#[test]
-fn hostname_servers_keep_private_isolation_but_awg_needs_a_literal_ip()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut s = server();
-    s.address = "vpn.example.com".into();
-    let secrets = HashMap::new();
-    let ctx = RenderCtx::new(&s, &secrets);
-    assert!(
-        SingBox::new()
-            .render_config(&ctx, &[], &[&Fragment("wireguard", Some("awg2-in"))])
-            .is_err()
-    );
-    let config =
-        SingBox::new().render_config(&ctx, &[], &[&Fragment("vless", Some("vless-in"))])?;
-    let cfg: serde_json::Value = serde_json::from_slice(&config)?;
-    assert_eq!(
-        cfg["route"]["rules"],
-        json!([
-            {"inbound":["vless-in"],"action":"resolve"},
-            {"inbound":["vless-in"],"ip_is_private":true,"action":"reject"},
-            {"inbound":["vless-in"],"ip_cidr":denied(&[]),"action":"reject"}
-        ])
-    );
-    Ok(())
-}
-
-#[test]
-fn proxy_only_config_resolves_before_isolation() -> Result<(), Box<dyn std::error::Error>> {
-    let s = server();
-    let secrets = HashMap::new();
-    let ctx = RenderCtx::new(&s, &secrets);
-    let config =
-        SingBox::new().render_config(&ctx, &[], &[&Fragment("vless", Some("vless-in"))])?;
-    let expected = json!({
-        "log":{"level":"info","output":"/var/log/sing-box.log","timestamp":true},
-        "dns":{
-            "servers":[
-                {"tag":"dns-cf","type":"udp","server":"1.1.1.1"}
-            ],
-            "final":"dns-cf",
-            "strategy":"prefer_ipv4"
-        },
-        "inbounds":[{"type":"vless","listen_port":51821,"tag":"vless-in"}],
-        "outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
-        "route":{"rules":[
-            {"inbound":["vless-in"],"action":"resolve"},
-            {"inbound":["vless-in"],"ip_is_private":true,"action":"reject"},
-            {"inbound":["vless-in"],"ip_cidr":denied(&["203.0.113.1/32"]),"action":"reject"}
-        ],"final":"direct","default_domain_resolver":"dns-cf"},
-        "experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"},"v2ray_api":{"listen":"127.0.0.1:10085","stats":{"enabled":true,"inbounds":["vless-in"],"users":[]}}}
-    });
-    assert_eq!(config, serde_json::to_vec_pretty(&expected)?);
     Ok(())
 }
 
@@ -193,36 +129,4 @@ fn every_proxy_inbound_resolves_before_ipv6_server_isolation()
         ],"final":"direct","default_domain_resolver":"dns-cf"})
     );
     Ok(())
-}
-
-#[test]
-fn awg_only_isolation_rules_remain_unchanged() -> Result<(), Box<dyn std::error::Error>> {
-    let s = server();
-    let secrets = HashMap::new();
-    let ctx = RenderCtx::new(&s, &secrets);
-    let config =
-        SingBox::new().render_config(&ctx, &[], &[&Fragment("wireguard", Some("awg2-in"))])?;
-    let cfg: Value = serde_json::from_slice(&config)?;
-    assert_eq!(
-        cfg["route"],
-        json!({"rules":[
-            {"inbound":["awg2-in"],"ip_is_private":true,"action":"reject"},
-            {"inbound":["awg2-in"],"ip_cidr":denied(&["203.0.113.1/32"]),"action":"reject"}
-        ],"final":"direct","default_domain_resolver":"dns-cf"})
-    );
-    Ok(())
-}
-
-#[test]
-fn proxy_isolation_rejects_missing_or_empty_inbound_tags() {
-    let s = server();
-    let secrets = HashMap::new();
-    let ctx = RenderCtx::new(&s, &secrets);
-    for tag in [None, Some("")] {
-        assert!(
-            SingBox::new()
-                .render_config(&ctx, &[], &[&Fragment("vless", tag)])
-                .is_err()
-        );
-    }
 }

@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 667 (421 prod / 246 test)
-- **Total Rust LOC:** 297,809 (162,104 prod / 135,705 test)
+- **Tracked Rust Files:** 557 (414 prod / 143 test)
+- **Total Rust LOC:** 154,392 (126,475 prod / 27,917 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -14,47 +14,47 @@
 
 | Crate | Path | Version | Targets | Prod LOC (Files) | Test LOC (Files) | Total LOC |
 |---|---|---|---|---|---|---|
-| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,926 (20) | 1,618 (3) | **8,544** |
-| `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.9.0 | lib, 2 tests | 1,496 (6) | 1,438 (2) | **2,934** |
-| `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
-| `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
-| `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 75 tests | 24,507 (76) | 37,123 (82) | **61,630** |
-| `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,903 (20) | 2,668 (9) | **11,571** |
-| `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 20 tests | 6,132 (29) | 8,249 (20) | **14,381** |
-| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,459 (249) | 82,811 (121) | **191,270** |
-| **Total** | | | | **162,104 (421)** | **135,705 (246)** | **297,809** |
+| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 4,520 (20) | 184 (3) | **4,704** |
+| `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.9.0 | lib, 1 test | 1,145 (6) | 555 (1) | **1,700** |
+| `vpnctl-core` | `crates/core` | 0.9.0 | lib | 936 (13) | 0 (0) | **936** |
+| `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib | 193 (1) | 0 (0) | **193** |
+| `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 1 test | 193 (1) | 33 (1) | **226** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 31 tests | 20,528 (76) | 5,783 (36) | **26,311** |
+| `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 4 tests, 1 examples | 4,727 (19) | 818 (6) | **5,545** |
+| `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 16 tests | 4,732 (29) | 1,978 (16) | **6,710** |
+| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 2 tests | 2,710 (6) | 553 (3) | **3,263** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 27 tests | 86,791 (243) | 18,013 (77) | **104,804** |
+| **Total** | | | | **126,475 (414)** | **27,917 (143)** | **154,392** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
-| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,627 | `daemon` | Test |
-| `daemon/src/handlers/p100_spec_tests.rs` | 3,791 | `daemon` | Test |
-| `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
-| `crates/inventory/tests/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
-| `daemon/src/handlers/p100/upstream.rs` | 2,376 | `daemon` | Prod |
-| `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
-| `crates/inventory/src/sqlite/tests.rs` | 2,258 | `crates/inventory` | Prod |
+| `daemon/src/handlers/p100/upstream.rs` | 2,273 | `daemon` | Prod |
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
-| `crates/kernels/src/sing_box/tests.rs` | 2,234 | `crates/kernels` | Prod |
-| `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
-| `crates/ssh/src/subprocess.rs` | 1,942 | `crates/ssh` | Prod |
-| `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
-| `daemon/src/serverscamp/web.rs` | 1,881 | `daemon` | Prod |
-| `crates/kernels/src/caddy/tests.rs` | 1,856 | `crates/kernels` | Prod |
-| `daemon/tests/admin_smoke/users.rs` | 1,814 | `daemon` | Test |
+| `daemon/src/handlers/p100_spec_tests.rs` | 2,042 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
-| `daemon/tests/sub_endpoint/mihomo.rs` | 1,772 | `daemon` | Test |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,727 | `daemon` | Test |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,693 | `daemon` | Test |
-| `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
-| `daemon/src/node_probe_poller/alerts.rs` | 1,687 | `daemon` | Prod |
-| `daemon/src/handlers/p100_telegram.rs` | 1,674 | `daemon` | Prod |
-| `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
-| `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
+| `daemon/src/handlers/admin/server_actions/config.rs` | 1,501 | `daemon` | Prod |
+| `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,475 | `daemon` | Prod |
+| `daemon/src/handlers/p100_telegram.rs` | 1,471 | `daemon` | Prod |
+| `daemon/src/handlers/admin/boosty.rs` | 1,454 | `daemon` | Prod |
+| `daemon/src/serverscamp/web.rs` | 1,390 | `daemon` | Prod |
+| `crates/ssh/src/subprocess.rs` | 1,377 | `crates/ssh` | Prod |
+| `daemon/src/handlers/admin/legacy/server_detail/render.rs` | 1,322 | `daemon` | Prod |
+| `daemon/src/handlers/admin/billing.rs` | 1,235 | `daemon` | Prod |
+| `daemon/src/provider_first_vps/order.rs` | 1,187 | `daemon` | Prod |
+| `daemon/src/node_probe_poller/alerts.rs` | 1,152 | `daemon` | Prod |
+| `daemon/src/provider_first_vps/serverspace.rs` | 1,138 | `daemon` | Prod |
+| `daemon/src/serverscamp/api/clouding/first_order.rs` | 1,087 | `daemon` | Prod |
+| `daemon/src/corp_portal/handlers.rs` | 1,059 | `daemon` | Prod |
+| `daemon/src/handlers/admin/legacy/user_sections/traffic.rs` | 1,034 | `daemon` | Prod |
+| `daemon/src/app/routes.rs` | 988 | `daemon` | Prod |
+| `crates/inventory/src/sqlite/corp.rs` | 972 | `crates/inventory` | Prod |
+| `daemon/src/serverscamp/tests.rs` | 927 | `daemon` | Prod |
+| `crates/inventory/src/sqlite/p100_requests.rs` | 926 | `crates/inventory` | Prod |
+| `daemon/src/provider_first_vps/web.rs` | 921 | `daemon` | Prod |
+| `crates/inventory/src/sqlite/boosty.rs` | 920 | `crates/inventory` | Prod |
+| `daemon/src/protocol_assurance_poller.rs` | 919 | `daemon` | Prod |
 
 ## Database Migrations (89)
 

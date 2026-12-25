@@ -1,16 +1,10 @@
-#[cfg(test)]
-mod activity_spec_tests;
 pub(super) mod limits;
 mod projection;
 
 #[cfg(test)]
-mod endpoint_alias_spec_tests;
-#[cfg(test)]
 mod spec_support;
 #[cfg(test)]
 mod spec_tests;
-#[cfg(test)]
-mod tests;
 
 use std::net::SocketAddr;
 

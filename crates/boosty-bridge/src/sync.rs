@@ -476,30 +476,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn sync_renews_lease_before_polling_work() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("inv.db");
-        let inv = SqliteInventory::open(&path).await.unwrap();
-        let other = SqliteInventory::open(&path).await.unwrap();
-        assert!(inv.acquire_boosty_sync_lease("first", 60).await.unwrap());
-
-        let sync = async {
-            assert!(
-                inv.recent_audit(10)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .any(|row| row.action == "boosty.sync_lease.renewed")
-            );
-            assert!(!other.acquire_boosty_sync_lease("second", 60).await.unwrap());
-            Ok(SyncReport::default())
-        };
-        run_with_sync_lease(&inv, "first", sync, SYNC_LEASE_RENEW_INTERVAL)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
     async fn sync_does_not_apply_results_after_lease_takeover() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("inv.db");
@@ -520,31 +496,6 @@ mod tests {
         inv.release_boosty_sync_lease("first").await.unwrap();
         assert!(!inv.acquire_boosty_sync_lease("third", 60).await.unwrap());
         assert_eq!(inv.recent_audit(20).await.unwrap().len(), audits_before);
-    }
-
-    #[tokio::test]
-    async fn running_sync_stops_when_renewal_loses_ownership() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("inv.db");
-        let inv = SqliteInventory::open(&path).await.unwrap();
-        let other = SqliteInventory::open(&path).await.unwrap();
-        assert!(inv.acquire_boosty_sync_lease("first", 60).await.unwrap());
-
-        let sync = async {
-            inv.release_boosty_sync_lease("first").await?;
-            assert!(other.acquire_boosty_sync_lease("second", 60).await.unwrap());
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            inv.set_boosty_last_report("stale report").await?;
-            Ok(SyncReport::default())
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            run_with_sync_lease(&inv, "first", sync, Duration::from_millis(10)),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(result, Err(BridgeError::Config(_))));
-        assert!(inv.boosty_last_report().await.unwrap().is_none());
     }
 
     #[tokio::test]

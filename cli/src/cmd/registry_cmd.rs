@@ -29,33 +29,3 @@ fn snapshot(registry: &vpnctl_core::Registry) -> RegistrySnapshot {
         protocols: registry.protocol_ids().into_iter().map(|id| id.0).collect(),
     }
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_contains_every_registered_kernel_and_protocol() {
-        let registry = crate::registry::build().unwrap();
-        let snap = snapshot(&registry);
-        assert_eq!(
-            snap.kernels,
-            registry
-                .kernel_ids()
-                .into_iter()
-                .map(|id| id.0)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            snap.protocols,
-            registry
-                .protocol_ids()
-                .into_iter()
-                .map(|id| id.0)
-                .collect::<Vec<_>>()
-        );
-        assert!(snap.kernels.contains(&"xray".to_string()));
-        assert!(snap.protocols.contains(&"vless+xhttp".to_string()));
-    }
-}

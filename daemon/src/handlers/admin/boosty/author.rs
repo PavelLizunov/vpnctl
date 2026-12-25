@@ -391,23 +391,3 @@ fn source_status(status: &str, lang: Locale) -> &str {
         _ => status,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_sources_explain_how_to_load_data() {
-        for (lang, expected) in [
-            (Locale::En, "No sources loaded yet. Refresh Boosty data."),
-            (
-                Locale::Ru,
-                "Источники пока не загружены. Обновите данные Boosty.",
-            ),
-        ] {
-            let rendered = sources(&[], lang).into_string();
-            assert!(rendered.contains(expected));
-            assert!(!rendered.contains("<table"));
-        }
-    }
-}

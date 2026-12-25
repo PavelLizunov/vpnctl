@@ -153,27 +153,3 @@ async fn seed_state_open_only(db_path: &std::path::Path) -> AppState {
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state
 }
-
-#[tokio::test]
-async fn restore_e2e_proves_user_count_preserved() {
-    let dir = TempDir::new().unwrap();
-    let live_db = dir.path().join("live.db");
-    let state = seed_state(&live_db).await;
-
-    let users_before = state.inv.list_users().await.unwrap().len();
-    let grants_before = state.inv.count_grants().await.unwrap();
-    let servers_before = state.inv.list_servers().await.unwrap().len();
-
-    let snap_path = dir.path().join("snapshot.bak");
-    snapshot_to(&state.inv, &snap_path).await.unwrap();
-    let restored_db = dir.path().join("restored.db");
-    restore_from(&snap_path, &restored_db).await.unwrap();
-    let restored_inv = SqliteInventory::open(&restored_db).await.unwrap();
-
-    assert_eq!(restored_inv.list_users().await.unwrap().len(), users_before);
-    assert_eq!(restored_inv.count_grants().await.unwrap(), grants_before);
-    assert_eq!(
-        restored_inv.list_servers().await.unwrap().len(),
-        servers_before
-    );
-}

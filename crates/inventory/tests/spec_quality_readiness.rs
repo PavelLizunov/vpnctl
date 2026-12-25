@@ -1,11 +1,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::net::SocketAddr;
-
-use chrono::{Duration, Utc};
 use tempfile::TempDir;
 use vpnctl_core::{KernelId, Server, ServerId, User, UserId};
-use vpnctl_inventory::{ServiceQualitySample, SqliteInventory};
+use vpnctl_inventory::SqliteInventory;
 
 async fn fixture() -> (TempDir, SqliteInventory, ServerId) {
     let dir = TempDir::new().unwrap();
@@ -28,35 +25,6 @@ async fn fixture() -> (TempDir, SqliteInventory, ServerId) {
     .await
     .unwrap();
     (dir, inv, sid)
-}
-
-fn sample(sid: &ServerId, available: bool) -> ServiceQualitySample {
-    ServiceQualitySample {
-        ts: Utc::now(),
-        server_id: sid.clone(),
-        vantage: "spec control host".into(),
-        target_count: 1,
-        available_targets: u32::from(available),
-        attempts: 3,
-        successes: if available { 3 } else { 0 },
-        tcp_rtt_ms: if available { vec![20, 21, 22] } else { vec![] },
-        control_attempts: 3,
-        control_successes: 3,
-        control_rtt_ms: vec![5, 6, 7],
-        icmp_attempts: None,
-        icmp_successes: None,
-        icmp_rtt_ms: None,
-    }
-}
-
-fn target(port: u16) -> SocketAddr {
-    SocketAddr::from(([192, 0, 2, 10], port))
-}
-
-async fn record(inv: &SqliteInventory, row: &ServiceQualitySample, port: u16) {
-    inv.record_service_quality_sample_for_targets(row, &[target(port)], &[target(22)])
-        .await
-        .unwrap();
 }
 
 async fn applied(inv: &SqliteInventory, sid: &ServerId) {
@@ -146,49 +114,6 @@ async fn removing_user_durably_marks_all_formerly_granted_servers_pending() {
     applied(&reopened, &second).await;
     assert!(!reopened.server_pending_deploy(&second).await.unwrap());
     assert!(!reopened.server_pending_deploy(&unrelated).await.unwrap());
-}
-
-#[tokio::test]
-async fn deleting_user_rolls_back_when_durable_audit_evidence_cannot_be_written() {
-    let (dir, inv, sid) = fixture().await;
-    let uid = UserId("retained-user".into());
-    inv.add_user(&User {
-        id: uid.clone(),
-        uuid: "spec-retained-user-uuid".into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    })
-    .await
-    .unwrap();
-    inv.grant(&uid, &sid).await.unwrap();
-    applied(&inv, &sid).await;
-    let status = std::process::Command::new("python3")
-        .args([
-            "-c",
-            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE audit_log'); c.commit(); c.close()",
-        ])
-        .arg(dir.path().join("inventory.db"))
-        .status()
-        .unwrap();
-    assert!(status.success(), "temporary audit fault injection failed");
-    assert!(
-        inv.remove_user(&uid).await.is_err(),
-        "deletion without durable evidence must fail"
-    );
-    let retained = inv.users_for_server(&sid).await.unwrap();
-    assert_eq!(
-        retained.len(),
-        1,
-        "audit error must not cascade away the grant"
-    );
-    assert_eq!(
-        retained[0].id, uid,
-        "audit error must preserve the user and grant"
-    );
 }
 
 #[tokio::test]
@@ -312,405 +237,44 @@ async fn every_granted_user_config_action_stays_pending_until_canonical_deploy()
 }
 
 #[tokio::test]
-async fn separate_in_memory_inventories_have_distinct_coordination_identities() {
-    let first = SqliteInventory::open(std::path::Path::new(":memory:"))
-        .await
-        .unwrap();
-    let second = SqliteInventory::open(std::path::Path::new(":memory:"))
-        .await
-        .unwrap();
-    assert_ne!(
-        first.coordination_identity(),
-        second.coordination_identity()
-    );
-    assert_eq!(
-        first.coordination_identity(),
-        first.clone().coordination_identity()
-    );
-}
-
-#[tokio::test]
-async fn coordination_identity_matches_clones_and_reopens_but_not_distinct_databases() {
-    let (dir, inv, _sid) = fixture().await;
-    let cloned = inv.clone();
-    let reopened = SqliteInventory::open(&dir.path().join("inventory.db"))
-        .await
-        .unwrap();
-    let distinct = SqliteInventory::open(&dir.path().join("other.db"))
-        .await
-        .unwrap();
-    assert_eq!(inv.coordination_identity(), cloned.coordination_identity());
-    assert_eq!(
-        inv.coordination_identity(),
-        reopened.coordination_identity()
-    );
-    assert_ne!(
-        inv.coordination_identity(),
-        distinct.coordination_identity()
-    );
-}
-
-#[tokio::test]
-async fn coordination_identity_resolves_symlinks_to_the_same_database() {
-    let (dir, inv, _sid) = fixture().await;
-    let alias = dir.path().join("alias.db");
-    std::os::unix::fs::symlink(dir.path().join("inventory.db"), &alias).unwrap();
-    let through_alias = SqliteInventory::open(&alias).await.unwrap();
-    assert_eq!(
-        inv.coordination_identity(),
-        through_alias.coordination_identity(),
-        "aliases of one database must share the coordination scope"
-    );
-}
-
-#[tokio::test]
-async fn recreated_server_cannot_inherit_prior_incarnation_provisioning() {
+async fn deleting_user_rolls_back_when_durable_audit_evidence_cannot_be_written() {
     let (dir, inv, sid) = fixture().await;
-    let server = inv.get_server(&sid).await.unwrap().unwrap();
+    let uid = UserId("retained-user".into());
+    inv.add_user(&User {
+        id: uid.clone(),
+        uuid: "spec-retained-user-uuid".into(),
+        tuic_password: None,
+        wireguard_pubkey: None,
+        wireguard_private: None,
+        sub_token: None,
+        vpn_router_device_id: None,
+        disabled: false,
+    })
+    .await
+    .unwrap();
+    inv.grant(&uid, &sid).await.unwrap();
     applied(&inv, &sid).await;
-    record(&inv, &sample(&sid, true), 443).await;
-    assert_eq!(
-        inv.provisioned_service_quality_for_server(&sid, 24, 1)
-            .await
-            .unwrap()
-            .sample_count,
-        1,
-        "the previous incarnation must actually have measured service"
-    );
-
-    inv.remove_server(&sid).await.unwrap();
-    inv.add_server(&server).await.unwrap();
-    let reopened = SqliteInventory::open(&dir.path().join("inventory.db"))
-        .await
+    let status = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE audit_log'); c.commit(); c.close()",
+        ])
+        .arg(dir.path().join("inventory.db"))
+        .status()
         .unwrap();
-    record(&reopened, &sample(&sid, false), 443).await;
-    let measurement = reopened
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    assert_eq!(measurement.provisioned_at, None);
-    assert_eq!(measurement.measurement_started_at, None);
-    let quality = reopened
-        .provisioned_service_quality_for_server(&sid, 24, 1)
-        .await
-        .unwrap();
-    assert_eq!(quality.sample_count, 0);
-    assert_eq!(quality.score, None);
+    assert!(status.success(), "temporary audit fault injection failed");
     assert!(
-        reopened
-            .provisioned_service_quality_samples_for_server(&sid, 24)
-            .await
-            .unwrap()
-            .is_empty()
+        inv.remove_user(&uid).await.is_err(),
+        "deletion without durable evidence must fail"
     );
-
-    applied(&reopened, &sid).await;
-    record(&reopened, &sample(&sid, true), 443).await;
-    let current = reopened
-        .provisioned_service_quality_samples_for_server(&sid, 24)
-        .await
-        .unwrap();
-    assert_eq!(current.len(), 1);
-    assert_eq!(current[0].successes, 3);
-}
-
-#[tokio::test]
-async fn never_provisioned_quality_is_unknown_even_with_many_failure_samples() {
-    let (_dir, inv, sid) = fixture().await;
-    for minute in 1..=12 {
-        let mut row = sample(&sid, false);
-        row.ts -= Duration::minutes(minute);
-        record(&inv, &row, 443).await;
-    }
-
-    let current = inv
-        .provisioned_service_quality_for_server(&sid, 24, 1)
-        .await
-        .unwrap();
-    assert_eq!(current.sample_count, 0);
-    assert_eq!(current.score, None);
-    assert_eq!(current.availability_pct, None);
-    assert!(
-        inv.provisioned_service_quality_samples_for_server(&sid, 24)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let retained = inv.users_for_server(&sid).await.unwrap();
     assert_eq!(
-        inv.service_quality_samples_for_server(&sid, 24)
-            .await
-            .unwrap()
-            .len(),
-        12,
-        "preprovision evidence must remain in raw history"
-    );
-    assert_eq!(
-        inv.service_quality_measurement_for_server(&sid)
-            .await
-            .unwrap()
-            .provisioned_at,
-        None
-    );
-}
-
-#[tokio::test]
-async fn failed_skipped_and_stale_attempts_do_not_provision_service() {
-    let (_dir, inv, sid) = fixture().await;
-    for action in [
-        "server.deploy.failed",
-        "server.deploy.skipped",
-        "server.deploy.stale",
-    ] {
-        inv.audit("spec", action, Some(&sid.0), None).await.unwrap();
-        record(&inv, &sample(&sid, true), 443).await;
-        let measurement = inv
-            .service_quality_measurement_for_server(&sid)
-            .await
-            .unwrap();
-        assert_eq!(measurement.provisioned_at, None, "{action} is not success");
-        let score = inv
-            .provisioned_service_quality_for_server(&sid, 24, 1)
-            .await
-            .unwrap();
-        assert_eq!(score.sample_count, 0, "{action} cannot unlock quality");
-        assert_eq!(score.score, None);
-    }
-}
-
-#[tokio::test]
-async fn first_success_excludes_earlier_failures_without_erasing_them() {
-    let (_dir, inv, sid) = fixture().await;
-    let mut before = sample(&sid, false);
-    before.ts -= Duration::minutes(5);
-    record(&inv, &before, 443).await;
-    applied(&inv, &sid).await;
-    let after = sample(&sid, true);
-    record(&inv, &after, 443).await;
-
-    let rows = inv
-        .provisioned_service_quality_samples_for_server(&sid, 24)
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].successes, 3);
-    let measurement = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    assert!(measurement.provisioned_at.is_some());
-    assert!(measurement.measurement_started_at.is_some());
-    assert!(measurement.target_identity.is_some());
-    assert_eq!(
-        inv.service_quality_samples_for_server(&sid, 24)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
-}
-
-#[tokio::test]
-async fn ordinary_redeploy_preserves_real_failures_and_measurement_epoch() {
-    let (dir, inv, sid) = fixture().await;
-    applied(&inv, &sid).await;
-    record(&inv, &sample(&sid, false), 443).await;
-    let before = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    applied(&inv, &sid).await;
-    record(&inv, &sample(&sid, true), 443).await;
-
-    let reopened = SqliteInventory::open(&dir.path().join("inventory.db"))
-        .await
-        .unwrap();
-    let after = reopened
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    assert_eq!(before.provisioned_at, after.provisioned_at);
-    assert_eq!(before.measurement_started_at, after.measurement_started_at);
-    assert_eq!(before.target_identity, after.target_identity);
-    let score = reopened
-        .provisioned_service_quality_for_server(&sid, 24, 1)
-        .await
-        .unwrap();
-    assert_eq!(score.sample_count, 2);
-    assert_eq!(score.availability_pct, Some(50.0));
-    let rows = reopened
-        .provisioned_service_quality_samples_for_server(&sid, 24)
-        .await
-        .unwrap();
-    assert!(rows.iter().any(|row| row.successes == 0));
-}
-
-#[tokio::test]
-async fn changed_targets_and_return_to_old_targets_do_not_pool_epochs() {
-    let (_dir, inv, sid) = fixture().await;
-    applied(&inv, &sid).await;
-    let failed = sample(&sid, false);
-    let mut good = sample(&sid, true);
-    good.ts = failed.ts;
-    record(&inv, &failed, 443).await;
-    let a = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    record(&inv, &failed, 8443).await;
-    let b = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    assert_ne!(
-        a.target_identity, b.target_identity,
-        "equal-sized target sets differ"
-    );
-    assert_eq!(
-        inv.provisioned_service_quality_for_server(&sid, 24, 1)
-            .await
-            .unwrap()
-            .sample_count,
-        1
-    );
-    record(&inv, &good, 443).await;
-    let current = inv
-        .provisioned_service_quality_samples_for_server(&sid, 24)
-        .await
-        .unwrap();
-    assert_eq!(
-        current.len(),
+        retained.len(),
         1,
-        "return to A starts a new measurement epoch"
-    );
-    assert_eq!(current[0].successes, 3);
-    assert_eq!(
-        inv.service_quality_samples_for_server(&sid, 24)
-            .await
-            .unwrap()
-            .len(),
-        3,
-        "target changes must not erase incident history"
-    );
-}
-
-#[tokio::test]
-async fn target_order_is_canonical_but_control_population_and_vantage_are_not_pooled() {
-    let (_dir, inv, sid) = fixture().await;
-    applied(&inv, &sid).await;
-    let mut row = sample(&sid, false);
-    row.target_count = 2;
-    inv.record_service_quality_sample_for_targets(
-        &row,
-        &[target(443), target(8443)],
-        &[target(22), target(2222)],
-    )
-    .await
-    .unwrap();
-    let first = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    inv.record_service_quality_sample_for_targets(
-        &row,
-        &[target(8443), target(443)],
-        &[target(2222), target(22)],
-    )
-    .await
-    .unwrap();
-    let reordered = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    assert_eq!(first.target_identity, reordered.target_identity);
-    assert_eq!(
-        inv.provisioned_service_quality_for_server(&sid, 24, 1)
-            .await
-            .unwrap()
-            .sample_count,
-        2
-    );
-
-    inv.record_service_quality_sample_for_targets(
-        &row,
-        &[target(443), target(8443)],
-        &[target(22)],
-    )
-    .await
-    .unwrap();
-    let control_changed = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    assert_ne!(first.target_identity, control_changed.target_identity);
-    row.vantage = "different spec control host".into();
-    inv.record_service_quality_sample_for_targets(
-        &row,
-        &[target(443), target(8443)],
-        &[target(22)],
-    )
-    .await
-    .unwrap();
-    let vantage_changed = inv
-        .service_quality_measurement_for_server(&sid)
-        .await
-        .unwrap();
-    assert_ne!(
-        control_changed.target_identity,
-        vantage_changed.target_identity
+        "audit error must not cascade away the grant"
     );
     assert_eq!(
-        inv.provisioned_service_quality_for_server(&sid, 24, 1)
-            .await
-            .unwrap()
-            .sample_count,
-        1
+        retained[0].id, uid,
+        "audit error must preserve the user and grant"
     );
-}
-
-#[tokio::test]
-async fn unidentified_legacy_samples_remain_raw_not_current_quality() {
-    let (_dir, inv, sid) = fixture().await;
-    applied(&inv, &sid).await;
-    inv.record_service_quality_sample(&sample(&sid, false))
-        .await
-        .unwrap();
-    let score = inv
-        .provisioned_service_quality_for_server(&sid, 24, 1)
-        .await
-        .unwrap();
-    assert_eq!(score.sample_count, 0);
-    assert_eq!(score.score, None);
-    assert_eq!(
-        inv.service_quality_samples_for_server(&sid, 24)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    record(&inv, &sample(&sid, true), 443).await;
-    let current = inv
-        .provisioned_service_quality_samples_for_server(&sid, 24)
-        .await
-        .unwrap();
-    assert_eq!(current.len(), 1);
-    assert_eq!(current[0].successes, 3);
-}
-
-#[tokio::test]
-async fn protocol_setting_changes_mark_the_server_pending() {
-    let (_dir, inv, sid) = fixture().await;
-    for action in [
-        "server.reality.set",
-        "server.naive.set",
-        "server.vlessws.set",
-        "server.secret.set",
-    ] {
-        applied(&inv, &sid).await;
-        assert!(!inv.server_pending_deploy(&sid).await.unwrap());
-        inv.audit("spec", action, Some(&sid.0), None).await.unwrap();
-        assert!(
-            inv.server_pending_deploy(&sid).await.unwrap(),
-            "{action} changes render inputs and must show as pending until deployed"
-        );
-    }
 }

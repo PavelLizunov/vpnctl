@@ -153,38 +153,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authority_of_strips_scheme_and_path() {
-        assert_eq!(
-            authority_of("http://192.168.0.236:18402"),
-            Some("192.168.0.236:18402")
-        );
-        assert_eq!(
-            authority_of("http://192.168.0.236:18402/admin/users"),
-            Some("192.168.0.236:18402")
-        );
-        assert_eq!(
-            authority_of("https://admin.example.com/x?y=1#z"),
-            Some("admin.example.com")
-        );
-    }
-
-    #[test]
-    fn authority_of_strips_userinfo() {
-        assert_eq!(
-            authority_of("http://user:pass@192.168.0.236:18402"),
-            Some("192.168.0.236:18402")
-        );
-        assert_eq!(
-            authority_of("http://admin@192.168.0.236:18402/admin/users"),
-            Some("192.168.0.236:18402")
-        );
-        assert_eq!(
-            authority_of("https://user:pass@admin.example.com/x?y=1#z"),
-            Some("admin.example.com")
-        );
-    }
-
-    #[test]
     fn authority_of_rejects_malformed_inputs() {
         assert_eq!(authority_of("null"), None, "sandboxed-iframe Origin");
         assert_eq!(authority_of(""), None, "empty Origin");

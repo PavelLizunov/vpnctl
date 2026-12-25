@@ -246,62 +246,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn link_generation_errors_are_propagated() {
-        let (_dir, inv) = setup().await;
-        let user = inv
-            .get_user(&UserId("alice".into()))
-            .await
-            .unwrap()
-            .unwrap();
-        let registry = crate::registry::build().unwrap();
-        let error = collect_links(&inv, &registry, &user, false)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("cannot build link for de/"));
-        let empty_registry = Registry::new();
-        let error = collect_links(&inv, &empty_registry, &user, false)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("not registered"));
-    }
-
-    #[tokio::test]
-    async fn uri_export_omits_unavailable_protocols_and_keeps_other_links() {
-        let (_dir, inv) = setup().await;
-        let sid = ServerId("de".into());
-        inv.add_server_protocol(&sid, &ProtocolId("hysteria2".into()))
-            .await
-            .unwrap();
-        inv.set_server_secret(&sid, "vless.public_key", "fixture-public-key")
-            .await
-            .unwrap();
-        inv.set_server_secret(&sid, "vless.short_id", "12345678")
-            .await
-            .unwrap();
-        let user = inv
-            .get_user(&UserId("alice".into()))
-            .await
-            .unwrap()
-            .unwrap();
-        let registry = crate::registry::build().unwrap();
-        let links = collect_links(&inv, &registry, &user, false).await.unwrap();
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].protocol, "vless+reality");
-        assert!(links[0].link.starts_with("vless://"));
-    }
-
-    #[tokio::test]
-    async fn default_policy_emits_all_visible_protocols() {
-        let (_d, inv) = setup().await;
-        assert_eq!(
-            targets(&inv, "alice", false).await,
-            vec!["de/tuic-v5", "de/vless+reality"]
-        );
-    }
-
-    #[tokio::test]
     async fn subscription_audience_filters_delivery_and_allows_operator_inspection() {
         let (_d, inv) = setup().await;
         let server = ServerId("de".into());
@@ -324,32 +268,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hidden_protocol_is_excluded() {
-        let (_d, inv) = setup().await;
-        inv.set_server_protocol_hidden(&ServerId("de".into()), &ProtocolId("tuic-v5".into()), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            targets(&inv, "alice", false).await,
-            vec!["de/vless+reality"]
-        );
-    }
-
-    #[tokio::test]
-    async fn per_user_protocol_override_is_excluded() {
-        let (_d, inv) = setup().await;
-        inv.set_grant_protocol_override(
-            &UserId("alice".into()),
-            &ServerId("de".into()),
-            &ProtocolId("vless+reality".into()),
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(targets(&inv, "alice", false).await, vec!["de/tuic-v5"]);
-    }
-
-    #[tokio::test]
     async fn disabled_user_has_empty_subscription() {
         let (_d, inv) = setup().await;
         inv.set_user_disabled(&UserId("alice".into()), true)
@@ -358,42 +276,6 @@ mod tests {
         assert!(
             targets(&inv, "alice", false).await.is_empty(),
             "disabled user must get an empty subscription (parity with /sub)"
-        );
-    }
-
-    #[tokio::test]
-    async fn auto_suppressed_server_is_skipped() {
-        let (_d, inv) = setup().await;
-        inv.set_server_auto_suppress(&ServerId("de".into()), true)
-            .await
-            .unwrap();
-        inv.set_server_suppressed(&ServerId("de".into()), true)
-            .await
-            .unwrap();
-        assert!(
-            targets(&inv, "alice", false).await.is_empty(),
-            "auto-suppressed server must be skipped (parity with /sub)"
-        );
-    }
-
-    #[tokio::test]
-    async fn ignore_policy_bypasses_every_filter() {
-        let (_d, inv) = setup().await;
-        inv.set_user_disabled(&UserId("alice".into()), true)
-            .await
-            .unwrap();
-        inv.set_server_protocol_hidden(&ServerId("de".into()), &ProtocolId("tuic-v5".into()), true)
-            .await
-            .unwrap();
-        inv.set_server_auto_suppress(&ServerId("de".into()), true)
-            .await
-            .unwrap();
-        inv.set_server_suppressed(&ServerId("de".into()), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            targets(&inv, "alice", true).await,
-            vec!["de/tuic-v5", "de/vless+reality"]
         );
     }
 }

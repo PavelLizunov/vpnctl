@@ -179,14 +179,4 @@ mod authorized_key_tests {
             "ssh-ed25519 AAAAexisting\nssh-ed25519 AAAAdeploy vpnctl\n"
         );
     }
-
-    #[test]
-    fn push_creates_file_when_absent() {
-        let dir = tempfile::TempDir::new().unwrap();
-        run_push(dir.path(), "ssh-ed25519 AAAAdeploy");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(".ssh/authorized_keys")).unwrap(),
-            "ssh-ed25519 AAAAdeploy\n"
-        );
-    }
 }

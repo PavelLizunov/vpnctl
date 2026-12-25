@@ -758,11 +758,6 @@ impl P100 {
         self.timeouts.sse_idle
     }
 
-    #[cfg(test)]
-    pub(super) async fn capacity(&self) -> Capacity {
-        self.status_snapshot().await.capacity
-    }
-
     pub(super) async fn status_snapshot(&self) -> StatusSnapshot {
         let before = self.active.load(Ordering::SeqCst);
         match &self.mode {
@@ -1956,65 +1951,6 @@ fn select_active_eligible(
     }
 }
 
-#[cfg(test)]
-pub(super) fn select_router_model(
-    running: &RunningPayload,
-    models: Option<Result<&RouterModelsPayload, FetchError>>,
-    alias: Option<&str>,
-    allowed: &[String],
-    excluded: &[String],
-) -> RouterSelection {
-    let running_copy = RunningPayload {
-        running: running
-            .running
-            .iter()
-            .map(|entry| RunningEntry {
-                model: entry.model.clone(),
-                state: entry.state.clone(),
-            })
-            .collect(),
-    };
-    let Some(Ok(payload)) = models else {
-        let mut ready = Vec::new();
-        for entry in &running_copy.running {
-            if entry.state.trim() != "ready" {
-                continue;
-            }
-            let model = entry.model.trim();
-            if !is_safe_router_model(model) {
-                return RouterSelection::Unknown;
-            }
-            if is_model_eligible(model, allowed, excluded)
-                && !ready.iter().any(|existing: &String| existing == model)
-            {
-                ready.push(model.to_owned());
-            }
-        }
-        if ready.is_empty() {
-            return RouterSelection::Offline;
-        }
-        if models.is_none() && allowed.is_empty() && excluded.is_empty() && alias.is_none() {
-            return match ready.as_slice() {
-                [single] => RouterSelection::Selected(single.clone()),
-                _ => RouterSelection::Unknown,
-            };
-        }
-        return match (ready.as_slice(), alias) {
-            ([single], Some(alias))
-                if allowed.is_empty() && excluded.is_empty() && single == alias =>
-            {
-                RouterSelection::Selected(single.clone())
-            }
-            _ => RouterSelection::Unknown,
-        };
-    };
-    match build_router_snapshot(running_copy, payload, alias, allowed, excluded) {
-        RouterInspection::Offline => RouterSelection::Offline,
-        RouterInspection::Unknown => RouterSelection::Unknown,
-        RouterInspection::Ready(snap) => snap.active_selection,
-    }
-}
-
 #[derive(Deserialize)]
 struct HealthPayload {
     #[serde(default)]
@@ -2286,34 +2222,6 @@ impl P100 {
         }
     }
 
-    pub(crate) fn follow_active_for_tests(urls: &[&str]) -> Arc<Self> {
-        let upstreams = urls
-            .iter()
-            .map(|url| Upstream::new(url, None))
-            .collect::<anyhow::Result<Vec<_>>>();
-        match upstreams {
-            Ok(upstreams) => Self::active_workers(upstreams, Timeouts::default()),
-            Err(_) => Self::disabled(),
-        }
-    }
-
-    /// Router-mode constructor for `p100_spec_tests` against a loopback mock
-    /// `llama-swap` server.
-    #[allow(dead_code)]
-    pub(crate) fn router_for_tests(base: &str, alias: Option<&str>) -> Arc<Self> {
-        Self::router_with_options_for_tests(
-            base,
-            RouterTestOptions {
-                alias,
-                allowed_models: &[],
-                excluded_models: &[],
-                swap_policy: SwapPolicy::Deny,
-                swap_cooldown: Duration::from_secs(DEFAULT_SWAP_COOLDOWN_SECS),
-                swap_timeout: Duration::from_secs(DEFAULT_SWAP_TIMEOUT_SECS),
-            },
-        )
-    }
-
     /// Router-mode constructor with explicit allow/exclude lists and swap policy.
     #[allow(dead_code)]
     pub(crate) fn router_with_options_for_tests(
@@ -2355,17 +2263,6 @@ impl P100 {
                 Timeouts::default(),
             ),
             Err(_) => Self::disabled(),
-        }
-    }
-
-    /// Occupy the local admission slot without touching the upstream.
-    #[allow(dead_code)]
-    pub(crate) async fn hold_admission_for_tests(&self) -> Admission {
-        loop {
-            if let Ok(admission) = self.reserve(1) {
-                return admission;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 

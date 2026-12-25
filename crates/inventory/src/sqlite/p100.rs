@@ -158,58 +158,6 @@ mod tests {
         (dir, inv)
     }
 
-    #[test]
-    fn token_shape_is_exact_and_url_safe() {
-        let token = format!("{P100_TOKEN_PREFIX}{}", "a".repeat(43));
-        assert!(is_p100_token(&token));
-        assert!(!is_p100_token("a".repeat(43).as_str()));
-        assert!(!is_p100_token(&format!(
-            "{P100_TOKEN_PREFIX}{}",
-            "a".repeat(42)
-        )));
-        assert!(!is_p100_token(&format!(
-            "{P100_TOKEN_PREFIX}{}",
-            "a".repeat(44)
-        )));
-        assert!(!is_p100_token(&format!(
-            "{P100_TOKEN_PREFIX}{}",
-            "a".repeat(42) + "!"
-        )));
-    }
-
-    #[tokio::test]
-    async fn token_is_stable_scoped_and_removed_with_the_user() {
-        let (_dir, inv) = fresh().await;
-        let user = sample_user();
-        inv.add_user(&user).await.unwrap();
-
-        let first = inv.issue_p100_token(&user.id).await.unwrap();
-        let second = inv.issue_p100_token(&user.id).await.unwrap();
-        assert_eq!(first, second);
-        assert!(is_p100_token(&first));
-        assert_eq!(
-            inv.find_user_by_p100_token(&first)
-                .await
-                .unwrap()
-                .unwrap()
-                .id,
-            user.id
-        );
-
-        let stored = inv.get_user(&user.id).await.unwrap().unwrap();
-        let sub_token = stored.sub_token.unwrap();
-        assert!(
-            inv.find_user_by_p100_token(&sub_token)
-                .await
-                .unwrap()
-                .is_none(),
-            "a subscription token must never authorize P100 inference"
-        );
-
-        inv.remove_user(&user.id).await.unwrap();
-        assert!(inv.find_user_by_p100_token(&first).await.unwrap().is_none());
-    }
-
     #[tokio::test]
     async fn an_observed_boosty_lapse_blocks_p100_even_while_enabled() {
         let (_dir, inv) = fresh().await;

@@ -50,9 +50,10 @@ operational history lives in git history, not in a memory file.
 ## Change review workflow (BLOCKING)
 
 1. Before committing code, run an independent review-agent (it sees ONLY the
-   diff and returns findings; fix `critical` + `important`). New public APIs
-   additionally need spec-tests written by a test-writer-agent that sees ONLY
-   the spec, never the implementation. Prompt templates and the full gate list:
+   diff and returns findings; fix `critical` + `important`). When a new
+   public API meets the rule in [Tests](#tests), its spec-tests are written by a
+   test-writer-agent that sees ONLY the spec, never the implementation. Prompt
+   templates and the full gate list:
    `docs/specs/agent-workflow.md`.
 2. Push the committed task branch, then run `just check` and `just ci` on the
    worker at the exact SHA. Record the five canonical Cargo check exit codes.
@@ -86,6 +87,18 @@ cargo test -p vpnctl-ssh --test e2e_sshd -- --ignored --nocapture
 cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture --skip subprocess_ssh_root_roundtrip
 cargo test -p vpnctl-ssh --test spec_password_auth -- --ignored --nocapture
 ```
+
+## Tests
+
+An ordinary change adds no test. Add one only when the failure would harm
+people, money, data, privacy or access, or stop the service, and no existing
+test would catch it. Prefer extending an existing test. Before keeping a new
+test, break the protected behavior and confirm the test fails. Do not add tests
+that only search source or documentation text.
+
+The byte-level compatibility tests required below still apply.
+
+## Release build
 
 Release build is static musl: `just build-release`
 (`cargo build --release --target x86_64-unknown-linux-musl`). The historical

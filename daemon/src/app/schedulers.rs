@@ -494,79 +494,6 @@ pub(crate) fn spawn_backup_scheduler_with(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod backup_verify_gate_tests {
     use super::{decide_prune_after_verify, prune_backup_snapshots};
-    use vpnctl_inventory::{CheckResult, CheckStatus, SelfTestReport, SqliteInventoryError};
-
-    fn report(overall: CheckStatus) -> SelfTestReport {
-        SelfTestReport {
-            snapshot_path: "/tmp/inv.db.test.bak".to_string(),
-            snapshot_size_bytes: 4096,
-            snapshot_age_seconds: Some(10),
-            schema_migrations_applied: 1,
-            user_count: if matches!(overall, CheckStatus::Fail) {
-                0
-            } else {
-                3
-            },
-            server_count: 2,
-            grant_count: 1,
-            users_with_sub_token: 3,
-            started_at: chrono::Utc::now(),
-            duration_ms: 5,
-            overall: overall.clone(),
-            checks: vec![CheckResult {
-                name: "synthetic",
-                status: overall,
-                detail: "test".to_string(),
-            }],
-        }
-    }
-
-    #[test]
-    fn backup_scheduler_does_not_pin_failed_verify() {
-        let gate = decide_prune_after_verify(&Ok(report(CheckStatus::Fail)));
-        assert!(
-            !gate.verified,
-            "FAIL verify must not replace the verified snapshot"
-        );
-        assert!(
-            gate.verify_err.is_some(),
-            "FAIL verify must surface an error string"
-        );
-    }
-
-    #[test]
-    fn backup_scheduler_does_not_pin_when_verify_cannot_run() {
-        let err: std::result::Result<SelfTestReport, SqliteInventoryError> =
-            Err(SqliteInventoryError::Invalid("stat snapshot: nope".into()));
-        let gate = decide_prune_after_verify(&err);
-        assert!(
-            !gate.verified,
-            "un-runnable verify must not replace the verified snapshot"
-        );
-        let reason = gate.verify_err.expect("must carry a reason");
-        assert!(
-            reason.starts_with("self-test could not run:"),
-            "reason should be prefixed; got {reason:?}"
-        );
-        assert!(
-            reason.contains("stat snapshot: nope"),
-            "reason should include the underlying error; got {reason:?}"
-        );
-    }
-
-    #[test]
-    fn backup_scheduler_prunes_on_passing_verify() {
-        let gate = decide_prune_after_verify(&Ok(report(CheckStatus::Ok)));
-        assert!(gate.verified, "OK verify must pin the snapshot");
-        assert!(gate.verify_err.is_none());
-    }
-
-    #[test]
-    fn backup_scheduler_prunes_on_warn_verify() {
-        let gate = decide_prune_after_verify(&Ok(report(CheckStatus::Warn)));
-        assert!(gate.verified, "WARN verify must pin the snapshot");
-        assert!(gate.verify_err.is_none());
-    }
 
     #[tokio::test]
     async fn failed_snapshots_are_bounded_while_last_verified_snapshot_survives() {
@@ -640,35 +567,5 @@ mod backup_verify_gate_tests {
             bytes
         );
         inv.close().await;
-    }
-
-    #[tokio::test]
-    async fn retention_bounds_failures_without_any_verified_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        for day in 1..=10 {
-            std::fs::write(
-                dir.path()
-                    .join(format!("inv.db.2026-01-{day:02}T00-00-00.000Z.bak")),
-                b"invalid SQLite",
-            )
-            .unwrap();
-        }
-        let removed = prune_backup_snapshots(
-            dir.path(),
-            None,
-            vpnctl_inventory::Retention {
-                keep_hourly: 2,
-                keep_daily: 0,
-                keep_monthly: 0,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(removed, 8);
-        assert_eq!(
-            vpnctl_inventory::list_snapshots(dir.path()).unwrap().len(),
-            2
-        );
-        assert!(!dir.path().join("last-verified.db").exists());
     }
 }

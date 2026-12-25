@@ -392,13 +392,10 @@ An unchanged cache binary is a no-op (idempotent).
 
 ## SSH integration tests
 
-Run this test from the worker.
+Run this Docker-backed test from the worker.
 
 ```bash
-VPNCTL_TEST_HOST=<your-test-host> \
-VPNCTL_TEST_USER=<ssh-user> \
-VPNCTL_TEST_KEY=$HOME/.ssh/id_ed25519 \
-  cargo test -p vpnctl-ssh --test integration -- --ignored
+cargo test -p vpnctl-ssh --test e2e_sshd -- --ignored --nocapture
 ```
 
 ## Roadmap (high-level)

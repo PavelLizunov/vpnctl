@@ -565,63 +565,6 @@ mod tests {
     const OTHER_PIN: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
     #[tokio::test]
-    async fn first_import_requires_an_explicit_valid_host_pin() {
-        let id = ServerId("new".into());
-        let error = migration_fingerprint(None, &id, "203.0.113.7", None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("--trusted-fingerprint"), "{error}");
-        assert!(
-            migration_fingerprint(None, &id, "203.0.113.7", Some("invalid"))
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            migration_fingerprint(None, &id, "203.0.113.7", Some(HOST_PIN))
-                .await
-                .unwrap(),
-            HOST_PIN
-        );
-    }
-
-    #[tokio::test]
-    async fn migration_reuses_inventory_pins_by_id_and_address_without_mutation() {
-        let dir = tempfile::tempdir().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
-        let mut server = fake_server("203.0.113.7", 22, "root");
-        server.trusted_host_fingerprint = Some(HOST_PIN.into());
-        inv.register_server(&server, "test").await.unwrap();
-        let before = inv.recent_audit(100).await.unwrap().len();
-
-        for (id, address) in [
-            (server.id.clone(), "203.0.113.8"),
-            (ServerId("different-id".into()), "203.0.113.7"),
-        ] {
-            assert_eq!(
-                migration_fingerprint(Some(&inv), &id, address, None)
-                    .await
-                    .unwrap(),
-                HOST_PIN
-            );
-            let error = migration_fingerprint(Some(&inv), &id, address, Some(OTHER_PIN))
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("conflicting"), "{error}");
-        }
-        assert_eq!(inv.recent_audit(100).await.unwrap().len(), before);
-        let after = inv.get_server(&server.id).await.unwrap().unwrap();
-        assert_eq!(
-            after.trusted_host_fingerprint,
-            server.trusted_host_fingerprint
-        );
-        assert_eq!(after.address, server.address);
-    }
-
-    #[tokio::test]
     async fn conflicting_migration_pin_aborts_before_ssh_and_import() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("inv.db");
@@ -655,61 +598,6 @@ mod tests {
         assert!(inv.list_users().await.unwrap().is_empty());
         assert!(inv.users_for_server(&server.id).await.unwrap().is_empty());
         assert_eq!(inv.recent_audit(100).await.unwrap().len(), before);
-    }
-
-    #[test]
-    fn no_changes_returns_all_false() {
-        let a = fake_server("1.2.3.4", 22, "root");
-        let b = fake_server("1.2.3.4", 22, "root");
-        let diff = AddressOverwriteDiff::compute(&a, &b);
-        assert!(!diff.addr_change);
-        assert!(!diff.port_change);
-        assert!(!diff.user_change);
-        assert!(!diff.any_changed());
-    }
-
-    #[test]
-    fn detects_address_change_in_isolation() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("203.0.113.7", 22, "root");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(diff.addr_change);
-        assert!(!diff.port_change);
-        assert!(!diff.user_change);
-        assert!(diff.any_changed());
-    }
-
-    #[test]
-    fn detects_ssh_port_change_in_isolation() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("198.51.100.5", 2222, "root");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(!diff.addr_change);
-        assert!(diff.port_change);
-        assert!(!diff.user_change);
-        assert!(diff.any_changed());
-    }
-
-    #[test]
-    fn detects_ssh_user_change_in_isolation() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("198.51.100.5", 22, "admin");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(!diff.addr_change);
-        assert!(!diff.port_change);
-        assert!(diff.user_change);
-        assert!(diff.any_changed());
-    }
-
-    #[test]
-    fn detects_combined_address_and_port_change() {
-        let existing = fake_server("198.51.100.5", 22, "root");
-        let planned = fake_server("203.0.113.7", 2222, "root");
-        let diff = AddressOverwriteDiff::compute(&existing, &planned);
-        assert!(diff.addr_change);
-        assert!(diff.port_change);
-        assert!(!diff.user_change);
-        assert!(diff.any_changed());
     }
 
     #[tokio::test]

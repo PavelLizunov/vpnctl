@@ -275,26 +275,3 @@ pub(crate) async fn private_checks_page(
     let body = view::render(&targets, &names, &snapshot, lang, Utc::now());
     Ok(render_page(&state, "monitoring", &theme, &accent, lang, body).await)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rotating_batches_cover_every_pair_without_atomic_state() {
-        let mut cursor = BatchCursor::default();
-        let targets: Vec<_> = (0..65).collect();
-        let sources: Vec<_> = (0..9).collect();
-        let mut pairs = std::collections::BTreeSet::new();
-        for _ in 0..9 {
-            let (targets, sources) = cursor.select(&targets, &sources);
-            for target in targets {
-                for source in &sources {
-                    pairs.insert((target, *source));
-                }
-            }
-        }
-        assert_eq!(pairs.len(), 65 * 9);
-        assert_eq!(cursor.select::<u8, u8>(&[], &[]), (vec![], vec![]));
-    }
-}

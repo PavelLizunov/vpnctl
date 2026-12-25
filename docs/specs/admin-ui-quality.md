@@ -41,24 +41,20 @@ then redirect to `/admin/settings/appearance#timezone-section` with HTTP 303.
 | # | Layer | Catches | Misses |
 |---|---|---|---|
 | 1 | `cargo clippy --workspace --all-targets -- -D warnings` | API misuse, dead code, unwrap/expect outside tests | CSS/HTML-string-only issues |
-| 2 | `cargo test -p vpnctld --test admin_smoke` | DOM presence, routing, status codes, escaping, masking | visual layout |
-| 3 | Copy-contract tests (subset of admin_smoke) | backend error-prefix drift, headline/deck/empty-state copy regressions | unpinned NEW copy (pin it in the same commit) |
+| 2 | `cargo test -p vpnctld --test admin_smoke` | access, CSRF, secret masking, destructive-action confirmation, deploy safety | page copy, visual layout |
+| 3 | review of changed copy | backend error-prefix drift, headline/deck/empty-state copy regressions | copy outside the diff |
 | 4 | review-agent | logic bugs, security, library misuse | whether the page renders well |
 | 5 | Live deploy + curl on the prod host | runtime + auth + DB integration | visual layout (curl never paints) |
 | 6 | `scripts/visual_check.py` (headless Chrome over CDP) | panel overlap, grid overflow, font fallback, anything pixel-level | cross-browser quirks (homelab Chromium only) |
 
 Copy contract sources of truth: `error_text()` in `daemon/src/handlers/admin`
 (the basic-auth layer duplicates the literal prefix because it runs before the
-admin module is reachable). Pinned by
-`admin_backend_error_responses_use_unified_prefix`,
-`admin_frontend_section_headlines_match_voice`,
-`admin_empty_states_point_at_web_actions`,
-`admin_form_errors_render_inside_the_admin_shell_for_browsers`.
+admin module is reachable).
 
 Frontend voice: sentence-case, em-dashes, no internal ticket or phase tags in
 copy. When adding a
-screen: write headline + deck first, then add a copy-contract test in the SAME
-commit.
+screen: write headline + deck first. Copy changes need no test; see the
+[Tests rule](../../AGENTS.md#tests).
 
 Run order for any user-visible UI change: clippy + admin_smoke → deploy →
 curl the error paths (expect the `vpnctl admin:` prefix) → `visual_check.py`
@@ -67,6 +63,6 @@ PNG of every changed page → actually look at the PNGs.
 ## 3. Verification Checklist
 
 - [ ] Layers 1–3 pass locally.
-- [ ] New copy pinned by a copy-contract test in the same commit.
+- [ ] New copy reviewed in both languages.
 - [ ] After deploy, error responses match the `vpnctl admin: ` prefix.
 - [ ] Visual PNGs captured and inspected for changed pages.

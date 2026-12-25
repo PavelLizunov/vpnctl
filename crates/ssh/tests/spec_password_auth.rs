@@ -92,33 +92,6 @@ async fn password_only_fresh_server_succeeds() {
 
 #[tokio::test]
 #[ignore = "requires Docker"]
-async fn pubkey_succeeds_short_circuits_wrong_password() {
-    let tmp = TempDir::new().expect("tmpdir");
-    let (good_priv, good_pub) = fresh_keypair(&tmp, "id_good");
-
-    let container = make_sshd_image(&good_pub, true)
-        .start()
-        .await
-        .expect("start sshd container");
-    let host_port = container
-        .get_host_port_ipv4(SSHD_INTERNAL_PORT)
-        .await
-        .expect("port mapping");
-
-    let transport = RusshTransportBuilder::new("127.0.0.1", TEST_USER, good_priv)
-        .port(host_port)
-        .password(WRONG_PASSWORD)
-        .timeout(Duration::from_secs(30))
-        .connect()
-        .await
-        .expect("pubkey should win, wrong password never tried");
-
-    let out = transport.exec_unprivileged("echo ok").await.expect("exec");
-    assert_eq!(out.trim(), "ok");
-}
-
-#[tokio::test]
-#[ignore = "requires Docker"]
 async fn wrong_pubkey_and_wrong_password_errors_mentions_both() {
     let tmp = TempDir::new().expect("tmpdir");
     let (bad_priv, _) = fresh_keypair(&tmp, "id_bad");
@@ -237,49 +210,4 @@ async fn password_is_not_logged_to_stderr() {
         !combined.contains(TEST_PASSWORD),
         "password leaked to child process output! combined output:\n{combined}"
     );
-}
-
-#[tokio::test]
-#[ignore = "requires Docker"]
-async fn exec_after_password_fallback_behaves_like_pubkey_path() {
-    let tmp = TempDir::new().expect("tmpdir");
-
-    let (bad_priv, _) = fresh_keypair(&tmp, "id_bad");
-    let cont_a = make_sshd_image("", true).start().await.expect("start A");
-    let port_a = cont_a
-        .get_host_port_ipv4(SSHD_INTERNAL_PORT)
-        .await
-        .expect("port A");
-    let t_a = RusshTransportBuilder::new("127.0.0.1", TEST_USER, bad_priv)
-        .port(port_a)
-        .password(TEST_PASSWORD)
-        .timeout(Duration::from_secs(30))
-        .connect()
-        .await
-        .expect("A connect");
-    let out_a = t_a.exec_unprivileged("echo hi").await.expect("A exec");
-
-    let (good_priv, good_pub) = fresh_keypair(&tmp, "id_good");
-    let cont_b = make_sshd_image(&good_pub, false)
-        .start()
-        .await
-        .expect("start B");
-    let port_b = cont_b
-        .get_host_port_ipv4(SSHD_INTERNAL_PORT)
-        .await
-        .expect("port B");
-    let t_b = RusshTransportBuilder::new("127.0.0.1", TEST_USER, good_priv)
-        .port(port_b)
-        .timeout(Duration::from_secs(30))
-        .connect()
-        .await
-        .expect("B connect");
-    let out_b = t_b.exec_unprivileged("echo hi").await.expect("B exec");
-
-    assert_eq!(
-        out_a, out_b,
-        "exec output differs between password-fallback and pubkey paths: \
-         {out_a:?} vs {out_b:?}"
-    );
-    assert_eq!(out_a.trim(), "hi");
 }

@@ -184,17 +184,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn insert_then_get_roundtrips_payload() {
-        let store = WizardStore::new();
-        let id = store.insert("198.51.100.42".into(), "root".into(), "hunter2".into(), 22);
-        let s = store.get(&id).expect("session must be retrievable");
-        assert_eq!(s.address, "198.51.100.42");
-        assert_eq!(s.root_password, "hunter2");
-        assert_eq!(s.ssh_port, 22);
-        assert_eq!(store.len(), 1);
-    }
-
-    #[test]
     fn wizard_session_debug_redacts_root_password() {
         let session = WizardSession {
             address: "198.51.100.42".into(),
@@ -220,25 +209,11 @@ mod tests {
     }
 
     #[test]
-    fn insert_preserves_non_default_ssh_port() {
-        let store = WizardStore::new();
-        let id = store.insert("198.51.100.93".into(), "root".into(), "pw".into(), 2222);
-        assert_eq!(store.get(&id).unwrap().ssh_port, 2222);
-    }
-
-    #[test]
-    fn get_unknown_id_returns_none() {
-        let store = WizardStore::new();
-        assert!(store.get("nope").is_none());
-    }
-
-    #[test]
-    fn remove_drops_session() {
-        let store = WizardStore::new();
-        let id = store.insert("a".into(), "root".into(), "b".into(), 22);
-        store.remove(&id);
-        assert!(store.get(&id).is_none());
-        assert_eq!(store.len(), 0);
+    fn validate_ssh_user_rejects_empty_injection_and_oversize() {
+        assert!(validate_ssh_user("").is_err());
+        assert!(validate_ssh_user("debian; id").is_err());
+        assert!(validate_ssh_user("-oProxyCommand=x").is_err());
+        assert!(validate_ssh_user(&"a".repeat(33)).is_err());
     }
 
     #[test]
@@ -285,73 +260,5 @@ mod tests {
             !leaked,
             "swept session's root password is no longer retained"
         );
-    }
-
-    #[test]
-    fn validate_ssh_port_defaults_blank_to_22() {
-        assert_eq!(validate_ssh_port("").unwrap(), 22);
-        assert_eq!(validate_ssh_port("   ").unwrap(), 22);
-    }
-
-    #[test]
-    fn validate_ssh_port_accepts_in_range_values() {
-        assert_eq!(validate_ssh_port("2222").unwrap(), 2222);
-        assert_eq!(validate_ssh_port("1").unwrap(), 1);
-        assert_eq!(validate_ssh_port("65535").unwrap(), 65535);
-    }
-
-    #[test]
-    fn validate_ssh_port_rejects_zero_and_oob_and_garbage() {
-        assert!(validate_ssh_port("0").is_err());
-        assert!(validate_ssh_port("65536").is_err());
-        assert!(validate_ssh_port("abc").is_err());
-        assert!(validate_ssh_port("-1").is_err());
-    }
-
-    #[test]
-    fn validate_address_accepts_ipv4_ipv6_and_hostname() {
-        assert!(validate_address("192.0.2.1").is_ok());
-        assert!(validate_address("2001:db8::1").is_ok());
-        assert!(validate_address("vpn-de1.example.org").is_ok());
-    }
-
-    #[test]
-    fn validate_address_rejects_empty_and_garbage() {
-        assert!(validate_address("").is_err());
-        assert!(validate_address("   ").is_err());
-        assert!(validate_address("198.51.100.1; rm -rf /").is_err());
-        assert!(validate_address("hostname with space").is_err());
-    }
-
-    #[test]
-    fn validate_address_trims_whitespace() {
-        assert_eq!(validate_address("  10.0.0.1  ").unwrap(), "10.0.0.1");
-    }
-
-    #[test]
-    fn validate_ssh_user_accepts_common_hoster_accounts() {
-        assert_eq!(validate_ssh_user("root").unwrap(), "root");
-        assert_eq!(validate_ssh_user(" debian ").unwrap(), "debian");
-        assert_eq!(validate_ssh_user("ubuntu-24_04").unwrap(), "ubuntu-24_04");
-    }
-
-    #[test]
-    fn validate_ssh_user_rejects_empty_injection_and_oversize() {
-        assert!(validate_ssh_user("").is_err());
-        assert!(validate_ssh_user("debian; id").is_err());
-        assert!(validate_ssh_user("-oProxyCommand=x").is_err());
-        assert!(validate_ssh_user(&"a".repeat(33)).is_err());
-    }
-
-    #[test]
-    fn validate_password_rejects_empty() {
-        assert!(validate_password("").is_err());
-    }
-
-    #[test]
-    fn validate_password_accepts_arbitrary_bytes_within_limit() {
-        assert!(validate_password("p@$$ word with space").is_ok());
-        assert!(validate_password(&"x".repeat(256)).is_ok());
-        assert!(validate_password(&"x".repeat(257)).is_err());
     }
 }

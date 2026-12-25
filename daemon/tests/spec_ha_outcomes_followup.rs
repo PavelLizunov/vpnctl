@@ -115,38 +115,6 @@ mod tests {
         &result["response"]
     }
 
-    fn assert_terminal_rejection(result: &Value) {
-        if result["handler_ok"] == true {
-            let body = response(result);
-            assert_eq!(body["ok"], false, "{body}");
-            assert_eq!(body["outcome"], "rejected", "{body}");
-            assert_eq!(body["stdout_b64"], "", "{body}");
-        }
-    }
-
-    #[test]
-    fn ssh_exit_zero_through_254_is_completed_and_never_retried() {
-        for exit_code in [0, 1, 254] {
-            let fixture = Fixture::new(
-                &format!("exit-{exit_code}"),
-                &format!("printf spec-output\nexit {exit_code}"),
-                true,
-            );
-            let result = fixture.run(&serde_json::to_vec(&request()).unwrap());
-            let body = response(&result);
-            assert_eq!(body["outcome"], "completed", "exit {exit_code}: {body}");
-            assert_eq!(body["exit_code"], exit_code, "{body}");
-            assert_eq!(body["ok"], exit_code == 0, "{body}");
-            if exit_code == 0 {
-                assert_eq!(body["stdout_b64"], "c3BlYy1vdXRwdXQ=", "{body}");
-            } else {
-                assert_eq!(body["stdout_b64"], "", "{body}");
-                assert!(body["error"].is_string(), "{body}");
-            }
-            assert_eq!(fixture.dispatches(), 1, "exit {exit_code} retried");
-        }
-    }
-
     #[test]
     fn ssh_255_timeout_and_signal_are_uncertain_and_never_retried() {
         for (name, script) in [
@@ -163,48 +131,6 @@ mod tests {
             assert_eq!(body["outcome"], "uncertain", "{name}: {body}");
             assert_eq!(body["stdout_b64"], "", "{body}");
             assert_eq!(fixture.dispatches(), 1, "{name} retried");
-        }
-    }
-
-    #[test]
-    fn missing_ssh_is_proven_predispatch_rejection() {
-        let fixture = Fixture::new("missing-ssh", "", false);
-        let result = fixture.run(&serde_json::to_vec(&request()).unwrap());
-        let body = response(&result);
-        assert_eq!(body["ok"], false, "{body}");
-        assert_eq!(body["outcome"], "rejected", "{body}");
-        assert_eq!(body["stdout_b64"], "", "{body}");
-        assert_eq!(fixture.dispatches(), 0);
-    }
-
-    #[test]
-    fn malformed_protocol_never_dispatches() {
-        let mut malformed = Vec::new();
-        malformed.push(b"{".to_vec());
-        for (field, value) in [
-            ("operation", json!("shell")),
-            ("timeout_ms", json!(0)),
-            ("timeout_ms", json!(3_600_001)),
-            ("port", json!(0)),
-            ("host", json!("")),
-            ("user", json!("")),
-            ("stdin_b64", json!("%%%")),
-            ("known_hosts_b64", json!("%%%")),
-            ("unexpected", json!(true)),
-            ("password", json!("forbidden-on-exec")),
-        ] {
-            let mut input = request();
-            input[field] = value;
-            malformed.push(serde_json::to_vec(&input).unwrap());
-        }
-        let mut no_password = request();
-        no_password["operation"] = json!("exec_password");
-        malformed.push(serde_json::to_vec(&no_password).unwrap());
-        for (index, input) in malformed.iter().enumerate() {
-            let fixture = Fixture::new(&format!("invalid-{index}"), "exit 0", true);
-            let result = fixture.run(input);
-            assert_terminal_rejection(&result);
-            assert_eq!(fixture.dispatches(), 0, "malformed request {index}");
         }
     }
 

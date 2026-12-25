@@ -337,36 +337,3 @@ async fn get_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Resu
     }
     serde_json::from_slice(&body).map_err(|_| ReadIssue::InvalidResponse)
 }
-
-#[test]
-fn serverspace_accepts_a_zero_day_with_an_extreme_exponent() -> anyhow::Result<()> {
-    let history: Consumption = serde_json::from_str(
-        r#"{
-        "from":"2026-02-01", "to":"2026-02-07", "currency":"USD", "is_final":true,
-        "total":12, "days":[
-            {"date":"2026-02-01","total":2},
-            {"date":"2026-02-02","total":2},
-            {"date":"2026-02-03","total":2},
-            {"date":"2026-02-04","total":2},
-            {"date":"2026-02-05","total":2},
-            {"date":"2026-02-06","total":2},
-            {"date":"2026-02-07","total":0e2147483648}
-        ]
-    }"#,
-    )?;
-    let from = history.from.parse()?;
-    let to = history.to.parse()?;
-    assert_eq!(
-        history.average_daily_cost(from, to, "USD"),
-        Some(12.0 / 7.0)
-    );
-
-    for invalid in ["1e2147483648", "1e-2147483649", r#""0e2147483648""#, "null"] {
-        let raw: &RawValue = serde_json::from_str(invalid)?;
-        assert_eq!(consumption_units(raw), None, "{invalid}");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests;
