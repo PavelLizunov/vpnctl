@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 669 (421 prod / 248 test)
-- **Total Rust LOC:** 298,185 (162,155 prod / 136,030 test)
+- **Tracked Rust Files:** 679 (421 prod / 258 test)
+- **Total Rust LOC:** 297,963 (162,155 prod / 135,808 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 75 tests | 24,507 (76) | 37,123 (82) | **61,630** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 24,507 (76) | 36,901 (92) | **61,408** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 8,903 (20) | 2,675 (10) | **11,578** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 6,132 (29) | 8,269 (21) | **14,401** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
 | `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,510 (249) | 83,049 (121) | **191,559** |
-| **Total** | | | | **162,155 (421)** | **136,030 (248)** | **298,185** |
+| **Total** | | | | **162,155 (421)** | **135,808 (258)** | **297,963** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -34,7 +34,7 @@
 | `daemon/src/handlers/p100_spec_tests.rs` | 3,935 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
-| `crates/inventory/tests/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
+| `crates/inventory/tests/services/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
 | `daemon/src/handlers/p100/upstream.rs` | 2,390 | `daemon` | Prod |
 | `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
 | `crates/inventory/src/sqlite/tests.rs` | 2,258 | `crates/inventory` | Prod |
