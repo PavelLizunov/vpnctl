@@ -98,6 +98,10 @@ if os.environ.get('SPEC_HA_SSH_FAIL') == 'yes':
         fn run_handler(&self, request: &[u8], settings: &[(&str, Option<&str>)]) -> Value {
             let request_path = self.root.path().join("request.json");
             let result_path = self.root.path().join("result.json");
+            // A successful process with no matching test must not reuse a previous reply.
+            if result_path.try_exists().unwrap() {
+                fs::remove_file(&result_path).unwrap();
+            }
             fs::write(&request_path, request).expect("child request");
             let mut child =
                 self.command(std::env::current_exe().expect("integration test executable"));

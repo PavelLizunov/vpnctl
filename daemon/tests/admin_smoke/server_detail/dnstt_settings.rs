@@ -169,18 +169,10 @@ async fn dnstt_config_requires_admin_auth_and_same_origin() {
     const USER: &str = "dnstt-test-operator";
     const PASSWORD: &str = "fixture-only-password";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "server_detail::dnstt_settings::dnstt_config_requires_admin_auth_and_same_origin",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated DNSTT auth smoke failed");
+        crate::isolated::run(
+            "server_detail::dnstt_settings::dnstt_config_requires_admin_auth_and_same_origin",
+            &mut crate::isolated::admin(CHILD, USER, PASSWORD),
+        );
         return;
     }
 

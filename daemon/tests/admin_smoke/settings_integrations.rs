@@ -92,29 +92,7 @@ async fn settings_tab_labels_copy_contract() {
         ("system", "settings-2", "System", "Система"),
     ] {
         for (html, label) in [(&en, en_label), (&ru, ru_label)] {
-            let tabs = html
-                .split_once(r#"class="ed-tabs""#)
-                .unwrap()
-                .1
-                .split_once("</div>")
-                .unwrap()
-                .0;
-            let link = tabs
-                .split_once(&format!(r#"href="/admin/settings/{slug}""#))
-                .unwrap()
-                .1
-                .split_once("</a>")
-                .unwrap()
-                .0;
-            assert!(
-                link.contains(&format!(r#"<use href="/admin/assets/icons.svg#{icon}""#)),
-                "{slug}: tab icon missing"
-            );
-            assert_eq!(
-                link.split_once("</svg>").unwrap().1.trim(),
-                label,
-                "{slug}: tab label drifted"
-            );
+            assert_tab_link(html, "/admin/settings", slug, icon, label);
         }
     }
 }
@@ -746,14 +724,7 @@ fn boosty_origin_test_auth(test: &str) -> Option<String> {
     const USER: &str = "fixture-operator";
     const PASSWORD: &str = "fixture-password";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::isolated::run(test, &mut crate::isolated::admin(CHILD, USER, PASSWORD));
         return None;
     }
     Some(format!(
@@ -3252,17 +3223,12 @@ async fn admin_backup_handlers_share_configured_directory() {
     const CHILD: &str = "VPNCTL_BACKUP_ADMIN_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let dir = TempDir::new().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "settings_integrations::admin_backup_handlers_share_configured_directory",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_BACKUP_DIR", dir.path().join("custom backups"))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::isolated::run(
+            "settings_integrations::admin_backup_handlers_share_configured_directory",
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .env("VPNCTLD_BACKUP_DIR", dir.path().join("custom backups")),
+        );
         return;
     }
     let dir = TempDir::new().unwrap();
@@ -4059,21 +4025,23 @@ printf '%s\n%s' '{"ok":true,"result":{"message_id":42}}' 200
         .unwrap();
         std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
         for mode in ["success", "transport", "api"] {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "settings_integrations::settings_digest_now_splits_messages_and_reports_delivery_result",
-                    "--nocapture",
-                ])
-                .env(MODE, mode)
-                .env("VPNCTL_DIGEST_TEST_CALLS", bin.path().join(format!("{mode}.jsonl")))
-                .env(
-                    "PATH",
-                    format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
-                )
-                .status()
-                .unwrap();
-            assert!(status.success(), "digest delivery case {mode}");
+            crate::isolated::run(
+                "settings_integrations::settings_digest_now_splits_messages_and_reports_delivery_result",
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .env(MODE, mode)
+                    .env(
+                        "VPNCTL_DIGEST_TEST_CALLS",
+                        bin.path().join(format!("{mode}.jsonl")),
+                    )
+                    .env(
+                        "PATH",
+                        format!(
+                            "{}:{}",
+                            bin.path().display(),
+                            std::env::var("PATH").unwrap_or_default()
+                        ),
+                    ),
+            );
         }
         return;
     }

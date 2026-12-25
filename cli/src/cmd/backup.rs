@@ -239,6 +239,8 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success());
+            let snapshots = list_snapshots(&dir.path().join("custom backups")).unwrap();
+            assert_eq!(snapshots.len(), 1, "child did not create its snapshot");
             return;
         }
         let dir = TempDir::new().unwrap();

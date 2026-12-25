@@ -728,18 +728,10 @@ async fn api_stats_sub_access_requires_admin_auth() {
     const USER: &str = "stats-smoke";
     const PASSWORD: &str = "test-only-not-a-deployed-password";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "alerts_health::api_stats_sub_access_requires_admin_auth",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated stats auth smoke failed");
+        crate::isolated::run(
+            "alerts_health::api_stats_sub_access_requires_admin_auth",
+            &mut crate::isolated::admin(CHILD, USER, PASSWORD),
+        );
         return;
     }
 

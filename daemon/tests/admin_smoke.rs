@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 #[path = "admin_smoke/common.rs"]
 mod common;
 

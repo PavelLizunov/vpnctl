@@ -168,9 +168,9 @@ const LEAK_WORKER_KEY: &str = "VPNCTL_PW_LEAK_KEY";
 #[tokio::test]
 #[ignore = "requires Docker"]
 async fn password_leak_worker_internal_do_not_invoke_directly() {
-    if std::env::var(LEAK_WORKER_ENV).is_err() {
+    let Some(marker) = std::env::var_os(LEAK_WORKER_ENV) else {
         return;
-    }
+    };
     let port: u16 = std::env::var(LEAK_WORKER_PORT)
         .expect("LEAK_WORKER_PORT")
         .parse()
@@ -186,6 +186,7 @@ async fn password_leak_worker_internal_do_not_invoke_directly() {
         .expect("connect");
     let _ = t.exec_unprivileged("echo hi").await.expect("exec");
 
+    std::fs::write(marker, "executed").expect("record completed command");
     std::process::exit(0);
 }
 
@@ -205,13 +206,14 @@ async fn password_is_not_logged_to_stderr() {
         .expect("port mapping");
 
     let exe = std::env::current_exe().expect("current_exe");
+    let marker = tmp.path().join("command-completed");
     let output = Command::new(&exe)
         .arg("--exact")
         .arg("--ignored")
         .arg("--nocapture")
         .arg("--test-threads=1")
         .arg("password_leak_worker_internal_do_not_invoke_directly")
-        .env(LEAK_WORKER_ENV, "1")
+        .env(LEAK_WORKER_ENV, &marker)
         .env(LEAK_WORKER_PORT, host_port.to_string())
         .env(LEAK_WORKER_KEY, bad_priv.as_os_str())
         .env("RUST_LOG", "trace")
@@ -228,14 +230,15 @@ async fn password_is_not_logged_to_stderr() {
     drop(container);
 
     assert!(
-        output.status.success(),
-        "worker child failed (status {:?}); combined output:\n{combined}",
+        output.status.success()
+            && std::fs::read_to_string(marker).as_deref().ok() == Some("executed"),
+        "worker child did not complete the command (status {:?})",
         output.status
     );
 
     assert!(
         !combined.contains(TEST_PASSWORD),
-        "password leaked to child process output! combined output:\n{combined}"
+        "password leaked to child process output"
     );
 }
 

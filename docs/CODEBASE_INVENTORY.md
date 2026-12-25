@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 679 (421 prod / 258 test)
-- **Total Rust LOC:** 297,963 (162,155 prod / 135,808 test)
+- **Tracked Rust Files:** 682 (422 prod / 260 test)
+- **Total Rust LOC:** 297,794 (162,297 prod / 135,497 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -14,23 +14,23 @@
 
 | Crate | Path | Version | Targets | Prod LOC (Files) | Test LOC (Files) | Total LOC |
 |---|---|---|---|---|---|---|
-| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,926 (20) | 1,618 (3) | **8,544** |
+| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,928 (20) | 1,631 (3) | **8,559** |
 | `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.9.0 | lib, 2 tests | 1,496 (6) | 1,498 (2) | **2,994** |
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,464 (13) | 28 (1) | **1,492** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 454 (2) | **647** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 24,507 (76) | 36,901 (92) | **61,408** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 24,514 (76) | 36,901 (92) | **61,415** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 8,903 (20) | 2,675 (10) | **11,578** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 6,132 (29) | 8,269 (21) | **14,401** |
-| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,510 (249) | 83,049 (121) | **191,559** |
-| **Total** | | | | **162,155 (421)** | **135,808 (258)** | **297,963** |
+| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,201 (5) | **4,912** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,638 (250) | 82,715 (123) | **191,353** |
+| **Total** | | | | **162,297 (422)** | **135,497 (260)** | **297,794** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
-| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,627 | `daemon` | Test |
+| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,595 | `daemon` | Test |
 | `daemon/src/handlers/p100_spec_tests.rs` | 3,935 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
@@ -41,20 +41,20 @@
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
 | `crates/kernels/src/sing_box/tests.rs` | 2,234 | `crates/kernels` | Prod |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
-| `crates/ssh/src/subprocess.rs` | 1,942 | `crates/ssh` | Prod |
+| `crates/ssh/src/subprocess.rs` | 1,947 | `crates/ssh` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
 | `daemon/src/serverscamp/web.rs` | 1,881 | `daemon` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,856 | `crates/kernels` | Prod |
-| `daemon/tests/admin_smoke/users.rs` | 1,814 | `daemon` | Test |
+| `daemon/tests/admin_smoke/users.rs` | 1,805 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,772 | `daemon` | Test |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,727 | `daemon` | Test |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,693 | `daemon` | Test |
+| `daemon/tests/admin_smoke/dashboard.rs` | 1,705 | `daemon` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
 | `daemon/src/node_probe_poller/alerts.rs` | 1,687 | `daemon` | Prod |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,685 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,674 | `daemon` | Prod |
-| `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
+| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
 
 ## Database Migrations (89)
 
