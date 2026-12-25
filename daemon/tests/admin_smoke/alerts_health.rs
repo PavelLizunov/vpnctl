@@ -95,49 +95,26 @@ async fn access_log_back_pressure_drops_records_when_full() {
 }
 
 #[tokio::test]
-async fn retention_purger_spawns_a_runnable_task() {
-    let dir = TempDir::new().unwrap();
-    let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
-
-    let handle = vpnctld::spawn_retention_purger_for_test(inv);
-    handle.abort();
-    let result = handle.await;
-    assert!(
-        matches!(&result, Err(e) if e.is_cancelled()),
-        "expected aborted JoinHandle; got {result:?}"
-    );
-}
-
-#[tokio::test]
-async fn node_probe_poller_spawns_a_runnable_task() {
-    let dir = TempDir::new().unwrap();
-    let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
-    let handle = vpnctld::spawn_node_probe_poller_for_test(inv);
-    handle.abort();
-    let result = handle.await;
-    assert!(
-        matches!(&result, Err(e) if e.is_cancelled()),
-        "expected aborted JoinHandle; got {result:?}"
-    );
-}
-
-#[tokio::test]
-async fn health_monitor_spawns_a_runnable_task() {
-    let dir = TempDir::new().unwrap();
-    let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
-    let handle = vpnctld::spawn_health_monitor_for_test(inv);
-    handle.abort();
-    let result = handle.await;
-    assert!(
-        matches!(&result, Err(e) if e.is_cancelled()),
-        "expected aborted JoinHandle; got {result:?}"
-    );
+async fn background_pollers_spawn_cancellable_tasks() {
+    type Spawn = fn(vpnctl_inventory::SqliteInventory) -> tokio::task::JoinHandle<()>;
+    let pollers: [(&str, Spawn); 3] = [
+        ("retention", vpnctld::spawn_retention_purger_for_test),
+        ("probe", vpnctld::spawn_node_probe_poller_for_test),
+        ("health", vpnctld::spawn_health_monitor_for_test),
+    ];
+    for (name, spawn) in pollers {
+        let dir = TempDir::new().unwrap();
+        let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("inv.db"))
+            .await
+            .unwrap();
+        let handle = spawn(inv);
+        handle.abort();
+        let result = handle.await;
+        assert!(
+            matches!(&result, Err(e) if e.is_cancelled()),
+            "{name} task did not cancel, got {result:?}"
+        );
+    }
 }
 
 #[tokio::test]

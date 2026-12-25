@@ -6,7 +6,10 @@ use tower::ServiceExt;
 use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
 use vpnctld::router;
 
-use crate::common::{add_same_origin, fetch_html, fetch_html_with_cookie, seed, state};
+use crate::common::{
+    add_same_origin, fetch_html, fetch_html_with_cookie, seed, server_with_protocols, state,
+    test_server, with_fresh_state,
+};
 
 #[tokio::test]
 async fn nm10_server_detail_visible_protocol_shows_hide_button() {
@@ -727,134 +730,69 @@ async fn nm10_user_detail_grid_iterates_table_not_in_memory_enabled_protocols() 
 }
 
 #[tokio::test]
-async fn nm12_server_detail_renders_dpi_strong_chip_for_vless_reality() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    s.inv
-        .add_server(&Server {
-            id: ServerId("strongsrv".into()),
-            address: "203.0.113.20".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
+async fn nm12_server_detail_renders_exact_dpi_chip_tooltip_and_class_per_protocol() {
+    fn row<'a>(html: &'a str, protocol: &str) -> &'a str {
+        let name = format!(">{protocol}</strong>");
+        html.split("<li ")
+            .skip(1)
+            .filter_map(|item| item.split_once("</li>"))
+            .find_map(|(row, _)| {
+                (row.contains("ed-protocol") && row.contains(&name)).then_some(row)
+            })
+            .unwrap_or_else(|| panic!("missing protocol row for {protocol}"))
+    }
+    for server in [
+        server_with_protocols("allsrv", "203.0.113.22", &["amneziawg", "sing-box"], &[]),
+        test_server("strongsrv", "203.0.113.20"),
+        server_with_protocols("weaksrv", "203.0.113.21", &["amneziawg"], &["wireguard"]),
+        server_with_protocols("modsrv", "203.0.113.24", &["sing-box"], &["tuic-v5"]),
+    ] {
+        with_fresh_state(|state| async move {
+            state.inv.add_server(&server).await.unwrap();
+            let id = server.id.0;
+            let html = fetch_html(router(state), &format!("/admin/servers/{id}/protocols")).await;
+            match id.as_str() {
+                "allsrv" => {
+                    for (chip, protocols) in [
+                        (
+                            "DPI: strong",
+                            &["vless+reality", "naive", "vless-ws", "vless+xhttp"][..],
+                        ),
+                        ("DPI: moderate", &["tuic-v5", "amneziawg3"][..]),
+                        ("DPI: weak", &["wireguard", "hysteria2"][..]),
+                    ] {
+                        assert_eq!(html.matches(chip).count(), protocols.len(), "{chip}");
+                        for protocol in protocols {
+                            assert!(
+                                row(&html, protocol).contains(chip),
+                                "{protocol}: missing {chip}"
+                            );
+                        }
+                    }
+                }
+                "strongsrv" => {
+                    let strong = row(&html, "vless+reality");
+                    assert!(strong.contains("DPI: strong"));
+                    assert!(strong.contains("Active-probe-resistant"));
+                }
+                "weaksrv" => {
+                    let weak = row(&html, "wireguard");
+                    assert!(weak.contains("DPI: weak"));
+                    assert!(
+                        weak.contains(r#"<strong class="ed-protocol__weak">wireguard</strong>"#)
+                    );
+                    assert!(weak.contains("0x01 handshake tag") || weak.contains("WireGuard"));
+                }
+                "modsrv" => {
+                    let moderate = row(&html, "tuic-v5");
+                    assert!(moderate.contains("DPI: moderate"));
+                    assert!(moderate.contains("Recognisable on careful active probing"));
+                }
+                _ => panic!("unhandled protocol fixture {id}"),
+            }
         })
-        .await
-        .unwrap();
-    let html = fetch_html(router(s), "/admin/servers/strongsrv/protocols").await;
-    assert!(
-        html.contains("DPI: strong"),
-        "vless+reality row must surface its Strong DPI-risk chip"
-    );
-    assert!(
-        html.contains("Active-probe-resistant"),
-        "Strong tier tooltip must explain the active-probe defence"
-    );
-}
-
-#[tokio::test]
-async fn nm12_server_detail_renders_dpi_weak_chip_and_smaller_font_for_wireguard() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    s.inv
-        .add_server(&Server {
-            id: ServerId("weaksrv".into()),
-            address: "203.0.113.21".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("amneziawg".into())],
-            enabled_protocols: vec![ProtocolId("wireguard".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        })
-        .await
-        .unwrap();
-    let html = fetch_html(router(s), "/admin/servers/weaksrv/protocols").await;
-    assert!(
-        html.contains("DPI: weak"),
-        "wireguard row must surface its Weak DPI-risk chip"
-    );
-    assert!(
-        html.contains(r#"<strong class="ed-protocol__weak">wireguard</strong>"#),
-        "Weak protocol names must keep their secondary type treatment"
-    );
-    assert!(
-        html.contains("0x01 handshake tag") || html.contains("WireGuard"),
-        "Weak tier tooltip must explain the trivial fingerprint (raw-WG 0x01 tag)"
-    );
-}
-
-#[tokio::test]
-async fn nm12_server_detail_renders_dpi_chip_for_every_known_protocol() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    s.inv
-        .add_server(&Server {
-            id: ServerId("allsrv".into()),
-            address: "203.0.113.22".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("amneziawg".into()), KernelId("sing-box".into())],
-            enabled_protocols: vec![],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        })
-        .await
-        .unwrap();
-    let html = fetch_html(router(s), "/admin/servers/allsrv/protocols").await;
-    let strong_count = html.matches("DPI: strong").count();
-    let moderate_count = html.matches("DPI: moderate").count();
-    let weak_count = html.matches("DPI: weak").count();
-    assert_eq!(
-        strong_count, 4,
-        "expected 4 Strong chips (vless+reality, naive, vless-ws, vless+xhttp), got {strong_count}"
-    );
-    assert_eq!(
-        moderate_count, 2,
-        "expected 2 Moderate chips (tuic-v5, amneziawg3), got {moderate_count}"
-    );
-    assert_eq!(
-        weak_count, 2,
-        "expected 2 Weak chips (wireguard, hysteria2), got {weak_count}"
-    );
-}
-
-#[tokio::test]
-async fn nm12_server_detail_renders_dpi_moderate_chip_for_tuic_v5() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    s.inv
-        .add_server(&Server {
-            id: ServerId("modsrv".into()),
-            address: "203.0.113.24".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("tuic-v5".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        })
-        .await
-        .unwrap();
-    let html = fetch_html(router(s), "/admin/servers/modsrv/protocols").await;
-    assert!(
-        html.contains("DPI: moderate"),
-        "tuic-v5 row must surface its Moderate DPI-risk chip"
-    );
-    assert!(
-        html.contains("Recognisable on careful active probing"),
-        "Moderate tier tooltip must explain the careful-probe boundary"
-    );
+        .await;
+    }
 }
 
 #[tokio::test]

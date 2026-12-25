@@ -10,74 +10,66 @@ use vpnctld::router;
 use super::common::*;
 
 #[tokio::test]
-async fn admin_dashboard_renders_zero_state_on_empty_db() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let html = fetch_html(app, "/admin/").await;
-
-    assert!(html.contains(r#"class="ed-sumbar""#), "summary bar missing");
-    assert_summary_stat(&html, "0", "servers");
-    assert_summary_stat(&html, "0", "users");
-    assert_summary_stat(&html, "0", "protocols");
-    assert!(
-        html.contains(r#"class="ed-sumbar__live""#) && html.contains("<em>live</em>"),
-        "summary bar must show the daemon 'live' status"
-    );
-    assert!(
-        !html.contains("fleet-at-a-glance"),
-        "empty inventory must not render the fleet table"
-    );
-    assert!(
-        html.contains(r#"class="ed-dash-cols""#),
-        "overview panel row missing"
-    );
+async fn admin_dashboard_empty_db_overview_and_activity() {
+    with_fresh_state(|state| async move {
+        let app = router(state);
+        let overview = fetch_html(app.clone(), "/admin/").await;
+        assert_fragments(
+            &overview,
+            &[
+                r#"class="ed-sumbar""#,
+                r#"class="ed-sumbar__live""#,
+                "<em>live</em>",
+                r#"class="ed-dash-cols""#,
+            ],
+        );
+        for label in ["servers", "users", "protocols"] {
+            assert_summary_stat(&overview, "0", label);
+        }
+        assert!(
+            !overview.contains("fleet-at-a-glance"),
+            "empty fleet must stay hidden"
+        );
+        let activity = fetch_html(app, "/admin/activity").await;
+        assert_fragments(
+            &activity,
+            &["Full server traffic · 24h", "No NIC observations."],
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
-async fn admin_dashboard_counts_match_seeded_inventory() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 3, 2, &[(0, 0), (0, 1), (1, 1), (1, 2)]).await;
-
-    let app = router(s);
-    let html = fetch_html(app.clone(), "/admin/").await;
-
-    let russian = fetch_html_with_cookie(app, "/admin/", "vpnctl_lang=ru").await;
-    assert!(russian.contains("VPN <em>одним взглядом</em>"));
-    assert_summary_stat(&russian, "2", "пользователя");
-
-    assert_summary_stat(&html, "3", "servers");
-    assert_summary_stat(&html, "2", "users");
-    assert_summary_stat(&html, "1", "protocol");
-    assert!(
-        html.contains("<b>4</b> grants"),
-        "grants subtitle missing or wrong (expected 4 grants, plural)"
-    );
-}
-
-#[tokio::test]
-async fn admin_dashboard_pluralises_grants_subtitle() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    let html = fetch_html(router(s), "/admin/").await;
-    assert!(
-        html.contains("<b>1</b> grant"),
-        "singular form 'grant' expected for 1 grant"
-    );
-    assert!(
-        !html.contains("<b>1</b> grants"),
-        "must not pluralise when grant count is 1"
-    );
-
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 2, 1, &[(0, 0), (0, 1)]).await;
-    let html = fetch_html(router(s), "/admin/").await;
-    assert!(
-        html.contains("<b>2</b> grants"),
-        "plural form 'grants' expected for 2 grants"
-    );
+async fn admin_dashboard_counts_and_grant_pluralisation() {
+    for (servers, users, grants, subtitle) in [
+        (1, 1, vec![(0, 0)], "<b>1</b> grant"),
+        (2, 1, vec![(0, 0), (0, 1)], "<b>2</b> grants"),
+        (
+            3,
+            2,
+            vec![(0, 0), (0, 1), (1, 1), (1, 2)],
+            "<b>4</b> grants",
+        ),
+    ] {
+        with_fresh_state(|state| async move {
+            seed(&state.inv, servers, users, &grants).await;
+            let app = router(state);
+            let html = fetch_html(app.clone(), "/admin/").await;
+            assert!(html.contains(subtitle), "missing {subtitle}");
+            if grants.len() == 1 {
+                assert!(!html.contains("<b>1</b> grants"));
+            }
+            if grants.len() == 4 {
+                assert_summary_stat(&html, "3", "servers");
+                assert_summary_stat(&html, "2", "users");
+                assert_summary_stat(&html, "1", "protocol");
+                let russian = fetch_html_with_cookie(app, "/admin/", "vpnctl_lang=ru").await;
+                assert!(russian.contains("VPN <em>одним взглядом</em>"));
+                assert_summary_stat(&russian, "2", "пользователя");
+            }
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -337,21 +329,6 @@ async fn dashboard_weekly_heavy_users_use_fresh_raw_ticks_and_carry_period_conte
     assert!(
         user.contains("6.9 MiB"),
         "the linked rolling 7d user view must show the same merged total"
-    );
-}
-
-#[tokio::test]
-async fn phase4b_dashboard_vpn_activity_tile_shows_empty_state_when_no_polls() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    let html = fetch_html(router(s), "/admin/activity").await;
-    assert!(
-        html.contains("Full server traffic · 24h"),
-        "tile must always render"
-    );
-    assert!(
-        html.contains("No NIC observations."),
-        "empty-state copy must mention «No NIC observations.»"
     );
 }
 
@@ -875,17 +852,6 @@ async fn dashboard_fleet_table_marks_version_drift() {
 }
 
 #[tokio::test]
-async fn dashboard_fleet_table_hidden_when_no_servers() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let html = fetch_html(app, "/admin/").await;
-    assert!(
-        !html.contains(r#"id="fleet-at-a-glance""#),
-        "fleet table must stay hidden on an empty fleet"
-    );
-}
-
-#[tokio::test]
 async fn dashboard_fleet_traffic_totals_render_beside_chart() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
@@ -1091,18 +1057,6 @@ async fn dashboard_kernel_rollup_shows_version() {
 }
 
 #[tokio::test]
-async fn dashboard_kernel_rollup_empty_state_when_no_versions() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    let html = fetch_html(router(s), "/admin/activity").await;
-    assert!(
-        html.contains("No on-node version data yet"),
-        "kernel-rollup must show the quiet no-data line"
-    );
-}
-
-#[tokio::test]
 async fn dashboard_health_feed_renders_alert_row() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
@@ -1162,15 +1116,25 @@ async fn dashboard_health_feed_renders_alert_row() {
 }
 
 #[tokio::test]
-async fn dashboard_health_feed_empty_when_none() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    let html = fetch_html(router(s), "/admin/").await;
-    assert!(
-        !html.contains("Health feed"),
-        "health feed must stay hidden with zero unacked alerts"
-    );
+async fn admin_dashboard_seeded_one_server_empty_signals() {
+    with_fresh_state(|state| async move {
+        seed(&state.inv, 1, 1, &[(0, 0)]).await;
+        let app = router(state);
+        let overview = fetch_html(app.clone(), "/admin/").await;
+        for section in [
+            "Health feed",
+            "Likely-shared subscriptions",
+            "Sharing signals are unavailable.",
+        ] {
+            assert!(
+                !overview.contains(section),
+                "unexpected {section} on a healthy server"
+            );
+        }
+        let activity = fetch_html(app, "/admin/activity").await;
+        assert!(activity.contains("No on-node version data yet"));
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1192,19 +1156,6 @@ async fn dashboard_abuse_summary_lists_shared_user() {
         html.contains("3 networks at once"),
         "abuse-summary must show the concurrency reason"
     );
-}
-
-#[tokio::test]
-async fn dashboard_abuse_summary_hidden_when_no_sharing() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    let html = fetch_html(router(s), "/admin/").await;
-    assert!(
-        !html.contains("Likely-shared subscriptions"),
-        "abuse-summary must stay hidden when nothing is shared"
-    );
-    assert!(!html.contains("Sharing signals are unavailable."));
 }
 
 #[tokio::test]
@@ -1392,77 +1343,47 @@ async fn dashboard_abuse_summary_omits_deleted_user_blank_row() {
 }
 
 #[tokio::test]
-async fn dashboard_tabs_render_gate_and_mark_active() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    seed_dashboard_signals(&s.inv).await;
-    let app = router(s);
-    let cases = [
-        (
+async fn admin_dashboard_tabs_and_localized_headlines_contract() {
+    with_fresh_state(|state| async move {
+        seed(&state.inv, 1, 1, &[(0, 0)]).await;
+        seed_dashboard_signals(&state.inv).await;
+        let app = router(state);
+        let overview = fetch_html(app.clone(), "/admin/").await;
+        assert_tab_page(
+            &overview,
             "/admin/overview",
-            "overview",
             "Health feed",
             "Full server traffic",
-        ),
-        (
-            "/admin/activity",
-            "activity",
-            "Full server traffic",
-            "Health feed",
-        ),
-        (
-            "/admin/sharing",
-            "sharing",
-            "Sharing-risk review",
-            "Health feed",
-        ),
-    ];
-    for (path, slug, present, absent) in cases {
-        let html = fetch_html(app.clone(), path).await;
-        assert!(
-            html.contains(r#"class="ed-tabs""#),
-            "{path}: tab bar (.ed-tabs) missing"
         );
-        assert!(
-            html.contains(r#"id="fleet-at-a-glance""#),
-            "{path}: KPI glance (fleet table) must stay as chrome on every tab"
+        assert_fragments(&overview, &[">Fleet <span", "Likely-shared subscriptions"]);
+        for (path, present, absent) in [
+            ("/admin/overview", "Health feed", "Full server traffic"),
+            ("/admin/activity", "Full server traffic", "Health feed"),
+            ("/admin/sharing", "Sharing-risk review", "Health feed"),
+        ] {
+            let html = fetch_html(app.clone(), path).await;
+            assert_tab_page(&html, path, present, absent);
+            assert!(
+                html.contains(r#"id="fleet-at-a-glance""#),
+                "{path}: fleet table missing"
+            );
+            if path == "/admin/activity" {
+                assert_fragments(&html, &["Total RX + TX", "Kernel rollup · sing-box"]);
+            }
+        }
+        let overview_ru = fetch_html_with_cookie(app.clone(), "/admin/", "vpnctl_lang=ru").await;
+        let activity_ru = fetch_html_with_cookie(app, "/admin/activity", "vpnctl_lang=ru").await;
+        assert_fragments(
+            &overview_ru,
+            &[
+                ">Флот <span",
+                "Поток здоровья",
+                "Похоже на расшаренные подписки",
+            ],
         );
-        let active = format!(r#"ed-tab--on" href="/admin/{slug}""#);
-        assert!(
-            html.contains(&active),
-            "{path}: {slug} tab not marked active"
-        );
-        assert!(
-            html.contains(present),
-            "{path}: missing its own section marker {present:?}"
-        );
-        assert!(
-            !html.contains(absent),
-            "{path}: leaked a foreign tab's section {absent:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn dashboard_bare_url_renders_overview_tab() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    seed_dashboard_signals(&s.inv).await;
-    let html = fetch_html(router(s), "/admin/").await;
-    assert!(
-        html.contains(r#"ed-tab--on" href="/admin/overview""#),
-        "bare URL must mark the overview tab active"
-    );
-    assert!(
-        html.contains("Health feed"),
-        "bare URL must render the overview tab's sections"
-    );
-    assert!(
-        !html.contains("Full server traffic"),
-        "bare URL (overview) must not render the activity tab"
-    );
+        assert_fragments(&activity_ru, &["Всего RX + TX", "Версии ядер · sing-box"]);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1481,52 +1402,6 @@ async fn dashboard_tab_labels_copy_contract() {
         for (html, label) in [(&en, en_label), (&ru, ru_label)] {
             assert_tab_link(html, "/admin", slug, icon, label);
         }
-    }
-}
-
-#[tokio::test]
-async fn dashboard_info_cards_headlines_match_voice() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    seed_dashboard_signals(&s.inv).await;
-    let app = router(s);
-    let overview = fetch_html(app.clone(), "/admin/").await;
-    let activity = fetch_html(app, "/admin/activity").await;
-    for (html, needle) in [
-        (&overview, ">Fleet <span"),
-        (&activity, "Total RX + TX"),
-        (&activity, "Kernel rollup · sing-box"),
-        (&overview, "Health feed"),
-        (&overview, "Likely-shared subscriptions"),
-    ] {
-        assert!(
-            html.contains(needle),
-            "dashboard headline drifted — missing: {needle:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn dashboard_info_cards_headlines_ru() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    seed_dashboard_signals(&s.inv).await;
-    let app = router(s);
-    let overview = fetch_html_with_cookie(app.clone(), "/admin/", "vpnctl_lang=ru").await;
-    let activity = fetch_html_with_cookie(app, "/admin/activity", "vpnctl_lang=ru").await;
-    for (html, needle) in [
-        (&overview, ">Флот <span"),
-        (&activity, "Всего RX + TX"),
-        (&activity, "Версии ядер · sing-box"),
-        (&overview, "Поток здоровья"),
-        (&overview, "Похоже на расшаренные подписки"),
-    ] {
-        assert!(
-            html.contains(needle),
-            "dashboard RU headline drifted — missing: {needle:?}"
-        );
     }
 }
 

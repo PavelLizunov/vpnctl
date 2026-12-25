@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 682 (422 prod / 260 test)
-- **Total Rust LOC:** 296,410 (161,363 prod / 135,047 test)
+- **Total Rust LOC:** 295,653 (161,363 prod / 134,290 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -23,14 +23,14 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 8,821 (20) | 2,675 (10) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 5,803 (29) | 8,248 (21) | **14,051** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,201 (5) | **4,912** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,333 (250) | 82,716 (123) | **191,049** |
-| **Total** | | | | **161,363 (422)** | **135,047 (260)** | **296,410** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,333 (250) | 81,959 (123) | **190,292** |
+| **Total** | | | | **161,363 (422)** | **134,290 (260)** | **295,653** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
-| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,595 | `daemon` | Test |
+| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,534 | `daemon` | Test |
 | `daemon/src/handlers/p100_spec_tests.rs` | 3,935 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
@@ -48,13 +48,13 @@
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,772 | `daemon` | Test |
 | `crates/kernels/src/caddy/tests.rs` | 1,760 | `crates/kernels` | Prod |
-| `daemon/tests/admin_smoke/dashboard.rs` | 1,705 | `daemon` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
 | `daemon/src/node_probe_poller/alerts.rs` | 1,687 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,685 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,674 | `daemon` | Prod |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,662 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
+| `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,582 | `daemon` | Test |
 
 ## Database Migrations (89)
 

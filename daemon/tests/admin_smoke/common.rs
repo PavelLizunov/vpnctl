@@ -13,6 +13,26 @@ use vpnctl_protocols::{TuicV5, VlessReality};
 use vpnctld::AppState;
 
 pub(crate) async fn state(dir: &TempDir) -> AppState {
+    state_with_writer(dir).await.0
+}
+
+// Multiple cases share a Tokio runtime. Keep each database alive until its
+// access-log writer has stopped, including when the case panics.
+pub(crate) async fn with_fresh_state<F>(case: impl FnOnce(AppState) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let dir = TempDir::new().unwrap();
+    let (state, writer) = state_with_writer(&dir).await;
+    let result = tokio::spawn(case(state)).await;
+    writer.abort();
+    let _ = writer.await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+async fn state_with_writer(dir: &TempDir) -> (AppState, tokio::task::JoinHandle<()>) {
     let inv = SqliteInventory::open(&dir.path().join("inv.db"))
         .await
         .unwrap();
@@ -47,8 +67,31 @@ pub(crate) async fn state(dir: &TempDir) -> AppState {
         .unwrap();
     reg.register_protocol(Box::new(vpnctl_protocols::VlessXhttp::new()))
         .unwrap();
-    let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
-    state
+    vpnctld::make_app_state_for_tests(inv, Arc::new(reg))
+}
+
+pub(crate) fn server_with_protocols(
+    id: &str,
+    address: &str,
+    kernels: &[&str],
+    protocols: &[&str],
+) -> Server {
+    Server {
+        id: ServerId(id.into()),
+        address: address.into(),
+        ssh_port: 22,
+        ssh_user: "root".into(),
+        kernels: kernels.iter().map(|&id| KernelId(id.into())).collect(),
+        enabled_protocols: protocols.iter().map(|&id| ProtocolId(id.into())).collect(),
+        trusted_host_fingerprint: None,
+        hoster: "generic".into(),
+        jump_via: None,
+        usage_coefficient: 1.0,
+    }
+}
+
+pub(crate) fn test_server(id: &str, address: &str) -> Server {
+    server_with_protocols(id, address, &["sing-box"], &["vless+reality"])
 }
 
 pub(crate) async fn seed(
@@ -58,21 +101,8 @@ pub(crate) async fn seed(
     grant_pairs: &[(usize, usize)],
 ) {
     for i in 0..n_servers {
-        let id = ServerId(format!("s{i}"));
-        inv.add_server(&Server {
-            id: id.clone(),
-            address: format!("10.0.0.{i}"),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        })
-        .await
-        .unwrap();
+        let server = test_server(&format!("s{i}"), &format!("10.0.0.{i}"));
+        inv.add_server(&server).await.unwrap();
     }
     for i in 0..n_users {
         let id = UserId(format!("u{i}"));
@@ -176,6 +206,28 @@ pub(crate) async fn fetch_html_with_cookie(app: axum::Router, path: &str, cookie
     );
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+pub(crate) fn assert_fragments(html: &str, expected: &[&str]) {
+    for &fragment in expected {
+        assert!(
+            html.contains(fragment),
+            "missing page fragment {fragment:?}"
+        );
+    }
+}
+
+pub(crate) fn assert_tab_page(html: &str, active: &str, present: &str, absent: &str) {
+    assert!(
+        html.contains(r#"class="ed-tabs""#),
+        "{active}: missing tab bar"
+    );
+    assert!(
+        html.contains(&format!(r#"ed-tab--on" href="{active}""#)),
+        "{active}: not highlighted"
+    );
+    assert!(html.contains(present), "{active}: missing {present:?}");
+    assert!(!html.contains(absent), "{active}: unexpected {absent:?}");
 }
 
 pub(crate) fn assert_tab_link(html: &str, base: &str, slug: &str, icon: &str, label: &str) {

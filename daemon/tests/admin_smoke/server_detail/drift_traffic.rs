@@ -107,42 +107,26 @@ async fn admin_server_detail_highlights_drift_between_declared_and_observed() {
 }
 
 #[tokio::test]
-async fn phase4b_server_detail_renders_live_activity_section_when_no_samples() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    s.inv
-        .add_server(&Server {
-            id: ServerId("emptynode".into()),
-            address: "192.0.2.99".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: Vec::new(),
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        })
-        .await
-        .unwrap();
-
-    let html = fetch_html(router(s), "/admin/servers/emptynode/activity").await;
-    assert!(
-        html.contains("Live activity · last 24h"),
-        "server-detail must surface the Phase 4b live-activity section eyebrow"
-    );
-    assert!(
-        html.contains("Full interface traffic: every VPN protocol, OS traffic and GAP"),
-        "section must explain full NIC coverage including unattributed traffic"
-    );
-    assert!(
-        html.contains("sing-box flows")
-            && html.contains("RX incoming 24h")
-            && html.contains("TX outgoing 24h"),
-        "all 4 tile labels must render"
-    );
-    assert!(html.contains("last stored sample: <b>never</b>"));
-    assert!(html.contains("Awaiting first sample"));
+async fn server_detail_activity_empty_without_protocols() {
+    with_fresh_state(|state| async move {
+        let server = server_with_protocols("emptynode", "192.0.2.99", &["sing-box"], &[]);
+        state.inv.add_server(&server).await.unwrap();
+        let html = fetch_html(router(state), "/admin/servers/emptynode/activity").await;
+        assert_fragments(
+            &html,
+            &[
+                "Live activity · last 24h",
+                "Full interface traffic: every VPN protocol, OS traffic and GAP",
+                "sing-box flows",
+                "RX incoming 24h",
+                "TX outgoing 24h",
+                "last stored sample: <b>never</b>",
+                "Live connections",
+                "Awaiting first sample",
+            ],
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -167,36 +151,6 @@ async fn server_detail_active_now_clears_after_a_successful_empty_poll() {
     let html = fetch_html(router(s), "/admin/servers/s0/activity").await;
     assert!(html.contains("<b>0</b> observed sing-box flows"));
     assert!(html.contains("no active connections"));
-}
-
-#[tokio::test]
-async fn phase4c_server_detail_renders_empty_state_when_no_snapshot() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    s.inv
-        .add_server(&Server {
-            id: ServerId("emptynode".into()),
-            address: "192.0.2.99".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: Vec::new(),
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        })
-        .await
-        .unwrap();
-    let html = fetch_html(router(s), "/admin/servers/emptynode/activity").await;
-    assert!(
-        html.contains("Live connections"),
-        "server-detail must surface the Phase 4c section eyebrow even without data"
-    );
-    assert!(
-        html.contains("Awaiting first sample"),
-        "empty-state copy must explain the 5-minute poller cadence"
-    );
 }
 
 #[tokio::test]
@@ -656,20 +610,24 @@ async fn server_detail_drift_live_failure_renders_policy_safe_empty_state() {
 }
 
 #[tokio::test]
-async fn server_detail_top_users_renders_nm11_empty_state() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let html = fetch_html(router(s), "/admin/servers/s0/activity").await;
-    assert!(
-        html.contains("Top users · last 24h"),
-        "top-users eyebrow missing"
-    );
-    assert!(
-        html.contains("No per-user traffic attributed on this server yet")
-            && html.contains("does not report users per connection; see the dashboard note"),
-        "empty top-users card must explain the per-user attribution caveat"
-    );
+async fn server_detail_activity_empty_seeded_server() {
+    with_fresh_state(|state| async move {
+        seed(&state.inv, 1, 0, &[]).await;
+        let html = fetch_html(router(state), "/admin/servers/s0/activity").await;
+        assert_fragments(
+            &html,
+            &[
+                "Top users · last 24h",
+                "No per-user traffic attributed on this server yet",
+                "does not report users per connection; see the dashboard note",
+                "No NIC observations.",
+                "TCP / UDP split",
+                "Awaiting first sample",
+                "No audit rows reference this server yet",
+            ],
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -787,18 +745,6 @@ async fn server_detail_traffic_section_renders_sparkline_and_window_picker() {
 }
 
 #[tokio::test]
-async fn server_detail_traffic_section_empty_state_when_no_stats() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let html = fetch_html(router(s), "/admin/servers/s0/activity").await;
-    assert!(
-        html.contains("No NIC observations."),
-        "empty traffic window must render the empty-state copy"
-    );
-}
-
-#[tokio::test]
 async fn server_detail_network_split_renders_from_snapshot() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
@@ -852,22 +798,6 @@ async fn server_detail_network_split_renders_from_snapshot() {
 }
 
 #[tokio::test]
-async fn server_detail_network_split_empty_state_when_no_snapshot() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let html = fetch_html(router(s), "/admin/servers/s0/activity").await;
-    assert!(
-        html.contains("TCP / UDP split"),
-        "network-split eyebrow must render even with no snapshot"
-    );
-    assert!(
-        html.contains("Awaiting first sample"),
-        "network-split must render an empty-state when no snapshot"
-    );
-}
-
-#[tokio::test]
 async fn server_detail_audit_timeline_renders_server_scoped_rows() {
     let dir = TempDir::new().unwrap();
     let s = state(&dir).await;
@@ -892,17 +822,5 @@ async fn server_detail_audit_timeline_renders_server_scoped_rows() {
     assert!(
         html.contains("ed-time-row"),
         "audit timeline must reuse the .ed-time editorial component"
-    );
-}
-
-#[tokio::test]
-async fn server_detail_audit_timeline_empty_state() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let html = fetch_html(router(s), "/admin/servers/s0/activity").await;
-    assert!(
-        html.contains("No audit rows reference this server yet"),
-        "server-audit must render an empty-state with no rows"
     );
 }
