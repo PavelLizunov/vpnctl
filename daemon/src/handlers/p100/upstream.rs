@@ -32,7 +32,7 @@ const DEFAULT_BUSY_RETRY_SECS: u64 = 5;
 const SWAP_IN_FLIGHT_RETRY_SECS: u64 = 15;
 const DEFAULT_SWAP_COOLDOWN_SECS: u64 = 180;
 const MAX_SWAP_COOLDOWN_SECS: u64 = 3600;
-const DEFAULT_SWAP_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_SWAP_TIMEOUT_SECS: u64 = 180;
 const MIN_SWAP_TIMEOUT_SECS: u64 = 30;
 const MAX_SWAP_TIMEOUT_SECS: u64 = 600;
 
@@ -128,6 +128,8 @@ pub(super) struct StatusSnapshot {
     pub(super) models: Vec<CatalogModel>,
     pub(super) swap_policy: SwapPolicy,
     pub(super) swap_cooldown_remaining_secs: u64,
+    // Display only. Connection and inference admission use capacity.
+    pub(super) loading_model: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -806,6 +808,7 @@ impl P100 {
                     models,
                     swap_policy: SwapPolicy::Deny,
                     swap_cooldown_remaining_secs: 0,
+                    loading_model: None,
                 }
             }
         }
@@ -825,6 +828,7 @@ impl P100 {
                     models: Vec::new(),
                     swap_policy: router.swap_policy,
                     swap_cooldown_remaining_secs: cooldown_rem,
+                    loading_model: swap_in_flight,
                 };
             }
             RouterInspection::Unknown => {
@@ -833,6 +837,7 @@ impl P100 {
                     models: Vec::new(),
                     swap_policy: router.swap_policy,
                     swap_cooldown_remaining_secs: cooldown_rem,
+                    loading_model: swap_in_flight,
                 };
             }
             RouterInspection::Ready(snap) => snap,
@@ -929,11 +934,20 @@ impl P100 {
             }
         });
 
+        let loading_model = swap_in_flight.or_else(|| {
+            if snap.ready_eligible.is_empty() && snap.starting_eligible.len() == 1 {
+                snap.starting_eligible.iter().next().cloned()
+            } else {
+                None
+            }
+        });
+
         StatusSnapshot {
             capacity: active_capacity,
             models,
             swap_policy: router.swap_policy,
             swap_cooldown_remaining_secs: cooldown_rem,
+            loading_model,
         }
     }
 

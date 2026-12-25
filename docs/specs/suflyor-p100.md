@@ -53,16 +53,22 @@ and returns 200:
 ```
 
 When the body is `{}` (`include_models` omitted or `false`), the response
-contains ONLY `state`, `model` and `request_state` so existing clients with
-`deny_unknown_fields` stay byte-compatible. When `{"include_models": true}` is
+contains ONLY `state`, `model` and `request_state` to preserve the
+response shape required by clients with `deny_unknown_fields`. When `{"include_models": true}` is
 sent (or when calling `POST /api/v1/suflyor/p100/catalog` with `{}`), the
 response additionally includes `models` (each item has `id`, `loaded`, `state`,
 `slots`, `idle_slots`), `swap_policy` (`"deny"` or `"on_demand"`), and
 `swap_cooldown_remaining_secs`.
 
-`state` is `available`, `busy`, `offline` or `unknown`. `model` is the observed
+`state` is `available`, `busy`, `loading`, `offline` or `unknown`. During a swap,
+`model` identifies the loading target. Otherwise it reports the observed
 model (or the configured model when offline). `request_state` is
 `none|pending|approved|denied` from the Telegram module.
+
+The released guided setup sends `User-Agent: Suflyor/0.1.0` and rejects new
+enum variants. For that exact client on the compact status route only, return
+`busy` with the target ID during loading. Extended status and the catalog
+always expose `loading`. This compatibility mapping never changes admission.
 
 `POST /api/v1/suflyor/p100/connect` accepts `{}` (or `{"model":"<id>"}` for
 selecting a model from the router catalog):
@@ -155,7 +161,8 @@ configured model. `stream: true` requires the upstream to answer
 `X-Accel-Buffering: no`. The admission permit lives in the forwarding task and
 is released when the upstream ends, errors, or the client drops the body.
 
-Upstream waits are bounded: response headers 30 seconds, a non-stream body 120
+Upstream waits are bounded: response headers 30 seconds (180 by default for
+an on-demand model swap), a non-stream body 120
 seconds, and an SSE gap 60 seconds. A timeout releases its own admission
 permit, ends the body, and is never retried as another inference. A timed-out
 SSE stream receives one terminal `upstream_timeout` SSE data event before the
@@ -281,8 +288,8 @@ VPNCTLD_P100_EXCLUDED_MODELS="Muse-Glimmer-1.5-30B-INT4-Projection"
 VPNCTLD_P100_SWAP_POLICY=on_demand
 # Optional minimum seconds between model swaps (default: 180; 0..=3600).
 VPNCTLD_P100_SWAP_COOLDOWN_SECS=180
-# Optional upstream response-header timeout in seconds for an on-demand swap (default: 120; 30..=600).
-VPNCTLD_P100_SWAP_TIMEOUT_SECS=120
+# Optional upstream response-header timeout in seconds for an on-demand swap (default: 180; 30..=600).
+VPNCTLD_P100_SWAP_TIMEOUT_SECS=180
 ```
 
 Leave `VPNCTLD_P100_LLAMA_URL`, `VPNCTLD_P100_MODEL` and
@@ -315,8 +322,12 @@ values disable the gateway with a warning naming only the env variable.
     `VPNCTLD_P100_MODEL_ALIAS` (matched via `meta.llamaswap.aliases` or exact
     `id`) to select the primary model; if unresolved or ambiguous, report
     `unknown`.
-  - When zero Suflyor-eligible models are `ready` (even if an excluded model is
-    running), `state` is `offline` and `model` is `""`.
+  - During a local swap, report `loading` and the requested model even while
+    the old worker is still ready or the running list is temporarily empty.
+    Without a local swap, a single eligible `starting` model is reported as
+    `loading` only if no eligible model is ready. Never probe starting workers.
+  - Without a swap or eligible startup, zero ready eligible models means
+    `offline` and an empty model. Excluded workers cannot signal loading.
 - Client model selection and anti-thrash swap policy:
   - Legacy client model names, `VPNCTLD_P100_MODEL_ALIAS`, and omitted `model`
     transparently remap to the currently loaded eligible model without waking
@@ -376,6 +387,9 @@ assistant, NINA or VPNRouter buckets.
       inference request even while the token row remains.
 - [ ] Capacity maps transport/health/slot/model failures to honest
       `offline`/`unknown`, never `available`.
+- [ ] Both status formats and the catalog report the swap target during
+      loading, then the ready model. Check compact legacy clients, excluded
+      workers and genuine offline status separately.
 - [ ] Non-stream completion returns valid JSON with the configured model;
       `stream: true` produces real SSE chunks, and dropping the client body
       releases the admission permit.

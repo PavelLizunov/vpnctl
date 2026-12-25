@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Path, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, USER_AGENT};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -886,6 +886,68 @@ async fn status_body(fixture: &Fixture, user: &User) -> Value {
     assert_eq!(response.status(), StatusCode::OK);
     assert_no_store(&response);
     response_json(response).await
+}
+
+async fn meta_response(
+    fixture: &Fixture,
+    path: &str,
+    user: &User,
+    body: &str,
+    user_agent: Option<&str>,
+) -> Value {
+    let mut req = p100_body_request(
+        path,
+        "subscription",
+        user.sub_token.as_deref().unwrap(),
+        body.to_owned(),
+    );
+    if let Some(ua) = user_agent {
+        req.headers_mut().insert(USER_AGENT, ua.parse().unwrap());
+    }
+    let response = fixture.gateway(req).await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    assert_no_store(&response);
+    response_json(response).await
+}
+
+async fn catalog_body(fixture: &Fixture, user: &User) -> Value {
+    meta_response(fixture, CATALOG_PATH, user, "{}", None).await
+}
+
+async fn assert_loading_views(fixture: &Fixture, user: &User, target: &str) {
+    // Only the exact guided setup client needs a compact fallback.
+    for (ua, expected) in [
+        (None, "loading"),
+        (Some("Suflyor/0.1.0"), "busy"),
+        (Some("Suflyor/0.1.1"), "loading"),
+    ] {
+        let reply = meta_response(fixture, STATUS_PATH, user, "{}", ua).await;
+        assert_eq!(
+            reply,
+            json!({"state": expected, "model": target, "request_state": "none"})
+        );
+    }
+    for (path, body, user_agent) in [
+        (STATUS_PATH, r#"{"include_models":true}"#, None),
+        (CATALOG_PATH, "{}", None),
+        (
+            STATUS_PATH,
+            r#"{"include_models":true}"#,
+            Some("Suflyor/0.1.0"),
+        ),
+        (CATALOG_PATH, "{}", Some("Suflyor/0.1.0")),
+    ] {
+        let response = meta_response(fixture, path, user, body, user_agent).await;
+        assert_eq!(response["state"], "loading", "{path} {user_agent:?}");
+        assert_eq!(response["model"], target, "{path} {user_agent:?}");
+        let target_entry = response["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == target)
+            .unwrap();
+        assert_eq!(target_entry["state"], "loading", "{path} {user_agent:?}");
+    }
 }
 
 async fn start_chat(fixture: &Fixture, update_id: i64, chat_id: i64, code: &str) -> StatusCode {
@@ -2698,6 +2760,15 @@ impl MockLlamaSwap {
         *self.inner.workers.lock().unwrap() = workers;
     }
 
+    fn set_running(&self, running: &[(&str, &str)]) {
+        for (id, worker) in self.inner.workers.lock().unwrap().iter_mut() {
+            worker.running_state = running
+                .iter()
+                .find(|(name, _)| *name == id.as_str())
+                .map(|(_, state)| (*state).to_owned());
+        }
+    }
+
     fn set_stream_chat(&self, stream: bool) {
         *self.inner.stream_chat.lock().unwrap() = stream;
     }
@@ -3179,7 +3250,9 @@ async fn router_mode_never_wakes_unloaded_models_and_enforces_honest_capacity() 
         router.calls()
     );
 
-    // Loading state ("starting") also reports offline without touching /upstream/*.
+    // A single allowed "starting" model with no eligible ready model reports
+    // loading with the target id on every status surface, while never probing
+    // /upstream/* for the starting worker.
     router.clear_calls();
     router.set_workers(vec![(
         MODEL_A.to_owned(),
@@ -3189,13 +3262,68 @@ async fn router_mode_never_wakes_unloaded_models_and_enforces_honest_capacity() 
             json!([{"id": 0, "is_processing": false}]),
         ),
     )]);
-    assert_eq!(status_body(&fixture, &user).await["state"], "offline");
+    assert_loading_views(&fixture, &user, MODEL_A).await;
     assert!(
         router
             .calls()
             .iter()
             .all(|call| !call.starts_with("GET /upstream/")),
         "starting model must never be probed on /upstream/*: {:?}",
+        router.calls()
+    );
+
+    // A ready model without a swap wins over another eligible model still
+    // starting in the background; the starting model stays loading in the catalog.
+    router.clear_calls();
+    router.set_workers(vec![
+        (
+            MODEL_A.to_owned(),
+            router_worker(
+                &[ALIAS],
+                Some("ready"),
+                json!([{"id": 0, "is_processing": false}]),
+            ),
+        ),
+        (
+            AUX_MODEL.to_owned(),
+            router_worker(
+                &[],
+                Some("starting"),
+                json!([{"id": 0, "is_processing": false}]),
+            ),
+        ),
+    ]);
+    let ready_status = status_body(&fixture, &user).await;
+    assert_eq!(ready_status["state"], "available");
+    assert_eq!(ready_status["model"], MODEL_A);
+    for body in [
+        meta_response(
+            &fixture,
+            STATUS_PATH,
+            &user,
+            r#"{"include_models":true}"#,
+            None,
+        )
+        .await,
+        catalog_body(&fixture, &user).await,
+    ] {
+        assert_eq!(body["state"], "available");
+        assert_eq!(body["model"], MODEL_A);
+        let starting_entry = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == AUX_MODEL)
+            .unwrap();
+        assert_eq!(starting_entry["state"], "loading");
+    }
+    let aux_upstream = format!("GET /upstream/{AUX_MODEL}/");
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with(aux_upstream.as_str())),
+        "background starting model must never be probed on /upstream/*: {:?}",
         router.calls()
     );
 
@@ -3481,37 +3609,25 @@ async fn router_multi_model_catalog_excludes_glimmer_and_respects_deny_swap_poli
         assert_eq!(response_json(chat).await["model"], QWEN4);
     }
 
-    // If ONLY excluded Glimmer is running on Strata, Suflyor sees offline and never routes to it.
-    router.set_workers(vec![
-        (
-            QWEN4.to_owned(),
-            router_worker(
-                &[ALIAS],
-                None,
-                json!([
-                    {"id": 0, "is_processing": false},
-                    {"id": 1, "is_processing": false},
-                    {"id": 2, "is_processing": false},
-                    {"id": 3, "is_processing": false},
-                ]),
-            ),
-        ),
-        (
-            NEMOCHONK.to_owned(),
-            router_worker(&[], None, json!([{"id": 0, "is_processing": false}])),
-        ),
-        (
-            GLIMMER.to_owned(),
-            router_worker(
-                &[],
-                Some("ready"),
-                json!([{"id": 0, "is_processing": false}]),
-            ),
-        ),
-    ]);
-    let offline = status_body(&fixture, &user).await;
-    assert_eq!(offline["state"], "offline");
-    assert_eq!(offline["model"], "");
+    // If ONLY excluded Glimmer is running (ready or starting), Suflyor sees offline
+    // and an empty model: excluded workers cannot signal loading.
+    for glimmer_state in ["ready", "starting"] {
+        router.set_running(&[(GLIMMER, glimmer_state)]);
+        let offline = status_body(&fixture, &user).await;
+        assert_eq!(offline["state"], "offline", "{glimmer_state}");
+        assert_eq!(offline["model"], "", "{glimmer_state}");
+        let catalog = catalog_body(&fixture, &user).await;
+        assert_eq!(catalog["state"], "offline", "{glimmer_state}");
+        assert_eq!(catalog["model"], "", "{glimmer_state}");
+        assert!(
+            catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["id"] != GLIMMER),
+            "excluded Glimmer must never appear in the catalog"
+        );
+    }
     let offline_chat = fixture
         .gateway(token_request(
             Method::POST,
@@ -3524,6 +3640,20 @@ async fn router_multi_model_catalog_excludes_glimmer_and_respects_deny_swap_poli
         ))
         .await;
     assert_eq!(offline_chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // An excluded ready worker cannot mask an eligible startup.
+    router.clear_calls();
+    router.set_running(&[(NEMOCHONK, "starting"), (GLIMMER, "ready")]);
+    assert_loading_views(&fixture, &user, NEMOCHONK).await;
+    let nemo_upstream = format!("GET /upstream/{NEMOCHONK}/");
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with(nemo_upstream.as_str())),
+        "starting NemoChonk must never be probed on /upstream/*: {:?}",
+        router.calls()
+    );
 }
 
 #[tokio::test]
@@ -3705,24 +3835,25 @@ async fn router_on_demand_swap_prevents_preemption_tug_of_war_and_honors_cooldow
     assert_eq!(tug_of_war.status(), StatusCode::CONFLICT);
     assert_eq!(tug_of_war.headers()["retry-after"].to_str().unwrap(), "15");
 
-    // Catalog reports NemoChonk as loading while swap is in flight.
-    let mid_catalog = fixture
-        .gateway(p100_body_request(
-            CATALOG_PATH,
-            identity,
-            credential,
-            "{}".to_owned(),
-        ))
-        .await;
-    assert_eq!(mid_catalog.status(), StatusCode::OK);
-    let mid_json = response_json(mid_catalog).await;
-    let nemo_entry = mid_json["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["id"] == NEMOCHONK)
-        .unwrap();
-    assert_eq!(nemo_entry["state"], "loading");
+    // During the swap, every status surface reports top-level loading with the
+    // target id even while the old Qwen4 worker is still ready (legacy compact
+    // status keeps its 3-field shape; Suflyor/0.1.0 maps loading to busy).
+    router.clear_calls();
+    assert_loading_views(&fixture, &user, NEMOCHONK).await;
+    let nemo_upstream = format!("GET /upstream/{NEMOCHONK}/");
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with(nemo_upstream.as_str())),
+        "swap target must not be probed through /upstream/*: {:?}",
+        router.calls()
+    );
+
+    // Even if the router's running list is momentarily empty during the local
+    // swap, both status formats and the catalog keep reporting the target.
+    router.set_running(&[]);
+    assert_loading_views(&fixture, &user, NEMOCHONK).await;
 
     // Finish the swap -> NemoChonk answers 200 OK.
     swap_release.add_permits(1);
@@ -3733,6 +3864,19 @@ async fn router_on_demand_swap_prevents_preemption_tug_of_war_and_honors_cooldow
     assert_eq!(swap_resp.status(), StatusCode::OK);
     assert_eq!(response_json(swap_resp).await["model"], NEMOCHONK);
     wait_for_admission(&fixture, 0).await;
+
+    // After the swap completes, ordinary status reports the ready model again.
+    let settled_status = status_body(&fixture, &user).await;
+    assert_eq!(
+        settled_status.as_object().unwrap().len(),
+        3,
+        "{settled_status}"
+    );
+    assert_eq!(settled_status["state"], "available");
+    assert_eq!(settled_status["model"], NEMOCHONK);
+    let settled_catalog = catalog_body(&fixture, &user).await;
+    assert_eq!(settled_catalog["state"], "available");
+    assert_eq!(settled_catalog["model"], NEMOCHONK);
 
     // 4. Immediately after the swap, cooldown blocks swapping back to Qwen4 (tug-of-war prevention).
     let cooldown_blocked = fixture
