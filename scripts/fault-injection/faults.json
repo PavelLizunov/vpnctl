@@ -1,0 +1,276 @@
+[
+ {
+  "id": "grants-disabled",
+  "what": "A disabled user stays in node configs",
+  "file": "crates/inventory/src/sqlite/users/grants.rs",
+  "old": "               AND u.disabled = 0\n               AND (?2 IS NULL",
+  "new": "               AND (?2 IS NULL",
+  "count": 1
+ },
+ {
+  "id": "protocol-deny",
+  "what": "A per-user protocol denial is ignored in node configs",
+  "file": "crates/inventory/src/sqlite/users/grants.rs",
+  "old": "gpo.protocol_id = ?2 AND gpo.state = 'disabled'",
+  "new": "gpo.protocol_id = ?2 AND gpo.state = 'denied'",
+  "count": 1
+ },
+ {
+  "id": "subscription-audience",
+  "what": "A server restricted to one person is delivered to everyone",
+  "file": "crates/inventory/src/sqlite/users/grants.rs",
+  "old": "(?2 OR a.server_id IS NULL OR (a.user_id = g.user_id AND u.disabled = 0))",
+  "new": "(?2 OR a.server_id IS NULL OR u.disabled = 0)",
+  "count": 1
+ },
+ {
+  "id": "restore-fk",
+  "what": "A backup with broken links between tables passes verification",
+  "file": "crates/inventory/src/backup/verify.rs",
+  "old": "            status: if rows.is_empty() {\n                CheckStatus::Ok\n            } else {\n                CheckStatus::Fail\n            },\n            detail: format!(\"{} foreign key",
+  "new": "            status: CheckStatus::Ok,\n            detail: format!(\"{} foreign key",
+  "count": 1
+ },
+ {
+  "id": "restore-foreign-db",
+  "what": "Restore accepts a database that is not a vpnctl backup",
+  "file": "crates/inventory/src/backup/restore.rs",
+  "old": "if row.0 != 3 {",
+  "new": "if row.0 > 3 {",
+  "count": 1
+ },
+ {
+  "id": "boosty-roster-guard",
+  "what": "Paying users missing from an empty or free-only Boosty list are switched off",
+  "file": "crates/boosty-bridge/src/sync.rs",
+  "old": "if active_count != 0 || subscriber.is_some() {",
+  "new": "if active_count != usize::MAX || subscriber.is_some() {",
+  "count": 1
+ },
+ {
+  "id": "boosty-grace",
+  "what": "A lapsed subscriber is switched off at once instead of after the grace period",
+  "file": "crates/boosty-bridge/src/sync.rs",
+  "old": "now.saturating_sub(since) < grace_secs",
+  "new": "now.saturating_sub(since) < grace_secs.min(0)",
+  "count": 1
+ },
+ {
+  "id": "user-secrets-json",
+  "what": "A user serialized to JSON exposes the WireGuard private key and other secrets",
+  "file": "crates/core/src/models.rs",
+  "old": "#[serde(skip_serializing, default)]",
+  "new": "#[serde(default)]",
+  "count": 4
+ },
+ {
+  "id": "port-conflict",
+  "what": "Two protocols may bind the same port on a server",
+  "file": "crates/core/src/registry.rs",
+  "old": "if let Some(prev) = bound.insert((transport, port), pid) {",
+  "new": "if let Some(prev) = bound.insert((transport, port), pid).filter(|prev| *prev == pid) {",
+  "count": 1
+ },
+ {
+  "id": "shell-quote",
+  "what": "Quotes in values sent to a node shell are not escaped",
+  "file": "crates/core/src/shell.rs",
+  "old": "s.replace('\\'', r\"'\\''\")",
+  "new": "s.to_owned()",
+  "count": 1
+ },
+ {
+  "id": "ssh-host-key",
+  "what": "SSH to a node with a pinned key accepts a changed host key",
+  "file": "crates/ssh/src/subprocess.rs",
+  "old": "StrictHostKeyChecking yes\\n  UserKnownHostsFile",
+  "new": "StrictHostKeyChecking no\\n  UserKnownHostsFile",
+  "count": 1,
+  "also": [
+   [
+    "StrictHostKeyChecking yes\\n    UserKnownHostsFile",
+    "StrictHostKeyChecking no\\n    UserKnownHostsFile"
+   ]
+  ]
+ },
+ {
+  "id": "reserved-ports",
+  "what": "A WireGuard endpoint may take a reserved port",
+  "file": "crates/kernels/src/sing_box/guards.rs",
+  "old": "[\"inbounds\", \"endpoints\"]",
+  "new": "[\"inbounds\"]",
+  "count": 1
+ },
+ {
+  "id": "xff-spoof",
+  "what": "X-Real-IP is trusted from any address",
+  "file": "daemon/src/real_ip.rs",
+  "old": "    if !trusted {\n        return peer;\n    }\n",
+  "new": "    let _ = trusted;\n",
+  "count": 1
+ },
+ {
+  "id": "admin-password",
+  "what": "The admin login accepts any password",
+  "file": "daemon/src/handlers/auth.rs",
+  "old": "    user_ok && pw_ok\n",
+  "new": "    let _ = pw_ok;\n    user_ok\n",
+  "count": 1
+ },
+ {
+  "id": "session-revoke",
+  "what": "A session stays valid after logout",
+  "file": "daemon/src/handlers/auth.rs",
+  "old": "        !sessions.revoked.contains_key(sid)\n",
+  "new": "        let _ = sid;\n        true\n",
+  "count": 1
+ },
+ {
+  "id": "csrf",
+  "what": "Another website may submit admin forms",
+  "file": "daemon/src/handlers/csrf.rs",
+  "old": "(Some(h), Some(c)) if h.eq_ignore_ascii_case(c) => next.run(req).await,",
+  "new": "(Some(_), _) => next.run(req).await,",
+  "count": 1
+ },
+ {
+  "id": "backup-traversal",
+  "what": "The backup download accepts any file name",
+  "file": "daemon/src/handlers/admin/backup.rs",
+  "old": "    if !is_safe_snapshot_name(&name) {",
+  "new": "    if !is_safe_snapshot_name(&name) && name.is_empty() {",
+  "count": 1
+ },
+ {
+  "id": "server-delete-confirm",
+  "what": "A server is deleted without typing its name",
+  "file": "daemon/src/handlers/admin/server_actions/lifecycle.rs",
+  "old": "    if confirm != server_id_str {",
+  "new": "    if server_id_str.is_empty() && confirm != server_id_str {",
+  "count": 1
+ },
+ {
+  "id": "p100-owner-command",
+  "what": "Any Telegram user may approve access with a command",
+  "file": "daemon/src/handlers/p100_telegram.rs",
+  "old": "    if from_id != runtime.owner_id {",
+  "new": "    if from_id == 0 {",
+  "count": 1
+ },
+ {
+  "id": "p100-owner-button",
+  "what": "Any Telegram user may approve access with a button",
+  "file": "daemon/src/handlers/p100_telegram.rs",
+  "old": "    if callback.from.id != runtime.owner_id {",
+  "new": "    if callback.from.id == 0 {",
+  "count": 1
+ },
+ {
+  "id": "p100-webhook-secret",
+  "what": "The Telegram webhook accepts any secret",
+  "file": "daemon/src/handlers/p100_telegram.rs",
+  "old": "    bool::from(presented.ct_eq(&expected))\n",
+  "new": "    let _ = presented.ct_eq(&expected);\n    true\n",
+  "count": 1
+ },
+ {
+  "id": "paid-order-replay",
+  "what": "An interrupted paid order is sent a second time",
+  "file": "daemon/src/provider_first_vps/order.rs",
+  "old": "        OrderPhase::Queued => {\n            submit(inventory",
+  "new": "        OrderPhase::Queued | OrderPhase::Submitting => {\n            submit(inventory",
+  "count": 1
+ },
+ {
+  "id": "wireguard-disabled",
+  "what": "A disabled user may download a WireGuard config",
+  "file": "daemon/src/handlers/admin/user_actions/delivery.rs",
+  "old": "    if user.disabled {\n",
+  "new": "    if user.disabled && user.id.0.is_empty() {\n",
+  "count": 1
+ },
+ {
+  "id": "audit-redaction",
+  "what": "Passwords and tokens are shown in the audit log",
+  "file": "daemon/src/handlers/admin/audit.rs",
+  "old": "let nv = if secret {",
+  "new": "let nv = if secret && k.is_empty() {",
+  "count": 1
+ },
+ {
+  "id": "sse-ticket-reuse",
+  "what": "A one-time start ticket for a deploy works repeatedly",
+  "file": "daemon/src/handlers/admin/legacy/sse_ticket.rs",
+  "old": "match map.remove(ticket) {",
+  "new": "match map.get(ticket).cloned() {",
+  "count": 1
+ },
+ {
+  "id": "ha-epoch",
+  "what": "A retired controller becomes active again",
+  "file": "daemon/src/ha/coordinator.rs",
+  "old": "                && next.epoch > self.retired_epoch\n",
+  "new": "",
+  "count": 1
+ },
+ {
+  "id": "deploy-firewall",
+  "what": "A failed firewall step is reported as a successful deploy",
+  "file": "daemon/src/wizard_bootstrap/redeploy.rs",
+  "old": "            ssh_errors.push(format!(\"{}: open_firewall failed: {e}\", kid.0));\n",
+  "new": "",
+  "count": 1
+ },
+ {
+  "id": "deploy-lock",
+  "what": "Two deploys may run on one server at the same time",
+  "file": "daemon/src/wizard_bootstrap/guard.rs",
+  "old": "        if set.contains(server_id) {\n            return None;\n        }\n",
+  "new": "",
+  "count": 1,
+  "also": [
+   [
+    "NodeOperationLock::try_acquire(server_id) {\n            Ok(Some(lock))",
+    "NodeOperationLock::try_acquire(&format!(\"{server_id}-{}\", {\n            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)\n        })) {\n            Ok(Some(lock))"
+   ]
+  ]
+ },
+ {
+  "id": "corp-session-revoke",
+  "what": "A corporate session survives a password change",
+  "file": "crates/inventory/src/sqlite/corp.rs",
+  "old": "    status.auth_generation = validation::next_counter(status.auth_generation)?;\n",
+  "new": "",
+  "count": 1,
+  "also": [
+   [
+    "    sqlx::query(\"DELETE FROM corp_policy_sessions WHERE company_id = ?1\")\n        .bind(company)\n        .execute(&mut **tx)\n        .await?;\n    Ok(())\n",
+    "    let _ = company;\n    Ok(())\n"
+   ]
+  ]
+ },
+ {
+  "id": "sub-no-store",
+  "what": "A subscription response may be cached",
+  "file": "daemon/src/handlers/sub/handler.rs",
+  "old": "(header::CACHE_CONTROL, \"private, no-store\")",
+  "new": "(header::CACHE_CONTROL, \"public, max-age=3600\")",
+  "count": 1
+ },
+ {
+  "id": "sub-detour",
+  "what": "A server that needs a missing entry node is delivered as a direct one",
+  "file": "daemon/src/handlers/sub/singbox.rs",
+  "old": "        detours.insert(server.id.clone(), detour.clone());\n",
+  "new": "        detours.insert(server.id.clone(), None);\n",
+  "count": 1
+ },
+ {
+  "id": "sub-suppressed",
+  "what": "A server confirmed as down stays in the subscription",
+  "file": "daemon/src/handlers/sub/singbox.rs",
+  "old": "        if detour.is_none()\n            && state",
+  "new": "        if detour.is_some()\n            && state",
+  "count": 1
+ }
+]
