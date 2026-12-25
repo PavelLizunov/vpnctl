@@ -35,6 +35,8 @@ impl std::fmt::Debug for GeoLookup {
 }
 
 struct Inner {
+    #[cfg(all(test, feature = "geoip"))]
+    fixture: Option<(IpAddr, u32)>,
     #[cfg(feature = "geoip")]
     city: Option<maxminddb::Reader<Vec<u8>>>,
     #[cfg(feature = "geoip")]
@@ -42,6 +44,17 @@ struct Inner {
 }
 
 impl GeoLookup {
+    #[cfg(all(test, feature = "geoip"))]
+    pub(crate) fn test_network(ip: IpAddr, asn: u32) -> Self {
+        Self {
+            inner: Some(Arc::new(Inner {
+                city: None,
+                asn: None,
+                fixture: Some((ip, asn)),
+            })),
+        }
+    }
+
     pub fn disabled() -> Self {
         Self { inner: None }
     }
@@ -103,7 +116,12 @@ impl GeoLookup {
             return Ok(Self::disabled());
         }
         Ok(Self {
-            inner: Some(Arc::new(Inner { city, asn })),
+            inner: Some(Arc::new(Inner {
+                city,
+                asn,
+                #[cfg(test)]
+                fixture: None,
+            })),
         })
     }
 
@@ -120,6 +138,13 @@ impl GeoLookup {
     pub fn lookup(&self, ip: IpAddr) -> Option<GeoInfo> {
         use maxminddb::geoip2;
         let inner = self.inner.as_ref()?;
+        #[cfg(test)]
+        if let Some((addr, asn)) = inner.fixture {
+            return (addr == ip).then_some(GeoInfo {
+                asn: Some(asn),
+                ..GeoInfo::default()
+            });
+        }
         let mut info = GeoInfo::default();
         if let Some(reader) = &inner.city
             && let Ok(lookup) = reader.lookup(ip)

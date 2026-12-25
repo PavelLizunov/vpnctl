@@ -12,7 +12,8 @@
   unavailability from probe totals: another transport on the same server (for
   example WebSocket) can keep working while direct VLESS REALITY fails.
 - Zero effect on automation: probes never alter routing, protocol hiding,
-  subscriptions, permissions, billing, alerts, or `inv.db` / `audit_log`.
+  subscription bodies, permissions, billing, alerts, or `inv.db` / `audit_log`.
+  See [Auto hints](provider-auto-hints.md) for voluntary client check ordering.
 - Zero personal or client-identifying storage: never log or persist raw client
   IPs, credentials, device IDs, subscription tokens, timings, or visited hosts.
 

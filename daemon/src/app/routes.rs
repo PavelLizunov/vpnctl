@@ -192,7 +192,25 @@ fn router_with_admin_auth(
     let legacy = legacy.merge(p100_router);
     let operator =
         crate::corp_operator::isolate(legacy, state.clone(), config, allow_legacy_alias_redirects);
-    crate::corp_portal::isolate(operator, state).layer(trace_layer)
+    // Keep host isolation, timeouts and request limits on both receivers.
+    // Do not create request spans or emit TraceLayer events for reports.
+    use axum::response::IntoResponse;
+    use tower::{Layer, ServiceExt};
+    crate::corp_portal::isolate(operator, state).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let trace = trace_layer.clone();
+            async move {
+                if matches!(
+                    request.uri().path(),
+                    "/api/v1/vpnrouter/quality" | "/api/v1/vpnrouter/probes"
+                ) {
+                    return next.run(request).await;
+                }
+                let Ok(response) = trace.layer(next).oneshot(request).await;
+                response.into_response()
+            }
+        },
+    ))
 }
 
 pub(crate) fn admin_assets_dir() -> PathBuf {

@@ -2,6 +2,7 @@ pub(crate) mod admin;
 #[cfg(test)]
 mod assistant_spec_support;
 pub(crate) mod auth;
+pub(crate) mod auto_hints;
 pub(crate) mod client_nodes;
 pub(crate) mod csrf;
 pub(crate) mod health;
