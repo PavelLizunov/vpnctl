@@ -138,9 +138,24 @@ impl IntoResponse for P100Error {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StatusFormat {
+    Compact,
+    LegacyCompact,
+    Catalog,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum StatusState {
+    Loading,
+    #[serde(untagged)]
+    Capacity(CapacityState),
+}
+
 #[derive(Serialize)]
 struct StatusResponse {
-    state: CapacityState,
+    state: StatusState,
     model: String,
     request_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,7 +263,18 @@ async fn status(
     )
     .await?;
     let body: StatusRequest = read_meta(request, &state).await?;
-    build_status_response(&state, &account.id, body.include_models).await
+    let format = if body.include_models {
+        StatusFormat::Catalog
+    } else if headers
+        .get(header::USER_AGENT)
+        .is_some_and(|ua| ua == "Suflyor/0.1.0")
+    {
+        // This guided setup client rejects unknown capacity enum variants.
+        StatusFormat::LegacyCompact
+    } else {
+        StatusFormat::Compact
+    };
+    build_status_response(&state, &account.id, format).await
 }
 
 async fn catalog(
@@ -266,13 +292,13 @@ async fn catalog(
     )
     .await?;
     let _: Empty = read_meta(request, &state).await?;
-    build_status_response(&state, &account.id, true).await
+    build_status_response(&state, &account.id, StatusFormat::Catalog).await
 }
 
 async fn build_status_response(
     state: &AppState,
     account_id: &str,
-    include_models: bool,
+    format: StatusFormat,
 ) -> Result<Json<StatusResponse>, P100Error> {
     let (snapshot, request_state) = tokio::join!(
         state.p100.status_snapshot(),
@@ -282,18 +308,29 @@ async fn build_status_response(
         Ok(state) if matches!(state.as_str(), "none" | "pending" | "approved" | "denied") => state,
         Ok(_) | Err(_) => "none".to_owned(),
     };
-    let (models, swap_policy, swap_cooldown_remaining_secs) = if include_models {
-        (
-            Some(snapshot.models),
-            Some(snapshot.swap_policy),
-            Some(snapshot.swap_cooldown_remaining_secs),
-        )
-    } else {
-        (None, None, None)
+    let (models, swap_policy, swap_cooldown_remaining_secs) =
+        if matches!(format, StatusFormat::Catalog) {
+            (
+                Some(snapshot.models),
+                Some(snapshot.swap_policy),
+                Some(snapshot.swap_cooldown_remaining_secs),
+            )
+        } else {
+            (None, None, None)
+        };
+    let (state, model) = match snapshot.loading_model {
+        Some(model) if matches!(format, StatusFormat::LegacyCompact) => {
+            (StatusState::Capacity(CapacityState::Busy), model)
+        }
+        Some(model) => (StatusState::Loading, model),
+        None => (
+            StatusState::Capacity(snapshot.capacity.state),
+            snapshot.capacity.model,
+        ),
     };
     Ok(Json(StatusResponse {
-        state: snapshot.capacity.state,
-        model: snapshot.capacity.model,
+        state,
+        model,
         request_state,
         models,
         swap_policy,
