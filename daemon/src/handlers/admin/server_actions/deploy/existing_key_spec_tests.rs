@@ -2,10 +2,11 @@
 mod spec {
     use super::super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path as FsPath, PathBuf};
     use std::process::Command;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use axum::http::StatusCode;
     use tempfile::TempDir;
@@ -32,18 +33,48 @@ mod spec {
         )
     }
 
+    fn install_fixture_keys(root: &FsPath) {
+        // Only immutable bytes are shared. A case may remove or rewrite its files.
+        const FILES: [&str; 6] = [
+            "deploy",
+            "deploy.pub",
+            "host",
+            "host.pub",
+            "reference",
+            "reference.pub",
+        ];
+        static KEYS: OnceLock<[Vec<u8>; 6]> = OnceLock::new();
+        let keys = KEYS.get_or_init(|| {
+            let source = TempDir::new().unwrap();
+            for name in ["deploy", "host", "reference"] {
+                let output = Command::new("ssh-keygen")
+                    .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                    .arg(source.path().join(name))
+                    .output()
+                    .expect("offline ssh-keygen must be available for isolated fixtures");
+                assert!(output.status.success(), "fixture key generation failed");
+            }
+            FILES.map(|name| fs::read(source.path().join(name)).unwrap())
+        });
+        for (name, bytes) in FILES.into_iter().zip(keys) {
+            let mode = if name.ends_with(".pub") { 0o644 } else { 0o600 };
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(mode)
+                .open(root.join(name))
+                .unwrap();
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        }
+    }
+
     fn run_case(case: &str) {
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        for name in ["deploy", "host", "reference"] {
-            let output = Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(dir.path().join(name))
-                .output()
-                .expect("offline ssh-keygen must be available for isolated fixtures");
-            assert!(output.status.success(), "fixture key generation failed");
-        }
+        install_fixture_keys(dir.path());
         executable(
             &bin.join("ssh"),
             r#"#!/bin/sh
@@ -202,7 +233,14 @@ esac
         let output = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("1 passed"),
+            output.status.success()
+                && stdout
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;"))
+                && fs::read_to_string(dir.path().join("completed-case"))
+                    .ok()
+                    .as_deref()
+                    == Some(case),
             "case {case} must execute exactly one passing child:\n{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -501,12 +539,12 @@ esac
         let Ok(case) = std::env::var(CASE_ENV) else {
             return;
         };
+        let root = PathBuf::from(std::env::var("VPNCTL_SPEC_DIR").unwrap());
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let root = PathBuf::from(std::env::var("VPNCTL_SPEC_DIR").unwrap());
                 assert_eq!(
                     std::env::var_os("VPNCTLD_REFERENCE_SSH_KEY").is_some(),
                     case == "password_reference_pin_failure" || uses_fixture_reference_key(&case)
@@ -1014,5 +1052,6 @@ esac
                     assert_transport(&root, user, false);
                 }
             });
+        fs::write(root.join("completed-case"), case).unwrap();
     }
 }
