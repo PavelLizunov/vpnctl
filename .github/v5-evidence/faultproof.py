@@ -18,6 +18,11 @@ def parse_name(ref):
     require(len(moved)==1,'cannot identify test file '+str(path))
     new=moved[0]
     return (pkg,new.parent.name,new.stem+'::'+name,new)
+def first_fingerprint():
+    spec=P('crates/protocols/tests/protocols/spec_turnrelay.rs').read_text()
+    found=re.findall(r'const FINGERPRINT: &str = "([a-f0-9]{64})";',spec)
+    require(len(found)==1 and found[0]!='ab'*32,'expected two distinct fingerprint fixtures')
+    return found[0]
 def reason(case,name,path,text,original):
     test=name.split('::')[-1]
     loc=re.search(r"panicked at (?:[^\n]*?/)?"+re.escape(str(path))+r":(\d+):\d+:",text)
@@ -45,6 +50,9 @@ def reason(case,name,path,text,original):
     }
     if case=='DEL-12' and not original:
         require(re.search(r'[A-F0-9]{64}',excerpt),case+' not uppercase fingerprint')
+    if case=='LINK-01':
+        markers[case]=(first_fingerprint(),'ab'*32,'assertion','failed')
+        require('profile["server_fingerprint"]' in lines[lineno-1],'unexpected link assertion')
     require(all(x in excerpt for x in markers[case]),case+' unexpected assertion in '+name+' at '+str(lineno))
     return lineno
 def execute(references,case=None,original=False):
@@ -111,6 +119,17 @@ def run():
     os.environ.update(CARGO_TERM_COLOR='never',RUST_BACKTRACE='0',CARGO_PROFILE_TEST_DEBUG='0',CARGO_INCREMENTAL='1')
     chosen=[r for i,r in enumerate(CASES,1) if not args.cases or i in args.cases]
     require(len(chosen)==(len(args.cases) if args.cases else 24),'wrong case count')
+    original_count=len(chosen)
+    if args.after and original_count==24:
+        require(all(r['group_id']!='LINK-01' for r in chosen),'duplicate link case')
+        require(not args.originals,'extra fingerprint case has only a retained test')
+        chosen.append({
+            'group_id':'LINK-01',
+            'production_file':'crates/protocols/src/turnrelay.rs',
+            'mutation_old':'"server_fingerprint": fingerprint,',
+            'mutation_new':'"server_fingerprint": "'+first_fingerprint()+'",',
+            'mutation_catcher_after':'crates/protocols/tests/spec_turnrelay.rs::share_link_is_url_safe_json_and_byte_stable',
+        })
     for r in chosen:
         require(P(r['production_file']).read_text().count(r['mutation_old'])==1,r['group_id']+' invalid line')
         refs=r['mutation_catcher_after' if args.after else 'mutation_catcher_before'].split('; ')
@@ -131,5 +150,7 @@ def run():
         check_clean(args.sha)
         print('TIME',r['group_id'],round(time.monotonic()-start,2),flush=True)
     require(not failed,'invalid: '+','.join(failed))
-    print('PROVEN',len(chosen),'clean=0 mutant=101 restored=0',args.sha)
+    print('PROVEN',original_count,'clean=0 mutant=101 restored=0',args.sha)
+    if len(chosen)>original_count:
+        print('PROVEN_EXTRA LINK-01 clean=0 mutant=101 restored=0',args.sha)
 if __name__=='__main__':run()
