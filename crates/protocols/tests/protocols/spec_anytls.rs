@@ -39,17 +39,14 @@ fn ctx_with<'a>(server: &'a Server, secrets: &'a HashMap<String, String>) -> Ren
 }
 
 #[test]
-fn a1_protocol_id_is_anytls() {
-    assert_eq!(AnyTls::new().id(), ProtocolId("anytls".to_string()));
-}
+fn a1_a2_metadata_constants_and_inbound_shape() {
+    assert_eq!(
+        AnyTls::new().id(),
+        ProtocolId("anytls".to_string()),
+        "protocol id"
+    );
+    assert_eq!(ANYTLS_PORT, 8843u16, "literal ANYTLS_PORT");
 
-#[test]
-fn a1_anytls_port_constant_is_8843() {
-    assert_eq!(ANYTLS_PORT, 8843u16);
-}
-
-#[test]
-fn a2_server_inbound_top_level_shape() {
     let s = srv();
     let secrets = HashMap::new();
     let ctx = ctx_with(&s, &secrets);
@@ -65,49 +62,41 @@ fn a2_server_inbound_top_level_shape() {
 }
 
 #[test]
-fn a2_server_inbound_uses_default_cert_paths() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let users = [user("alice", Some("pw1"))];
-    let v = AnyTls::new().server_inbound(&ctx, &users).unwrap();
-    assert_eq!(
-        v.pointer("/tls/enabled").and_then(Value::as_bool),
-        Some(true),
-    );
-    assert_eq!(
-        v.pointer("/tls/certificate_path").and_then(Value::as_str),
-        Some("/etc/sing-box/cert.pem"),
-    );
-    assert_eq!(
-        v.pointer("/tls/key_path").and_then(Value::as_str),
-        Some("/etc/sing-box/key.pem"),
-    );
-}
-
-#[test]
-fn a2_server_inbound_uses_secret_cert_paths_verbatim() {
-    let s = srv();
-    let mut secrets = HashMap::new();
-    secrets.insert(
-        "tuic.cert_path".to_string(),
-        "/srv/keys/anytls.crt".to_string(),
-    );
-    secrets.insert(
-        "tuic.key_path".to_string(),
-        "/srv/keys/anytls.key".to_string(),
-    );
-    let ctx = ctx_with(&s, &secrets);
-    let users = [user("alice", Some("pw1"))];
-    let v = AnyTls::new().server_inbound(&ctx, &users).unwrap();
-    assert_eq!(
-        v.pointer("/tls/certificate_path").and_then(Value::as_str),
-        Some("/srv/keys/anytls.crt"),
-    );
-    assert_eq!(
-        v.pointer("/tls/key_path").and_then(Value::as_str),
-        Some("/srv/keys/anytls.key"),
-    );
+fn a2_server_inbound_cert_paths_table() {
+    let cases = [
+        (None, "/etc/sing-box/cert.pem", "/etc/sing-box/key.pem"),
+        (
+            Some(("/srv/keys/anytls.crt", "/srv/keys/anytls.key")),
+            "/srv/keys/anytls.crt",
+            "/srv/keys/anytls.key",
+        ),
+    ];
+    for (cert_override, expected_cert, expected_key) in cases {
+        let s = srv();
+        let mut secrets = HashMap::new();
+        if let Some((cert_path, key_path)) = cert_override {
+            secrets.insert("tuic.cert_path".to_string(), cert_path.to_string());
+            secrets.insert("tuic.key_path".to_string(), key_path.to_string());
+        }
+        let ctx = ctx_with(&s, &secrets);
+        let users = [user("alice", Some("pw1"))];
+        let v = AnyTls::new().server_inbound(&ctx, &users).unwrap();
+        assert_eq!(
+            v.pointer("/tls/enabled").and_then(Value::as_bool),
+            Some(true),
+            "tls.enabled for {cert_override:?}"
+        );
+        assert_eq!(
+            v.pointer("/tls/certificate_path").and_then(Value::as_str),
+            Some(expected_cert),
+            "certificate_path for {cert_override:?}"
+        );
+        assert_eq!(
+            v.pointer("/tls/key_path").and_then(Value::as_str),
+            Some(expected_key),
+            "key_path for {cert_override:?}"
+        );
+    }
 }
 
 #[test]

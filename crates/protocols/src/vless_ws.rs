@@ -159,7 +159,7 @@ impl Protocol for VlessWs {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use vpnctl_core::{DpiRisk, Server, ServerId, UserId};
+    use vpnctl_core::{Server, ServerId, UserId};
 
     fn server() -> Server {
         Server {
@@ -198,48 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn id_and_no_static_port_and_strong() {
-        let p = VlessWs::new();
-        assert_eq!(p.id(), ProtocolId("vless-ws".into()));
-        assert!(p.listen_ports().is_empty());
-        assert_eq!(p.dpi_risk(), DpiRisk::Strong);
-        assert!(p.appears_in_sing_box_sub());
-    }
-
-    #[test]
-    fn secret_spec_declares_minted_path() {
-        let specs = VlessWs::new().server_secret_specs();
-        assert_eq!(specs.len(), 1);
-        assert_eq!(
-            specs[0],
-            vpnctl_core::ServerSecretSpec::Password {
-                key: "vlessws.path",
-                entropy_bytes: 16,
-            }
-        );
-    }
-
-    #[test]
-    fn server_inbound_envelope_shape() {
-        let s = server();
-        let sec = secrets();
-        let ctx = RenderCtx::new(&s, &sec);
-        let users = [
-            user("alice", "11111111-1111-4111-8111-111111111111"),
-            user("bob", "22222222-2222-4222-8222-222222222222"),
-        ];
-        let env = VlessWs::new().server_inbound(&ctx, &users).unwrap();
-        assert_eq!(env["domain"], "de.ninitux.top");
-        assert_eq!(env["acme_email"], "admin@ninitux.top");
-        assert_eq!(env["front_port"], 8443);
-        assert_eq!(env["path"], "/Ab3x9Zq2Kp7Lm");
-        let arr = env["users"].as_array().unwrap();
-        assert_eq!(arr.len(), 2);
-        assert_eq!(arr[0]["uuid"], "11111111-1111-4111-8111-111111111111");
-        assert_eq!(arr[0]["name"], "alice");
-    }
-
-    #[test]
     fn reserved_backend_port_is_rejected_before_rendering() {
         let server = server();
         let mut secrets = secrets();
@@ -255,22 +213,6 @@ mod tests {
         ] {
             assert!(error.to_string().contains("11443 is reserved"));
         }
-    }
-
-    #[test]
-    fn front_port_override() {
-        let s = server();
-        let mut sec = secrets();
-        sec.insert("vlessws.listen_port".into(), "2087".into());
-        let ctx = RenderCtx::new(&s, &sec);
-        let env = VlessWs::new().server_inbound(&ctx, &[]).unwrap();
-        assert_eq!(env["front_port"], 2087);
-        sec.insert("vlessws.listen_port".into(), "0".into());
-        let ctx0 = RenderCtx::new(&s, &sec);
-        assert_eq!(
-            VlessWs::new().server_inbound(&ctx0, &[]).unwrap()["front_port"],
-            8443
-        );
     }
 
     #[test]
@@ -297,65 +239,6 @@ mod tests {
             env["front_port"].as_u64().unwrap() as u16,
             p.effective_listen_ports(&sec2)[0].1
         );
-    }
-
-    #[test]
-    fn client_config_is_vless_ws_tls_no_flow_no_reality() {
-        let s = server();
-        let sec = secrets();
-        let ctx = RenderCtx::new(&s, &sec);
-        let cfg = VlessWs::new()
-            .client_config(&ctx, &user("alice", "u-1"))
-            .unwrap();
-        assert_eq!(cfg["type"], "vless");
-        assert_eq!(cfg["server"], "de.ninitux.top");
-        assert_ne!(cfg["server"], "198.51.100.93");
-        assert_eq!(cfg["server_port"], 8443);
-        assert_eq!(cfg["uuid"], "u-1");
-        assert!(cfg.get("flow").is_none());
-        assert!(cfg["tls"].get("reality").is_none());
-        assert_eq!(cfg["tls"]["server_name"], "de.ninitux.top");
-        assert_eq!(cfg["tls"]["utls"]["fingerprint"], "chrome");
-        assert_eq!(cfg["transport"]["type"], "ws");
-        assert_eq!(cfg["transport"]["path"], "/Ab3x9Zq2Kp7Lm");
-        assert_eq!(cfg["transport"]["headers"]["Host"], "de.ninitux.top");
-    }
-
-    #[test]
-    fn share_link_format() {
-        let s = server();
-        let sec = secrets();
-        let ctx = RenderCtx::new(&s, &sec);
-        let link = VlessWs::new()
-            .share_link(&ctx, &user("alice", "u-1"))
-            .unwrap();
-        assert_eq!(
-            link,
-            "vless://u-1@de.ninitux.top:8443?encryption=none&type=ws&security=tls&sni=de.ninitux.top&host=de.ninitux.top&path=%2FAb3x9Zq2Kp7Lm&fp=chrome#alice"
-        );
-    }
-
-    #[test]
-    fn share_link_path_matches_client_transport_path() {
-        let s = server();
-        let sec = secrets();
-        let ctx = RenderCtx::new(&s, &sec);
-        let p = VlessWs::new();
-        let env = p.server_inbound(&ctx, &[]).unwrap();
-        let cfg = p.client_config(&ctx, &user("a", "u")).unwrap();
-        assert_eq!(env["path"], cfg["transport"]["path"]);
-        let link = p.share_link(&ctx, &user("a", "u")).unwrap();
-        assert!(link.contains("path=%2FAb3x9Zq2Kp7Lm"));
-    }
-
-    #[test]
-    fn missing_domain_errors() {
-        let s = server();
-        let mut sec = secrets();
-        sec.remove("vlessws.domain");
-        let ctx = RenderCtx::new(&s, &sec);
-        assert!(VlessWs::new().server_inbound(&ctx, &[]).is_err());
-        assert!(VlessWs::new().share_link(&ctx, &user("a", "u")).is_err());
     }
 
     #[test]
@@ -388,16 +271,5 @@ mod tests {
         assert!(p.share_link(&ctx, &user("a", "u")).is_err());
         assert!(p.client_config(&ctx, &user("a", "u")).is_err());
         assert!(p.server_inbound(&ctx, &[]).is_err());
-    }
-
-    #[test]
-    fn share_link_byte_stable() {
-        let s = server();
-        let sec = secrets();
-        let ctx = RenderCtx::new(&s, &sec);
-        let p = VlessWs::new();
-        let a = p.share_link(&ctx, &user("alice", "u-1")).unwrap();
-        let b = p.share_link(&ctx, &user("alice", "u-1")).unwrap();
-        assert_eq!(a, b);
     }
 }

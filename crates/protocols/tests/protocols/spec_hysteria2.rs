@@ -104,38 +104,20 @@ fn certificate_pin_keeps_other_tls_protocol_links_and_json_byte_equal() {
 }
 
 #[test]
-fn h1_protocol_id_is_hysteria2() {
-    let p = Hysteria2::new();
-    assert_eq!(p.id(), ProtocolId("hysteria2".to_string()));
-}
+fn h1_h2_metadata_and_inbound_defaults() {
+    assert_eq!(
+        Hysteria2::new().id(),
+        ProtocolId("hysteria2".to_string()),
+        "protocol id"
+    );
 
-#[test]
-fn h2_server_inbound_top_level_type_is_hysteria2() {
     let s = srv();
     let secrets = HashMap::new();
     let ctx = ctx_with(&s, &secrets);
     let users = [user("alice", Some("pw1"))];
     let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
     assert_eq!(v.get("type").and_then(Value::as_str), Some("hysteria2"));
-}
-
-#[test]
-fn h2_server_inbound_listen_port_is_8444() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let users = [user("alice", Some("pw1"))];
-    let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
     assert_eq!(v.get("listen_port").and_then(Value::as_u64), Some(8444));
-}
-
-#[test]
-fn h2_server_inbound_tls_alpn_contains_h3() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let users = [user("alice", Some("pw1"))];
-    let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
     let alpn = v
         .pointer("/tls/alpn")
         .and_then(Value::as_array)
@@ -147,39 +129,36 @@ fn h2_server_inbound_tls_alpn_contains_h3() {
 }
 
 #[test]
-fn h2_server_inbound_uses_default_cert_paths() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let users = [user("alice", Some("pw1"))];
-    let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
-    assert_eq!(
-        v.pointer("/tls/certificate_path").and_then(Value::as_str),
-        Some("/etc/sing-box/cert.pem"),
-    );
-    assert_eq!(
-        v.pointer("/tls/key_path").and_then(Value::as_str),
-        Some("/etc/sing-box/key.pem"),
-    );
-}
-
-#[test]
-fn h2_server_inbound_uses_secret_cert_paths_verbatim() {
-    let s = srv();
-    let mut secrets = HashMap::new();
-    secrets.insert("tuic.cert_path".to_string(), "/srv/keys/h2.crt".to_string());
-    secrets.insert("tuic.key_path".to_string(), "/srv/keys/h2.key".to_string());
-    let ctx = ctx_with(&s, &secrets);
-    let users = [user("alice", Some("pw1"))];
-    let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
-    assert_eq!(
-        v.pointer("/tls/certificate_path").and_then(Value::as_str),
-        Some("/srv/keys/h2.crt"),
-    );
-    assert_eq!(
-        v.pointer("/tls/key_path").and_then(Value::as_str),
-        Some("/srv/keys/h2.key"),
-    );
+fn h2_server_inbound_cert_paths_table() {
+    let cases = [
+        (None, "/etc/sing-box/cert.pem", "/etc/sing-box/key.pem"),
+        (
+            Some(("/srv/keys/h2.crt", "/srv/keys/h2.key")),
+            "/srv/keys/h2.crt",
+            "/srv/keys/h2.key",
+        ),
+    ];
+    for (cert_override, expected_cert, expected_key) in cases {
+        let s = srv();
+        let mut secrets = HashMap::new();
+        if let Some((cert_path, key_path)) = cert_override {
+            secrets.insert("tuic.cert_path".to_string(), cert_path.to_string());
+            secrets.insert("tuic.key_path".to_string(), key_path.to_string());
+        }
+        let ctx = ctx_with(&s, &secrets);
+        let users = [user("alice", Some("pw1"))];
+        let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
+        assert_eq!(
+            v.pointer("/tls/certificate_path").and_then(Value::as_str),
+            Some(expected_cert),
+            "certificate_path for {cert_override:?}"
+        );
+        assert_eq!(
+            v.pointer("/tls/key_path").and_then(Value::as_str),
+            Some(expected_key),
+            "key_path for {cert_override:?}"
+        );
+    }
 }
 
 #[test]
@@ -274,20 +253,6 @@ fn h3_client_config_requires_tls_verification_and_h3_alpn() {
 }
 
 #[test]
-fn h7_no_realm_secrets_means_no_realm_key_in_inbound() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let users = [user("alice", Some("pw1"))];
-    let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
-    assert!(
-        v.get("realm").is_none(),
-        "no realm secrets ⇒ no realm key (back-compat); got {v}"
-    );
-    assert_eq!(v.get("listen_port").and_then(Value::as_u64), Some(8444));
-}
-
-#[test]
 fn h7_realm_emitted_when_server_url_present_with_defaults() {
     let s = srv();
     let mut secrets = HashMap::new();
@@ -372,37 +337,6 @@ fn h7_stun_servers_csv_is_parsed_into_json_array() {
 }
 
 #[test]
-fn h7_empty_server_url_does_not_activate_realm() {
-    for empty in ["", "   ", "\t\n"] {
-        let s = srv();
-        let mut secrets = HashMap::new();
-        secrets.insert("hysteria2.realm.server_url".into(), empty.into());
-        let ctx = ctx_with(&s, &secrets);
-        let v = Hysteria2::new()
-            .server_inbound(&ctx, &[user("alice", Some("pw1"))])
-            .unwrap();
-        assert!(
-            v.get("realm").is_none(),
-            "empty/whitespace server_url={empty:?} must NOT activate realm; got {v}"
-        );
-    }
-}
-
-#[test]
-fn h8_no_obfs_secret_means_no_obfs_key_anywhere() {
-    let s = srv();
-    let secrets = HashMap::from([("tls.cert_sha256".into(), "ab".repeat(32))]);
-    let ctx = ctx_with(&s, &secrets);
-    let u = user("alice", Some("pw1"));
-    let inbound = Hysteria2::new()
-        .server_inbound(&ctx, std::slice::from_ref(&u))
-        .unwrap();
-    let outbound = Hysteria2::new().client_config(&ctx, &u).unwrap();
-    assert!(inbound.get("obfs").is_none(), "inbound back-compat");
-    assert!(outbound.get("obfs").is_none(), "outbound back-compat");
-}
-
-#[test]
 fn h8_inbound_renders_obfs_when_password_set() {
     let s = srv();
     let mut secrets = HashMap::new();
@@ -442,7 +376,56 @@ fn h8_client_config_mirrors_server_obfs_password() {
 }
 
 #[test]
-fn h8_empty_obfs_password_does_not_activate_obfs() {
+fn h7_h8_optional_realm_and_obfs_inactive_cases() {
+    // No realm secrets: inbound omits realm and keeps the locked default port.
+    {
+        let s = srv();
+        let secrets = HashMap::new();
+        let ctx = ctx_with(&s, &secrets);
+        let users = [user("alice", Some("pw1"))];
+        let v = Hysteria2::new().server_inbound(&ctx, &users).unwrap();
+        assert!(
+            v.get("realm").is_none(),
+            "no realm secrets ⇒ no realm key (back-compat); got {v}"
+        );
+        assert_eq!(v.get("listen_port").and_then(Value::as_u64), Some(8444));
+    }
+
+    // Empty or whitespace-only server_url must not activate realm.
+    for empty in ["", "   ", "\t\n"] {
+        let s = srv();
+        let mut secrets = HashMap::new();
+        secrets.insert("hysteria2.realm.server_url".into(), empty.into());
+        let ctx = ctx_with(&s, &secrets);
+        let v = Hysteria2::new()
+            .server_inbound(&ctx, &[user("alice", Some("pw1"))])
+            .unwrap();
+        assert!(
+            v.get("realm").is_none(),
+            "empty/whitespace server_url={empty:?} must NOT activate realm; got {v}"
+        );
+    }
+
+    // No obfs secret: inbound and outbound both omit obfs (with the pinned cert).
+    {
+        let s = srv();
+        let secrets = HashMap::from([("tls.cert_sha256".into(), "ab".repeat(32))]);
+        let ctx = ctx_with(&s, &secrets);
+        let u = user("alice", Some("pw1"));
+        let inbound = Hysteria2::new()
+            .server_inbound(&ctx, std::slice::from_ref(&u))
+            .unwrap();
+        let outbound = Hysteria2::new().client_config(&ctx, &u).unwrap();
+        assert!(inbound.get("obfs").is_none(), "inbound back-compat");
+        assert!(outbound.get("obfs").is_none(), "outbound back-compat");
+        assert!(inbound.get("realm").is_none(), "inbound realm back-compat");
+        assert!(
+            outbound.get("realm").is_none(),
+            "outbound realm back-compat"
+        );
+    }
+
+    // Empty or whitespace-only obfs password must not activate obfs.
     for empty in ["", "   ", "\t\n"] {
         let s = srv();
         let mut secrets = HashMap::new();

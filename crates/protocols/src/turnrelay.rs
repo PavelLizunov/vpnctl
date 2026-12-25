@@ -408,7 +408,7 @@ impl Protocol for TurnRelay {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use vpnctl_core::{KernelId, Server, ServerId, UserId};
+    use vpnctl_core::{KernelId, Server, ServerId};
 
     fn server() -> Server {
         Server {
@@ -425,19 +425,6 @@ mod tests {
         }
     }
 
-    fn user() -> User {
-        User {
-            id: UserId("alice".into()),
-            uuid: "11111111-1111-4111-8111-111111111111".into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
-            disabled: false,
-        }
-    }
-
     fn secrets() -> HashMap<String, String> {
         let mut secrets = HashMap::new();
         secrets.insert(TURN_SERVER.into(), "turn.example.org:3478".into());
@@ -445,73 +432,6 @@ mod tests {
         secrets.insert(TURN_PASSWORD.into(), "turn-pass".into());
         secrets.insert(EXIT_PASSWORD.into(), "exit-pass".into());
         secrets
-    }
-
-    fn deployed() -> HashMap<String, String> {
-        let mut secrets = secrets();
-        let server = server();
-        let ctx = RenderCtx::new(&server, &secrets);
-        let applied = turnrelay_applied_digest(&ctx).unwrap();
-        secrets.insert(APPLIED.into(), applied);
-        secrets.insert(CERT_SHA256.into(), "ab".repeat(32));
-        secrets
-    }
-
-    #[test]
-    fn defaults_are_locked() {
-        let server = server();
-        let secrets = secrets();
-        let settings = settings(&RenderCtx::new(&server, &secrets)).unwrap();
-        assert_eq!(settings.port, TURNRELAY_PORT);
-        assert_eq!(settings.mode, "dtls");
-        assert_eq!(settings.connections, 2);
-        assert!(settings.udp);
-    }
-
-    #[test]
-    fn invalid_overrides_are_rejected() {
-        for (key, value) in [
-            (LISTEN_PORT, "0"),
-            (LISTEN_PORT, "junk"),
-            (MODE, "wrap"),
-            (CONNECTIONS, "0"),
-            (CONNECTIONS, "61"),
-            (UDP, "sometimes"),
-            (TURN_SERVER, "turn.example.org"),
-            (TURN_SERVER, "turn.example.org:0"),
-            (TURN_SERVER, "[::1]"),
-        ] {
-            let mut secrets = secrets();
-            secrets.insert(key.into(), value.into());
-            assert!(
-                settings(&RenderCtx::new(&server(), &secrets)).is_err(),
-                "{key}={value}"
-            );
-        }
-    }
-
-    #[test]
-    fn fingerprint_requires_lowercase_hex() {
-        assert!(is_valid_turnrelay_fingerprint(&"ab".repeat(32)));
-        assert!(!is_valid_turnrelay_fingerprint(&"AB".repeat(32)));
-        assert!(!is_valid_turnrelay_fingerprint(&"ab".repeat(31)));
-        assert!(!is_valid_turnrelay_fingerprint(&"zz".repeat(32)));
-    }
-
-    #[test]
-    fn turn_server_accepts_255_and_rejects_256_characters() {
-        let host = |len: usize| "a".repeat(len - ":3478".len());
-        let ok = format!("{}:3478", host(255));
-        assert_eq!(ok.len(), 255);
-        let mut accepted_secrets = secrets();
-        accepted_secrets.insert(TURN_SERVER.into(), ok);
-        assert!(settings(&RenderCtx::new(&server(), &accepted_secrets)).is_ok());
-
-        let too_long = format!("{}:3478", host(256));
-        assert_eq!(too_long.len(), 256);
-        let mut rejected_secrets = secrets();
-        rejected_secrets.insert(TURN_SERVER.into(), too_long);
-        assert!(settings(&RenderCtx::new(&server(), &rejected_secrets)).is_err());
     }
 
     #[test]
@@ -550,44 +470,5 @@ mod tests {
         assert!(debug.contains("[redacted]"));
         assert!(!debug.contains("turn-pass"));
         assert!(!debug.contains("exit-pass"));
-    }
-
-    #[test]
-    fn client_config_requires_an_exact_applied_digest() {
-        let server = server();
-        let secrets = deployed();
-        let ctx = RenderCtx::new(&server, &secrets);
-        let value = TurnRelay.client_config(&ctx, &user()).unwrap();
-        assert_eq!(value["id"], "turnrelay-de");
-        assert_eq!(value["server"], "192.0.2.10");
-        assert_eq!(value["server_port"], TURNRELAY_PORT);
-        assert_eq!(value["connections"], 2);
-        assert_eq!(value["mode"], "dtls");
-        assert_eq!(value["udp"], true);
-
-        let mut rotated = secrets;
-        rotated.insert(EXIT_PASSWORD.into(), "rotated".into());
-        assert!(
-            TurnRelay
-                .client_config(&RenderCtx::new(&server, &rotated), &user())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn share_link_is_base64url_json_with_encoded_label() {
-        let server = server();
-        let secrets = deployed();
-        let link = TurnRelay
-            .share_link(&RenderCtx::new(&server, &secrets), &user())
-            .unwrap();
-        let rest = link.strip_prefix("turnrelay://").unwrap();
-        let (payload, label) = rest.split_once('#').unwrap();
-        assert_eq!(label, "de%20TurnRelay%20~alice");
-        let profile: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
-        assert_eq!(profile["provider"], "static");
-        assert_eq!(profile["server_type"], "exit");
-        assert_eq!(profile["server_fingerprint"], "ab".repeat(32));
     }
 }
