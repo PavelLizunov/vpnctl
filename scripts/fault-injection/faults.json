@@ -68,5 +68,26 @@
   "old": "(header::CACHE_CONTROL, \"private, no-store\")",
   "new": "(header::CACHE_CONTROL, \"public, max-age=3600\")",
   "count": 1
+ },
+ {
+  "id": "p100-excluded",
+  "what": "Subscribers can use a model the owner excluded",
+  "file": "daemon/src/handlers/p100/upstream.rs",
+  "old": "    !excluded.iter().any(|model| model == id)\n        && (allowed",
+  "new": "    (excluded.is_empty() || !id.is_empty())\n        && (allowed"
+ },
+ {
+  "id": "p100-wake-unloaded",
+  "what": "Polling the status loads an unloaded model and evicts the running one",
+  "file": "daemon/src/handlers/p100/upstream.rs",
+  "old": "        for model in &snap.ready_eligible {\n            let (cap, identified) = router.probe_loaded_worker(model).await;\n            probed",
+  "new": "        for model in snap.eligible_models.iter().map(|item| &item.id) {\n            let (cap, identified) = router.probe_loaded_worker(model).await;\n            probed"
+ },
+ {
+  "id": "p100-swap-busy",
+  "what": "Swapping the model cuts off a running answer",
+  "file": "daemon/src/handlers/p100/upstream.rs",
+  "old": "                let admission = self.reserve_exclusive()?;\n                router\n                    .ensure_running_workers_idle(&snap.running_entries)\n                    .await?;\n",
+  "new": "                let admission = self.reserve_exclusive()?;\n"
  }
 ]

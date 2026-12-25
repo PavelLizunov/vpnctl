@@ -43,7 +43,7 @@ for x in faults:
     finally:
         path.write_text(before)
     status = "INVALID" if broken else "CAUGHT" if failed else "ESCAPED" if p.returncode == 0 else "UNCLEAR"
-    results.append({"id": x["id"], "what": x["what"], "file": x["file"], "status": status, "tests": failed, "passed": passed})
+    results.append({"id": x["id"], "what": x["what"], "file": x["file"], "status": status, "tests": failed, "passed": passed, "why": re.findall(r"^thread '([^']+)'.* panicked at (.*(?:\n.*){1,2})", p.stdout, re.M)[:6]})
     print("RESULT", json.dumps(results[-1]), flush=True)
     if status in ("INVALID", "UNCLEAR"):
         print("\n".join(l for l in p.stdout.splitlines() if re.match(r"error|warning: unused| +-->", l))[:3000], flush=True)
