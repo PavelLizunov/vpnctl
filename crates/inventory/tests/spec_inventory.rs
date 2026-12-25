@@ -295,22 +295,30 @@ async fn set_server_secret_is_upsert() {
 
 #[tokio::test]
 async fn remove_user_cascades_to_grants() {
-    let dir = TempDir::new().unwrap();
-    let inv = open(&dir).await;
+    for (removed, remaining) in [("u1", &["u2"][..]), ("alice", &[])] {
+        let dir = TempDir::new().unwrap();
+        let inv = open(&dir).await;
+        let srv = ServerId("srv".into());
+        inv.add_server(&server("srv")).await.unwrap();
+        for id in std::iter::once(removed).chain(remaining.iter().copied()) {
+            inv.add_user(&user(id)).await.unwrap();
+            inv.grant(&UserId(id.into()), &srv).await.unwrap();
+        }
+        let before = remaining.len() + 1;
+        assert_eq!(inv.count_grants().await.unwrap(), before as i64);
+        assert_eq!(inv.users_for_server(&srv).await.unwrap().len(), before);
 
-    inv.add_server(&server("srv")).await.unwrap();
-    inv.add_user(&user("u1")).await.unwrap();
-    inv.add_user(&user("u2")).await.unwrap();
-    let srv = ServerId("srv".into());
-    inv.grant(&UserId("u1".into()), &srv).await.unwrap();
-    inv.grant(&UserId("u2".into()), &srv).await.unwrap();
-
-    assert_eq!(inv.users_for_server(&srv).await.unwrap().len(), 2);
-    inv.remove_user(&UserId("u1".into())).await.unwrap();
-
-    let after = inv.users_for_server(&srv).await.unwrap();
-    let ids: Vec<_> = after.iter().map(|u| u.id.0.as_str()).collect();
-    assert_eq!(ids, vec!["u2"], "u1 grant did not cascade");
+        inv.remove_user(&UserId(removed.into())).await.unwrap();
+        let after = inv.users_for_server(&srv).await.unwrap();
+        let ids: Vec<_> = after.iter().map(|u| u.id.0.as_str()).collect();
+        assert_eq!(ids, remaining, "wrong grants after deleting {removed}");
+        // An orphan row would be hidden by the JOIN in users_for_server.
+        assert_eq!(
+            inv.count_grants().await.unwrap(),
+            remaining.len() as i64,
+            "grant row survived deletion of {removed}"
+        );
+    }
 }
 
 #[tokio::test]

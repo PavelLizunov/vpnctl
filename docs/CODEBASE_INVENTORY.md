@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 682 (422 prod / 260 test)
-- **Total Rust LOC:** 296,996 (161,713 prod / 135,283 test)
+- **Total Rust LOC:** 296,716 (161,668 prod / 135,048 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,351 (13) | 28 (1) | **1,379** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 24,514 (76) | 36,901 (92) | **61,415** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 24,469 (76) | 36,666 (92) | **61,135** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 8,821 (20) | 2,675 (10) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 5,803 (29) | 8,250 (21) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,201 (5) | **4,912** |
 | `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,638 (250) | 82,715 (123) | **191,353** |
-| **Total** | | | | **161,713 (422)** | **135,283 (260)** | **296,996** |
+| **Total** | | | | **161,668 (422)** | **135,048 (260)** | **296,716** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -37,9 +37,9 @@
 | `crates/inventory/tests/services/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
 | `daemon/src/handlers/p100/upstream.rs` | 2,390 | `daemon` | Prod |
 | `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
-| `crates/inventory/src/sqlite/tests.rs` | 2,258 | `crates/inventory` | Prod |
 | `crates/kernels/src/sing_box/tests.rs` | 2,248 | `crates/kernels` | Prod |
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
+| `crates/inventory/src/sqlite/tests.rs` | 2,213 | `crates/inventory` | Prod |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
 | `crates/ssh/src/subprocess.rs` | 1,947 | `crates/ssh` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |

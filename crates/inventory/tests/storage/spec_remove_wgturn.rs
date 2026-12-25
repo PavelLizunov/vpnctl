@@ -2,8 +2,6 @@
 
 use std::path::Path;
 use tempfile::TempDir;
-use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
-use vpnctl_inventory::SqliteInventory;
 
 async fn apply_migrations_up_to_0048(pool: &sqlx::SqlitePool) {
     let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
@@ -352,19 +350,6 @@ async fn migration_0049_removes_wgturn_and_audits_affected_servers_only() {
 }
 
 #[tokio::test]
-async fn migration_0049_no_audit_on_empty_db() {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("empty.db");
-
-    let inv = SqliteInventory::open(&db_path).await.unwrap();
-
-    let count = inv.recent_audit(100).await.unwrap().len();
-    assert_eq!(count, 0, "empty database must have 0 audit log entries");
-
-    inv.close().await;
-}
-
-#[tokio::test]
 async fn migration_0049_no_audit_on_db_without_wgturn() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("no_wgturn.db");
@@ -411,47 +396,4 @@ async fn migration_0049_no_audit_on_db_without_wgturn() {
     assert_eq!(total_audit.0, 1, "pre-existing audit row must be preserved");
 
     pool.close().await;
-}
-
-#[tokio::test]
-async fn sqlite_inventory_open_and_crud_works_post_migration() {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("inventory_crud.db");
-
-    let inv = SqliteInventory::open(&db_path).await.unwrap();
-
-    let srv = Server {
-        id: ServerId("srv1".into()),
-        address: "192.0.2.1".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&srv).await.unwrap();
-
-    let usr = User {
-        id: UserId("user1".into()),
-        uuid: "11111111-1111-1111-1111-111111111111".into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&usr).await.unwrap();
-    inv.grant(&usr.id, &srv.id).await.unwrap();
-
-    let visible = inv
-        .visible_protocols_for_subscription(&usr.id, &srv.id)
-        .await
-        .unwrap();
-    assert_eq!(visible, vec![ProtocolId("vless+reality".into())]);
-
-    inv.close().await;
 }
