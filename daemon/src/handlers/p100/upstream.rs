@@ -824,11 +824,10 @@ impl P100 {
                 .find(|(id, _, _)| id == active)
                 .map(|(_, cap, _)| {
                     let mut cap = cap.clone();
-                    if swap_in_flight.is_some()
-                        && matches!(cap.state, CapacityState::Available | CapacityState::Busy)
+                    if (swap_in_flight.is_some()
+                        && matches!(cap.state, CapacityState::Available | CapacityState::Busy))
+                        || (cap.state == CapacityState::Available && used >= cap.limit(before))
                     {
-                        cap.state = CapacityState::Busy;
-                    } else if cap.state == CapacityState::Available && used >= cap.limit(before) {
                         cap.state = CapacityState::Busy;
                     }
                     cap
@@ -2202,6 +2201,7 @@ async fn read_at_most(mut response: reqwest::Response, limit: usize) -> Result<V
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
 pub(crate) struct RouterTestOptions<'a> {
     pub(crate) alias: Option<&'a str>,
     pub(crate) allowed_models: &'a [&'a str],
