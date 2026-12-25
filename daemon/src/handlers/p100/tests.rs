@@ -167,10 +167,49 @@ fn verified_qwen_flash_always_disables_reasoning() {
         json!({"enable_thinking": false})
     );
     assert_eq!(prepared.body["reasoning_budget_tokens"], 0);
+    assert!(prepared.body.get("reasoning_effort").is_none());
 
     let other = prepare_chat(json!({"messages": messages()}), "other-model").unwrap();
     assert!(other.body.get("chat_template_kwargs").is_none());
     assert!(other.body.get("reasoning_budget_tokens").is_none());
+    assert!(other.body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn verified_strata_models_force_reasoning_effort_none() {
+    const NEMOCHONK: &str = "NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S";
+    const QWEN4: &str = "Qwen4-35B-A3B-GSQ-RCO-Q3_K";
+
+    let nemochonk = prepare_chat(
+        json!({
+            "messages": messages(),
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": 999,
+        }),
+        NEMOCHONK,
+    )
+    .unwrap();
+    assert_eq!(nemochonk.body["reasoning_effort"], "none");
+    assert_eq!(nemochonk.body["reasoning_budget_tokens"], 0);
+    assert!(nemochonk.body.get("chat_template_kwargs").is_none());
+
+    let qwen4 = prepare_chat(
+        json!({
+            "messages": messages(),
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": 3072,
+        }),
+        QWEN4,
+    )
+    .unwrap();
+    assert_eq!(qwen4.body["reasoning_effort"], "none");
+    assert_eq!(
+        qwen4.body["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
+    assert_eq!(qwen4.body["reasoning_budget_tokens"], 0);
 }
 
 #[derive(Clone, Copy)]
