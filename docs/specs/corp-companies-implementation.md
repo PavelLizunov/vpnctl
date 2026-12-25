@@ -246,7 +246,7 @@ Publication envelopes bind base64 payload and64-byte base64 signature; payload
 metadata must match publication revision,key_id,policy_id,published_at. Use SHA256.
 For migration fixtures, old accepted migrations0001..0074 are public schema
 fixtures and may be read; never read the new0075 implementation or corp.rs.
-Required tests file: crates/inventory/tests/spec_corp_companies.rs.
+Write the required tests in `crates/inventory/tests/services/spec_corp_companies.rs`.
 
 ## HTTP fixture API for independent receiver tests
 
