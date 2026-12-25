@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 667 (421 prod / 246 test)
-- **Total Rust LOC:** 296,057 (160,874 prod / 135,183 test)
+- **Total Rust LOC:** 297,718 (162,029 prod / 135,689 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -23,18 +23,19 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 7 tests, 1 examples | 8,903 (20) | 2,668 (9) | **11,571** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 20 tests | 6,132 (29) | 8,249 (20) | **14,381** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,706 (6) | 1,191 (5) | **4,897** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 107,229 (249) | 82,289 (121) | **189,518** |
-| **Total** | | | | **160,874 (421)** | **135,183 (246)** | **296,057** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,384 (249) | 82,795 (121) | **191,179** |
+| **Total** | | | | **162,029 (421)** | **135,689 (246)** | **297,718** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
 | `daemon/tests/admin_smoke/settings_integrations.rs` | 4,627 | `daemon` | Test |
-| `daemon/src/handlers/p100_spec_tests.rs` | 3,269 | `daemon` | Test |
+| `daemon/src/handlers/p100_spec_tests.rs` | 3,775 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
 | `crates/inventory/tests/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
+| `daemon/src/handlers/p100/upstream.rs` | 2,340 | `daemon` | Prod |
 | `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
 | `crates/inventory/src/sqlite/tests.rs` | 2,258 | `crates/inventory` | Prod |
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
@@ -54,7 +55,6 @@
 | `daemon/src/handlers/p100_telegram.rs` | 1,674 | `daemon` | Prod |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,663 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
-| `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
 
 ## Database Migrations (89)
 

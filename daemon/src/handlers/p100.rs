@@ -20,8 +20,10 @@ mod upstream;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use upstream::{Admission, P100};
-use upstream::{CapacityState, ChatOutcome};
+#[cfg(test)]
+pub(crate) use upstream::RouterTestOptions;
+pub(crate) use upstream::{Admission, P100, SwapPolicy};
+use upstream::{CapacityState, CatalogModel, ChatOutcome};
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -36,6 +38,11 @@ const ACTIVE_URLS_ENV: &str = "VPNCTLD_P100_ACTIVE_LLAMA_URLS";
 const ROUTER_URL_ENV: &str = "VPNCTLD_P100_ROUTER_URL";
 const MODEL_ENV: &str = "VPNCTLD_P100_MODEL";
 const MODEL_ALIAS_ENV: &str = "VPNCTLD_P100_MODEL_ALIAS";
+const ALLOWED_MODELS_ENV: &str = "VPNCTLD_P100_ALLOWED_MODELS";
+const EXCLUDED_MODELS_ENV: &str = "VPNCTLD_P100_EXCLUDED_MODELS";
+const SWAP_POLICY_ENV: &str = "VPNCTLD_P100_SWAP_POLICY";
+const SWAP_COOLDOWN_ENV: &str = "VPNCTLD_P100_SWAP_COOLDOWN_SECS";
+const SWAP_TIMEOUT_ENV: &str = "VPNCTLD_P100_SWAP_TIMEOUT_SECS";
 const KEY_FILE_ENV: &str = "VPNCTLD_P100_LLAMA_KEY_FILE";
 
 use axum::body::{Body, BodyDataStream, Bytes};
@@ -58,6 +65,7 @@ use super::nina_assistant::{ApiError, AuthorizedAccount, authorized_account, rea
 use crate::app::AppState;
 
 const STATUS_PATH: &str = "/api/v1/suflyor/p100/status";
+const CATALOG_PATH: &str = "/api/v1/suflyor/p100/catalog";
 const CONNECT_PATH: &str = "/api/v1/suflyor/p100/connect";
 const MODELS_PATH: &str = "/api/v1/suflyor/p100/v1/models";
 const MODELS_PATH_TRAILING: &str = "/api/v1/suflyor/p100/v1/models/";
@@ -83,7 +91,8 @@ pub(crate) enum P100Error {
     Disabled,
     Lapsed,
     Expired,
-    Busy,
+    Busy(u64),
+    ModelNotLoaded,
     Offline,
     Unknown,
     Unavailable,
@@ -103,7 +112,8 @@ impl IntoResponse for P100Error {
             Self::Disabled => (StatusCode::FORBIDDEN, "subscription_disabled", None),
             Self::Lapsed => (StatusCode::FORBIDDEN, "subscription_lapsed", None),
             Self::Expired => (StatusCode::FORBIDDEN, "subscription_expired", None),
-            Self::Busy => (StatusCode::CONFLICT, "p100_busy", Some(5)),
+            Self::Busy(retry) => (StatusCode::CONFLICT, "p100_busy", Some(retry)),
+            Self::ModelNotLoaded => (StatusCode::CONFLICT, "model_not_loaded", None),
             Self::Offline => (StatusCode::SERVICE_UNAVAILABLE, "p100_offline", None),
             Self::Unknown => (StatusCode::SERVICE_UNAVAILABLE, "p100_unknown", None),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", None),
@@ -133,6 +143,12 @@ struct StatusResponse {
     state: CapacityState,
     model: String,
     request_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    models: Option<Vec<CatalogModel>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swap_policy: Option<SwapPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swap_cooldown_remaining_secs: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -144,6 +160,20 @@ struct ConnectResponse {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusRequest {
+    #[serde(default)]
+    include_models: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectRequest {
+    #[serde(default)]
+    model: Option<String>,
+}
 
 #[derive(Serialize)]
 struct ModelList {
@@ -157,12 +187,19 @@ struct ModelCard {
     object: &'static str,
     created: i64,
     owned_by: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loaded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_slots: Option<usize>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
     // Keep middleware off the fallback that Axum merges into the legacy router.
     let meta = Router::new()
         .route(STATUS_PATH, post(status))
+        .route(CATALOG_PATH, post(catalog))
         .route(CONNECT_PATH, post(connect))
         .route_layer(RequestBodyLimitLayer::new(META_BODY_LIMIT))
         .route_layer(TimeoutLayer::with_status_code(
@@ -210,19 +247,57 @@ async fn status(
         STATUS_ACCOUNT_LIMIT,
     )
     .await?;
-    let _: Empty = read_empty(request, &state).await?;
-    let (capacity, request_state) = tokio::join!(
-        state.p100.capacity(),
-        super::p100_telegram::request_state(&state, &account.id)
+    let body: StatusRequest = read_meta(request, &state).await?;
+    build_status_response(&state, &account.id, body.include_models).await
+}
+
+async fn catalog(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<StatusResponse>, P100Error> {
+    let headers = request.headers().clone();
+    let extensions = request.extensions().clone();
+    let account = authorize_meta(
+        &state,
+        &headers,
+        &extensions,
+        b"p100:status:user",
+        STATUS_ACCOUNT_LIMIT,
+    )
+    .await?;
+    let _: Empty = read_meta(request, &state).await?;
+    build_status_response(&state, &account.id, true).await
+}
+
+async fn build_status_response(
+    state: &AppState,
+    account_id: &str,
+    include_models: bool,
+) -> Result<Json<StatusResponse>, P100Error> {
+    let (snapshot, request_state) = tokio::join!(
+        state.p100.status_snapshot(),
+        super::p100_telegram::request_state(state, account_id)
     );
     let request_state = match request_state {
         Ok(state) if matches!(state.as_str(), "none" | "pending" | "approved" | "denied") => state,
         Ok(_) | Err(_) => "none".to_owned(),
     };
+    let (models, swap_policy, swap_cooldown_remaining_secs) = if include_models {
+        (
+            Some(snapshot.models),
+            Some(snapshot.swap_policy),
+            Some(snapshot.swap_cooldown_remaining_secs),
+        )
+    } else {
+        (None, None, None)
+    };
     Ok(Json(StatusResponse {
-        state: capacity.state,
-        model: capacity.model,
+        state: snapshot.capacity.state,
+        model: snapshot.capacity.model,
         request_state,
+        models,
+        swap_policy,
+        swap_cooldown_remaining_secs,
     }))
 }
 
@@ -240,20 +315,14 @@ async fn connect(
         CONNECT_ACCOUNT_LIMIT,
     )
     .await?;
-    let _: Empty = read_empty(request, &state).await?;
+    let body: ConnectRequest = read_meta(request, &state).await?;
     let user = vpnctl_core::UserId(account.id.clone());
     let existing = state
         .inv
         .p100_token_for_user(&user)
         .await
         .map_err(|_| P100Error::Unavailable)?;
-    let capacity = state.p100.capacity().await;
-    match capacity.state {
-        CapacityState::Available => {}
-        CapacityState::Busy => return Err(P100Error::Busy),
-        CapacityState::Offline => return Err(P100Error::Offline),
-        CapacityState::Unknown => return Err(P100Error::Unknown),
-    }
+    let model = state.p100.connect_model(body.model.as_deref()).await?;
     let access_token = match existing {
         Some(token) => token,
         None => state
@@ -263,7 +332,7 @@ async fn connect(
             .map_err(|_| P100Error::Unavailable)?,
     };
     Ok(Json(ConnectResponse {
-        model: capacity.model,
+        model,
         access_token,
     }))
 }
@@ -289,11 +358,14 @@ async fn models(State(state): State<AppState>, request: Request) -> Response {
         object: "list",
         data: models
             .into_iter()
-            .map(|id| ModelCard {
-                id,
+            .map(|entry| ModelCard {
+                id: entry.id,
                 object: "model",
                 created,
                 owned_by: "suflyor",
+                loaded: entry.loaded,
+                slots: entry.slots,
+                idle_slots: entry.idle_slots,
             })
             .collect(),
     })
@@ -414,8 +486,11 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
-async fn read_empty(request: Request, state: &AppState) -> Result<Empty, P100Error> {
-    read_report::<Empty>(request, state)
+async fn read_meta<T: serde::de::DeserializeOwned>(
+    request: Request,
+    state: &AppState,
+) -> Result<T, P100Error> {
+    read_report::<T>(request, state)
         .await
         .map_err(|error| map_read_error(&error))
 }
@@ -579,7 +654,18 @@ fn openai_error(error: &P100Error) -> Response {
             "subscription_expired",
             None,
         ),
-        P100Error::Busy => (StatusCode::CONFLICT, "P100 is busy", "p100_busy", Some(5)),
+        P100Error::Busy(retry) => (
+            StatusCode::CONFLICT,
+            "P100 is busy",
+            "p100_busy",
+            Some(*retry),
+        ),
+        P100Error::ModelNotLoaded => (
+            StatusCode::CONFLICT,
+            "Requested model is not currently loaded",
+            "model_not_loaded",
+            None,
+        ),
         P100Error::Offline => (
             StatusCode::SERVICE_UNAVAILABLE,
             "P100 is offline",

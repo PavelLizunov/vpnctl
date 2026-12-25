@@ -456,7 +456,10 @@ fn router_models(entries: &[(&str, &[&str])]) -> RouterModelsPayload {
                 meta: (!aliases.is_empty()).then(|| RouterModelMeta {
                     llamaswap: Some(LlamaSwapMeta {
                         aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+                        kind: Some("model".to_owned()),
+                        slots: None,
                     }),
+                    slots: None,
                 }),
             })
             .collect(),
@@ -477,9 +480,16 @@ fn running_models(entries: &[(&str, &str)]) -> RunningPayload {
 
 #[test]
 fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
+    let empty: Vec<String> = Vec::new();
     // Empty or non-ready states are always offline.
     assert_eq!(
-        select_router_model(&running_models(&[]), None, Some("ninitux-ai")),
+        select_router_model(
+            &running_models(&[]),
+            None,
+            Some("ninitux-ai"),
+            &empty,
+            &empty,
+        ),
         RouterSelection::Offline
     );
     assert_eq!(
@@ -487,19 +497,33 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("ModelA", "starting"), ("ModelB", "stopping")]),
             None,
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Offline
     );
 
     // Unsafe ready model segment fails closed to unknown.
     assert_eq!(
-        select_router_model(&running_models(&[("../evil", "ready")]), None, None),
+        select_router_model(
+            &running_models(&[("../evil", "ready")]),
+            None,
+            None,
+            &empty,
+            &empty,
+        ),
         RouterSelection::Unknown
     );
 
     // Single ready model without alias.
     assert_eq!(
-        select_router_model(&running_models(&[("ModelA", "ready")]), None, None),
+        select_router_model(
+            &running_models(&[("ModelA", "ready")]),
+            None,
+            None,
+            &empty,
+            &empty,
+        ),
         RouterSelection::Selected("ModelA".to_owned())
     );
 
@@ -509,6 +533,8 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("ModelA", "ready"), ("Embed", "ready")]),
             None,
             None,
+            &empty,
+            &empty,
         ),
         RouterSelection::Unknown
     );
@@ -525,18 +551,39 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("ModelA", "ready"), ("Embed", "ready")]),
             Some(Ok(&models)),
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Selected("ModelA".to_owned())
     );
 
-    // Alias mapped to an unloaded model reports offline even if another model is running.
+    // Excluded model (e.g. Glimmer) is ignored even when running; when another
+    // eligible model is running, it becomes the active model cleanly.
+    let excluded = vec!["Muse-Glimmer-1.5-30B-INT4-Projection".to_owned()];
+    let with_glimmer = router_models(&[
+        ("Qwen4-35B-A3B-GSQ-RCO-Q3_K", &["ninitux-ai"]),
+        ("NemoChonk-Nano-95B-IQ3_S", &[]),
+        ("Muse-Glimmer-1.5-30B-INT4-Projection", &[]),
+    ]);
     assert_eq!(
         select_router_model(
-            &running_models(&[("Embed", "ready")]),
-            Some(Ok(&models)),
+            &running_models(&[("Muse-Glimmer-1.5-30B-INT4-Projection", "ready")]),
+            Some(Ok(&with_glimmer)),
             Some("ninitux-ai"),
+            &empty,
+            &excluded,
         ),
         RouterSelection::Offline
+    );
+    assert_eq!(
+        select_router_model(
+            &running_models(&[("NemoChonk-Nano-95B-IQ3_S", "ready")]),
+            Some(Ok(&with_glimmer)),
+            Some("ninitux-ai"),
+            &empty,
+            &excluded,
+        ),
+        RouterSelection::Selected("NemoChonk-Nano-95B-IQ3_S".to_owned())
     );
 
     // Literal model ID equal to the alias also works without meta.llamaswap.aliases.
@@ -546,6 +593,8 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("ninitux-ai", "ready")]),
             Some(Ok(&direct)),
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Selected("ninitux-ai".to_owned())
     );
@@ -557,6 +606,8 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("NewModel", "ready")]),
             Some(Ok(&without_alias)),
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Selected("NewModel".to_owned())
     );
@@ -565,18 +616,22 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("NewModel", "ready"), ("Embed", "ready")]),
             Some(Ok(&without_alias)),
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Unknown
     );
 
-    // Duplicate alias mapping across two models is ambiguous.
+    // Duplicate alias mapping across two simultaneously ready models is ambiguous.
     let duplicate_alias =
         router_models(&[("ModelA", &["ninitux-ai"]), ("ModelB", &["ninitux-ai"])]);
     assert_eq!(
         select_router_model(
-            &running_models(&[("ModelA", "ready")]),
+            &running_models(&[("ModelA", "ready"), ("ModelB", "ready")]),
             Some(Ok(&duplicate_alias)),
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Unknown
     );
@@ -587,6 +642,8 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("ModelA", "ready")]),
             Some(Err(FetchError::Transport)),
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Unknown
     );
@@ -595,6 +652,8 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
             &running_models(&[("ninitux-ai", "ready")]),
             Some(Err(FetchError::Transport)),
             Some("ninitux-ai"),
+            &empty,
+            &empty,
         ),
         RouterSelection::Selected("ninitux-ai".to_owned())
     );
@@ -602,44 +661,61 @@ fn router_model_selection_handles_alias_fallback_and_multi_model_states() {
 
 #[tokio::test]
 async fn router_env_config_rejects_conflicts_and_dangling_alias() {
-    let conflict_with_active = P100::from_config(EnvConfig {
-        router_url: Some("http://127.0.0.1:18080".to_owned()),
-        active_urls: Some("http://127.0.0.1:18090".to_owned()),
-        ..EnvConfig::default()
-    });
-    assert_eq!(
-        conflict_with_active.capacity().await.state,
-        CapacityState::Offline
-    );
-    assert!(conflict_with_active.models().await.is_err());
-
-    let conflict_with_pinned = P100::from_config(EnvConfig {
-        router_url: Some("http://127.0.0.1:18080".to_owned()),
-        pinned_model: Some("legacy-model".to_owned()),
-        ..EnvConfig::default()
-    });
-    assert_eq!(
-        conflict_with_pinned.capacity().await.state,
-        CapacityState::Offline
-    );
-    assert!(conflict_with_pinned.models().await.is_err());
-
-    let dangling_alias = P100::from_config(EnvConfig {
-        active_urls: Some("http://127.0.0.1:18090".to_owned()),
-        model_alias: Some("ninitux-ai".to_owned()),
-        ..EnvConfig::default()
-    });
-    assert_eq!(
-        dangling_alias.capacity().await.state,
-        CapacityState::Offline
-    );
-    assert!(dangling_alias.models().await.is_err());
-
-    let invalid_alias = P100::from_config(EnvConfig {
-        router_url: Some("http://127.0.0.1:18080".to_owned()),
-        model_alias: Some("bad alias with spaces".to_owned()),
-        ..EnvConfig::default()
-    });
-    assert_eq!(invalid_alias.capacity().await.state, CapacityState::Offline);
-    assert!(invalid_alias.models().await.is_err());
+    let cases = [
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            active_urls: Some("http://127.0.0.1:18090".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            pinned_model: Some("legacy-model".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            active_urls: Some("http://127.0.0.1:18090".to_owned()),
+            model_alias: Some("ninitux-ai".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            model_alias: Some("bad alias with spaces".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            allowed_models: Some("../escape".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            excluded_models: Some("bad?query".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            swap_policy: Some("always".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            swap_cooldown_secs: Some("99999".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            router_url: Some("http://127.0.0.1:18080".to_owned()),
+            swap_timeout_secs: Some("5".to_owned()),
+            ..EnvConfig::default()
+        },
+        EnvConfig {
+            active_urls: Some("http://127.0.0.1:18090".to_owned()),
+            swap_policy: Some("on_demand".to_owned()),
+            ..EnvConfig::default()
+        },
+    ];
+    for cfg in cases {
+        let p100 = P100::from_config(cfg);
+        assert_eq!(p100.capacity().await.state, CapacityState::Offline);
+        assert!(p100.models().await.is_err());
+    }
 }
