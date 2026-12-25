@@ -1364,89 +1364,45 @@ fn vlessws_status_command_checks_config_and_active_state() {
 }
 
 #[tokio::test]
-async fn caddy_status_naive_deployment_active() {
-    let ssh = MockTransport::new();
-    ssh.expect("systemctl is-active caddy 2>/dev/null || true", "active\n");
-    ssh.expect(&caddy_vlessws_status_command(), "absent\n");
-    ssh.expect(
-        "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
-        "v2.11.4\n",
-    );
+async fn caddy_status_probe_matrix() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Expected {
+        Active,
+        Inactive,
+        InactiveWithoutVersion,
+    }
+    use Expected::*;
+    for (name, caddy_state, backend_state, expected) in [
+        ("Naive", "active\n", "absent\n", Active),
+        ("Naive down", "inactive\n", "absent\n", Inactive),
+        ("VLESS-WS", "active\n", "active\n", Active),
+        ("AUD-010 backend down", "active\n", "inactive\n", Inactive),
+        (
+            "Caddy down",
+            "inactive\n",
+            "active\n",
+            InactiveWithoutVersion,
+        ),
+        ("VLESS-WS retired", "active\n", "absent\n", Active),
+        ("empty probe", "active\n", "\n", Inactive),
+        ("unknown probe", "active\n", "unknown\n", Inactive),
+    ] {
+        let ssh = MockTransport::new();
+        ssh.expect("systemctl is-active caddy 2>/dev/null || true", caddy_state);
+        ssh.expect(&caddy_vlessws_status_command(), backend_state);
+        if expected != InactiveWithoutVersion {
+            ssh.expect(
+                "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
+                "v2.11.4\n",
+            );
+        }
 
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(
-        status.active,
-        "Naive deployment with active caddy must report active"
-    );
-    assert_eq!(status.version.as_deref(), Some("v2.11.4"));
-}
-
-#[tokio::test]
-async fn caddy_status_naive_deployment_caddy_down() {
-    let ssh = MockTransport::new();
-    ssh.expect(
-        "systemctl is-active caddy 2>/dev/null || true",
-        "inactive\n",
-    );
-    ssh.expect(&caddy_vlessws_status_command(), "absent\n");
-    ssh.expect(
-        "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
-        "v2.11.4\n",
-    );
-
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(!status.active, "Inactive caddy must report inactive");
-}
-
-#[tokio::test]
-async fn caddy_status_vlessws_both_units_active() {
-    let ssh = MockTransport::new();
-    ssh.expect("systemctl is-active caddy 2>/dev/null || true", "active\n");
-    ssh.expect(&caddy_vlessws_status_command(), "active\n");
-    ssh.expect(
-        "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
-        "v2.11.4\n",
-    );
-
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(
-        status.active,
-        "VLESS-WS deployment with both caddy and backend active must report active"
-    );
-    assert_eq!(status.version.as_deref(), Some("v2.11.4"));
-}
-
-#[tokio::test]
-async fn caddy_status_vlessws_backend_down_reports_inactive_aud_010() {
-    let ssh = MockTransport::new();
-    ssh.expect("systemctl is-active caddy 2>/dev/null || true", "active\n");
-    ssh.expect(&caddy_vlessws_status_command(), "inactive\n");
-    ssh.expect(
-        "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
-        "v2.11.4\n",
-    );
-
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(
-        !status.active,
-        "AUD-010: VLESS-WS with dead backend must report inactive (preventing green 502)"
-    );
-}
-
-#[tokio::test]
-async fn caddy_status_vlessws_caddy_down_backend_active() {
-    let ssh = MockTransport::new();
-    ssh.expect(
-        "systemctl is-active caddy 2>/dev/null || true",
-        "inactive\n",
-    );
-    ssh.expect(&caddy_vlessws_status_command(), "active\n");
-
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(
-        !status.active,
-        "Caddy down must report inactive even if backend is active"
-    );
+        let status = Caddy::new().status(&ssh).await.expect("status ok");
+        assert_eq!(status.active, expected == Active, "{name}");
+        if expected == Active {
+            assert_eq!(status.version.as_deref(), Some("v2.11.4"), "{name}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1505,58 +1461,6 @@ async fn caddy_apply_vlessws_executes_bundle_apply_script() {
     );
     assert_eq!(commands[1], vlessws_apply_script());
     assert_eq!(ssh.uploaded("/etc/caddy/.vlessws-bundle.new"), Some(config));
-}
-
-#[tokio::test]
-async fn vlessws_to_naive_transition_retired_state_reports_active() {
-    let ssh = MockTransport::new();
-    ssh.expect("systemctl is-active caddy 2>/dev/null || true", "active\n");
-    ssh.expect(&caddy_vlessws_status_command(), "absent\n");
-    ssh.expect(
-        "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
-        "v2.11.4\n",
-    );
-
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(
-        status.active,
-        "Retired VLESS-WS state (absent) must report active when caddy is active"
-    );
-    assert_eq!(status.version.as_deref(), Some("v2.11.4"));
-}
-
-#[tokio::test]
-async fn caddy_status_backend_probe_empty_reports_inactive() {
-    let ssh = MockTransport::new();
-    ssh.expect("systemctl is-active caddy 2>/dev/null || true", "active\n");
-    ssh.expect(&caddy_vlessws_status_command(), "\n");
-    ssh.expect(
-        "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
-        "v2.11.4\n",
-    );
-
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(
-        !status.active,
-        "Empty backend probe output must report inactive (only exact 'active' or 'absent' is healthy)"
-    );
-}
-
-#[tokio::test]
-async fn caddy_status_backend_probe_unknown_reports_inactive() {
-    let ssh = MockTransport::new();
-    ssh.expect("systemctl is-active caddy 2>/dev/null || true", "active\n");
-    ssh.expect(&caddy_vlessws_status_command(), "unknown\n");
-    ssh.expect(
-        "/usr/local/bin/caddy version 2>/dev/null | awk '{print $1; exit}'",
-        "v2.11.4\n",
-    );
-
-    let status = Caddy::new().status(&ssh).await.expect("status ok");
-    assert!(
-        !status.active,
-        "Unknown backend probe output must report inactive"
-    );
 }
 
 #[test]

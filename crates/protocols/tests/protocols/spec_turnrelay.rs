@@ -158,6 +158,7 @@ fn invalid_overrides_are_render_errors() {
         ("turnrelay.connections", "61"),
         ("turnrelay.connections", "x"),
         ("turnrelay.udp", "maybe"),
+        ("turnrelay.udp", "sometimes"),
         ("turnrelay.turn_server", "turn.example.org"),
         ("turnrelay.turn_server", "turn.example.org:0"),
         ("turnrelay.turn_server", "[::1]"),
@@ -423,6 +424,8 @@ fn share_link_is_url_safe_json_and_byte_stable() {
     let profile: serde_json::Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
     assert_eq!(profile["id"], "turnrelay-de");
+    assert_eq!(profile["provider"], "static");
+    assert_eq!(profile["server_type"], "exit");
     assert_eq!(profile["server_fingerprint"], FINGERPRINT);
 }
 

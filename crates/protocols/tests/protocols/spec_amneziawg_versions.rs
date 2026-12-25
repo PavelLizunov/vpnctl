@@ -561,6 +561,47 @@ mod spec {
             assert_eq!(confs.len(), 1);
             assert_eq!(clients.len(), 1);
         }
+
+        // Check the wraparound explicitly, independently of expected_addresses().
+        let legacy_server = Server {
+            id: ServerId("test".into()),
+            address: "2001:db8::1".into(),
+            kernels: vec![],
+            enabled_protocols: vec![],
+            ..server()
+        };
+        let legacy_secrets: HashMap<String, String> = HashMap::from([
+            ("amneziawg2.server_private_key".into(), key(3)),
+            ("amneziawg2.server_public_key".into(), key(4)),
+            ("amneziawg2.profile_seed".into(), key(5)),
+            ("amneziawg3.server_private_key".into(), key(3)),
+            ("amneziawg3.server_public_key".into(), key(4)),
+            ("amneziawg3.profile_seed".into(), key(5)),
+            ("amneziawg3.header_protection_key".into(), key(6)),
+        ]);
+        let legacy_user = |name: &str, prefix: u16| User {
+            uuid: "test-uuid".into(),
+            wireguard_private: Some(key(9)),
+            ..user(name, prefix, 7)
+        };
+        let alice = legacy_user("alice", 65535);
+        let sets = [
+            vec![alice.clone()],
+            vec![legacy_user("bob", 42), alice.clone()],
+            vec![alice.clone(), legacy_user("carol", 91)],
+        ];
+        for peers in sets {
+            let ctx = RenderCtx::with_peers(&legacy_server, &legacy_secrets, &peers);
+            for (version, expected) in [
+                (2, json!(["10.72.0.4/32", "fd72:72::4/128"])),
+                (3, json!(["10.73.0.4/32", "fd73:73::4/128"])),
+            ] {
+                assert_eq!(
+                    protocol(version).client_config(&ctx, &alice).unwrap()["address"],
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

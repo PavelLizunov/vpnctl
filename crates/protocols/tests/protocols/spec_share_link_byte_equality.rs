@@ -300,8 +300,3 @@ fn tuic_client_config_missing_password_is_error() {
         other => panic!("expected CoreError::Render, got {other:?}"),
     }
 }
-
-#[test]
-fn vless_reality_listen_ports_is_tcp_443_default() {
-    assert_eq!(VlessReality::new().listen_ports(), &[("tcp", 443)]);
-}

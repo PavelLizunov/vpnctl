@@ -50,18 +50,14 @@ fn secrets_with_psk() -> HashMap<String, String> {
 }
 
 #[test]
-fn ss_id_is_shadowsocks_2022() {
-    let p = Shadowsocks2022::new();
-    assert_eq!(p.id(), ProtocolId("shadowsocks-2022".to_string()));
-}
+fn ss_metadata_constants_and_default_inbound() {
+    assert_eq!(
+        Shadowsocks2022::new().id(),
+        ProtocolId("shadowsocks-2022".to_string()),
+        "protocol id"
+    );
+    assert_eq!(SS_2022_PORT, 8388_u16, "literal SS_2022_PORT");
 
-#[test]
-fn ss_port_constant_is_8388() {
-    assert_eq!(SS_2022_PORT, 8388_u16);
-}
-
-#[test]
-fn ss_server_inbound_default_method() {
     let s = srv();
     let secrets = secrets_with_psk();
     let ctx = ctx_with(&s, &secrets);
@@ -122,23 +118,6 @@ fn ss_server_inbound_users_argument_is_ignored() {
 }
 
 #[test]
-fn ss_server_inbound_missing_psk_returns_missing_secret() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let err = Shadowsocks2022::new()
-        .server_inbound(&ctx, &[user("alice")])
-        .unwrap_err();
-    match err {
-        CoreError::MissingSecret { server, key } => {
-            assert_eq!(server, ServerId("node-1".to_string()));
-            assert_eq!(key, "ss2022.psk");
-        }
-        other => panic!("expected MissingSecret {{ key: ss2022.psk }}, got {other:?}"),
-    }
-}
-
-#[test]
 fn ss_client_config_basic_fields() {
     let s = srv();
     let secrets = secrets_with_psk();
@@ -186,20 +165,6 @@ fn ss_client_config_method_and_password_match_inbound() {
 }
 
 #[test]
-fn ss_client_config_missing_psk_returns_missing_secret() {
-    let s = srv();
-    let secrets = HashMap::new();
-    let ctx = ctx_with(&s, &secrets);
-    let err = Shadowsocks2022::new()
-        .client_config(&ctx, &user("alice"))
-        .unwrap_err();
-    assert!(
-        matches!(err, CoreError::MissingSecret { ref key, .. } if key == "ss2022.psk"),
-        "expected MissingSecret(ss2022.psk), got {err:?}"
-    );
-}
-
-#[test]
 fn ss_client_config_user_argument_is_ignored() {
     let s = srv();
     let secrets = secrets_with_psk();
@@ -213,48 +178,29 @@ fn ss_client_config_user_argument_is_ignored() {
 }
 
 #[test]
-fn ss_invalid_method_rejected_by_server_inbound() {
+fn ss_invalid_method_rejected_by_all_renderers() {
     let s = srv();
-    let mut secrets = secrets_with_psk();
-    secrets.insert("ss2022.method".into(), "aes-128-gcm".to_string());
-    let ctx = ctx_with(&s, &secrets);
-    let err = Shadowsocks2022::new()
-        .server_inbound(&ctx, &[user("alice")])
-        .unwrap_err();
-    assert!(
-        matches!(err, CoreError::Render(_)),
-        "invalid method must be Render error, got {err:?}"
-    );
-}
-
-#[test]
-fn ss_invalid_method_rejected_by_client_config() {
-    let s = srv();
-    let mut secrets = secrets_with_psk();
-    secrets.insert("ss2022.method".into(), "rc4-md5".to_string());
-    let ctx = ctx_with(&s, &secrets);
-    let err = Shadowsocks2022::new()
-        .client_config(&ctx, &user("alice"))
-        .unwrap_err();
-    assert!(
-        matches!(err, CoreError::Render(_)),
-        "invalid method must be Render error, got {err:?}"
-    );
-}
-
-#[test]
-fn ss_invalid_method_rejected_by_share_link() {
-    let s = srv();
-    let mut secrets = secrets_with_psk();
-    secrets.insert("ss2022.method".into(), "chacha20-ietf-poly1305".to_string());
-    let ctx = ctx_with(&s, &secrets);
-    let err = Shadowsocks2022::new()
-        .share_link(&ctx, &user("alice"))
-        .unwrap_err();
-    assert!(
-        matches!(err, CoreError::Render(_)),
-        "invalid method must be Render error from share_link too, got {err:?}"
-    );
+    let protocol = Shadowsocks2022::new();
+    for (renderer, method) in [
+        ("server_inbound", "aes-128-gcm"),
+        ("client_config", "rc4-md5"),
+        ("share_link", "chacha20-ietf-poly1305"),
+    ] {
+        let mut secrets = secrets_with_psk();
+        secrets.insert("ss2022.method".into(), method.to_string());
+        let ctx = ctx_with(&s, &secrets);
+        let result = match renderer {
+            "server_inbound" => protocol.server_inbound(&ctx, &[user("alice")]).map(|_| ()),
+            "client_config" => protocol.client_config(&ctx, &user("alice")).map(|_| ()),
+            "share_link" => protocol.share_link(&ctx, &user("alice")).map(|_| ()),
+            other => panic!("unexpected renderer {other}"),
+        };
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, CoreError::Render(_)),
+            "{renderer}: invalid method {method:?} must be Render error, got {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -285,17 +231,37 @@ fn ss_all_three_valid_methods_accepted() {
 }
 
 #[test]
-fn ss_share_link_missing_psk_returns_missing_secret() {
+fn ss_missing_psk_returns_missing_secret_all_renderers() {
     let s = srv();
     let secrets = HashMap::new();
     let ctx = ctx_with(&s, &secrets);
-    let err = Shadowsocks2022::new()
-        .share_link(&ctx, &user("alice"))
-        .unwrap_err();
-    assert!(
-        matches!(err, CoreError::MissingSecret { ref key, .. } if key == "ss2022.psk"),
-        "expected MissingSecret(ss2022.psk), got {err:?}"
-    );
+    let protocol = Shadowsocks2022::new();
+    let results = [
+        (
+            "server_inbound",
+            protocol.server_inbound(&ctx, &[user("alice")]).map(|_| ()),
+        ),
+        (
+            "client_config",
+            protocol.client_config(&ctx, &user("alice")).map(|_| ()),
+        ),
+        (
+            "share_link",
+            protocol.share_link(&ctx, &user("alice")).map(|_| ()),
+        ),
+    ];
+    for (renderer, result) in results {
+        let err = result.unwrap_err();
+        match err {
+            CoreError::MissingSecret { server, key } => {
+                assert_eq!(server, ServerId("node-1".to_string()), "{renderer} server");
+                assert_eq!(key, "ss2022.psk", "{renderer} key");
+            }
+            other => {
+                panic!("{renderer}: expected MissingSecret {{ key: ss2022.psk }}, got {other:?}")
+            }
+        }
+    }
 }
 
 #[test]

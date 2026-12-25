@@ -106,30 +106,6 @@ fn deterministic_shared_profiles_and_native_conf_encodings() {
 }
 
 #[test]
-fn addresses_survive_peer_reorder_removal_and_addition() {
-    let server = server();
-    let secrets = secrets();
-    let alice = user("alice", 65535);
-    let sets = [
-        vec![alice.clone()],
-        vec![user("bob", 42), alice.clone()],
-        vec![alice.clone(), user("carol", 91)],
-    ];
-    for peers in sets {
-        let ctx = RenderCtx::with_peers(&server, &secrets, &peers);
-        for (version, expected) in [
-            (V2, json!(["10.72.0.4/32", "fd72:72::4/128"])),
-            (V3, json!(["10.73.0.4/32", "fd73:73::4/128"])),
-        ] {
-            assert_eq!(
-                client_endpoint(version, &ctx, &alice).unwrap()["address"],
-                expected
-            );
-        }
-    }
-}
-
-#[test]
 fn invalid_and_ambiguous_peers_fail_closed() {
     let server = server();
     let secrets = secrets();
