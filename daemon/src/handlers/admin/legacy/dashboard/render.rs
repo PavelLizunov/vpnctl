@@ -427,6 +427,7 @@ async fn dashboard_render(
 
         @if let Some((fleet_quality, (recent_alerts, unacked_total))) = overview_data {
             (super::probe_reports::panel(state.vpnrouter_probes.rows(), &server_list_fleet, &names, lang))
+            (super::quality_reports::panel(state.vpnrouter_quality.rows(), &server_list_fleet, &names, lang))
             (dashboard_quality_ranking(&fleet_quality, &names, &stats.grants_by_server, &idle_servers, lang))
             div.ed-dash-cols {
                 (dashboard_abuse_summary(likely_shared.as_deref(), lang))

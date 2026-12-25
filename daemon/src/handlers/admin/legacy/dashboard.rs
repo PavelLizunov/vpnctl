@@ -2,6 +2,7 @@ mod abuse;
 mod fleet;
 mod live;
 mod probe_reports;
+mod quality_reports;
 mod render;
 mod telemetry;
 

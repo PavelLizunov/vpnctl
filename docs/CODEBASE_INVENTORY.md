@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 682 (422 prod / 260 test)
-- **Total Rust LOC:** 295,654 (161,363 prod / 134,291 test)
+- **Tracked Rust Files:** 686 (425 prod / 261 test)
+- **Total Rust LOC:** 297,162 (162,025 prod / 135,137 test)
 - **Database Migrations:** 89
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
 
 ## Workspace Crates & Targets
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 8,821 (20) | 2,675 (10) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 5,803 (29) | 8,250 (21) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,201 (5) | **4,912** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 33 tests | 108,333 (250) | 81,958 (123) | **190,291** |
-| **Total** | | | | **161,363 (422)** | **134,291 (260)** | **295,654** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 108,995 (253) | 82,804 (124) | **191,799** |
+| **Total** | | | | **162,025 (425)** | **135,137 (261)** | **297,162** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -150,7 +150,7 @@
 | `0088` | vpn user daily zero sample | `crates/inventory/migrations/0088_vpn_user_daily_zero_sample.sql` | 5 |
 | `0089` | user access plan | `crates/inventory/migrations/0089_user_access_plan.sql` | 21 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (178)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (179)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -331,4 +331,5 @@
 | `GET` | `/api/v1/stats/sub-access` | `handlers::stats::sub_access` |
 | `GET` | `/api/v1/sub/{token}` | `handlers::sub::get_mihomo` |
 | `POST` | `/api/v1/vpnrouter/probes` | `handlers::vpnrouter_probes::receive` |
+| `POST` | `/api/v1/vpnrouter/quality` | `handlers::vpnrouter_quality::receive` |
 | `GET` | `/sub/{token}` | `handlers::sub::get` |
