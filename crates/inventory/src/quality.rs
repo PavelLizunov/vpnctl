@@ -89,11 +89,11 @@ pub fn score_samples(
         .map(|s| u64::from(s.control_successes.min(s.control_attempts)))
         .sum();
 
-    let availability_pct = (targets > 0).then(|| available as f64 * 100.0 / targets as f64);
+    let availability_pct = (targets > 0).then_some(available as f64 * 100.0 / targets as f64);
     let packet_loss_pct =
         (attempts > 0).then(|| (attempts - successes) as f64 * 100.0 / attempts as f64);
-    let control_availability_pct =
-        (control_attempts > 0).then(|| control_successes as f64 * 100.0 / control_attempts as f64);
+    let control_availability_pct = (control_attempts > 0)
+        .then_some(control_successes as f64 * 100.0 / control_attempts as f64);
 
     let mut all_rtts: Vec<u32> = ordered
         .iter()
