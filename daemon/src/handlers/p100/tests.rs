@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use super::upstream::{ChatOutcome, P100, prepare_chat};
+use super::upstream::{ChatOutcome, P100, is_safe_router_model, prepare_chat};
 
 const MOCK_MODEL: &str = "synthetic-p100-model";
 
@@ -165,4 +165,38 @@ async fn sse_backpressure_releases_admission_while_the_client_keeps_the_body_ope
         "downstream timeout must terminate with a stream error instead of clean EOF"
     );
     assert_eq!(mock.chats(), 1);
+}
+
+#[test]
+fn router_model_segment_validation_rejects_traversal_and_special_chars() {
+    for valid in [
+        "Muse-Glimmer-1.5-30B-INT4-Projection",
+        "ninitux-ai",
+        "org/model-v1.5:q4",
+    ] {
+        assert!(is_safe_router_model(valid), "expected valid: {valid}");
+    }
+    for invalid in [
+        "",
+        " ",
+        ".",
+        "..",
+        "../admin",
+        "org/../secret",
+        "org/./model",
+        "/leading",
+        "trailing/",
+        "double//slash",
+        "model?query=1",
+        "model#frag",
+        "model%2fescaped",
+        "back\\slash",
+        "bad\nline",
+        &"a".repeat(129),
+    ] {
+        assert!(
+            !is_safe_router_model(invalid),
+            "expected invalid: {invalid}"
+        );
+    }
 }
