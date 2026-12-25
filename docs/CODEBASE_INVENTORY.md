@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 557 (414 prod / 143 test)
-- **Total Rust LOC:** 152,253 (124,928 prod / 27,325 test)
+- **Total Rust LOC:** 152,252 (124,927 prod / 27,325 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 4 tests, 1 examples | 4,727 (19) | 818 (6) | **5,545** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 16 tests | 4,732 (29) | 1,978 (16) | **6,710** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 2 tests | 2,710 (6) | 553 (3) | **3,263** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 27 tests | 85,253 (243) | 17,421 (77) | **102,674** |
-| **Total** | | | | **124,928 (414)** | **27,325 (143)** | **152,253** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 27 tests | 85,252 (243) | 17,421 (77) | **102,673** |
+| **Total** | | | | **124,927 (414)** | **27,325 (143)** | **152,252** |
 
 ## Largest Rust Modules (Top 25)
 
