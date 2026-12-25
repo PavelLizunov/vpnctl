@@ -71,7 +71,7 @@ pub(super) enum CapacityState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum SwapPolicy {
+pub(crate) enum SwapPolicy {
     Deny,
     OnDemand,
 }
