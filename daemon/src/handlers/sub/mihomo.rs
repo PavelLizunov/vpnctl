@@ -162,7 +162,8 @@ pub(super) async fn render_mihomo(
     state: &AppState,
     user: &User,
     user_agent: Option<&str>,
-) -> Result<(UserId, String), SubError> {
+    include_hints: bool,
+) -> Result<(UserId, String, Vec<(String, String)>), SubError> {
     let quic_pinning = mihomo_supports_quic_pinning(user_agent);
     let (user_id, singbox_cfg) = render_singbox_for_mihomo(state, user, quic_pinning).await?;
 
@@ -316,7 +317,12 @@ pub(super) async fn render_mihomo(
     let yaml = serde_saphyr::to_string(&config)
         .map_err(|_| SubError::Internal("yaml serialization failed".to_string()))?;
 
-    Ok((user_id, yaml))
+    let issued = if include_hints {
+        crate::handlers::auto_hints::issued::from_profiles(&config.proxies)
+    } else {
+        Vec::new()
+    };
+    Ok((user_id, yaml, issued))
 }
 
 #[cfg(test)]

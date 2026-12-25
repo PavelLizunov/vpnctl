@@ -157,14 +157,8 @@ pub(crate) async fn get_config(
         peer_ip.map(|p| crate::real_ip::resolve_peer_real_ip(&headers, p));
     let real_ip: Option<std::net::IpAddr> =
         peer_ip.map(|p| crate::real_ip::resolve_real_ip(&headers, p));
-    let is_egress = match rl_ip {
-        Some(ip) if !ip.is_unspecified() => state
-            .inv
-            .is_known_server_address(&ip.to_string())
-            .await
-            .unwrap_or(false),
-        _ => false,
-    };
+    let (is_egress, provider) =
+        crate::handlers::auto_hints::subscription_peer(&state, &headers, rl_ip).await;
     if let Some(ip) = ip_to_throttle(rl_ip, is_egress)
         && let Err((retry, _)) = state.rate_limiter.try_acquire_ip(ip)
     {
@@ -332,8 +326,15 @@ pub(crate) async fn get_config(
         },
     );
 
+    let with_hints = |response| {
+        state
+            .auto_hints
+            .attach(provider, config_response(response), || {
+                crate::handlers::auto_hints::issued::from_uris(&uris)
+            })
+    };
     if want_raw {
-        return config_response(
+        return with_hints(
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -352,7 +353,7 @@ pub(crate) async fn get_config(
         check_interval: CHECK_INTERVAL_SECS,
         timestamp: now,
     };
-    config_response(json_response(&body))
+    with_hints(json_response(&body))
 }
 
 fn config_response(mut response: Response) -> Response {
