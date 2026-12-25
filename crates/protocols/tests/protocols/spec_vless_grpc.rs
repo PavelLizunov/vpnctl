@@ -6,7 +6,7 @@ use serde_json::json;
 use vpnctl_core::{DpiRisk, Protocol, RenderCtx, Server, ServerId, User, UserId};
 use vpnctl_protocols::{VLESS_GRPC_PORT, VlessGrpc};
 
-#[path = "../../../daemon/tests/fixtures/tls.rs"]
+#[path = "../../../../daemon/tests/fixtures/tls.rs"]
 mod tls;
 
 const DOMAIN: &str = "vpn.example.test";
