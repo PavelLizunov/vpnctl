@@ -373,38 +373,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summarize_version_moved_is_upgraded() {
-        let (changed, label) = summarize(Some("1.10.0"), Some("1.11.0"), false);
-        assert!(changed);
-        assert_eq!(label, "upgraded");
-    }
-
-    #[test]
-    fn summarize_same_version_is_unchanged() {
-        let (changed, label) = summarize(Some("1.11.0"), Some("1.11.0"), false);
-        assert!(!changed);
-        assert_eq!(label, "unchanged");
-    }
-
-    #[test]
-    fn summarize_none_to_some_is_changed() {
-        let (changed, label) = summarize(None, Some("1.11.0"), false);
-        assert!(changed);
-        assert_eq!(label, "upgraded");
-    }
-
-    #[test]
-    fn summarize_none_to_none_is_unchanged() {
-        let (changed, label) = summarize(None, None, false);
-        assert!(!changed);
-        assert_eq!(label, "unchanged");
-    }
-
-    #[test]
-    fn summarize_error_overrides_version_change() {
-        let (changed, label) = summarize(Some("1.10.0"), Some("1.11.0"), true);
-        assert!(!changed, "an errored upgrade is never reported as changed");
-        assert_eq!(label, "error");
+    fn summarize_version_transitions_table() {
+        for (before, after, err, expected) in [
+            (Some("1.10.0"), Some("1.11.0"), false, (true, "upgraded")),
+            (Some("1.11.0"), Some("1.11.0"), false, (false, "unchanged")),
+            (None, Some("1.11.0"), false, (true, "upgraded")),
+            (None, None, false, (false, "unchanged")),
+            (Some("1.10.0"), Some("1.11.0"), true, (false, "error")),
+        ] {
+            let actual = summarize(before, after, err);
+            assert_eq!(
+                actual, expected,
+                "before={before:?}, after={after:?}, err={err}"
+            );
+        }
     }
 
     #[test]

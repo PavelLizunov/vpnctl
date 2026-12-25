@@ -79,35 +79,38 @@ mod tests {
     }
 
     #[test]
-    fn active_but_disabled_gets_enabled() {
-        let actions = reconcile(&[sub(1, true)], &[link("alice", 1, true)]);
-        assert_eq!(
-            actions,
-            vec![Action::Enable {
-                user_id: "alice".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn lapsed_but_enabled_gets_disabled() {
-        let actions = reconcile(&[sub(1, false)], &[link("bob", 1, false)]);
-        assert_eq!(
-            actions,
-            vec![Action::Disable {
-                user_id: "bob".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn active_and_enabled_is_noop() {
-        assert!(reconcile(&[sub(1, true)], &[link("a", 1, false)]).is_empty());
-    }
-
-    #[test]
-    fn lapsed_and_disabled_is_noop() {
-        assert!(reconcile(&[sub(1, false)], &[link("a", 1, true)]).is_empty());
+    fn reconcile_basic_actions_matrix() {
+        for (subscribers, links, expected) in [
+            (
+                vec![sub(1, true)],
+                vec![link("alice", 1, true)],
+                vec![Action::Enable {
+                    user_id: "alice".into(),
+                }],
+            ),
+            (
+                vec![sub(1, false)],
+                vec![link("bob", 1, false)],
+                vec![Action::Disable {
+                    user_id: "bob".into(),
+                }],
+            ),
+            (vec![sub(1, true)], vec![link("a", 1, false)], vec![]),
+            (vec![sub(1, false)], vec![link("a", 1, true)], vec![]),
+            (
+                vec![sub(7, true)],
+                vec![],
+                vec![Action::NewSubscriber { subscriber_id: 7 }],
+            ),
+            (vec![sub(7, false)], vec![], vec![]),
+            (vec![sub(1, false), sub(2, false)], vec![], vec![]),
+        ] {
+            let actual = reconcile(&subscribers, &links);
+            assert_eq!(
+                actual, expected,
+                "subscribers={subscribers:?}, links={links:?}"
+            );
+        }
     }
 
     #[test]
@@ -119,22 +122,6 @@ mod tests {
                 user_id: "gone".into()
             }]
         );
-    }
-
-    #[test]
-    fn unlinked_active_subscriber_is_surfaced() {
-        let actions = reconcile(&[sub(7, true)], &[]);
-        assert_eq!(actions, vec![Action::NewSubscriber { subscriber_id: 7 }]);
-    }
-
-    #[test]
-    fn unlinked_inactive_subscriber_is_ignored() {
-        assert!(reconcile(&[sub(7, false)], &[]).is_empty());
-    }
-
-    #[test]
-    fn unlinked_user_never_touched() {
-        assert!(reconcile(&[sub(1, false), sub(2, false)], &[]).is_empty());
     }
 
     #[test]

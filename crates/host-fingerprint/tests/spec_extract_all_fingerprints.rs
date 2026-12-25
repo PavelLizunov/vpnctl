@@ -3,93 +3,48 @@
 use vpnctl_host_fingerprint::extract_all_sha256_tokens;
 
 #[test]
-fn empty_input_returns_empty_vec() {
-    assert_eq!(extract_all_sha256_tokens(""), Vec::<String>::new());
-}
-
-#[test]
-fn input_with_no_sha256_token_returns_empty_vec() {
-    let line = "256 MD5:1f:0a:7e:9c:33:aa:bc:de:01:23:45:67:89:ab:cd:ef host (ED25519)";
-    assert_eq!(extract_all_sha256_tokens(line), Vec::<String>::new());
-}
-
-#[test]
-fn whitespace_only_input_returns_empty_vec() {
-    assert_eq!(
-        extract_all_sha256_tokens("   \n\t  \n"),
-        Vec::<String>::new()
-    );
-}
-
-#[test]
-fn single_key_line_returns_one_token() {
+fn extract_all_fingerprints_table() {
     let line = "256 SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4 213.155.9.39 (ED25519)";
-    assert_eq!(
-        extract_all_sha256_tokens(line),
-        vec!["SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4".to_string()],
-    );
-}
-
-#[test]
-fn returned_token_has_no_trailing_algo_or_whitespace() {
-    let line = "256 SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4 213.155.9.39 (ED25519)";
-    let out = extract_all_sha256_tokens(line);
-    assert_eq!(out.len(), 1);
-    let tok = &out[0];
-    assert!(tok.starts_with("SHA256:"));
-    assert!(
-        !tok.contains(' '),
-        "token must not carry surrounding whitespace: {tok:?}"
-    );
-    assert!(
-        !tok.contains("(ED25519)"),
-        "token must not carry the trailing algo: {tok:?}"
-    );
-    assert!(
-        !tok.contains(')'),
-        "token must not carry the trailing paren: {tok:?}"
-    );
-}
-
-#[test]
-fn two_key_real_world_example_returns_both_in_order() {
-    let dump = "256 SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4 213.155.9.39 (ED25519)\n\
-                3072 SHA256:szQm1QS8dN6awI29eG1hLbKah/156RmJV1EpNFqlNwc 213.155.9.39 (RSA)\n";
-    assert_eq!(
-        extract_all_sha256_tokens(dump),
-        vec![
-            "SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4".to_string(),
-            "SHA256:szQm1QS8dN6awI29eG1hLbKah/156RmJV1EpNFqlNwc".to_string(),
-        ],
-    );
-}
-
-#[test]
-fn three_key_dump_returns_three_tokens_preserving_order() {
-    let dump = "256 SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4 10.0.0.1 (ED25519)\n\
+    let t1 = "SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4";
+    let t2 = "SHA256:szQm1QS8dN6awI29eG1hLbKah/156RmJV1EpNFqlNwc";
+    let t3 = "SHA256:abcdEFGHijklMNOPqrstUVWXyz0123456789AbCdEfGh";
+    let cases = [
+        ("", vec![]),
+        (
+            "256 MD5:1f:0a:7e:9c:33:aa:bc:de:01:23:45:67:89:ab:cd:ef host (ED25519)",
+            vec![],
+        ),
+        ("   \n\t  \n", vec![]),
+        (line, vec![t1]),
+        (
+            "256 SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4 213.155.9.39 (ED25519)\n\
+                3072 SHA256:szQm1QS8dN6awI29eG1hLbKah/156RmJV1EpNFqlNwc 213.155.9.39 (RSA)\n",
+            vec![t1, t2],
+        ),
+        (
+            "256 SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4 10.0.0.1 (ED25519)\n\
                 3072 SHA256:szQm1QS8dN6awI29eG1hLbKah/156RmJV1EpNFqlNwc 10.0.0.1 (RSA)\n\
-                256 SHA256:abcdEFGHijklMNOPqrstUVWXyz0123456789AbCdEfGh 10.0.0.1 (ECDSA)\n";
-    assert_eq!(
-        extract_all_sha256_tokens(dump),
-        vec![
-            "SHA256:Jl4XlKj9/e2igS3EoZmKshf5x6UqkWRjqoEavJaizp4".to_string(),
-            "SHA256:szQm1QS8dN6awI29eG1hLbKah/156RmJV1EpNFqlNwc".to_string(),
-            "SHA256:abcdEFGHijklMNOPqrstUVWXyz0123456789AbCdEfGh".to_string(),
-        ],
-    );
-}
+                256 SHA256:abcdEFGHijklMNOPqrstUVWXyz0123456789AbCdEfGh 10.0.0.1 (ECDSA)\n",
+            vec![t1, t2, t3],
+        ),
+        ("256 SHA256:short comment (ED25519)", vec!["SHA256:short"]),
+        ("256 NOTSHA256:Jl4XlKj9 host (ED25519)", vec![]),
+    ];
 
-#[test]
-fn does_not_validate_shape_short_token_returned_verbatim() {
-    let line = "256 SHA256:short comment (ED25519)";
-    assert_eq!(
-        extract_all_sha256_tokens(line),
-        vec!["SHA256:short".to_string()]
-    );
-}
+    for (i, (input, expected)) in cases.into_iter().enumerate() {
+        let out = extract_all_sha256_tokens(input);
+        let got: Vec<&str> = out.iter().map(String::as_str).collect();
+        assert_eq!(got, expected, "case {i}");
+    }
 
-#[test]
-fn token_must_start_with_prefix_substring_match_does_not_count() {
-    let line = "256 NOTSHA256:Jl4XlKj9 host (ED25519)";
-    assert_eq!(extract_all_sha256_tokens(line), Vec::<String>::new());
+    let out = extract_all_sha256_tokens(line);
+    assert_eq!(out.len(), 1, "{out:?}");
+    let tok = &out[0];
+    assert!(
+        tok.starts_with("SHA256:")
+            && !tok.contains(' ')
+            && !tok.contains("(ED25519)")
+            && !tok.contains(')'),
+        "unexpected token shape: {tok:?}"
+    );
 }
