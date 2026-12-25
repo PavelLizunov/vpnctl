@@ -39,6 +39,7 @@ impl PollLimits {
                 | b"nina:ip"
                 | b"vpnrouter:assistant:ip"
                 | b"vpnrouter:probes:ip"
+                | b"vpnrouter:quality:ip"
                 | b"vpnrouter:source-diagnosis:ip"
                 | b"suflyor:assistant:ip"
                 | b"p100:meta:ip"
@@ -101,6 +102,7 @@ fn pool(namespace: &[u8]) -> &'static OnceLock<Mutex<PollLimits>> {
     static NINA_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static VPNROUTER_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static PROBES_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
+    static QUALITY_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static VPNROUTER_SOURCE_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static SUFLYOR_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
     static P100_LIMITS: OnceLock<Mutex<PollLimits>> = OnceLock::new();
@@ -110,6 +112,8 @@ fn pool(namespace: &[u8]) -> &'static OnceLock<Mutex<PollLimits>> {
         &VPNROUTER_LIMITS
     } else if namespace == b"vpnrouter:probes:ip" {
         &PROBES_LIMITS
+    } else if namespace == b"vpnrouter:quality:ip" {
+        &QUALITY_LIMITS
     } else if namespace.starts_with(b"vpnrouter:source-diagnosis:") {
         &VPNROUTER_SOURCE_LIMITS
     } else if namespace.starts_with(b"suflyor:assistant:") {
@@ -144,21 +148,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probe_bursts_never_consume_node_or_assistant_capacity() {
-        let probe = b"vpnrouter:probes:ip";
-        for other in [
-            b"nodes:ip".as_slice(),
-            b"vpnrouter:assistant:ip",
-            b"vpnrouter:source-diagnosis:ip",
-        ] {
-            assert!(!std::ptr::eq(pool(probe), pool(other)));
+    fn report_and_probe_bursts_have_separate_ip_budgets() {
+        let probes = b"vpnrouter:probes:ip".as_slice();
+        let quality = b"vpnrouter:quality:ip".as_slice();
+        assert!(!std::ptr::eq(pool(probes), pool(quality)));
+        for probe in [probes, quality] {
+            for other in [
+                b"nodes:ip".as_slice(),
+                b"vpnrouter:assistant:ip",
+                b"vpnrouter:source-diagnosis:ip",
+            ] {
+                assert!(!std::ptr::eq(pool(probe), pool(other)));
+            }
+            let owner = Arc::new(RateLimiter::default());
+            let mut limits = PollLimits::default();
+            assert!(limits.acquire(&owner, probe, [1; 32], 1).is_ok());
+            assert!(limits.acquire(&owner, probe, [1; 32], 1).is_err());
+            assert_eq!(limits.anonymous_ips.len(), 1);
+            assert!(limits.credentials.is_empty());
         }
-        let owner = Arc::new(RateLimiter::default());
-        let mut limits = PollLimits::default();
-        assert!(limits.acquire(&owner, probe, [1; 32], 1).is_ok());
-        assert!(limits.acquire(&owner, probe, [1; 32], 1).is_err());
-        assert_eq!(limits.anonymous_ips.len(), 1);
-        assert!(limits.credentials.is_empty());
     }
 
     #[test]

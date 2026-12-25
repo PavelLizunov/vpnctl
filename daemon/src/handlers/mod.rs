@@ -23,5 +23,7 @@ pub(crate) mod vpnrouter_assistant;
 mod vpnrouter_assistant_spec_tests;
 mod vpnrouter_assistant_step;
 pub(crate) mod vpnrouter_probes;
+pub(crate) mod vpnrouter_quality;
+mod vpnrouter_reports;
 pub(crate) mod vpnrouter_source_catalog;
 pub(crate) mod vpnrouter_source_diagnosis;

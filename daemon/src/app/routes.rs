@@ -144,7 +144,11 @@ fn router_with_admin_auth(
             ),
         );
 
-    let probes_router = Router::new()
+    let reports_router = Router::new()
+        .route(
+            "/api/v1/vpnrouter/quality",
+            post(handlers::vpnrouter_quality::receive),
+        )
         .route(
             "/api/v1/vpnrouter/probes",
             post(handlers::vpnrouter_probes::receive),
@@ -178,7 +182,7 @@ fn router_with_admin_auth(
     let legacy = public_router
         .with_state(state.clone())
         .layer(RequestBodyLimitLayer::new(8 * 1024))
-        .merge(probes_router)
+        .merge(reports_router)
         .merge(admin_router)
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,

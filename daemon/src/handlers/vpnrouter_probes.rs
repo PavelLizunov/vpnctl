@@ -4,25 +4,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use super::vpnrouter_reports::{
+    MAX_BODY_BYTES, address_matches, eligible_network_peer, request_peer, truncate_label,
+};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vpnctl_core::ServerId;
 
 use super::client_nodes::limits;
 use crate::app::AppState;
 
-const MAX_BODY_BYTES: usize = 512;
 const MIN_NETWORK_PROBES: u64 = 5;
 const MAX_GROUPS: usize = 4096;
 const MAX_NETWORKS_PER_GROUP: usize = 64;
-const MAX_NETWORK_LABEL_CHARS: usize = 160;
 const INGEST_CAPACITY: u32 = 60;
 const MAX_IN_FLIGHT: usize = 32;
 const FRESH_WINDOW_SECS: i64 = 15 * 60;
@@ -353,23 +353,10 @@ pub(crate) struct NetworkProbeRow {
 }
 
 pub(crate) async fn receive(State(state): State<AppState>, request: Request) -> Response {
-    let headers = request.headers();
-    if request.uri().query().is_some()
-        || headers.contains_key("x-vpnctl-identity")
-        || headers.contains_key(header::COOKIE)
-        || headers.contains_key(header::AUTHORIZATION)
-        || headers.contains_key(header::PROXY_AUTHORIZATION)
-    {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    if !has_json_content_type(headers) {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    }
-    let peer_ip = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip())
-        .map(|peer| crate::real_ip::resolve_peer_real_ip(headers, peer).to_canonical());
+    let peer_ip = match request_peer(&request) {
+        Ok(peer) => peer,
+        Err(status) => return status.into_response(),
+    };
     let Some(_permit) = state
         .vpnrouter_probes
         .try_admit(&state.rate_limiter, peer_ip)
@@ -399,49 +386,6 @@ pub(crate) async fn receive(State(state): State<AppState>, request: Request) -> 
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn has_json_content_type(headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
-    let Some(value) = values.next() else {
-        return false;
-    };
-    if values.next().is_some() {
-        return false;
-    }
-    let Ok(value) = value.to_str() else {
-        return false;
-    };
-    let mut parts = value.split(';');
-    let Some(media) = parts.next() else {
-        return false;
-    };
-    if !media.trim().eq_ignore_ascii_case("application/json") {
-        return false;
-    }
-    let mut charset_seen = false;
-    for param in parts {
-        let Some((name, raw_value)) = param.trim().split_once('=') else {
-            return false;
-        };
-        if !name.trim().eq_ignore_ascii_case("charset") || charset_seen {
-            return false;
-        }
-        charset_seen = true;
-        let raw_value = raw_value.trim();
-        let charset =
-            if raw_value.len() >= 2 && raw_value.starts_with('"') && raw_value.ends_with('"') {
-                &raw_value[1..raw_value.len() - 1]
-            } else if raw_value.contains('"') {
-                return false;
-            } else {
-                raw_value
-            };
-        if !charset.eq_ignore_ascii_case("utf-8") {
-            return false;
-        }
-    }
-    true
-}
-
 async fn resolve_known_node(state: &AppState, node: &str) -> Option<ServerId> {
     let servers = state.inv.list_fleet_servers().await.ok()?;
     let mut matching = servers
@@ -457,14 +401,7 @@ pub(crate) fn server_matches(server: &vpnctl_core::Server, node: &str) -> bool {
         .enabled_protocols
         .iter()
         .any(|id| id.0 == "vless+reality")
-        && server
-            .address
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|address| sha256_hex(address.to_string().as_bytes()) == node)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+        && address_matches(server, node)
 }
 
 fn format_network_label(info: &crate::geoip::GeoInfo) -> Option<String> {
@@ -501,29 +438,6 @@ fn observed_network_label(
     format_network_label(&geo.lookup(ip)?)
 }
 
-fn eligible_network_peer(peer: IpAddr, fleet_ips: Option<&HashSet<IpAddr>>) -> Option<IpAddr> {
-    let ip = peer.to_canonical();
-    if ip.is_unspecified()
-        || ip.is_loopback()
-        || fleet_ips?.iter().any(|addr| addr.to_canonical() == ip)
-        || vpnctl_inventory::sqlite::OUR_EGRESS_CONTROL_IPS.contains(&ip.to_string().as_str())
-    {
-        return None;
-    }
-    Some(ip)
-}
-
-fn truncate_label(value: &str) -> String {
-    value
-        .trim()
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(MAX_NETWORK_LABEL_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
 fn current_utc_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -535,6 +449,7 @@ fn utc_day(secs: i64) -> i64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::super::vpnrouter_reports::sha256_hex;
     use super::*;
     use std::net::Ipv4Addr;
 

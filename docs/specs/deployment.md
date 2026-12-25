@@ -82,6 +82,40 @@ To stop intake or roll back, close only `/api/v1/vpnrouter/probes` at the
 proxy; in-memory counters are volatile and clear at UTC midnight or daemon
 restart without affecting subscriptions or other routes.
 
+### Voluntary VPNRouter connection reports
+
+The [report receiver](vpnrouter-quality-reports.md) has its own exact HTTPS
+path on the official origin. Exclude this path from access logs and request
+capture at every ingress, including upstream proxies, before enabling it.
+Never attach subscription authentication to reports. For Caddy with
+`log_skip` support, put the following inside the public site block, before
+any fallback handler. Use the same upstream as the existing application API.
+
+```caddyfile
+@vpnrouter_reports path /api/v1/vpnrouter/quality
+log_skip @vpnrouter_reports
+handle @vpnrouter_reports {
+    request_body {
+        max_size 512
+    }
+    reverse_proxy 127.0.0.1:18402 {
+        header_up -X-Real-IP
+        header_up X-Real-IP {http.request.remote.host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+```
+
+Configure the last proxy as trusted on the controller. Check the client address
+source if another gateway fronts Caddy. When the source is a VPN or an upstream
+proxy, the observed network may differ from the access provider. Local GeoIP
+databases are optional. An unknown network must leave totals usable.
+Validate the proxy config before reloading. Test the public path with an
+unknown synthetic node and confirm 204, no counters and no request log.
+Reject extra fields with 400. Inspect aggregates under
+`/admin/#vpnrouter-quality`. To stop intake, close only this path. The
+counters are volatile and reset at UTC day rollover or daemon restart.
+
 ### VPNRouter source-diagnosis catalog
 
 `POST /api/v1/assistant/vpnrouter/source-diagnosis` uses the same
