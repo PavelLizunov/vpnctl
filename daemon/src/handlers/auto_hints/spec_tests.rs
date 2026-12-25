@@ -549,7 +549,7 @@ fn only_direct_rendered_routes_are_eligible() {
         format!("vless://fixture@{host}:443?type=xhttp&security=reality"),
         format!("hysteria2://fixture@{host}:443?pinSHA256=fixture"),
         format!("tuic://fixture:synthetic@{host}:443"),
-        format!("vless://fixture@1.1.1.1:443?type=tcp&security=reality&detour=hop"),
+        "vless://fixture@1.1.1.1:443?type=tcp&security=reality&detour=hop".to_owned(),
         uri.replace(host, "example.invalid"),
         uri.replace(host, "127.0.0.1"),
     ];
