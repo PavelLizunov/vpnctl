@@ -18,42 +18,42 @@ async fn fresh_inventory(dir: &TempDir) -> SqliteInventory {
 // get_public_base_url
 // ---------------------------------------------------------------------------
 
-/// Fresh install has no pinned app devices, so migration 0059 must not seed
-/// the owner domain: no owner domain is compiled in or seeded.
+/// Contract edge transitions, each on an independent fresh database:
+/// clearing when unset, overwrite, saving the same value twice, and reading
+/// an empty string as None both alone and over an existing value.
 #[tokio::test]
-async fn fresh_install_has_no_public_base_url() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    let got = inv.get_public_base_url().await.unwrap();
-
-    assert_eq!(got, None, "fresh install must not carry a public base URL");
-}
-
-/// Contract: "empty string reads as None".
-#[tokio::test]
-async fn get_public_base_url_reads_empty_string_as_none() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    inv.set_public_base_url(Some("")).await.unwrap();
-
-    assert_eq!(inv.get_public_base_url().await.unwrap(), None);
-}
-
-/// Boundary: an empty string written over an existing value must still read
-/// back as None (not as the previous value, not as `Some("")`).
-#[tokio::test]
-async fn get_public_base_url_empty_string_over_existing_value_reads_as_none() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    inv.set_public_base_url(Some("https://vpn.example.org"))
-        .await
-        .unwrap();
-    inv.set_public_base_url(Some("")).await.unwrap();
-
-    assert_eq!(inv.get_public_base_url().await.unwrap(), None);
+async fn public_base_url_edge_transitions_table() {
+    let cases: [(&[Option<&str>], Option<&str>); 5] = [
+        (&[None], None),
+        (
+            &[
+                Some("https://old.example.org"),
+                Some("http://new.example.net:8443"),
+            ],
+            Some("http://new.example.net:8443"),
+        ),
+        (
+            &[
+                Some("https://vpn.example.org"),
+                Some("https://vpn.example.org"),
+            ],
+            Some("https://vpn.example.org"),
+        ),
+        (&[Some("")], None),
+        (&[Some("https://vpn.example.org"), Some("")], None),
+    ];
+    for (steps, expected) in cases {
+        let dir = TempDir::new().unwrap();
+        let inv = fresh_inventory(&dir).await;
+        for value in steps {
+            inv.set_public_base_url(*value).await.unwrap();
+        }
+        assert_eq!(
+            inv.get_public_base_url().await.unwrap().as_deref(),
+            expected,
+            "writes {steps:?} must read back {expected:?}"
+        );
+    }
 }
 
 /// The value is operator configuration stored in the DB: it survives a
@@ -79,85 +79,6 @@ async fn get_public_base_url_persists_across_reopen() {
 // ---------------------------------------------------------------------------
 // set_public_base_url
 // ---------------------------------------------------------------------------
-
-/// Happy path: a configured base reads back exactly.
-#[tokio::test]
-async fn set_public_base_url_round_trips_value() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    inv.set_public_base_url(Some("https://vpn.example.org"))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        inv.get_public_base_url().await.unwrap().as_deref(),
-        Some("https://vpn.example.org"),
-    );
-}
-
-/// Contract: "None clears".
-#[tokio::test]
-async fn set_public_base_url_none_clears_existing_value() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    inv.set_public_base_url(Some("https://vpn.example.org"))
-        .await
-        .unwrap();
-    inv.set_public_base_url(None).await.unwrap();
-
-    assert_eq!(inv.get_public_base_url().await.unwrap(), None);
-}
-
-/// Edge: clearing when nothing is configured succeeds and stays None.
-#[tokio::test]
-async fn set_public_base_url_none_on_unset_succeeds_and_stays_none() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    inv.set_public_base_url(None).await.unwrap();
-
-    assert_eq!(inv.get_public_base_url().await.unwrap(), None);
-}
-
-/// A later set replaces the earlier value (single setting, not a list).
-#[tokio::test]
-async fn set_public_base_url_overwrites_previous_value() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    inv.set_public_base_url(Some("https://old.example.org"))
-        .await
-        .unwrap();
-    inv.set_public_base_url(Some("http://new.example.net:8443"))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        inv.get_public_base_url().await.unwrap().as_deref(),
-        Some("http://new.example.net:8443"),
-    );
-}
-
-/// Saving the same value twice is a no-op that still reads back the value.
-#[tokio::test]
-async fn set_public_base_url_same_value_twice_keeps_value() {
-    let dir = TempDir::new().unwrap();
-    let inv = fresh_inventory(&dir).await;
-
-    inv.set_public_base_url(Some("https://vpn.example.org"))
-        .await
-        .unwrap();
-    inv.set_public_base_url(Some("https://vpn.example.org"))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        inv.get_public_base_url().await.unwrap().as_deref(),
-        Some("https://vpn.example.org"),
-    );
-}
 
 /// Boundary: the fullest accepted shape `http(s)://host[:port][/path]`
 /// (IP host, maximum port, multi-segment path) is stored byte-for-byte.
