@@ -20,7 +20,7 @@ tracing = "0.1"
 tokio = { version = "1", features = ["sync", "macros", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "io-util", "test-util"] }
 tempfile = "3"
 mockito = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }

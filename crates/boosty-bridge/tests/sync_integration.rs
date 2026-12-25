@@ -1,9 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::Duration;
+
 use boosty_api::api_client::ApiClient;
+use boosty_api::error::{ApiError, AuthError};
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::time::{self, timeout};
 use vpnctl_boosty_bridge::{
-    ApplyMode, SyncReport, build_client, sync_from_settings_at, sync_once, sync_once_with_policy,
+    ApplyMode, BridgeError, SyncReport, build_client, sync_from_settings_at, sync_once,
+    sync_once_with_policy,
 };
 use vpnctl_core::{KernelId, Server, ServerId, User, UserId};
 use vpnctl_inventory::{BoostySettings, SqliteInventory};
@@ -752,7 +759,6 @@ async fn rotated_refresh_token_persisted_even_when_roster_fetch_fails() {
 #[tokio::test]
 async fn refresh_rotation_survives_cancellation_while_roster_is_pending() {
     use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
 
     for recover_bearer in [false, true] {
         let mut server = mockito::Server::new_async().await;
@@ -839,6 +845,56 @@ async fn refresh_rotation_survives_cancellation_while_roster_is_pending() {
     }
 }
 
+// Wait for a real request before switching to virtual time. Keep the socket open
+// so a connection error cannot stand in for the configured response deadline.
+async fn silent_server() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+async fn assert_request_timeout<T, E: Into<BridgeError>>(
+    listener: TcpListener,
+    expected: &str,
+    request: impl Future<Output = Result<T, E>>,
+) {
+    tokio::pin!(request);
+    let receive = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(expected), "unexpected request line");
+        reader
+    };
+    let _connection = tokio::select! {
+        _ = &mut request => panic!("request finished before reaching the test server"),
+        socket = timeout(Duration::from_secs(5), receive) => socket.expect("no HTTP request"),
+    };
+
+    time::pause();
+    let start = time::Instant::now();
+    let result = timeout(Duration::from_secs(45), request).await;
+    let elapsed = start.elapsed();
+    time::resume();
+    let error = match result {
+        Ok(Err(e)) => e.into(),
+        _ => panic!("silent server must trigger the client timeout"),
+    };
+    let http = match error {
+        BridgeError::Auth(AuthError::HttpRequest(e))
+        | BridgeError::Api(ApiError::Auth(AuthError::HttpRequest(e)) | ApiError::HttpRequest(e)) => {
+            e
+        }
+        _ => panic!("expected a transport error"),
+    };
+    assert!(http.is_timeout());
+    assert!(
+        (Duration::from_secs(25)..Duration::from_secs(35)).contains(&elapsed),
+        "expected a 30s timeout, got {elapsed:?}"
+    );
+}
+
 #[tokio::test]
 async fn build_client_prefers_bearer_flow_when_both_creds_set() {
     let settings = BoostySettings {
@@ -847,12 +903,15 @@ async fn build_client_prefers_bearer_flow_when_both_creds_set() {
         device_id: Some("dev".into()),
         ..Default::default()
     };
-    let client = build_client(&settings, "http://127.0.0.1:1").await.unwrap();
-    assert_eq!(
-        client.refresh_token().await.as_deref(),
-        None,
-        "client must be in bearer mode initially"
-    );
+    let (listener, url) = silent_server().await;
+    let client = build_client(&settings, &url).await.unwrap();
+    assert_eq!(client.refresh_token().await, None);
+    assert_request_timeout(
+        listener,
+        "GET /v1/blog/b/subscribers ",
+        client.get_subscribers("b", None, None, None, None),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -863,26 +922,45 @@ async fn build_client_uses_refresh_flow_when_only_refresh_creds_set() {
         device_id: Some("dev".into()),
         ..Default::default()
     };
-    let client = build_client(&settings, "http://127.0.0.1:1").await.unwrap();
-    assert_eq!(
-        client.refresh_token().await.as_deref(),
-        Some("ref1"),
-        "client must be in refresh mode when only refresh credentials exist"
-    );
+    let (listener, url) = silent_server().await;
+    let client = build_client(&settings, &url).await.unwrap();
+    assert_eq!(client.refresh_token().await.as_deref(), Some("ref1"));
+    assert_request_timeout(
+        listener,
+        "POST /oauth/token/ ",
+        client.get_subscribers("b", None, None, None, None),
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn build_bearer_and_refresh_client_constructors() {
-    let bearer = vpnctl_boosty_bridge::build_bearer_client("acc123", "http://127.0.0.1:1")
+async fn bearer_client_times_out_on_a_silent_roster() {
+    let (listener, url) = silent_server().await;
+    let bearer = vpnctl_boosty_bridge::build_bearer_client("acc123", &url)
         .await
         .unwrap();
-    assert_eq!(bearer.refresh_token().await.as_deref(), None);
+    assert_eq!(bearer.refresh_token().await, None);
+    assert_request_timeout(
+        listener,
+        "GET /v1/blog/b/subscribers ",
+        bearer.get_subscribers("b", None, None, None, None),
+    )
+    .await;
+}
 
-    let refresh =
-        vpnctl_boosty_bridge::build_refresh_client("ref123", "dev123", "http://127.0.0.1:1")
-            .await
-            .unwrap();
+#[tokio::test]
+async fn refresh_client_times_out_on_a_silent_token_endpoint() {
+    let (listener, url) = silent_server().await;
+    let refresh = vpnctl_boosty_bridge::build_refresh_client("ref123", "dev123", &url)
+        .await
+        .unwrap();
     assert_eq!(refresh.refresh_token().await.as_deref(), Some("ref123"));
+    assert_request_timeout(
+        listener,
+        "POST /oauth/token/ ",
+        refresh.get_subscribers("b", None, None, None, None),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1339,17 +1417,7 @@ async fn concurrent_syncs_cannot_create_two_users_for_one_subscriber() {
 
 #[tokio::test]
 async fn hung_server_times_out_instead_of_hanging_forever() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let _hold = tokio::spawn(async move {
-        let mut held = Vec::new();
-        loop {
-            if let Ok((sock, _)) = listener.accept().await {
-                held.push(sock);
-            }
-        }
-    });
-
+    let (listener, url) = silent_server().await;
     let dir = tempfile::tempdir().unwrap();
     let inv = SqliteInventory::open(&dir.path().join("inv.db"))
         .await
@@ -1361,18 +1429,10 @@ async fn hung_server_times_out_instead_of_hanging_forever() {
         ..Default::default()
     };
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        sync_from_settings_at(
-            &inv,
-            &settings,
-            ApplyMode::DryRun,
-            &format!("http://{addr}"),
-        ),
+    assert_request_timeout(
+        listener,
+        "POST /oauth/token/ ",
+        sync_from_settings_at(&inv, &settings, ApplyMode::DryRun, &url),
     )
     .await;
-    match result {
-        Ok(inner) => assert!(inner.is_err(), "sync against a silent server must error"),
-        Err(_) => panic!("sync must time out well before 60s — request timeout not wired?"),
-    }
 }
