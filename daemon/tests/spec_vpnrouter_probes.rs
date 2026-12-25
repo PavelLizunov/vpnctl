@@ -3,6 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -526,18 +529,10 @@ async fn admin_dashboard_requires_auth_and_public_endpoint_rejects_auth_material
     const USER: &str = "probes-spec-admin";
     const PASSWORD: &str = "test-only-not-a-deployed-password";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "admin_dashboard_requires_auth_and_public_endpoint_rejects_auth_material",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated probes admin spec failed");
+        crate::isolated::run(
+            "admin_dashboard_requires_auth_and_public_endpoint_rejects_auth_material",
+            &mut crate::isolated::admin(CHILD, USER, PASSWORD),
+        );
         return;
     }
 

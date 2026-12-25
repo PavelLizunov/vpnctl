@@ -26,7 +26,7 @@ fn with_fake_ssh(test_name: &str) -> bool {
 
     // Override PATH only in a child so parallel tests keep their environment.
     let output = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", test_name, "--nocapture"])
+        .args(["--exact", test_name, "--color=never", "--format=pretty"])
         .env(WORKER_ENV, test_name)
         .env("PATH", tmp.path())
         .output()
@@ -37,7 +37,14 @@ fn with_fake_ssh(test_name: &str) -> bool {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let passed = format!("test {test_name} ... ok");
+    assert!(stdout.lines().any(|line| line == passed));
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;"))
+    );
     false
 }
 

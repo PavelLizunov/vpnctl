@@ -106,18 +106,10 @@ fn download(version: u8) -> String {
 async fn authenticated_native_download_is_no_store_and_read_only() {
     const CHILD: &str = "VPNCTL_AWG_AUTH_SMOKE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "user_detail::amneziawg::authenticated_native_download_is_no_store_and_read_only",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", AUTH_USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", AUTH_PASSWORD)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated authenticated smoke failed");
+        crate::isolated::run(
+            "user_detail::amneziawg::authenticated_native_download_is_no_store_and_read_only",
+            &mut crate::isolated::admin(CHILD, AUTH_USER, AUTH_PASSWORD),
+        );
         return;
     }
     let dir = TempDir::new().unwrap();

@@ -43,22 +43,14 @@ async fn admin_vps_order_contract() {
     const PASSWORD: &str = "test-only-provider-vps-password";
     let dir = TempDir::new().unwrap();
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "provider_first_vps::admin_vps_order_contract",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("VPNCTLD_ADMIN_USER", USER)
-            .env("VPNCTLD_ADMIN_PASSWORD", PASSWORD)
-            .env("VPNCTLD_DEPLOY_KEY", dir.path().join("absent-deploy-key"))
-            .env_remove("VPNCTLD_CLOUDING_TOKEN_FILE")
-            .env_remove("VPNCTLD_SERVERSPACE_TOKEN_FILE")
-            .env_remove("VPNCTLD_SERVERSPACE_PROJECT_ID")
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated VPS ordering smoke failed");
+        crate::isolated::run(
+            "provider_first_vps::admin_vps_order_contract",
+            crate::isolated::admin(CHILD, USER, PASSWORD)
+                .env("VPNCTLD_DEPLOY_KEY", dir.path().join("absent-deploy-key"))
+                .env_remove("VPNCTLD_CLOUDING_TOKEN_FILE")
+                .env_remove("VPNCTLD_SERVERSPACE_TOKEN_FILE")
+                .env_remove("VPNCTLD_SERVERSPACE_PROJECT_ID"),
+        );
         return;
     }
 
