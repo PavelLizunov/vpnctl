@@ -421,3 +421,66 @@ jobs:
             python3 -m unittest discover -s scripts/ha -p test_isolated_cluster.py -v
           sudo env VPNCTL_HA_SYSTEMD_TESTS=1 \
             python3 -m unittest discover -s scripts/ha -p test_worker_sleep.py -v
+
+  # One-off comparison on the draft only. Remove this job before merge.
+  profile-benchmark:
+    name: Argon2 test profile comparison
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft && github.head_ref == 'test/v5-w1b'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compare cold and warm builds and verify both auth invariants 20 times
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VPNCTL_CI_SOURCE_SHA"
+          echo "benchmark $VPNCTL_CI_SOURCE_SHA"
+          cargo fetch --locked --target x86_64-unknown-linux-gnu -q
+          names=(handlers::auth::tests::argon2_verification_keeps_async_runtime_responsive
+                 handlers::auth::tests::cancelled_verifications_hold_permits_until_blocking_jobs_finish)
+          check_level() {
+            local actual
+            actual=$(jq -r 'select(.reason=="compiler-artifact" and (.package_id | endswith("#argon2@0.5.3"))) | .profile.opt_level' "$RUNNER_TEMP/artifacts.jsonl" | sort -u)
+            echo "bench $profile $1 argon2@0.5.3 opt-level=$actual expected=$2"
+            test "$actual" = "$2"
+          }
+          for profile in default test dev; do
+            export CARGO_TARGET_DIR
+            CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/bench.XXXXXXXX")
+            args=()
+            expected=0
+            if [[ "$profile" != default ]]; then
+              expected=3
+              args=(--config "profile.$profile.package.\"argon2@0.5.3\".opt-level=3")
+            fi
+            for phase in cold warm; do
+              if [[ "$phase" == warm ]]; then
+                cargo clean --quiet -p vpnctld
+              fi
+              /usr/bin/time -f "bench $profile $phase seconds=%e peak_kib=%M" \
+                cargo "${args[@]}" test --locked -q -p vpnctld --lib --no-run \
+                --message-format=json > "$RUNNER_TEMP/artifacts.jsonl"
+              check_level "$phase" "$expected"
+            done
+            binary=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test and .target.name=="vpnctld" and .executable!=null) | .executable' "$RUNNER_TEMP/artifacts.jsonl")
+            test -x "$binary"
+            for i in {1..20}; do
+              /usr/bin/time -f "bench $profile run=$i seconds=%e peak_kib=%M" \
+                "$binary" --exact "${names[@]}" --test-threads=1 --color=never > "$RUNNER_TEMP/bench.log"
+              for name in "${names[@]}"; do
+                grep -Fxq "test $name ... ok" "$RUNNER_TEMP/bench.log"
+              done
+            done
+            # A dev override also affects non-test builds, while a test override must not.
+            cargo "${args[@]}" build --locked -q -p vpnctld --lib \
+              --message-format=json > "$RUNNER_TEMP/artifacts.jsonl"
+            if [[ "$profile" == dev ]]; then check_level build 3; else check_level build 0; fi
+            cargo clean --target-dir "$CARGO_TARGET_DIR"
+          done
