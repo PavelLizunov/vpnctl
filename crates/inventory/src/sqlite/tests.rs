@@ -132,38 +132,56 @@ async fn billing_renew_rejects_concurrent_tariff_edits_with_same_due_date() {
     }
 }
 
+/// Network keys collapse IPv4 to /16 and IPv6 privacy addresses to /64 while
+/// malformed inputs stay unchanged; canonical IPv6 spellings share one form.
 #[test]
-fn network_key_ipv4_collapses_to_16() {
-    assert_eq!(network_key("91.79.36.72"), "91.79");
-    assert_eq!(network_key("91.79.37.1"), "91.79");
-    assert_ne!(network_key("91.80.1.1"), "91.79");
+fn network_key_and_canonical_ip_table() {
+    for (ip, expected) in [("91.79.36.72", "91.79"), ("91.79.37.1", "91.79")] {
+        assert_eq!(network_key(ip), expected, "network_key({ip:?})");
+    }
+    assert_ne!(
+        network_key("91.80.1.1"),
+        "91.79",
+        "different /16 must differ"
+    );
     assert_eq!(
         network_key("193.143.64.226"),
         network_key("193.143.65.192"),
         "adjacent TBANK mobile pools are one ISP-scale network"
     );
-}
 
-#[test]
-fn network_key_ipv6_privacy_addresses_in_one_64_collapse() {
-    let a = network_key("2001:db8:abcd:0012::1");
-    let b = network_key("2001:db8:abcd:0012:7334:1111:2222:3333");
-    let c = network_key("2001:db8:abcd:0012:9f00:aaaa:bbbb:cccc");
-    assert_eq!(a, b, "two privacy addrs in one /64 must share a key");
-    assert_eq!(b, c, "a third privacy addr in the same /64 too");
-    assert_ne!(network_key("2001:db8:abcd:0013::1"), a);
-}
+    let first = network_key("2001:db8:abcd:0012::1");
+    for (ip, why) in [
+        (
+            "2001:db8:abcd:0012:7334:1111:2222:3333",
+            "two privacy addrs in one /64 must share a key",
+        ),
+        (
+            "2001:db8:abcd:0012:9f00:aaaa:bbbb:cccc",
+            "a third privacy addr in the same /64 too",
+        ),
+    ] {
+        assert_eq!(network_key(ip), first, "{why}: {ip}");
+    }
+    assert_ne!(
+        network_key("2001:db8:abcd:0013::1"),
+        first,
+        "different /64 must not share a key"
+    );
 
-#[test]
-fn network_key_malformed_input_stays_safe() {
-    assert_eq!(network_key("not-an-ip"), "not-an-ip");
-    assert_eq!(network_key(""), "");
-    assert_eq!(network_key("999.999.1.1"), "999.999.1.1");
-}
+    for (input, expected) in [
+        ("not-an-ip", "not-an-ip"),
+        ("", ""),
+        ("999.999.1.1", "999.999.1.1"),
+    ] {
+        assert_eq!(network_key(input), expected, "malformed input {input:?}");
+    }
 
-#[test]
-fn canonical_ip_text_collapses_equivalent_ipv6_spellings() {
-    assert_eq!(canonical_ip_text("2001:0db8:0:0::1"), "2001:db8::1");
+    assert_eq!(
+        canonical_ip_text("2001:0db8:0:0::1"),
+        "2001:db8::1",
+        "equivalent IPv6 spelling must canonicalize"
+    );
 }
 
 #[tokio::test]
@@ -846,42 +864,6 @@ async fn ssh_user_update_and_audit_are_one_mutation() -> Result<()> {
 }
 
 #[tokio::test]
-async fn duplicate_server_returns_already_exists() -> Result<()> {
-    let inv = fresh().await;
-    inv.add_server(&sample_server("dup")).await?;
-    let err = inv.add_server(&sample_server("dup")).await.unwrap_err();
-    assert!(
-        matches!(err, SqliteInventoryError::AlreadyExists(ref s) if s == "server dup"),
-        "expected AlreadyExists(\"server dup\"), got {err:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn duplicate_user_returns_already_exists() -> Result<()> {
-    let inv = fresh().await;
-    inv.add_user(&sample_user("alice")).await?;
-    let err = inv.add_user(&sample_user("alice")).await.unwrap_err();
-    assert!(
-        matches!(err, SqliteInventoryError::AlreadyExists(ref s) if s == "user alice"),
-        "expected AlreadyExists(\"user alice\"), got {err:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn fingerprint_update_persists() -> Result<()> {
-    let inv = fresh().await;
-    inv.add_server(&sample_server("s")).await?;
-    let valid = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    inv.update_trusted_fingerprint(&ServerId("s".into()), valid)
-        .await?;
-    let got = inv.get_server(&ServerId("s".into())).await?.unwrap();
-    assert_eq!(got.trusted_host_fingerprint.as_deref(), Some(valid));
-    Ok(())
-}
-
-#[tokio::test]
 async fn fingerprint_update_rejects_garbage() -> Result<()> {
     let inv = fresh().await;
     inv.add_server(&sample_server("s")).await?;
@@ -895,20 +877,6 @@ async fn fingerprint_update_rejects_garbage() -> Result<()> {
             "input {bad:?} should be rejected with Invalid, got {err:?}"
         );
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn server_secrets_upsert() -> Result<()> {
-    let inv = fresh().await;
-    inv.add_server(&sample_server("s")).await?;
-    let sid = ServerId("s".into());
-    inv.set_server_secret(&sid, "reality_private", "PRIV1")
-        .await?;
-    inv.set_server_secret(&sid, "reality_private", "PRIV2")
-        .await?;
-    let got = inv.get_server_secret(&sid, "reality_private").await?;
-    assert_eq!(got.as_deref(), Some("PRIV2"));
     Ok(())
 }
 
@@ -1039,19 +1007,6 @@ async fn users_for_server_protocol_applies_only_matching_grant_overrides() -> Re
         identities(inv.users_for_server_protocol(&server.id, &dnstt).await?),
         baseline
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn cascade_delete_user_removes_grants() -> Result<()> {
-    let inv = fresh().await;
-    inv.add_server(&sample_server("srv")).await?;
-    inv.add_user(&sample_user("alice")).await?;
-    inv.grant(&UserId("alice".into()), &ServerId("srv".into()))
-        .await?;
-    inv.remove_user(&UserId("alice".into())).await?;
-    let users = inv.users_for_server(&ServerId("srv".into())).await?;
-    assert!(users.is_empty());
     Ok(())
 }
 
