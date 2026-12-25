@@ -1,0 +1,84 @@
+name: Temporary test evidence
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  PYTHONDONTWRITEBYTECODE: "1"
+  PROOF: ${{ github.workspace }}/tools/.github/v5-evidence
+jobs:
+  compare:
+    if: github.event.pull_request.draft && github.head_ref == 'test/v5-proof' && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: deadlines
+            before: 228a801ebef4c4cbbf5308cf5579c31c1550ea7f
+            after: c2f695ab831bf99754f0e5b69f002a1b0e702858
+          - label: protocols-kernels
+            before: c2f695ab831bf99754f0e5b69f002a1b0e702858
+            after: 87eac5df95a5fb1b1ef25d840b9f56bc5f2ac5b8
+          - label: inventory
+            before: 87eac5df95a5fb1b1ef25d840b9f56bc5f2ac5b8
+            after: 1776d02fa51062c42227854e744032090aa8cad8
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    name: Evidence ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: tools
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.before }}
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.after }}
+          path: after
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Same runner, separate checkouts and build directories
+        env:
+          BEFORE: ${{ matrix.before }}
+          AFTER: ${{ matrix.after }}
+          SUITE: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          if [[ "$SUITE" == deadlines ]]; then
+            (cd before && python3 "$PROOF/latency.py" "$BEFORE" before)
+            (cd after && python3 "$PROOF/latency.py" "$AFTER" after)
+          else
+            if [[ "$SUITE" == inventory ]]; then groups=(inventory); else groups=(protocols kernels); fi
+            (cd before && python3 "$PROOF/lists.py" collect "$BEFORE" "$RUNNER_TEMP/before" "${groups[@]}")
+            (cd after && python3 "$PROOF/lists.py" collect "$AFTER" "$RUNNER_TEMP/after" "${groups[@]}")
+            python3 "$PROOF/lists.py" compare "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" "${groups[@]}"
+          fi
+  faults:
+    if: github.event.pull_request.draft && github.head_ref == 'test/v5-proof' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    name: Evidence before consolidation
+    env:
+      REVISION: 266d3c06f6b5214190077389e0b5ec178fa86d1b
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: tools
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.REVISION }}
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Require the exact failure and a successful clean rerun
+        working-directory: candidate
+        run: python3 "$PROOF/faultproof.py" "$REVISION" --originals

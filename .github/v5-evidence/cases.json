@@ -1,0 +1,242 @@
+[
+ {
+  "group_id": "DEL-01",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "85",
+  "mutation_old": "        vpnctl_core::DpiRisk::Strong",
+  "mutation_new": "        vpnctl_core::DpiRisk::Weak",
+  "source_tests": "crates/protocols/src/vless_ws.rs:201::id_and_no_static_port_and_strong",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:60::dpi_risk_is_strong",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::vless_ws_metadata_contract"
+ },
+ {
+  "group_id": "DEL-02",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "89",
+  "mutation_old": "        vec![vpnctl_core::ServerSecretSpec::Password {\n            key: \"vlessws.path\",\n            entropy_bytes: 16,",
+  "mutation_new": "        vec![vpnctl_core::ServerSecretSpec::Password {\n            key: \"vlessws.path\",\n            entropy_bytes: 12,",
+  "source_tests": "crates/protocols/src/vless_ws.rs:210::secret_spec_declares_minted_path",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:70::server_secret_specs_is_exactly_vlessws_path_password",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::server_secret_specs_is_exactly_vlessws_path_password"
+ },
+ {
+  "group_id": "DEL-03",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "7",
+  "mutation_old": "pub const DEFAULT_FRONT_PORT: u16 = 8443;",
+  "mutation_new": "pub const DEFAULT_FRONT_PORT: u16 = 443;",
+  "source_tests": "crates/protocols/src/vless_ws.rs:223::server_inbound_envelope_shape",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:82::server_inbound_envelope_has_all_keys_and_values",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::server_inbound_envelope_has_all_keys_and_values"
+ },
+ {
+  "group_id": "DEL-04",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "60",
+  "mutation_old": "        .filter(|&p| p != 0)",
+  "mutation_new": "        .filter(|&p| p != 65535)",
+  "source_tests": "crates/protocols/src/vless_ws.rs:261::front_port_override",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:124::server_inbound_front_port_zero_or_garbage_falls_back_to_default",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::server_inbound_front_port_zero_or_garbage_falls_back_to_default"
+ },
+ {
+  "group_id": "DEL-05",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "131",
+  "mutation_old": "                \"type\": \"ws\",",
+  "mutation_new": "                \"type\": \"grpc\",",
+  "source_tests": "crates/protocols/src/vless_ws.rs:303::client_config_is_vless_ws_tls_no_flow_no_reality",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:197::client_config_has_expected_outbound_shape",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::client_config_has_expected_outbound_shape"
+ },
+ {
+  "group_id": "DEL-06",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "144",
+  "mutation_old": "            \"vless://{uuid}@{addr}:{port}?encryption=none&type=ws&security=tls&sni={sni}&host={host}&path=%2F{path}&fp={fp}#{name}\",",
+  "mutation_new": "            \"vless://{uuid}@{addr}:{port}?encryption=none&type=ws&security=none&sni={sni}&host={host}&path=%2F{path}&fp={fp}#{name}\",",
+  "source_tests": "crates/protocols/src/vless_ws.rs:325::share_link_format",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:248::share_link_is_byte_exact",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::share_link_is_byte_exact"
+ },
+ {
+  "group_id": "DEL-07",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "132",
+  "mutation_old": "                \"path\": format!(\"/{path}\"),",
+  "mutation_new": "                \"path\": format!(\"/bad/{path}\"),",
+  "source_tests": "crates/protocols/src/vless_ws.rs:339::share_link_path_matches_client_transport_path",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:311::envelope_client_and_link_reference_the_same_path_secret",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::envelope_client_and_link_reference_the_same_path_secret"
+ },
+ {
+  "group_id": "DEL-08",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "21",
+  "mutation_old": "    let domain = ctx.require(\"vlessws.domain\")?;",
+  "mutation_new": "    let domain = ctx.or_default(\"vlessws.domain\", \"fallback.invalid\");",
+  "source_tests": "crates/protocols/src/vless_ws.rs:352::missing_domain_errors",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:136::server_inbound_missing_or_empty_domain_is_err; crates/protocols/tests/spec_vless_ws.rs:234::client_config_missing_domain_or_path_is_err; crates/protocols/tests/spec_vless_ws.rs:297::share_link_missing_domain_or_path_is_err",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::server_inbound_missing_or_empty_domain_is_err; crates/protocols/tests/spec_vless_ws.rs::client_config_missing_domain_or_path_is_err; crates/protocols/tests/spec_vless_ws.rs::share_link_missing_domain_or_path_is_err"
+ },
+ {
+  "group_id": "DEL-09",
+  "production_file": "crates/protocols/src/vless_ws.rs",
+  "production_line": "152",
+  "mutation_old": "            name = name,",
+  "mutation_new": "            name = { static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); format!(\"{name}-{}\", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) },",
+  "source_tests": "crates/protocols/src/vless_ws.rs:394::share_link_byte_stable",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_ws.rs:274::share_link_byte_stable_across_runs",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_ws.rs::share_link_byte_stable_across_runs"
+ },
+ {
+  "group_id": "DEL-10",
+  "production_file": "crates/protocols/src/turnrelay.rs",
+  "production_line": "28",
+  "mutation_old": "pub const TURNRELAY_DEFAULT_CONNECTIONS: u8 = 2;",
+  "mutation_new": "pub const TURNRELAY_DEFAULT_CONNECTIONS: u8 = 4;",
+  "source_tests": "crates/protocols/src/turnrelay.rs:461::defaults_are_locked",
+  "mutation_catcher_before": "crates/protocols/tests/spec_turnrelay.rs:280::client_config_matches_the_locked_v1_profile",
+  "mutation_catcher_after": "crates/protocols/tests/spec_turnrelay.rs::client_config_matches_the_locked_v1_profile"
+ },
+ {
+  "group_id": "DEL-11",
+  "production_file": "crates/protocols/src/turnrelay.rs",
+  "production_line": "242",
+  "mutation_old": "        Some(_) => {\n            return Err(CoreError::Render(\n                \"invalid turnrelay.udp (expected true or false)\".into(),\n            ));\n        }",
+  "mutation_new": "        Some(_) => true,",
+  "source_tests": "crates/protocols/src/turnrelay.rs:472::invalid_overrides_are_rejected",
+  "mutation_catcher_before": "crates/protocols/tests/spec_turnrelay.rs:150::invalid_overrides_are_render_errors",
+  "mutation_catcher_after": "crates/protocols/tests/spec_turnrelay.rs::invalid_overrides_are_render_errors"
+ },
+ {
+  "group_id": "DEL-12",
+  "production_file": "crates/protocols/src/turnrelay.rs",
+  "production_line": "177",
+  "mutation_old": "            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))",
+  "mutation_new": "            .all(|byte| byte.is_ascii_hexdigit())",
+  "source_tests": "crates/protocols/src/turnrelay.rs:494::fingerprint_requires_lowercase_hex",
+  "mutation_catcher_before": "crates/protocols/tests/spec_turnrelay.rs:373::fingerprint_shape_is_strict_lowercase_hex",
+  "mutation_catcher_after": "crates/protocols/tests/spec_turnrelay.rs::fingerprint_shape_is_strict_lowercase_hex"
+ },
+ {
+  "group_id": "DEL-13",
+  "production_file": "crates/protocols/src/turnrelay.rs",
+  "production_line": "144",
+  "mutation_old": "    if !valid_text(value, 255) {",
+  "mutation_new": "    if !valid_text(value, 256) {",
+  "source_tests": "crates/protocols/src/turnrelay.rs:502::turn_server_accepts_255_and_rejects_256_characters",
+  "mutation_catcher_before": "crates/protocols/tests/spec_turnrelay.rs:180::turn_server_boundary_is_255_characters",
+  "mutation_catcher_after": "crates/protocols/tests/spec_turnrelay.rs::turn_server_boundary_is_255_characters"
+ },
+ {
+  "group_id": "DEL-14",
+  "production_file": "crates/protocols/src/turnrelay.rs",
+  "production_line": "296",
+  "mutation_old": "    if applied != applied_digest_for(&settings, password) {",
+  "mutation_new": "    if false && applied != applied_digest_for(&settings, password) {",
+  "source_tests": "crates/protocols/src/turnrelay.rs:556::client_config_requires_an_exact_applied_digest",
+  "mutation_catcher_before": "crates/protocols/tests/spec_turnrelay.rs:325::client_config_is_unavailable_before_deploy_or_after_rotation",
+  "mutation_catcher_after": "crates/protocols/tests/spec_turnrelay.rs::client_config_is_unavailable_before_deploy_or_after_rotation"
+ },
+ {
+  "group_id": "DEL-15",
+  "production_file": "crates/protocols/src/vless_reality.rs",
+  "production_line": "121",
+  "mutation_old": "        &[(\"tcp\", 443)]",
+  "mutation_new": "        &[(\"tcp\", 8443)]",
+  "source_tests": "crates/protocols/tests/spec_share_link_byte_equality.rs:305::vless_reality_listen_ports_is_tcp_443_default",
+  "mutation_catcher_before": "crates/protocols/tests/spec_vless_reality_ports.rs:32::listen_ports_is_tcp_443",
+  "mutation_catcher_after": "crates/protocols/tests/spec_vless_reality_ports.rs::listen_ports_is_tcp_443"
+ },
+ {
+  "group_id": "DEL-16",
+  "production_file": "crates/inventory/src/sqlite/servers/crud.rs",
+  "production_line": "116",
+  "mutation_old": "        map_unique(res, format!(\"server {}\", s.id.0))?;",
+  "mutation_new": "        res?;",
+  "source_tests": "crates/inventory/src/sqlite/tests.rs:849::duplicate_server_returns_already_exists",
+  "mutation_catcher_before": "crates/inventory/tests/spec_inventory.rs:187::add_server_duplicate_returns_already_exists",
+  "mutation_catcher_after": "crates/inventory/tests/spec_inventory.rs::add_server_duplicate_returns_already_exists"
+ },
+ {
+  "group_id": "DEL-17",
+  "production_file": "crates/inventory/src/sqlite/users/crud.rs",
+  "production_line": "71",
+  "mutation_old": "        map_unique(res, format!(\"user {}\", u.id.0))?;",
+  "mutation_new": "        res?;",
+  "source_tests": "crates/inventory/src/sqlite/tests.rs:861::duplicate_user_returns_already_exists",
+  "mutation_catcher_before": "crates/inventory/tests/spec_inventory.rs:201::add_user_duplicate_returns_already_exists",
+  "mutation_catcher_after": "crates/inventory/tests/spec_inventory.rs::add_user_duplicate_returns_already_exists"
+ },
+ {
+  "group_id": "DEL-18",
+  "production_file": "crates/inventory/src/sqlite/servers/deploy.rs",
+  "production_line": "159",
+  "mutation_old": "             ON CONFLICT(server_id, key) DO UPDATE SET value = excluded.value\",",
+  "mutation_new": "             ON CONFLICT(server_id, key) DO NOTHING\",",
+  "source_tests": "crates/inventory/src/sqlite/tests.rs:902::server_secrets_upsert",
+  "mutation_catcher_before": "crates/inventory/tests/spec_inventory.rs:267::set_server_secret_is_upsert",
+  "mutation_catcher_after": "crates/inventory/tests/spec_inventory.rs::set_server_secret_is_upsert"
+ },
+ {
+  "group_id": "DEL-19",
+  "production_file": "crates/inventory/src/sqlite/servers/address.rs",
+  "production_line": "383",
+  "mutation_old": "        sqlx::query(\n            \"UPDATE servers SET trusted_host_fingerprint = ?1,\n                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')\n             WHERE id = ?2\",\n        )\n        .bind(fp)\n        .bind(&id.0)\n        .execute(&self.pool)",
+  "mutation_new": "        sqlx::query(\n            \"UPDATE servers SET trusted_host_fingerprint = CASE WHEN ?1 = '' THEN ?1 ELSE trusted_host_fingerprint END,\n                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')\n             WHERE id = ?2\",\n        )\n        .bind(fp)\n        .bind(&id.0)\n        .execute(&self.pool)",
+  "source_tests": "crates/inventory/src/sqlite/tests.rs:873::fingerprint_update_persists",
+  "mutation_catcher_before": "crates/inventory/tests/spec_inventory.rs:246::update_trusted_fingerprint_is_observable",
+  "mutation_catcher_after": "crates/inventory/tests/spec_inventory.rs::update_trusted_fingerprint_is_observable"
+ },
+ {
+  "group_id": "DEL-20",
+  "production_file": "crates/inventory/src/sqlite/settings.rs",
+  "production_line": "159",
+  "mutation_old": "        Ok(row.and_then(|(url,)| url).filter(|url| !url.is_empty()))",
+  "mutation_new": "        Ok(row.and_then(|(url,)| url).or_else(|| Some(\"https://bug.invalid\".into())))",
+  "source_tests": "crates/inventory/tests/spec_public_base_url_contract.rs:28::fresh_install_has_no_public_base_url",
+  "mutation_catcher_before": "crates/inventory/tests/spec_public_base_url.rs:73::public_base_url_roundtrip_and_clear",
+  "mutation_catcher_after": "crates/inventory/tests/spec_public_base_url.rs::public_base_url_roundtrip_and_clear"
+ },
+ {
+  "group_id": "DEL-21",
+  "production_file": "crates/inventory/src/sqlite/settings.rs",
+  "production_line": "163",
+  "mutation_old": "        sqlx::query(\"UPDATE display_settings SET public_base_url = ?1 WHERE id = 1\")",
+  "mutation_new": "        sqlx::query(\"UPDATE display_settings SET public_base_url = CASE WHEN ?1 IS NULL THEN NULL ELSE NULL END WHERE id = 1\")",
+  "source_tests": "crates/inventory/tests/spec_public_base_url_contract.rs:89::set_public_base_url_round_trips_value",
+  "mutation_catcher_before": "crates/inventory/tests/spec_public_base_url.rs:73::public_base_url_roundtrip_and_clear",
+  "mutation_catcher_after": "crates/inventory/tests/spec_public_base_url.rs::public_base_url_roundtrip_and_clear"
+ },
+ {
+  "group_id": "DEL-22",
+  "production_file": "crates/inventory/src/sqlite/settings.rs",
+  "production_line": "162",
+  "mutation_old": "    pub async fn set_public_base_url(&self, url: Option<&str>) -> Result<()> {",
+  "mutation_new": "    pub async fn set_public_base_url(&self, url: Option<&str>) -> Result<()> {\n        if url.is_none() { return Ok(()); }",
+  "source_tests": "crates/inventory/tests/spec_public_base_url_contract.rs:105::set_public_base_url_none_clears_existing_value",
+  "mutation_catcher_before": "crates/inventory/tests/spec_public_base_url.rs:73::public_base_url_roundtrip_and_clear",
+  "mutation_catcher_after": "crates/inventory/tests/spec_public_base_url.rs::public_base_url_roundtrip_and_clear"
+ },
+ {
+  "group_id": "DEL-23",
+  "production_file": "crates/inventory/migrations/0049_remove_wgturn.sql",
+  "production_line": "41",
+  "mutation_old": "WHERE (grant_overrides + server_protocols + server_kernels) > 0;",
+  "mutation_new": "WHERE (grant_overrides + server_protocols + server_kernels) > 0;\nINSERT INTO audit_log (actor, action, target, payload) VALUES ('system', 'protocol.remove_wgturn', 'spurious', '{}');",
+  "source_tests": "crates/inventory/tests/spec_remove_wgturn.rs:355::migration_0049_no_audit_on_empty_db",
+  "mutation_catcher_before": "crates/inventory/tests/spec_remove_dns_tunnel.rs:355::migration_0050_no_audit_on_empty_db",
+  "mutation_catcher_after": "crates/inventory/tests/spec_remove_dns_tunnel.rs::migration_0050_no_audit_on_empty_db"
+ },
+ {
+  "group_id": "DEL-24",
+  "production_file": "crates/inventory/src/sqlite/servers/protocols.rs",
+  "production_line": "277",
+  "mutation_old": "               AND sp.hidden = 0",
+  "mutation_new": "               AND sp.hidden = 1",
+  "source_tests": "crates/inventory/tests/spec_remove_wgturn.rs:417::sqlite_inventory_open_and_crud_works_post_migration",
+  "mutation_catcher_before": "crates/inventory/tests/spec_remove_dns_tunnel.rs:552::sqlite_inventory_open_and_crud_works_post_migration",
+  "mutation_catcher_after": "crates/inventory/tests/spec_remove_dns_tunnel.rs::sqlite_inventory_open_and_crud_works_post_migration"
+ }
+]
