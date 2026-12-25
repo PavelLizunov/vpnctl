@@ -40,27 +40,27 @@ fn bootstrap_plan_constructible_outside_handler() {
 }
 
 #[test]
-fn redact_password_replaces_substring_with_placeholder() {
-    let stderr = "permission denied: password 'hunter2' rejected";
-    assert_eq!(
-        redact_password(stderr, "hunter2"),
-        "permission denied: password '<redacted>' rejected"
-    );
-}
-
-#[test]
-fn redact_password_passthrough_when_password_absent() {
-    let stderr = "ssh: connect to host 198.51.100.1: connection refused";
-    assert_eq!(
-        redact_password(stderr, "secret"),
-        "ssh: connect to host 198.51.100.1: connection refused"
-    );
-}
-
-#[test]
-fn redact_password_handles_empty_password_safely() {
-    let stderr = "  hello world  ";
-    assert_eq!(redact_password(stderr, ""), "hello world");
+fn redact_password_table() {
+    let cases = [
+        (
+            "permission denied: password 'hunter2' rejected",
+            "hunter2",
+            "permission denied: password '<redacted>' rejected",
+        ),
+        (
+            "ssh: connect to host 198.51.100.1: connection refused",
+            "secret",
+            "ssh: connect to host 198.51.100.1: connection refused",
+        ),
+        ("  hello world  ", "", "hello world"),
+    ];
+    for (stderr, password, expected) in cases {
+        assert_eq!(
+            redact_password(stderr, password),
+            expected,
+            "redact_password({stderr:?}, {password:?})"
+        );
+    }
 }
 
 #[test]

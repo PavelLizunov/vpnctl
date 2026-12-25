@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 686 (425 prod / 261 test)
-- **Total Rust LOC:** 298,224 (162,330 prod / 135,894 test)
+- **Total Rust LOC:** 297,919 (162,025 prod / 135,894 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 8,821 (20) | 2,675 (10) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 5,803 (29) | 8,250 (21) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,201 (5) | **4,912** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 109,300 (253) | 83,561 (124) | **192,861** |
-| **Total** | | | | **162,330 (425)** | **135,894 (261)** | **298,224** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 108,995 (253) | 83,561 (124) | **192,556** |
+| **Total** | | | | **162,025 (425)** | **135,894 (261)** | **297,919** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -42,8 +42,8 @@
 | `crates/inventory/src/sqlite/tests.rs` | 2,213 | `crates/inventory` | Prod |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
 | `crates/ssh/src/subprocess.rs` | 1,947 | `crates/ssh` | Prod |
-| `daemon/src/health_monitor/tests.rs` | 1,885 | `daemon` | Prod |
 | `daemon/src/serverscamp/web.rs` | 1,881 | `daemon` | Prod |
+| `daemon/src/health_monitor/tests.rs` | 1,853 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/users.rs` | 1,805 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,772 | `daemon` | Test |

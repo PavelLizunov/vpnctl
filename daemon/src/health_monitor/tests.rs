@@ -80,62 +80,40 @@ fn diff_rows_singbox_up_fires_info() {
 }
 
 #[test]
-fn diff_rows_nrestarts_increase_fires_warning() {
-    let prev = row_nr(10, Some(2));
-    let cur = row_nr(0, Some(5));
-    let evs = diff_rows(&prev, &cur);
-    assert_eq!(evs.len(), 1, "exactly one restart alert: {evs:?}");
-    assert_eq!(evs[0].kind, "server.singbox.restarted");
-    assert_eq!(evs[0].severity, "warning");
-    assert_eq!(
-        evs[0].resolves, None,
-        "a restart is a discrete event, not a condition"
-    );
-    assert!(
-        evs[0].summary.contains("3 time(s)"),
-        "summary must carry the delta: {}",
-        evs[0].summary
-    );
-    assert_eq!(evs[0].payload["prior"], 2);
-    assert_eq!(evs[0].payload["current"], 5);
-    assert_eq!(evs[0].payload["delta"], 3);
-}
-
-#[test]
-fn diff_rows_nrestarts_first_observation_is_silent() {
-    let prev = row_nr(10, None);
-    let cur = row_nr(0, Some(4));
-    assert!(
-        diff_rows(&prev, &cur).is_empty(),
-        "first observation of a counter must not alert"
-    );
-}
-
-#[test]
-fn diff_rows_nrestarts_preexisting_high_counter_is_silent() {
-    let prev = row_nr(10, Some(5));
-    let cur = row_nr(0, Some(5));
-    assert!(
-        diff_rows(&prev, &cur).is_empty(),
-        "equal readings (no increase) must not alert"
-    );
-}
-
-#[test]
-fn diff_rows_nrestarts_reset_after_reboot_is_silent() {
-    let prev = row_nr(10, Some(5));
-    let cur = row_nr(0, Some(0));
-    assert!(
-        diff_rows(&prev, &cur).is_empty(),
-        "a counter reset (decrease) must not alert"
-    );
-}
-
-#[test]
-fn diff_rows_nrestarts_both_absent_is_silent() {
-    let prev = row_nr(10, None);
-    let cur = row_nr(0, None);
-    assert!(diff_rows(&prev, &cur).is_empty());
+fn diff_rows_nrestarts_table() {
+    let cases = [
+        ("increase fires", Some(2), Some(5), true),
+        ("first observation silent", None, Some(4), false),
+        ("equal silent", Some(5), Some(5), false),
+        ("reset silent", Some(5), Some(0), false),
+        ("both absent silent", None, None, false),
+    ];
+    for (label, prior, current, fires) in cases {
+        let evs = diff_rows(&row_nr(10, prior), &row_nr(0, current));
+        if !fires {
+            assert!(
+                evs.is_empty(),
+                "{label}: prior={prior:?} current={current:?}: {evs:?}"
+            );
+            continue;
+        }
+        assert_eq!(evs.len(), 1, "{label}: exactly one restart alert: {evs:?}");
+        let ev = &evs[0];
+        assert_eq!(ev.kind, "server.singbox.restarted", "{label}");
+        assert_eq!(ev.severity, "warning", "{label}");
+        assert_eq!(
+            ev.resolves, None,
+            "{label}: a restart is a discrete event, not a condition"
+        );
+        assert!(
+            ev.summary.contains("3 time(s)"),
+            "{label}: summary must carry the delta: {}",
+            ev.summary
+        );
+        assert_eq!(ev.payload["prior"], 2, "{label}");
+        assert_eq!(ev.payload["current"], 5, "{label}");
+        assert_eq!(ev.payload["delta"], 3, "{label}");
+    }
 }
 
 #[test]
@@ -218,59 +196,49 @@ fn diff_rows_no_change_emits_nothing() {
 }
 
 #[test]
-fn diff_rows_disk_pressure_crosses_90_fires() {
-    let prev = row(10, None, None, Some(89), Some(100), None, None, None);
-    let cur = row(0, None, None, Some(91), Some(100), None, None, None);
-    let evs = diff_rows(&prev, &cur);
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].kind, "server.disk.pressure");
-    assert_eq!(evs[0].severity, "warning");
-}
-
-#[test]
-fn diff_rows_disk_hysteresis_no_flap_at_88_pct() {
-    let prev = row(10, None, None, Some(91), Some(100), None, None, None);
-    let cur = row(0, None, None, Some(88), Some(100), None, None, None);
-    assert!(diff_rows(&prev, &cur).is_empty());
-}
-
-#[test]
-fn diff_rows_disk_recovered_under_85_fires_info() {
-    let prev = row(10, None, None, Some(91), Some(100), None, None, None);
-    let cur = row(0, None, None, Some(84), Some(100), None, None, None);
-    let evs = diff_rows(&prev, &cur);
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].kind, "server.disk.recovered");
-    assert_eq!(evs[0].severity, "info");
-}
-
-#[test]
-fn diff_rows_disk_gradual_recovery_crosses_85_fires_info() {
-    let prev = row(10, None, None, Some(88), Some(100), None, None, None);
-    let cur = row(0, None, None, Some(84), Some(100), None, None, None);
-    let evs = diff_rows(&prev, &cur);
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].kind, "server.disk.recovered");
-    assert_eq!(evs[0].resolves, Some("server.disk.pressure"));
-}
-
-#[test]
-fn diff_rows_mem_pressure_crosses_95_fires() {
-    let prev = row(10, None, None, None, None, Some(6), Some(100), None);
-    let cur = row(0, None, None, None, None, Some(4), Some(100), None);
-    let evs = diff_rows(&prev, &cur);
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].kind, "server.mem.pressure");
-}
-
-#[test]
-fn diff_rows_mem_gradual_recovery_crosses_90_fires_info() {
-    let prev = row(10, None, None, None, None, Some(8), Some(100), None);
-    let cur = row(0, None, None, None, None, Some(11), Some(100), None);
-    let evs = diff_rows(&prev, &cur);
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].kind, "server.mem.recovered");
-    assert_eq!(evs[0].resolves, Some("server.mem.pressure"));
+fn diff_rows_resource_hysteresis_table() {
+    let disk = |mins, used| row(mins, None, None, Some(used), Some(100), None, None, None);
+    let mem = |mins, free| row(mins, None, None, None, None, Some(free), Some(100), None);
+    let disk_recovered = Some((
+        "server.disk.recovered",
+        "info",
+        Some("server.disk.pressure"),
+    ));
+    for (resource, prev_v, cur_v, expected) in [
+        (
+            "disk",
+            89,
+            91,
+            Some(("server.disk.pressure", "warning", None)),
+        ),
+        ("disk", 91, 88, None),
+        ("disk", 91, 84, disk_recovered),
+        ("disk", 88, 84, disk_recovered),
+        ("mem", 6, 4, Some(("server.mem.pressure", "warning", None))),
+        (
+            "mem",
+            8,
+            11,
+            Some(("server.mem.recovered", "info", Some("server.mem.pressure"))),
+        ),
+    ] {
+        let (prev, cur) = match resource {
+            "disk" => (disk(10, prev_v), disk(0, cur_v)),
+            "mem" => (mem(10, prev_v), mem(0, cur_v)),
+            _ => panic!("unknown resource {resource}"),
+        };
+        let evs = diff_rows(&prev, &cur);
+        match expected {
+            None => assert!(evs.is_empty(), "{resource} {prev_v}->{cur_v}: {evs:?}"),
+            Some((kind, severity, resolves)) => {
+                assert_eq!(evs.len(), 1, "{resource} {prev_v}->{cur_v}: {evs:?}");
+                let ev = &evs[0];
+                assert_eq!(ev.kind, kind, "{resource} {prev_v}->{cur_v}");
+                assert_eq!(ev.severity, severity, "{resource} {prev_v}->{cur_v}");
+                assert_eq!(ev.resolves, resolves, "{resource} {prev_v}->{cur_v}");
+            }
+        }
+    }
 }
 
 #[test]
