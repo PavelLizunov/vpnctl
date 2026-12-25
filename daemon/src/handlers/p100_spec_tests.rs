@@ -1788,7 +1788,8 @@ async fn router_on_demand_swap_prevents_preemption_tug_of_war_and_honors_cooldow
             &router_base,
             RouterTestOptions {
                 alias: Some(ALIAS),
-                allowed_models: &[QWEN4, NEMOCHONK],
+                // Empty, so that only the exclusion can refuse GLIMMER.
+                allowed_models: &[],
                 excluded_models: &[GLIMMER],
                 swap_policy: SwapPolicy::OnDemand,
                 swap_cooldown: Duration::from_secs(60),
