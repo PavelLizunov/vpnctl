@@ -365,7 +365,7 @@ async fn restore_rejects_foreign_sqlite_without_replacing_target() {
 }
 
 #[tokio::test]
-async fn restore_rejects_foreign_key_violations_before_cutover() {
+async fn foreign_key_violations_fail_verification_and_block_restore() {
     let (dir, snapshot) = populated_snapshot().await;
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -381,6 +381,15 @@ async fn restore_rejects_foreign_key_violations_before_cutover() {
         .await
         .unwrap();
     pool.close().await;
+    let report = verify_snapshot(&snapshot).await.unwrap();
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "foreign_key_check")
+        .expect("foreign_key_check must be present");
+    assert_eq!(check.status, CheckStatus::Fail, "{report:?}");
+    assert_eq!(report.overall, CheckStatus::Fail, "{report:?}");
+
     let target = dir.path().join("restored.db");
     std::fs::write(&target, b"original inventory").unwrap();
     let err = restore_from(&snapshot, &target).await.unwrap_err();

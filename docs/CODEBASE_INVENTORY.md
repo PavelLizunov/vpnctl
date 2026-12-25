@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 557 (414 prod / 143 test)
-- **Total Rust LOC:** 152,252 (124,927 prod / 27,325 test)
+- **Total Rust LOC:** 152,293 (124,943 prod / 27,350 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 178
 
@@ -19,12 +19,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib | 936 (13) | 0 (0) | **936** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib | 193 (1) | 0 (0) | **193** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 1 test | 193 (1) | 33 (1) | **226** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 31 tests | 20,519 (76) | 5,783 (36) | **26,302** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 31 tests | 20,528 (76) | 5,783 (36) | **26,311** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 4 tests, 1 examples | 4,727 (19) | 818 (6) | **5,545** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 16 tests | 4,732 (29) | 1,978 (16) | **6,710** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 2 tests | 2,710 (6) | 553 (3) | **3,263** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 27 tests | 85,252 (243) | 17,421 (77) | **102,673** |
-| **Total** | | | | **124,927 (414)** | **27,325 (143)** | **152,252** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 27 tests | 85,259 (243) | 17,446 (77) | **102,705** |
+| **Total** | | | | **124,943 (414)** | **27,350 (143)** | **152,293** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -34,9 +34,9 @@
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/src/handlers/admin/server_actions/config.rs` | 1,501 | `daemon` | Prod |
 | `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,475 | `daemon` | Prod |
+| `daemon/src/handlers/p100_spec_tests.rs` | 1,475 | `daemon` | Test |
 | `daemon/src/handlers/p100_telegram.rs` | 1,471 | `daemon` | Prod |
 | `daemon/src/handlers/admin/boosty.rs` | 1,454 | `daemon` | Prod |
-| `daemon/src/handlers/p100_spec_tests.rs` | 1,450 | `daemon` | Test |
 | `daemon/src/serverscamp/web.rs` | 1,390 | `daemon` | Prod |
 | `crates/ssh/src/subprocess.rs` | 1,377 | `crates/ssh` | Prod |
 | `daemon/src/handlers/admin/legacy/server_detail/render.rs` | 1,322 | `daemon` | Prod |
