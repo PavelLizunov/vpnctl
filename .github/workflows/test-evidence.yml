@@ -1,6 +1,7 @@
 name: Temporary test evidence
 on:
   pull_request:
+    types: [edited]
     branches: [main]
 permissions:
   contents: read
@@ -9,65 +10,30 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
   PROOF: ${{ github.workspace }}/tools/.github/v5-evidence
 jobs:
-  compare:
-    if: github.event.pull_request.draft && github.head_ref == 'test/v5-proof' && github.event.pull_request.head.repo.full_name == github.repository
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: deadlines
-            before: 228a801ebef4c4cbbf5308cf5579c31c1550ea7f
-            after: c2f695ab831bf99754f0e5b69f002a1b0e702858
-          - label: protocols-kernels
-            before: c2f695ab831bf99754f0e5b69f002a1b0e702858
-            after: 87eac5df95a5fb1b1ef25d840b9f56bc5f2ac5b8
-          - label: inventory
-            before: 87eac5df95a5fb1b1ef25d840b9f56bc5f2ac5b8
-            after: 1776d02fa51062c42227854e744032090aa8cad8
+  verify:
+    if: >-
+      github.event.pull_request.number == 460 &&
+      github.event.pull_request.draft &&
+      github.head_ref == 'test/v5-proof' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.changes.title != null &&
+      github.event.changes.title.from != github.event.pull_request.title &&
+      startsWith(github.event.pull_request.title, 'v5-proof ')
+    name: ${{ github.event.pull_request.title }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    name: Evidence ${{ matrix.label }}
+    timeout-minutes: 110
     steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: tools
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ matrix.before }}
-          path: before
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ matrix.after }}
-          path: after
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Same runner, separate checkouts and build directories
+      - name: Select a pinned test revision
+        id: select
         env:
-          BEFORE: ${{ matrix.before }}
-          AFTER: ${{ matrix.after }}
-          SUITE: ${{ matrix.label }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          REQUEST: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          if [[ "$SUITE" == deadlines ]]; then
-            (cd before && python3 "$PROOF/latency.py" "$BEFORE" before)
-            (cd after && python3 "$PROOF/latency.py" "$AFTER" after)
-          else
-            if [[ "$SUITE" == inventory ]]; then groups=(inventory); else groups=(protocols kernels); fi
-            (cd before && python3 "$PROOF/lists.py" collect "$BEFORE" "$RUNNER_TEMP/before" "${groups[@]}")
-            (cd after && python3 "$PROOF/lists.py" collect "$AFTER" "$RUNNER_TEMP/after" "${groups[@]}")
-            python3 "$PROOF/lists.py" compare "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" "${groups[@]}"
-          fi
-  faults:
-    if: github.event.pull_request.draft && github.head_ref == 'test/v5-proof' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 55
-    name: Evidence before consolidation
-    env:
-      REVISION: 266d3c06f6b5214190077389e0b5ec178fa86d1b
-    steps:
+          [[ "$REQUEST" =~ ^v5-proof\ (w2a|w2b|w2c|w3|w4|w5|w6a|w6b)\ ([0-9a-f]{40})\ ([0-9a-f]{40})$ ]]
+          [[ "$BASE" == "${BASH_REMATCH[3]}" ]]
+          echo "wave=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "sha=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -75,10 +41,46 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: ${{ env.REVISION }}
+          ref: test/v5-${{ steps.select.outputs.wave }}
           path: candidate
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Require the exact failure and a successful clean rerun
+      - name: Check the head and detach
         working-directory: candidate
-        run: python3 "$PROOF/faultproof.py" "$REVISION" --originals
+        env:
+          REVISION: ${{ steps.select.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          git checkout --detach "$REVISION"
+      - uses: actions/checkout@v5
+        if: startsWith(steps.select.outputs.wave, 'w2')
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check exact names, counts, ignored tests and fault detection
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha }}
+          REVISION: ${{ steps.select.outputs.sha }}
+          WAVE: ${{ steps.select.outputs.wave }}
+        run: |
+          set -euo pipefail
+          case "$WAVE" in
+            w2a) groups=(protocols kernels) ;;
+            w2b) groups=(inventory) ;;
+            w2c) groups=(cli ssh inventory daemon) ;;
+            w3) groups=() ;;
+            w4|w5|w6a|w6b) groups=() ;;
+            *) exit 1 ;;
+          esac
+          if (( ${#groups[@]} )); then
+            (cd before && python3 "$PROOF/lists.py" collect "$BEFORE" "$RUNNER_TEMP/before" "${groups[@]}")
+            (cd candidate && python3 "$PROOF/lists.py" collect "$REVISION" "$RUNNER_TEMP/after" "${groups[@]}")
+            python3 "$PROOF/lists.py" compare "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" "${groups[@]}"
+          fi
+          cd candidate
+          case "$WAVE" in
+            w2c|w3) python3 "$PROOF/faultproof.py" "$REVISION" --originals ;;
+            w4|w5|w6a|w6b) python3 "$PROOF/faultproof.py" "$REVISION" --after ;;
+          esac
