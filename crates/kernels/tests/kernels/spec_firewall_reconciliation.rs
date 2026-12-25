@@ -283,7 +283,7 @@ async fn cleanup_reports_nftables_drop_policy_blocked_ports_without_echoing_garb
 
 #[test]
 fn embedded_nftables_drop_policy_checker_detects_missing_and_allowed_ports() {
-    let script = include_str!("../src/firewall/ufw.py");
+    let script = include_str!("../../src/firewall/ufw.py");
     let driver = r#"
 import importlib.util, json, sys
 namespace = {}
