@@ -89,8 +89,8 @@ scan-secrets:
 # when impl is inverted» bug class (the db3998c-style mistake).
 #
 # Requires `cargo install --locked cargo-mutants` (~30s).
-mutants-protocols:
-    cargo mutants -p vpnctl-protocols --in-diff origin/main
+mutants-protocols $BASE='origin/main':
+    python3 scripts/mutants-protocols.py --base "$BASE" --working-tree
 
 # Source-based coverage (LLVM). Reports per-region branch coverage
 # across the workspace. Surfaces error-path branches that have no
