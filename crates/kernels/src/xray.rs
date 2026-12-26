@@ -1,4 +1,3 @@
-use crate::firewall::firewall_open_script;
 use async_trait::async_trait;
 use serde_json::json;
 use vpnctl_core::{
@@ -282,14 +281,7 @@ impl Kernel for Xray {
         ctx: &RenderCtx<'_>,
         protocols: &[&dyn Protocol],
     ) -> Result<()> {
-        let ports: Vec<(&str, u16)> = protocols
-            .iter()
-            .flat_map(|p| p.effective_listen_ports(ctx.secrets))
-            .collect();
-        if let Some(script) = firewall_open_script(&ports) {
-            ssh.exec(&script).await?;
-        }
-        Ok(())
+        crate::firewall::open_protocol_ports(ssh, ctx, protocols).await
     }
 
     async fn restart(&self, ssh: &dyn SshTransport) -> Result<()> {

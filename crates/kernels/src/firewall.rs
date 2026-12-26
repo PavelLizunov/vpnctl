@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use vpnctl_core::{CoreError, Kernel, Registry, RenderCtx, Result, SshTransport};
+use vpnctl_core::{CoreError, Kernel, Protocol, Registry, RenderCtx, Result, SshTransport};
 
 use crate::Caddy;
 
@@ -34,6 +34,21 @@ pub(crate) fn firewall_open_script(ports: &[(&str, u16)]) -> Option<String> {
     append_ports(&mut script, &ports.iter().copied().collect());
     script.push('\n');
     Some(script)
+}
+
+pub(crate) async fn open_protocol_ports(
+    ssh: &dyn SshTransport,
+    ctx: &RenderCtx<'_>,
+    protocols: &[&dyn Protocol],
+) -> Result<()> {
+    let ports: Vec<(&str, u16)> = protocols
+        .iter()
+        .flat_map(|p| p.effective_listen_ports(ctx.secrets))
+        .collect();
+    if let Some(script) = firewall_open_script(&ports) {
+        ssh.exec(&script).await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn firewall_open_dnstt(address: std::net::Ipv4Addr) -> String {
