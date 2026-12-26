@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::fleet::deploy_all_terminal;
 use super::*;
 use vpnctl_core::{KernelId, ProtocolId, RenderCtx, Server, ServerId};
 
@@ -811,6 +812,29 @@ fn verify_key_fail_copy_has_no_cat_on_node() {
         hint.contains("server page") || hint.contains("wizard"),
         "verify-key hint must point at the wizard / server page: {hint}"
     );
+}
+
+#[tokio::test]
+async fn fleet_never_counts_an_interrupted_server_as_success() {
+    for operation in [fleet::Operation::Deploy, fleet::Operation::UpdateKernels] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let steps = tokio_stream::iter([BootstrapEvent::Step {
+            phase: "status",
+            message: "starting".into(),
+        }]);
+        assert!(
+            !fleet::forward(&tx, "edge", operation, steps).await,
+            "missing terminal event counted as success"
+        );
+        drop(tx);
+        assert!(
+            matches!(rx.recv().await, Some(BootstrapEvent::Step { message, .. }) if message == "edge: starting")
+        );
+        assert!(
+            matches!(rx.recv().await, Some(BootstrapEvent::Step { message, .. }) if message.starts_with("✗ edge:"))
+        );
+        assert!(rx.recv().await.is_none());
+    }
 }
 
 #[test]

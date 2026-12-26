@@ -1,6 +1,7 @@
 mod activity;
 mod audit;
 mod bootstrap;
+mod fleet;
 mod guard;
 mod kernel_update;
 mod redeploy;
