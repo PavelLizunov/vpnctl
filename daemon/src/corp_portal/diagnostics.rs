@@ -56,7 +56,8 @@ impl Client {
         let mut bearer =
             HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| ConfigError)?;
         bearer.set_sensitive(true);
-        let http = reqwest::Client::builder()
+        let http = vpnctl_http::client_builder()
+            .map_err(|_| ConfigError)?
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(3))

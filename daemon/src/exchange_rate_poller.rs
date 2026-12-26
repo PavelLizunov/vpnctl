@@ -132,7 +132,7 @@ pub async fn refresh_exchange_rates_from_urls(
     primary_url: &str,
     fallback_url: &str,
 ) -> anyhow::Result<usize> {
-    let client = reqwest::Client::builder()
+    let client = vpnctl_http::client_builder()?
         .timeout(PROVIDER_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

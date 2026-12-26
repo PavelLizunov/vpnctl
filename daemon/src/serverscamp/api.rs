@@ -286,7 +286,7 @@ impl Api {
             reqwest::header::ACCEPT,
             HeaderValue::from_static("application/json"),
         );
-        let mut builder = Client::builder()
+        let mut builder = vpnctl_http::client_builder()?
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -342,7 +342,7 @@ impl Api {
         Ok(Self {
             provider,
             backend: Backend::Legacy {
-                http: Client::builder()
+                http: vpnctl_http::client_builder()?
                     .no_proxy()
                     .retry(reqwest::retry::never())
                     .timeout(Duration::from_secs(3))

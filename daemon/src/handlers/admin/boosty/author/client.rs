@@ -46,7 +46,8 @@ impl AuthorClient {
         }
         base.set_query(None);
         base.set_fragment(None);
-        let http = Client::builder()
+        let http = vpnctl_http::client_builder()
+            .map_err(|_| AuthorIssue::Unavailable)?
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(1))

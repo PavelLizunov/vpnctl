@@ -9,6 +9,7 @@ members = [
     "crates/kernels",
     "crates/inventory",
     "crates/host-fingerprint",
+    "crates/http",
     "crates/boosty-bridge",
     "cli",
     "daemon",
@@ -30,6 +31,9 @@ chrono = { git = "https://github.com/PavelLizunov/ninitux-chrono", rev = "c14b45
 chrono-tz = { git = "https://github.com/PavelLizunov/ninitux-chrono-tz", rev = "e15d1f308a1ac2fdf3f1bf19c325dc202d418081" }
 
 [workspace.dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = { version = "1.1", default-features = false }

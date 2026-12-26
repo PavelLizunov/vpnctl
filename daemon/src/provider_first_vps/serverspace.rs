@@ -387,7 +387,8 @@ impl Api {
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", api_key);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let http = Client::builder()
+        let http = vpnctl_http::client_builder()
+            .map_err(|_| Error::Transport)?
             .https_only(https_only)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
