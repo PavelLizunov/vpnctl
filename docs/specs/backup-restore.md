@@ -134,6 +134,10 @@
   the newest by `created_at`, then `id`. Global alerts share a NULL-server
   group. This writes one audit row only if duplicates changed; migration 0013
   and its checksum remain unchanged.
+- [Optional history cleanup](history-retention.md) is disabled by default.
+  Verification alone never enables it. Explicit confirmation runs an
+  isolated inventory restore. Each batch also needs a fresh, strictly
+  successful hourly check and the corresponding protected snapshot.
 - CI: `daemon/tests/restore_e2e.rs` — seed → snapshot → mutate → restore to a
   second DB → diff `/api/v1/app/config/<id>` (pre ≠ post, pre == restored).
 - Operator documentation lives in-product: `/admin/settings/backups`

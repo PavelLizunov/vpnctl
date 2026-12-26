@@ -5,10 +5,10 @@
 ## Overview
 
 - **Workspace Crates:** 10
-- **Tracked Rust Files:** 691 (406 prod / 285 test)
-- **Total Rust LOC:** 298,771 (143,659 prod / 155,112 test)
+- **Tracked Rust Files:** 696 (409 prod / 287 test)
+- **Total Rust LOC:** 300,246 (144,333 prod / 155,913 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
-- **Database Migrations:** 89
+- **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
 
 ## Workspace Crates & Targets
@@ -20,12 +20,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,351 (13) | 28 (1) | **1,379** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 20,585 (73) | 40,554 (95) | **61,139** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 21,097 (75) | 41,121 (96) | **62,218** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 4,459 (17) | 7,037 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,155 (6) | **4,866** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 99,980 (242) | 93,470 (139) | **193,450** |
-| **Total** | | | | **143,659 (406)** | **155,112 (285)** | **298,771** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 100,142 (243) | 93,704 (140) | **193,846** |
+| **Total** | | | | **144,333 (409)** | **155,913 (287)** | **300,246** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -57,7 +57,7 @@
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,581 | `daemon` | Test |
 
-## Database Migrations (89)
+## Database Migrations (90)
 
 | Version | Migration Name | File | Lines |
 |---|---|---|---|
@@ -150,6 +150,7 @@
 | `0087` | server subscription audience | `crates/inventory/migrations/0087_server_subscription_audience.sql` | 6 |
 | `0088` | vpn user daily zero sample | `crates/inventory/migrations/0088_vpn_user_daily_zero_sample.sql` | 5 |
 | `0089` | user access plan | `crates/inventory/migrations/0089_user_access_plan.sql` | 21 |
+| `0090` | history retention | `crates/inventory/migrations/0090_history_retention.sql` | 55 |
 
 ## `daemon/src/app/routes.rs` `.route(...)` Registrations (179)
 

@@ -14,6 +14,9 @@ use super::helpers::{
 use crate::AppState;
 use crate::i18n::{Locale, tr};
 
+mod history;
+pub(crate) use history::history_retention_section;
+
 pub(crate) async fn backup_snapshot_now(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -254,7 +257,11 @@ fn latest_snapshot(
 pub(crate) async fn backup_self_test(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
+    if !body.is_empty() {
+        return history::submit(&state, &headers, &body).await;
+    }
     let (theme, accent, lang) = theme_accent_lang(&headers);
     let latest = match latest_snapshot(&vpnctl_inventory::backup_dir_from_env(), lang) {
         Ok(snapshot) => snapshot,
@@ -336,7 +343,13 @@ pub(crate) async fn backup_self_test(
         }
     };
 
-    let body = render_self_test_report(&report, lang);
+    let policy = state.inv.history_retention().await.ok();
+    let body = html! {
+        (render_self_test_report(&report, lang))
+        @if report.overall == CheckStatus::Ok {
+            (history_retention_section(lang, policy))
+        }
+    };
     render_page(&state, "settings", &theme, &accent, lang, body)
         .await
         .into_response()

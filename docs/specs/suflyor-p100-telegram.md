@@ -9,9 +9,9 @@
   repeated app request returns the same request and the same deep link.
 - A finished cycle (`approved`, `denied` or expired) never blocks the next
   capacity request. The next explicit `POST /request` opens a fresh cycle with
-  a new request id and a new opaque link. Historical rows remain so an old
-  Telegram button or old `/start` link can only affect the request it was sent
-  for.
+  a new request id and a new opaque link. An old Telegram button or
+  `/start` link can affect only its original request. After that cycle is
+  removed, it resolves as unknown.
 - The deep-link `start` value is random server-side data. It is never the
   subscription token, VPNRouter device id or a personally identifying URL.
   Only the first private Telegram chat can bind it; a second chat is refused.
@@ -58,10 +58,14 @@ Success is HTTP 200:
 A pending call returns the same active request and link. A call after a final
 (`approved`/`denied`) or expired cycle creates a new pending request with a new
 id and link. When that call closes an expired cycle — including one already
-persisted as expired by a status read — it queues an expiry notice to the old
+persisted as `denied` with `expired_at` by a status read — it queues an expiry notice to the old
 cycle's bound chat (if any). Clients poll the status route for the current
-state and treat `POST /request` as the explicit "ask for another cycle" action. The older rows are retained and remain addressable by id for
-decision/claim idempotency, but they are not returned by this endpoint. The
+state and treat `POST /request` as the explicit "ask for another cycle" action.
+Older cycles remain addressable by id until [opt-in history cleanup](history-retention.md)
+retires them. The last retired decision on an account keeps the status
+visible after its messages, Telegram identifiers and original link are gone.
+An outstanding subscriber expiry notice still blocks retirement of that
+account's latest cycle. This endpoint returns only the current request. The
 response schema keeps `request_state` and nullable `telegram_url` for forward
 compatibility; a successful request is `pending` with a link. Final states are
 read from the gateway status route, which reads the latest cycle. Responses
@@ -118,7 +122,9 @@ handled; every other update is recorded and acknowledged.
   succeeds only with the Boolean `result: true`. A failed answer also returns
   503. Replaying the same callback retries the answer without repeating the
   decision or resending confirmed messages.
-- `update_id` is recorded in `suflyor_p100_telegram_updates`. Replaying the
+- `update_id` is recorded in `suflyor_p100_telegram_updates`. After cleanup
+  `suflyor_p100_replay` retains the exact processed IDs as bits, with no
+  request associations. Replaying the
   same update flushes unsent outbox rows and returns without changing state or
   enqueueing duplicates. `suflyor_p100_telegram_outbox` is unique by
   `(request_id, kind)`; `sent_at`, `attempts`, `last_error` and `lease_until`

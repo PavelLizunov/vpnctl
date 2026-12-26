@@ -332,7 +332,7 @@ impl SqliteInventory {
         row.as_ref().map(row_to_request).transpose()
     }
 
-    /// Every cycle for the account, newest first. Server-side verification and
+    /// Every retained cycle for the account, newest first. Server-side verification and
     /// operator diagnosis use this; clients only see the latest state.
     pub async fn suflyor_p100_request_history(
         &self,
@@ -340,7 +340,7 @@ impl SqliteInventory {
     ) -> Result<Vec<SuflyorP100Request>> {
         let sql = format!(
             "SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests
-              WHERE account_id = ?1
+              WHERE account_id = ?1 AND history_retired = 0
               ORDER BY rowid DESC"
         );
         let rows = sqlx::query(&sql)
@@ -354,7 +354,9 @@ impl SqliteInventory {
         &self,
         request_id: &str,
     ) -> Result<Option<SuflyorP100Request>> {
-        let sql = format!("SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE id = ?1");
+        let sql = format!(
+            "SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE id = ?1 AND history_retired = 0"
+        );
         let row = sqlx::query(&sql)
             .bind(request_id)
             .fetch_optional(&self.pool)
@@ -367,8 +369,9 @@ impl SqliteInventory {
         &self,
         start_token: &str,
     ) -> Result<Option<SuflyorP100Request>> {
-        let sql =
-            format!("SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE start_token = ?1");
+        let sql = format!(
+            "SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE start_token = ?1 AND history_retired = 0"
+        );
         let row = sqlx::query(&sql)
             .bind(start_token)
             .fetch_optional(&self.pool)
@@ -503,8 +506,9 @@ impl SqliteInventory {
         notices: SuflyorP100ClaimNotices<'_>,
     ) -> Result<SuflyorP100Claim> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let sql =
-            format!("SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE start_token = ?1");
+        let sql = format!(
+            "SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE start_token = ?1 AND history_retired = 0"
+        );
         let row = sqlx::query(&sql)
             .bind(start_token)
             .fetch_optional(&mut *tx)
@@ -629,7 +633,9 @@ impl SqliteInventory {
         notices: SuflyorP100DecisionNotices<'_>,
     ) -> Result<SuflyorP100Decision> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let sql = format!("SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE id = ?1");
+        let sql = format!(
+            "SELECT {REQUEST_COLUMNS} FROM suflyor_p100_requests WHERE id = ?1 AND history_retired = 0"
+        );
         let row = sqlx::query(&sql)
             .bind(request_id)
             .fetch_optional(&mut *tx)
@@ -736,13 +742,14 @@ impl SqliteInventory {
     }
 
     pub async fn suflyor_p100_update_processed(&self, update_id: i64) -> Result<bool> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM suflyor_p100_telegram_updates WHERE update_id = ?1",
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM suflyor_p100_telegram_updates WHERE update_id = ?1)
+                 OR EXISTS(SELECT 1 FROM suflyor_p100_replay
+                           WHERE bucket = ?1 >> 6 AND seen & (1 << (?1 & 63)) <> 0)",
         )
         .bind(update_id)
         .fetch_one(&self.pool)
-        .await?;
-        Ok(count > 0)
+        .await?)
     }
 
     pub async fn suflyor_p100_pending_outbox(
