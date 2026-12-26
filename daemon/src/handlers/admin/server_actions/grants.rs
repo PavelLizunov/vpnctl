@@ -1,119 +1,15 @@
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 
 use super::super::grant_targets;
 use super::super::helpers::{
-    bad_request, internal_error, not_found, render_page, theme_accent_lang, user_not_found,
+    bad_request, internal_error, not_found, render_page, theme_accent_lang,
 };
 use super::super::legacy::spawn_user_servers_redeploy;
 use crate::AppState;
 use crate::http_util::{form_field, path_segment_encode};
 use maud::html;
-
-pub(crate) async fn server_grant_user(
-    State(state): State<AppState>,
-    Path((server_id_str, user_id_str)): Path<(String, String)>,
-) -> Response {
-    let sid = vpnctl_core::ServerId(server_id_str.clone());
-    let uid = vpnctl_core::UserId(user_id_str.clone());
-    let server = match state.inv.get_server(&sid).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return not_found(&format!("no such server '{server_id_str}'"));
-        }
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    };
-    match state.inv.get_user(&uid).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return user_not_found(&user_id_str),
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    }
-
-    let already_granted = match state.inv.servers_for_user(&uid).await {
-        Ok(servers) => servers.iter().any(|granted| granted.id == sid),
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    };
-    if !already_granted {
-        let readiness = grant_targets::read(&state, &server).await;
-        if !readiness.is_eligible() {
-            return bad_request(&grant_targets::blocked_message(&server, readiness));
-        }
-    }
-
-    let granted = match state
-        .inv
-        .grant_audited(&uid, &sid, "admin", "server-detail")
-        .await
-    {
-        Ok(granted) => granted,
-        Err(e) => {
-            return match e {
-                vpnctl_inventory::SqliteInventoryError::Invalid(message) => bad_request(&message),
-                other => internal_error(anyhow::Error::new(other)),
-            };
-        }
-    };
-    if granted {
-        spawn_user_servers_redeploy(&state, vec![server], user_id_str.clone(), "user.grant");
-    }
-    Redirect::to(&format!(
-        "/admin/servers/{}/grants",
-        path_segment_encode(&server_id_str)
-    ))
-    .into_response()
-}
-
-pub(crate) async fn server_grant_user_form(
-    State(state): State<AppState>,
-    Path(server_id_str): Path<String>,
-    body: String,
-) -> Response {
-    let Some(user_id) = crate::http_util::form_field(&body, "user_id") else {
-        return bad_request("missing form field 'user_id'");
-    };
-    let user_id = user_id.trim().to_string();
-    if user_id.is_empty() {
-        return bad_request("empty 'user_id'");
-    }
-    server_grant_user(State(state), Path((server_id_str, user_id))).await
-}
-
-pub(crate) async fn server_revoke_user(
-    State(state): State<AppState>,
-    Path((server_id_str, user_id_str)): Path<(String, String)>,
-) -> Response {
-    let sid = vpnctl_core::ServerId(server_id_str.clone());
-    let uid = vpnctl_core::UserId(user_id_str.clone());
-    let server = match state.inv.get_server(&sid).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return not_found(&format!("no such server '{server_id_str}'"));
-        }
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    };
-    match state.inv.get_user(&uid).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return user_not_found(&user_id_str),
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    }
-    let revoked = match state
-        .inv
-        .revoke_audited(&uid, &sid, "admin", "server-detail")
-        .await
-    {
-        Ok(revoked) => revoked,
-        Err(e) => return internal_error(anyhow::Error::new(e)),
-    };
-    if revoked {
-        spawn_user_servers_redeploy(&state, vec![server], user_id_str.clone(), "user.revoke");
-    }
-    Redirect::to(&format!(
-        "/admin/servers/{}/grants",
-        path_segment_encode(&server_id_str)
-    ))
-    .into_response()
-}
 
 pub(crate) async fn server_grant_all_users(
     headers: HeaderMap,
