@@ -2711,6 +2711,8 @@ struct MockRouterInner {
     calls: Mutex<Vec<String>>,
     chats: Mutex<Vec<ChatRecord>>,
     stream_chat: Mutex<bool>,
+    discovery_offline: Mutex<bool>,
+    delay_running: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     auto_swap_on_chat: Mutex<bool>,
     swap_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
     swap_release: Mutex<Option<Arc<Semaphore>>>,
@@ -2729,6 +2731,8 @@ impl MockLlamaSwap {
             calls: Mutex::new(Vec::new()),
             chats: Mutex::new(Vec::new()),
             stream_chat: Mutex::new(false),
+            discovery_offline: Mutex::new(false),
+            delay_running: Mutex::new(None),
             auto_swap_on_chat: Mutex::new(false),
             swap_started: Mutex::new(None),
             swap_release: Mutex::new(None),
@@ -2825,6 +2829,9 @@ async fn router_root_health(State(inner): State<Arc<MockRouterInner>>) -> Respon
 
 async fn router_running(State(inner): State<Arc<MockRouterInner>>) -> Response {
     inner.calls.lock().unwrap().push("GET /running".to_owned());
+    if *inner.discovery_offline.lock().unwrap() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let running: Vec<Value> = inner
         .workers
         .lock()
@@ -2841,6 +2848,11 @@ async fn router_running(State(inner): State<Arc<MockRouterInner>>) -> Response {
             })
         })
         .collect();
+    let delay = inner.delay_running.lock().unwrap().take();
+    if let Some(barrier) = delay {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
     Json(json!({"running": running})).into_response()
 }
 
@@ -3659,7 +3671,7 @@ async fn router_multi_model_catalog_excludes_glimmer_and_respects_deny_swap_poli
 #[tokio::test]
 async fn router_on_demand_swap_prevents_preemption_tug_of_war_and_honors_cooldown() {
     const QWEN4: &str = "Qwen4-35B-A3B-GSQ-RCO-Q3_K";
-    const NEMOCHONK: &str = "NemoChonk-Nano-95B-IQ3_S";
+    const NEMOCHONK: &str = "NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S";
     const GLIMMER: &str = "Muse-Glimmer-1.5-30B-INT4-Projection";
     const ALIAS: &str = "ninitux-ai";
 
@@ -3840,33 +3852,117 @@ async fn router_on_demand_swap_prevents_preemption_tug_of_war_and_honors_cooldow
     // status keeps its 3-field shape; Suflyor/0.1.0 maps loading to busy).
     router.clear_calls();
     assert_loading_views(&fixture, &user, NEMOCHONK).await;
-    let nemo_upstream = format!("GET /upstream/{NEMOCHONK}/");
-    assert!(
-        router
-            .calls()
-            .iter()
-            .all(|call| !call.starts_with(nemo_upstream.as_str())),
-        "swap target must not be probed through /upstream/*: {:?}",
-        router.calls()
-    );
-
     // Even if the router's running list is momentarily empty during the local
     // swap, both status formats and the catalog keep reporting the target.
     router.set_running(&[]);
     assert_loading_views(&fixture, &user, NEMOCHONK).await;
 
-    // Finish the swap -> NemoChonk answers 200 OK.
-    swap_release.add_permits(1);
-    let swap_resp = tokio::time::timeout(Duration::from_secs(3), swap_task)
-        .await
-        .expect("swap task timed out")
-        .unwrap();
+    // Discovery may also briefly return an empty model list. The admitted
+    // target and its last configured capacity remain known until headers.
+    let saved = std::mem::take(&mut *router.inner.workers.lock().unwrap());
+    for offline in [false, true] {
+        *router.inner.discovery_offline.lock().unwrap() = offline;
+        let catalog = catalog_body(&fixture, &user).await;
+        assert_eq!(catalog["state"], "loading");
+        assert_eq!(catalog["model"], NEMOCHONK);
+        assert_eq!(
+            catalog["models"],
+            json!([{
+                "id": NEMOCHONK, "state": "loading", "loaded": false, "slots": 1, "idle_slots": null
+            }])
+        );
+    }
+    let calls_before_connect = router.calls();
+    for body in [
+        json!({}),
+        json!({"model": ALIAS}),
+        json!({"model": NEMOCHONK}),
+    ] {
+        let response = fixture
+            .gateway(p100_body_request(
+                CONNECT_PATH,
+                identity,
+                credential,
+                body.to_string(),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["retry-after"], "15");
+        assert_eq!(response_json(response).await["error"], "p100_busy");
+    }
+
+    assert_eq!(router.calls(), calls_before_connect);
+    for (model, expected) in [
+        (QWEN4, StatusCode::CONFLICT),
+        (GLIMMER, StatusCode::BAD_REQUEST),
+        ("outside-allowlist", StatusCode::BAD_REQUEST),
+    ] {
+        let response = fixture
+            .gateway(p100_body_request(
+                CONNECT_PATH,
+                identity,
+                credential,
+                json!({"model": model}).to_string(),
+            ))
+            .await;
+        assert_eq!(response.status(), expected, "{model}");
+        if expected == StatusCode::CONFLICT {
+            assert_eq!(response.headers()["retry-after"], "15");
+            assert_eq!(response_json(response).await["error"], "p100_busy");
+        } else {
+            assert_eq!(
+                response_json(response).await["error"],
+                "model_not_available"
+            );
+        }
+    }
+    *router.inner.discovery_offline.lock().unwrap() = false;
+    router.set_workers(saved);
+
+    // An early ready signal must not override the loading card or allow probes
+    // to wake a worker while the original request is still waiting for headers.
+    router.set_running(&[(NEMOCHONK, "ready")]);
+    assert_loading_views(&fixture, &user, NEMOCHONK).await;
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("GET /upstream/")),
+        "no worker may be probed through /upstream/* during a swap: {:?}",
+        router.calls()
+    );
+
+    // Deliver the old /running response only after the swap completes. A
+    // request spanning this transition must neither probe Qwen4 nor return
+    // stale loading status. Both sides rendezvous without timing sleeps.
+    router.set_running(&[(QWEN4, "ready")]);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *router.inner.delay_running.lock().unwrap() = Some(Arc::clone(&barrier));
+    let finish_swap = async {
+        barrier.wait().await;
+        swap_release.add_permits(1);
+        let response = swap_task.await.unwrap();
+        wait_for_admission(&fixture, 0).await;
+        barrier.wait().await;
+        response
+    };
+    let (settled_status, swap_resp) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(status_body(&fixture, &user), finish_swap)
+    })
+    .await
+    .expect("swap and overlapping status timed out");
+    let stale_worker = format!("GET /upstream/{QWEN4}/");
+    assert!(
+        router
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with(&stale_worker)),
+        "late discovery probed an unloaded worker"
+    );
     assert_eq!(swap_resp.status(), StatusCode::OK);
     assert_eq!(response_json(swap_resp).await["model"], NEMOCHONK);
-    wait_for_admission(&fixture, 0).await;
 
-    // After the swap completes, ordinary status reports the ready model again.
-    let settled_status = status_body(&fixture, &user).await;
+    // The overlapping status already reports the ready model.
     assert_eq!(
         settled_status.as_object().unwrap().len(),
         3,

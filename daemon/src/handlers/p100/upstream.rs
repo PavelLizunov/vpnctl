@@ -122,13 +122,29 @@ pub(super) struct CatalogModel {
     pub(super) idle_slots: Option<usize>,
 }
 
+impl CatalogModel {
+    fn unloaded(item: &RouterCatalogItem, loading: bool) -> Self {
+        Self {
+            id: item.id.clone(),
+            loaded: false,
+            state: if loading {
+                CatalogModelState::Loading
+            } else {
+                CatalogModelState::Unloaded
+            },
+            slots: item.configured_slots.map(|slots| slots.min(MAX_STREAMS)),
+            idle_slots: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct StatusSnapshot {
     pub(super) capacity: Capacity,
     pub(super) models: Vec<CatalogModel>,
     pub(super) swap_policy: SwapPolicy,
     pub(super) swap_cooldown_remaining_secs: u64,
-    // Display only. Connection and inference admission use capacity.
+    // A loading target never grants admission, even if the old worker reports idle.
     pub(super) loading_model: Option<String>,
 }
 
@@ -198,13 +214,16 @@ pub(super) enum ChatOutcome {
 
 #[derive(Debug, Default)]
 struct SwapState {
-    in_flight: Option<String>,
+    in_flight: Option<CatalogModel>,
     last_swap_finished: Option<Instant>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct SwapCoordinator {
     state: Arc<Mutex<SwapState>>,
+    // A worker URL can start a model. Drain old observations before switching,
+    // without blocking read-only router discovery during the long model load.
+    probes: tokio::sync::RwLock<()>,
 }
 
 struct SwapGuard {
@@ -237,7 +256,7 @@ impl SwapCoordinator {
             .is_some()
     }
 
-    fn in_flight_model(&self) -> Option<String> {
+    fn in_flight_model(&self) -> Option<CatalogModel> {
         self.state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -271,7 +290,11 @@ impl SwapCoordinator {
         Ok(())
     }
 
-    fn try_begin(&self, target: &str, cooldown: Duration) -> Result<SwapGuard, P100Error> {
+    fn try_begin(
+        &self,
+        target: &RouterCatalogItem,
+        cooldown: Duration,
+    ) -> Result<SwapGuard, P100Error> {
         let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if guard.in_flight.is_some() {
             return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
@@ -282,7 +305,7 @@ impl SwapCoordinator {
                 return Err(P100Error::Busy(rem));
             }
         }
-        guard.in_flight = Some(target.to_owned());
+        guard.in_flight = Some(CatalogModel::unloaded(target, true));
         Ok(SwapGuard {
             state: Arc::clone(&self.state),
             record_cooldown: false,
@@ -312,6 +335,20 @@ struct RouterBackend {
 impl RouterBackend {
     fn is_explicitly_excluded(&self, id: &str) -> bool {
         self.excluded_models.iter().any(|model| model == id)
+    }
+
+    // Callers hold a probe read guard through any subsequent worker queries.
+    // If a swap finished during discovery, the reply can still name a worker
+    // that has just been unloaded. Read metadata once more before probing.
+    // No new swap can pass its write barrier while this guard is held.
+    async fn inspect_for_probe(&self) -> (RouterInspection, Option<CatalogModel>) {
+        let was_loading = self.swap.is_in_flight();
+        let snapshot = self.inspect().await;
+        let target = self.swap.in_flight_model();
+        if was_loading && target.is_none() {
+            return (self.inspect().await, self.swap.in_flight_model());
+        }
+        (snapshot, target)
     }
 
     async fn inspect(&self) -> RouterInspection {
@@ -819,32 +856,40 @@ impl P100 {
         router: &RouterBackend,
         before: usize,
     ) -> StatusSnapshot {
-        let swap_in_flight = router.swap.in_flight_model();
+        let _probe = router.swap.probes.read().await;
+        let (inspection, target) = router.inspect_for_probe().await;
+        let swap_in_flight = target.as_ref().map(|item| item.id.clone());
         let cooldown_rem = router.swap.cooldown_remaining_secs(router.swap_cooldown);
-        let snap = match router.inspect().await {
-            RouterInspection::Offline => {
-                return StatusSnapshot {
-                    capacity: Capacity::closed(CapacityState::Offline, String::new()),
-                    models: Vec::new(),
-                    swap_policy: router.swap_policy,
-                    swap_cooldown_remaining_secs: cooldown_rem,
-                    loading_model: swap_in_flight,
-                };
-            }
-            RouterInspection::Unknown => {
-                return StatusSnapshot {
-                    capacity: Capacity::closed(CapacityState::Unknown, String::new()),
-                    models: Vec::new(),
-                    swap_policy: router.swap_policy,
-                    swap_cooldown_remaining_secs: cooldown_rem,
-                    loading_model: swap_in_flight,
-                };
-            }
-            RouterInspection::Ready(snap) => snap,
+        let RouterInspection::Ready(snap) = inspection else {
+            // Discovery can disappear during a swap. Keep only the already
+            // admitted target, without advertising any available capacity.
+            let state = if target.is_some() {
+                CapacityState::Busy
+            } else if matches!(inspection, RouterInspection::Offline) {
+                CapacityState::Offline
+            } else {
+                CapacityState::Unknown
+            };
+            return StatusSnapshot {
+                capacity: Capacity::closed(state, String::new()),
+                models: target.into_iter().collect(),
+                swap_policy: router.swap_policy,
+                swap_cooldown_remaining_secs: cooldown_rem,
+                loading_model: swap_in_flight,
+            };
         };
 
         let mut probed: Vec<(String, Capacity, bool)> = Vec::new();
         for model in &snap.ready_eligible {
+            if let Some(target) = &swap_in_flight {
+                // The router can still report the previous worker, or already
+                // report the target ready before the initiating chat has headers.
+                if model != target {
+                    let busy = Capacity::closed(CapacityState::Busy, model.clone());
+                    probed.push((model.clone(), busy, true));
+                }
+                continue;
+            }
             let (cap, identified) = router.probe_loaded_worker(model).await;
             probed.push((model.clone(), cap, identified));
         }
@@ -856,10 +901,7 @@ impl P100 {
                 .find(|(id, _, _)| id == active)
                 .map(|(_, cap, _)| {
                     let mut cap = cap.clone();
-                    if (swap_in_flight.is_some()
-                        && matches!(cap.state, CapacityState::Available | CapacityState::Busy))
-                        || (cap.state == CapacityState::Available && used >= cap.limit(before))
-                    {
+                    if cap.state == CapacityState::Available && used >= cap.limit(before) {
                         cap.state = CapacityState::Busy;
                     }
                     cap
@@ -881,11 +923,7 @@ impl P100 {
                 };
                 let (state, idle_slots) = match cap.state {
                     CapacityState::Available | CapacityState::Busy => {
-                        let idle = if swap_in_flight.is_some() {
-                            0
-                        } else {
-                            cap.limit(before).saturating_sub(used)
-                        };
+                        let idle = cap.limit(before).saturating_sub(used);
                         let state = if idle == 0 {
                             CatalogModelState::Busy
                         } else {
@@ -906,18 +944,13 @@ impl P100 {
             } else {
                 let loading = swap_in_flight.as_deref() == Some(item.id.as_str())
                     || snap.starting_eligible.contains(&item.id);
-                models.push(CatalogModel {
-                    id: item.id.clone(),
-                    loaded: false,
-                    state: if loading {
-                        CatalogModelState::Loading
-                    } else {
-                        CatalogModelState::Unloaded
-                    },
-                    slots: item.configured_slots.map(|slots| slots.min(MAX_STREAMS)),
-                    idle_slots: None,
-                });
+                models.push(CatalogModel::unloaded(item, loading));
             }
+        }
+        if let Some(target) = target
+            && !models.iter().any(|item| item.id == target.id)
+        {
+            models.push(target);
         }
         // Order: active loaded model first, then other loaded models, then unloaded in router order.
         let active_id = match &snap.active_selection {
@@ -995,8 +1028,17 @@ impl P100 {
         {
             return Err(P100Error::ModelNotAvailable);
         }
+        // An accepted target remains known during a temporary gap in the catalog.
+        if let Some(target) = router.swap.in_flight_model()
+            && requested.is_none_or(|id| Some(id) == router.alias.as_deref() || id == target.id)
+        {
+            return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
+        }
         let Some(req) = requested.filter(|req| router.alias.as_deref() != Some(*req)) else {
             let snapshot = self.status_snapshot().await;
+            if snapshot.loading_model.is_some() {
+                return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
+            }
             return match snapshot.capacity.state {
                 CapacityState::Available => Ok(snapshot.capacity.model),
                 CapacityState::Busy => Err(P100Error::Busy(
@@ -1009,21 +1051,32 @@ impl P100 {
             };
         };
 
+        if !is_model_eligible(req, &router.allowed_models, &router.excluded_models) {
+            return Err(P100Error::ModelNotAvailable);
+        }
+        let _probe = router.swap.probes.read().await;
         let before = self.active.load(Ordering::SeqCst);
-        let snap = match router.inspect().await {
+        let (inspection, loading) = router.inspect_for_probe().await;
+        if loading.as_ref().is_some_and(|target| target.id == req) {
+            return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
+        }
+        let snap = match inspection {
+            RouterInspection::Ready(snap) => snap,
+            _ if loading.is_some() || router.swap.is_in_flight() => {
+                return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
+            }
             RouterInspection::Offline => return Err(P100Error::Offline),
             RouterInspection::Unknown => return Err(P100Error::Unknown),
-            RouterInspection::Ready(snap) => snap,
         };
         if snap.disallowed_models.contains(req)
             || !snap.eligible_models.iter().any(|item| item.id == req)
         {
             return Err(P100Error::ModelNotAvailable);
         }
+        if loading.is_some() || router.swap.is_in_flight() {
+            return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
+        }
         if snap.ready_eligible.iter().any(|model| model == req) {
-            if router.swap.is_in_flight() {
-                return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
-            }
             let (mut cap, _) = router.probe_loaded_worker(req).await;
             if cap.state == CapacityState::Available
                 && self.active.load(Ordering::SeqCst) >= cap.limit(before)
@@ -1197,6 +1250,7 @@ impl P100 {
         {
             return Err(P100Error::ModelNotAvailable);
         }
+        let probe = router.swap.probes.read().await;
         if router.swap.is_in_flight() {
             return Err(P100Error::Busy(SWAP_IN_FLIGHT_RETRY_SECS));
         }
@@ -1213,9 +1267,9 @@ impl P100 {
             if snap.disallowed_models.contains(req) {
                 return Err(P100Error::ModelNotAvailable);
             }
-            let is_explicit_catalog = router.alias.as_deref() != Some(req)
-                && snap.eligible_models.iter().any(|item| item.id == req);
-            if is_explicit_catalog {
+            if router.alias.as_deref() != Some(req)
+                && let Some(target) = snap.eligible_models.iter().find(|item| item.id == req)
+            {
                 if snap.ready_eligible.iter().any(|model| model == req) {
                     return self.admit_loaded_router_model(router, req, before).await;
                 }
@@ -1226,8 +1280,12 @@ impl P100 {
                 if self.active.load(Ordering::SeqCst) > 0 {
                     return Err(P100Error::Busy(DEFAULT_BUSY_RETRY_SECS));
                 }
-                let mut swap_guard = router.swap.try_begin(req, router.swap_cooldown)?;
+                let mut swap_guard = router.swap.try_begin(target, router.swap_cooldown)?;
                 let admission = self.reserve_exclusive()?;
+                // New readers now see the swap. Let any reader using an older
+                // /running snapshot finish before a worker can be unloaded.
+                drop(probe);
+                drop(router.swap.probes.write().await);
                 router
                     .ensure_running_workers_idle(&snap.running_entries)
                     .await?;
