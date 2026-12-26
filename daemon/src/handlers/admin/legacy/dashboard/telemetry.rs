@@ -5,27 +5,6 @@ use crate::handlers::admin::helpers::humanize_bytes;
 use crate::handlers::admin::legacy::user_sections::VpnSparklineWindow;
 use crate::http_util::path_segment_encode;
 
-pub(in crate::handlers::admin::legacy) fn humanize_age(
-    d: chrono::Duration,
-    lang: crate::i18n::Locale,
-) -> String {
-    use crate::i18n::tr;
-    let secs = d.num_seconds();
-    if secs < 60 {
-        return tr(lang, "just now", "только что").to_string();
-    }
-    let mins = secs / 60;
-    if mins < 60 {
-        return format!("{}{}", mins, tr(lang, "m ago", "м назад"));
-    }
-    let hours = mins / 60;
-    if hours < 24 {
-        return format!("{}{}", hours, tr(lang, "h ago", "ч назад"));
-    }
-    let days = hours / 24;
-    format!("{}{}", days, tr(lang, "d ago", "д назад"))
-}
-
 pub(in crate::handlers::admin::legacy) fn dashboard_heavy_users(
     rows: &[vpnctl_inventory::HeavyUser],
     window: VpnSparklineWindow,

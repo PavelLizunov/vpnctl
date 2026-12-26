@@ -2,30 +2,14 @@ use crate::handlers::admin::icons::{icon, status};
 use maud::{Markup, html};
 use std::collections::{HashMap, HashSet};
 
-use super::telemetry::humanize_age;
 use crate::handlers::admin::helpers::{
-    ServerNames, fleet_majority_version, format_msk_iso, humanize_bytes, kernel_observations_of,
-    kernel_versions_inline, operator_server_identity, ordered_kernel_ids, sing_box_version_of,
+    ServerNames, fleet_majority_version, format_msk_iso, humanize_age, humanize_bytes,
+    kernel_observations_of, kernel_versions_inline, operator_server_identity, ordered_kernel_ids,
+    parse_version_tuple, pct_color, pct_disk, pct_mem, sing_box_version_of,
 };
 use crate::http_util::path_segment_encode;
 
 const PROBE_STALE_SECONDS: i64 = 20 * 60;
-
-fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.split('.');
-    let numeric_prefix = |s: &str| -> Option<u64> {
-        let n: String = s.chars().take_while(char::is_ascii_digit).collect();
-        (!n.is_empty()).then_some(n)?.parse().ok()
-    };
-    let major = numeric_prefix(parts.next()?)?;
-    let minor = parts.next().and_then(numeric_prefix).unwrap_or(0);
-    let patch = parts.next().and_then(numeric_prefix).unwrap_or(0);
-    Some((major, minor, patch))
-}
 
 fn kernel_version_is_current(
     observed: &str,
@@ -379,23 +363,6 @@ pub(in crate::handlers::admin::legacy) fn dashboard_fleet_table(
     }
 }
 
-fn pct_disk(h: &vpnctl_inventory::NodeHealthRow) -> Option<u8> {
-    let (used, total) = (h.disk_used_mib?, h.disk_total_mib?);
-    if total == 0 {
-        return None;
-    }
-    Some(((used.saturating_mul(100)) / total).min(100) as u8)
-}
-
-fn pct_mem(h: &vpnctl_inventory::NodeHealthRow) -> Option<u8> {
-    let (avail, total) = (h.mem_available_mib?, h.mem_total_mib?);
-    if total == 0 {
-        return None;
-    }
-    let free_pct = ((avail.saturating_mul(100)) / total).min(100) as u8;
-    Some(100u8.saturating_sub(free_pct))
-}
-
 pub(in crate::handlers::admin::legacy) fn dashboard_health_feed(
     alerts: &[vpnctl_inventory::AdminAlert],
     unacked_total: u64,
@@ -654,15 +621,6 @@ pub(in crate::handlers::admin::legacy) fn server_detail_assurance_section(
                 }
             }
         }
-    }
-}
-
-pub(in crate::handlers::admin::legacy) fn pct_color(pct: Option<u8>) -> &'static str {
-    match pct {
-        Some(p) if p >= 99 => "#2e7d32",
-        Some(p) if p >= 95 => "#e6a23c",
-        Some(_) => "#c62828",
-        None => "var(--mute)",
     }
 }
 

@@ -1,8 +1,8 @@
 use crate::handlers::admin::icons::{icon, status};
 use maud::{Markup, html};
 
-use crate::handlers::admin::helpers::{format_msk_iso, humanize_bytes};
-use crate::handlers::admin::legacy::dashboard::{pct_color, pct_label, sparkline_svg_scaled};
+use crate::handlers::admin::helpers::{format_msk_iso, humanize_bytes, pct_color};
+use crate::handlers::admin::legacy::dashboard::{pct_label, sparkline_svg_scaled};
 
 pub(crate) fn server_detail_uptime_section(
     u24h: Option<&vpnctl_inventory::UptimeStat>,
