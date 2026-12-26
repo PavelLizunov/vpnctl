@@ -13,8 +13,8 @@ use crate::handlers::admin::helpers::{
     internal_error, render_page, theme_accent_lang, user_not_found,
 };
 use crate::handlers::admin::legacy::{
-    app_config_url, collect_amnezia_links, collect_awg_links, collect_share_links, detail_tabs,
-    mihomo_sub_url, public_base, sub_url, user_online_badge,
+    app_config_url, collect_share_links, detail_tabs, mihomo_sub_url, public_base, sub_url,
+    user_online_badge,
 };
 use crate::http_util::path_segment_encode;
 
@@ -183,7 +183,7 @@ pub(crate) async fn user_detail_render(
         Default::default()
     };
 
-    let share_links = if tab == UserTab::Delivery {
+    let links = if tab == UserTab::Delivery {
         collect_share_links(
             &state,
             &user,
@@ -192,38 +192,13 @@ pub(crate) async fn user_detail_render(
             &peers_per_server,
         )
         .await
-    } else {
-        Default::default()
-    };
-
-    let amnezia_links = if tab == UserTab::Delivery {
-        collect_amnezia_links(
-            &state,
-            &user,
-            &direct_link_servers,
-            &secrets_per_server,
-            &peers_per_server,
-        )
-        .await
-    } else {
-        Default::default()
-    };
-
-    let awg_links = if tab == UserTab::Delivery {
-        collect_awg_links(
-            &state,
-            &user,
-            &direct_link_servers,
-            &secrets_per_server,
-            &peers_per_server,
-        )
-        .await
+        .map_err(|error| internal_error(error.into()))?
     } else {
         Default::default()
     };
 
     let mut amnezia_files = Vec::new();
-    if tab == UserTab::Delivery {
+    if tab == UserTab::Delivery && !user.disabled {
         for server in &servers {
             let (Some(secrets), Some(peers)) = (
                 secrets_per_server.get(&server.id),
@@ -231,9 +206,12 @@ pub(crate) async fn user_detail_render(
             ) else {
                 continue;
             };
+            let Some(peer) = peers.iter().find(|p| p.id == user.id) else {
+                continue;
+            };
             for version in [2, 3] {
                 if crate::handlers::admin::user_actions::amnezia_conf_available(
-                    &state, &user, server, peers, version,
+                    &state, peer, server, version,
                 )
                 .await
                 .map_err(|_| {
@@ -243,11 +221,11 @@ pub(crate) async fn user_detail_render(
                 })? {
                     let ctx = vpnctl_core::RenderCtx::with_peers(server, secrets, peers);
                     let ready =
-                        crate::handlers::admin::user_actions::amnezia_user_keypair_valid(&user)
+                        crate::handlers::admin::user_actions::amnezia_user_keypair_valid(peer)
                             && crate::handlers::admin::user_actions::amnezia_server_keypair_valid(
                                 version, secrets,
                             )
-                            && vpnctl_protocols::render_amnezia_conf(version, &ctx, &user).is_ok();
+                            && vpnctl_protocols::render_amnezia_conf(version, &ctx, peer).is_ok();
                     amnezia_files.push((server.id.clone(), version, ready));
                 }
             }
@@ -314,13 +292,15 @@ pub(crate) async fn user_detail_render(
     // Chain-only targets stay available in their own card below, but must not
     // make the primary `/sub/<token>` recommendation look non-empty.
     let has_renderable_applied_grants = tab == UserTab::Delivery
-        && (share_links
+        && (links
+            .protocols
             .iter()
             .any(|(sid, _, _)| renderable_on_applied(sid))
-            || amnezia_links
+            || links
+                .amnezia
                 .iter()
                 .any(|(sid, _)| renderable_on_applied(sid))
-            || awg_links.iter().any(|(sid, _)| renderable_on_applied(sid))
+            || links.awg.iter().any(|(sid, _)| renderable_on_applied(sid))
             || amnezia_files
                 .iter()
                 .any(|(sid, _, ready)| *ready && renderable_on_applied(sid)));
@@ -632,10 +612,10 @@ pub(crate) async fn user_detail_render(
                 mihomo_sub_url_str.as_deref(),
                 &chain_route_summary,
                 chain_sub_url_str.as_deref(),
-                &amnezia_links,
-                &awg_links,
+                &links.amnezia,
+                &links.awg,
                 &amnezia_files,
-                &share_links,
+                &links.protocols,
                 &wg_capable_granted,
                 &wg_capable_inventory,
                 &names,

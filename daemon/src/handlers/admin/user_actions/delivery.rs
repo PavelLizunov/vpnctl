@@ -40,11 +40,11 @@ pub(crate) async fn user_wireguard_conf_download(
         Ok(p) => p,
         Err(e) => return internal_error(anyhow::Error::new(e)),
     };
-    if !peers.iter().any(|p| p.id == uid) {
+    let Some(user) = peers.iter().find(|p| p.id == uid) else {
         return not_found(&format!(
             "user '{user_id_str}' is not granted on server '{server_id_str}'"
         ));
-    }
+    };
     let available: Result<bool, vpnctl_inventory::SqliteInventoryError> = async {
         Ok(
             state.inv.get_server_role(&sid).await? == vpnctl_inventory::ServerRole::VpnExit
@@ -52,7 +52,7 @@ pub(crate) async fn user_wireguard_conf_download(
                 && state.inv.client_detour_via(&sid).await?.is_none()
                 && state
                     .inv
-                    .visible_protocols_for_subscription(&uid, &sid)
+                    .visible_protocols_for_granted_peer(user, &sid)
                     .await?
                     .contains(&vpnctl_core::ProtocolId("wireguard".into())),
         )
@@ -85,7 +85,7 @@ pub(crate) async fn user_wireguard_conf_download(
     };
     let ctx =
         vpnctl_core::RenderCtx::with_peers(&server, &secrets, &peers).with_wg_octets(wg_octets);
-    let conf = match vpnctl_protocols::render_client_conf_public(&ctx, &user) {
+    let conf = match vpnctl_protocols::render_client_conf_public(&ctx, user) {
         Ok(c) => c,
         Err(e) => return internal_error(anyhow::anyhow!(e)),
     };
@@ -110,7 +110,6 @@ pub(crate) async fn amnezia_conf_available(
     state: &AppState,
     user: &vpnctl_core::User,
     server: &vpnctl_core::Server,
-    peers: &[vpnctl_core::User],
     version: u8,
 ) -> Result<bool, vpnctl_inventory::SqliteInventoryError> {
     let protocol = match version {
@@ -119,9 +118,6 @@ pub(crate) async fn amnezia_conf_available(
         _ => return Ok(false),
     };
     if user.disabled
-        || !peers
-            .iter()
-            .any(|peer| peer.id == user.id && !peer.disabled)
         || !server.enabled_protocols.contains(&protocol)
         || state.registry.protocol(&protocol).is_none()
         || !server.kernels.iter().any(|id| {
@@ -142,7 +138,7 @@ pub(crate) async fn amnezia_conf_available(
     }
     Ok(state
         .inv
-        .visible_protocols_for_subscription(&user.id, &server.id)
+        .visible_protocols_for_granted_peer(user, &server.id)
         .await?
         .contains(&protocol))
 }
@@ -202,12 +198,6 @@ pub(crate) async fn user_amneziawg_conf_download(
     };
     let uid = vpnctl_core::UserId(user_id);
     let sid = vpnctl_core::ServerId(server_id);
-    let user = state
-        .inv
-        .get_user(&uid)
-        .await
-        .map_err(database_error)?
-        .ok_or_else(unavailable)?;
     let server = state
         .inv
         .get_server(&sid)
@@ -219,13 +209,14 @@ pub(crate) async fn user_amneziawg_conf_download(
         .users_for_server(&sid)
         .await
         .map_err(database_error)?;
-    if !amnezia_conf_available(&state, &user, &server, &peers, version)
+    let user = peers.iter().find(|p| p.id == uid).ok_or_else(unavailable)?;
+    if !amnezia_conf_available(&state, user, &server, version)
         .await
         .map_err(database_error)?
     {
         return Err(unavailable());
     }
-    if !amnezia_user_keypair_valid(&user) {
+    if !amnezia_user_keypair_valid(user) {
         return Err(amnezia_download_error(
             StatusCode::CONFLICT,
             "A ready AmneziaWG file needs a matching user keypair. Open Delivery and explicitly Generate or Rotate the WireGuard keypair, then deploy the updated configuration.",
@@ -243,7 +234,7 @@ pub(crate) async fn user_amneziawg_conf_download(
             "A ready AmneziaWG file needs a matching server keypair. Review the server's Settings before deploying; downloading does not repair keys.",
         ));
     }
-    let conf = vpnctl_protocols::render_amnezia_conf(version, &ctx, &user).map_err(|_| {
+    let conf = vpnctl_protocols::render_amnezia_conf(version, &ctx, user).map_err(|_| {
         amnezia_download_error(
             StatusCode::CONFLICT,
             "The AmneziaWG file is not ready. Review keys in user Delivery and server Settings, then deploy the server. Downloading does not generate or repair keys.",
