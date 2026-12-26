@@ -112,6 +112,19 @@ async fn run_round(
             return;
         }
     };
+    // An empty fallback would count server hops as client IPs. Keep the
+    // previous observations intact, but let the skipped round break the streak.
+    let known_server_addrs = match inv.known_server_ips().await {
+        Ok(addrs) => Arc::new(addrs),
+        Err(error) => {
+            tracing::warn!(
+                target = "vpnctld::poller",
+                %error,
+                "server address lookup failed; skipping tick"
+            );
+            return;
+        }
+    };
     let alive: HashSet<ServerId> = servers
         .iter()
         .filter(|server| server.kernels.iter().any(|k| k.0 == "sing-box"))
@@ -119,7 +132,6 @@ async fn run_round(
         .collect();
     supervisor.retain_servers(&alive, snapshot_cache);
 
-    let known_server_addrs = Arc::new(inv.known_server_ips().await.unwrap_or_default());
     if supervisor.address_refresh.is_empty() {
         let inv = inv.clone();
         supervisor.address_refresh.spawn(async move {
@@ -882,6 +894,46 @@ mod tests {
             jump_via: None,
             usage_coefficient: 1.0,
         }
+    }
+
+    #[tokio::test]
+    async fn address_lookup_failure_skips_poll_and_cache_pruning_until_next_round() {
+        let (dir, inv) = inventory_with_server().await;
+        let cache = SnapshotCache::new();
+        let previous = ServerId("previous".into());
+        cache.store(previous.clone(), snapshot(vec![]));
+        let mut supervisor = Supervisor::new(Arc::new(|id, round, _, addrs| {
+            Box::pin(async move {
+                assert_eq!(id.0, "de");
+                assert_eq!(round, 2);
+                assert!(addrs.contains(&"203.0.113.20".parse::<IpAddr>().unwrap()));
+            })
+        }));
+        supervisor.tracked.insert(previous.clone());
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+        )
+        .await
+        .unwrap();
+        sqlx::query("ALTER TABLE server_resolved_addresses RENAME TO unavailable_addresses")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(inv.list_fleet_servers().await.unwrap().len(), 1);
+        assert!(inv.known_server_ips().await.is_err());
+
+        run_round(&inv, &cache, &mut supervisor).await;
+        assert!(supervisor.tasks.is_empty());
+        assert!(supervisor.address_refresh.is_empty());
+        assert!(cache.get(&previous).is_some());
+
+        sqlx::query("ALTER TABLE unavailable_addresses RENAME TO server_resolved_addresses")
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_round(&inv, &cache, &mut supervisor).await;
+        supervisor.tasks.join_next().await.unwrap().unwrap();
+        assert!(cache.get(&previous).is_none());
     }
 
     #[tokio::test]
