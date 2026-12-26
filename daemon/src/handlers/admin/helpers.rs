@@ -253,13 +253,11 @@ pub(crate) fn shell(
     }
 }
 
-const PRELOADED_FONTS: [&str; 6] = [
+const PRELOADED_FONTS: [&str; 4] = [
     "ibm-plex-sans-400-normal-cyrillic",
     "ibm-plex-sans-400-normal-latin",
     "ibm-plex-mono-400-normal-cyrillic",
     "ibm-plex-mono-400-normal-latin",
-    "newsreader-300-600-normal-latin",
-    "newsreader-300-600-italic-latin",
 ];
 
 const VERSIONED_ASSET: &str = "private, max-age=31536000, immutable";
