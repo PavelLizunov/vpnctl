@@ -733,6 +733,12 @@ fn run_child_with_timeout_outcome(
     use std::os::unix::process::CommandExt;
 
     let deadline = Instant::now() + timeout;
+    // Killing the local process group says nothing about a dispatched command.
+    // Direct key discovery and fingerprinting never dispatch one.
+    let stopped = match cmd.get_program().to_str() {
+        Some("ssh-keyscan" | "ssh-keygen") => "The local SSH helper stopped.",
+        _ => "The local SSH process stopped. The remote command may still be running.",
+    };
 
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
@@ -786,7 +792,9 @@ fn run_child_with_timeout_outcome(
             if let Some(w) = in_writer {
                 let _ = w.join();
             }
-            return Err(ExecutionFailure::uncertain(output_limit_error(label)));
+            return Err(ExecutionFailure::uncertain(output_limit_error(
+                label, stopped,
+            )));
         }
         if Instant::now() >= deadline {
             kill_and_reap(&mut child);
@@ -796,7 +804,7 @@ fn run_child_with_timeout_outcome(
                 let _ = w.join();
             }
             return Err(ExecutionFailure::uncertain(CoreError::Transport(format!(
-                "ssh {label} timed out after {timeout:?} (remote command killed)"
+                "ssh {label} timed out after {timeout:?}. {stopped}"
             ))));
         }
 
@@ -861,7 +869,9 @@ fn run_child_with_timeout_outcome(
         if let Some(w) = in_writer {
             let _ = w.join();
         }
-        return Err(ExecutionFailure::uncertain(output_limit_error(label)));
+        return Err(ExecutionFailure::uncertain(output_limit_error(
+            label, stopped,
+        )));
     }
 
     if let Some(w) = in_writer {
@@ -922,9 +932,9 @@ fn read_capped(pipe: Option<impl std::io::Read>, limit: usize, exceeded: &Atomic
     buf
 }
 
-fn output_limit_error(label: &str) -> CoreError {
+fn output_limit_error(label: &str, stopped: &str) -> CoreError {
     CoreError::Transport(format!(
-        "ssh {label} output limit exceeded (stdout: {} bytes, stderr: {} bytes; remote command killed)",
+        "ssh {label} output limit exceeded (stdout: {} bytes, stderr: {} bytes). {stopped}",
         crate::MAX_STDOUT_BYTES,
         crate::MAX_STDERR_BYTES,
     ))
@@ -1229,10 +1239,14 @@ mod tests {
                 "output-limit-test",
             ])
             .arg(&pid_path);
-            let error = run_child_with_timeout(cmd, None, Duration::from_secs(10), "test")
-                .unwrap_err()
-                .to_string();
+            let failure =
+                run_child_with_timeout_outcome(cmd, None, Duration::from_secs(10), "test")
+                    .unwrap_err();
+            assert_eq!(failure.outcome, DispatchOutcome::Uncertain);
+            let error = failure.error.to_string();
             assert!(error.contains("output limit exceeded"), "{stream}: {error}");
+            assert!(error.contains("local SSH process stopped"));
+            assert!(error.contains("remote command may still be running"));
             assert!(error.len() < 256);
             let pid = std::fs::read_to_string(pid_path).unwrap();
             assert!(
@@ -1291,15 +1305,21 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failure.outcome, DispatchOutcome::Rejected);
-        for (script, timeout) in [
-            ("exec /bin/sleep 1", Duration::from_millis(20)),
-            ("kill -TERM $$", Duration::from_secs(5)),
+        for (script, timeout, timed_out) in [
+            ("exec /bin/sleep 1", Duration::from_millis(20), true),
+            ("kill -TERM $$", Duration::from_secs(5), false),
         ] {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", script]);
             let failure =
                 run_child_with_timeout_outcome(cmd, None, timeout, "fixture").unwrap_err();
             assert_eq!(failure.outcome, DispatchOutcome::Uncertain);
+            if timed_out {
+                let error = failure.error.to_string();
+                assert!(error.contains("timed out after"));
+                assert!(error.contains("local SSH process stopped"));
+                assert!(error.contains("remote command may still be running"));
+            }
         }
     }
 

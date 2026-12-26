@@ -259,6 +259,100 @@ impl RusshTransport {
     pub async fn observed_host_fingerprint(&self) -> Option<String> {
         self.observed_fingerprint.lock().await.clone()
     }
+
+    async fn exec_text(&self, wire_cmd: &str) -> Result<String> {
+        let session = self.handle.lock().await;
+        timeout(self.op_timeout, async {
+            let stdout = run_channel(&session, wire_cmd, ChannelOperation::Exec).await?;
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
+        })
+        .await
+        .map_err(|_| channel_timeout("exec"))?
+    }
+}
+
+// Command lines and paths can contain credentials. A local timeout
+// cannot establish whether the remote side started or stopped the command.
+fn channel_timeout(operation: &str) -> CoreError {
+    CoreError::Transport(format!(
+        "{operation} timed out. The remote command may still be running."
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum ChannelOperation<'a> {
+    Exec,
+    Read,
+    Upload(&'a [u8]),
+}
+
+async fn run_channel(
+    session: &client::Handle<VerifyHandler>,
+    command: &str,
+    operation: ChannelOperation<'_>,
+) -> Result<Vec<u8>> {
+    let (label, exec_label) = match operation {
+        ChannelOperation::Exec => ("exec", "exec"),
+        ChannelOperation::Read => ("read", "exec cat"),
+        ChannelOperation::Upload(_) => ("upload", "exec tee"),
+    };
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .map_err(|e| CoreError::Transport(format!("open session: {e}")))?;
+    channel
+        .exec(true, command.as_bytes())
+        .await
+        .map_err(|e| CoreError::Transport(format!("{exec_label}: {e}")))?;
+
+    if let ChannelOperation::Upload(content) = operation {
+        channel
+            .data(content)
+            .await
+            .map_err(|e| CoreError::Transport(format!("send data: {e}")))?;
+        channel
+            .eof()
+            .await
+            .map_err(|e| CoreError::Transport(format!("eof: {e}")))?;
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit = None;
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { ref data } if !matches!(operation, ChannelOperation::Upload(_)) => {
+                append_output(
+                    &channel,
+                    &mut stdout,
+                    data,
+                    crate::MAX_STDOUT_BYTES,
+                    "stdout",
+                )
+                .await?;
+            }
+            ChannelMsg::ExtendedData { ref data, ext: 1 } => {
+                append_output(
+                    &channel,
+                    &mut stderr,
+                    data,
+                    crate::MAX_STDERR_BYTES,
+                    "stderr",
+                )
+                .await?;
+            }
+            ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
+            _ => {}
+        }
+    }
+    match exit {
+        Some(0) => Ok(stdout),
+        Some(code) => Err(CoreError::Transport(format!(
+            "{label} exit={code}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ))),
+        None => Err(CoreError::Transport(format!("{label}: no exit status"))),
+    }
 }
 
 #[async_trait]
@@ -268,115 +362,11 @@ impl SshTransport for RusshTransport {
     }
 
     async fn exec(&self, cmd: &str) -> Result<String> {
-        let session = self.handle.lock().await;
-        let cmd_owned = self.privileged_command(cmd);
-        timeout(self.op_timeout, async move {
-            let mut channel = session
-                .channel_open_session()
-                .await
-                .map_err(|e| CoreError::Transport(format!("open session: {e}")))?;
-
-            channel
-                .exec(true, cmd_owned.as_bytes())
-                .await
-                .map_err(|e| CoreError::Transport(format!("exec: {e}")))?;
-
-            let mut stdout: Vec<u8> = Vec::new();
-            let mut stderr: Vec<u8> = Vec::new();
-            let mut exit: Option<u32> = None;
-
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { ref data } => {
-                        append_output(
-                            &channel,
-                            &mut stdout,
-                            data,
-                            crate::MAX_STDOUT_BYTES,
-                            "stdout",
-                        )
-                        .await?;
-                    }
-                    ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                        append_output(
-                            &channel,
-                            &mut stderr,
-                            data,
-                            crate::MAX_STDERR_BYTES,
-                            "stderr",
-                        )
-                        .await?;
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
-                    _ => {}
-                }
-            }
-
-            match exit {
-                Some(0) => Ok(String::from_utf8_lossy(&stdout).into_owned()),
-                Some(code) => Err(CoreError::Transport(format!(
-                    "exec exit={code}: {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                ))),
-                None => Err(CoreError::Transport("exec: no exit status".into())),
-            }
-        })
-        .await
-        .map_err(|_| CoreError::Transport(format!("exec timed out: {cmd}")))?
+        self.exec_text(&self.privileged_command(cmd)).await
     }
 
     async fn exec_unprivileged(&self, cmd: &str) -> Result<String> {
-        let session = self.handle.lock().await;
-        let cmd_owned = cmd.to_string();
-        timeout(self.op_timeout, async move {
-            let mut channel = session
-                .channel_open_session()
-                .await
-                .map_err(|e| CoreError::Transport(format!("open session: {e}")))?;
-            channel
-                .exec(true, cmd_owned.as_bytes())
-                .await
-                .map_err(|e| CoreError::Transport(format!("exec: {e}")))?;
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let mut exit = None;
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { ref data } => {
-                        append_output(
-                            &channel,
-                            &mut stdout,
-                            data,
-                            crate::MAX_STDOUT_BYTES,
-                            "stdout",
-                        )
-                        .await?;
-                    }
-                    ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                        append_output(
-                            &channel,
-                            &mut stderr,
-                            data,
-                            crate::MAX_STDERR_BYTES,
-                            "stderr",
-                        )
-                        .await?;
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
-                    _ => {}
-                }
-            }
-            match exit {
-                Some(0) => Ok(String::from_utf8_lossy(&stdout).into_owned()),
-                Some(code) => Err(CoreError::Transport(format!(
-                    "exec exit={code}: {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                ))),
-                None => Err(CoreError::Transport("exec: no exit status".into())),
-            }
-        })
-        .await
-        .map_err(|_| CoreError::Transport(format!("exec timed out: {cmd}")))?
+        self.exec_text(cmd).await
     }
 
     async fn upload(&self, path: &str, content: &[u8]) -> Result<()> {
@@ -384,57 +374,13 @@ impl SshTransport for RusshTransport {
         let quoted = shell_quote(path);
         let raw_cmd = format!("tee {quoted} >/dev/null");
         let cmd = self.privileged_command(&raw_cmd);
-        let payload = content.to_vec();
-
-        timeout(self.op_timeout, async move {
-            let mut channel = session
-                .channel_open_session()
-                .await
-                .map_err(|e| CoreError::Transport(format!("open session: {e}")))?;
-
-            channel
-                .exec(true, cmd.as_bytes())
-                .await
-                .map_err(|e| CoreError::Transport(format!("exec tee: {e}")))?;
-            channel
-                .data(&payload[..])
-                .await
-                .map_err(|e| CoreError::Transport(format!("send data: {e}")))?;
-            channel
-                .eof()
-                .await
-                .map_err(|e| CoreError::Transport(format!("eof: {e}")))?;
-
-            let mut exit: Option<u32> = None;
-            let mut stderr: Vec<u8> = Vec::new();
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                        append_output(
-                            &channel,
-                            &mut stderr,
-                            data,
-                            crate::MAX_STDERR_BYTES,
-                            "stderr",
-                        )
-                        .await?;
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
-                    _ => {}
-                }
-            }
-
-            match exit {
-                Some(0) => Ok(()),
-                Some(code) => Err(CoreError::Transport(format!(
-                    "upload exit={code}: {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                ))),
-                None => Err(CoreError::Transport("upload: no exit status".into())),
-            }
-        })
+        timeout(
+            self.op_timeout,
+            run_channel(&session, &cmd, ChannelOperation::Upload(content)),
+        )
         .await
-        .map_err(|_| CoreError::Transport(format!("upload timed out: {path}")))?
+        .map_err(|_| channel_timeout("upload"))??;
+        Ok(())
     }
 
     async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
@@ -442,54 +388,12 @@ impl SshTransport for RusshTransport {
         let quoted = shell_quote(path);
         let raw_cmd = format!("cat {quoted}");
         let cmd = self.privileged_command(&raw_cmd);
-
-        timeout(self.op_timeout, async move {
-            let mut channel = session
-                .channel_open_session()
-                .await
-                .map_err(|e| CoreError::Transport(format!("open session: {e}")))?;
-
-            channel
-                .exec(true, cmd.as_bytes())
-                .await
-                .map_err(|e| CoreError::Transport(format!("exec cat: {e}")))?;
-
-            let mut buf: Vec<u8> = Vec::new();
-            let mut stderr: Vec<u8> = Vec::new();
-            let mut exit: Option<u32> = None;
-
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { ref data } => {
-                        append_output(&channel, &mut buf, data, crate::MAX_STDOUT_BYTES, "stdout")
-                            .await?;
-                    }
-                    ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                        append_output(
-                            &channel,
-                            &mut stderr,
-                            data,
-                            crate::MAX_STDERR_BYTES,
-                            "stderr",
-                        )
-                        .await?;
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
-                    _ => {}
-                }
-            }
-
-            match exit {
-                Some(0) => Ok(buf),
-                Some(code) => Err(CoreError::Transport(format!(
-                    "read exit={code}: {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                ))),
-                None => Err(CoreError::Transport("read: no exit status".into())),
-            }
-        })
+        timeout(
+            self.op_timeout,
+            run_channel(&session, &cmd, ChannelOperation::Read),
+        )
         .await
-        .map_err(|_| CoreError::Transport(format!("read timed out: {path}")))?
+        .map_err(|_| channel_timeout("read"))?
     }
 }
 
