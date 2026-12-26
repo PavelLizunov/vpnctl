@@ -54,7 +54,7 @@ impl SqliteInventory {
             Some(v) => Some(serde_json::to_string(v)?),
             None => None,
         };
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO audit_log (actor, action, target, payload) VALUES (?1, ?2, ?3, ?4)",
         )
         .bind(actor)
@@ -63,6 +63,10 @@ impl SqliteInventory {
         .bind(payload_str)
         .execute(&self.pool)
         .await?;
+        // An ignored INSERT is not a durable audit (e.g. RAISE(IGNORE)).
+        if result.rows_affected() != 1 {
+            return Err(SqliteInventoryError::Invalid("audit insert skipped".into()));
+        }
         Ok(())
     }
 
