@@ -24,6 +24,21 @@ acknowledge alerts on the operator's behalf or send operational data to an LLM.
   12-hour cooldown, defer delivery. Reassess on the normal retry sweep while
   eligible. Edit a delivered warning on recovery without sending a standalone
   recovery for a quiet event.
+- Close a quality warning only after three healthy samples. If the database
+  refuses the close or its audit, roll back both and retry on the next
+  healthy sample. For a previously delivered warning, `close_quality_alert`
+  marks an edit due in the same transaction and returns the original ID.
+  Retry that edit on healthy samples for 24 hours, even after a restart.
+  `complete_quality_edit` clears only the matching receipt. Skip manual
+  acknowledgements, superseded incidents and warnings without a message.
+  A failed edit must never become a new quality notification.
+- Service and resource recoveries first edit the delivered opening message.
+  If editing fails, try a silent fallback up to three times, 30 seconds
+  apart. For quiet events, retry only the edit. For ordinary recoveries,
+  record the returned ID and use the existing 24-hour retry window after an
+  interrupted or failed delivery round. Skip superseded recoveries when
+  selecting or claiming queued retries. Delivery can repeat if the process
+  dies after Telegram accepts a request and before the local commit.
 - Verify an apparent key mismatch once more with a strictly pinned connection.
   Never adopt a key. Notify on the first unresolved mismatch, deduplicate the
   same delivered evidence per server for 24 hours, and notify on new evidence.

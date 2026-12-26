@@ -22,6 +22,7 @@ pub(crate) fn path_max_age_secs() -> u64 {
 }
 const ATTEMPTS_PER_TARGET: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const QUALITY_ALERT_KIND: &str = "server.quality.degraded";
 const QUALITY_ALERT_LOW: u8 = 60;
 const QUALITY_ALERT_RECOVER: u8 = 75;
 const QUALITY_ALERT_TICKS: u8 = 3;
@@ -30,15 +31,13 @@ const QUALITY_ALERT_TICKS: u8 = 3;
 enum QualityTransition {
     NoChange,
     Degraded,
-    StillDegraded,
-    Recovered,
+    RecoveryDue,
 }
 
 #[derive(Debug, Default)]
 struct QualityAlertState {
     low: HashMap<ServerId, u8>,
     high: HashMap<ServerId, u8>,
-    degraded: HashMap<ServerId, bool>,
 }
 
 impl QualityAlertState {
@@ -48,29 +47,25 @@ impl QualityAlertState {
             self.high.insert(server_id.clone(), 0);
             return QualityTransition::NoChange;
         };
-        let is_degraded = self.degraded.get(server_id).copied().unwrap_or(false);
         if score < QUALITY_ALERT_LOW {
             self.high.insert(server_id.clone(), 0);
             let low = self.low.entry(server_id.clone()).or_insert(0);
             *low = low.saturating_add(1);
             if *low >= QUALITY_ALERT_TICKS {
-                if is_degraded {
-                    QualityTransition::StillDegraded
-                } else {
-                    self.degraded.insert(server_id.clone(), true);
-                    QualityTransition::Degraded
-                }
+                QualityTransition::Degraded
             } else {
                 QualityTransition::NoChange
             }
         } else if score >= QUALITY_ALERT_RECOVER {
             self.low.insert(server_id.clone(), 0);
             let high = self.high.entry(server_id.clone()).or_insert(0);
-            *high = high.saturating_add(1);
-            if *high == QUALITY_ALERT_TICKS || (is_degraded && *high >= QUALITY_ALERT_TICKS) {
-                self.degraded.insert(server_id.clone(), false);
-                QualityTransition::Recovered
+            let next = high.saturating_add(1);
+            if next == QUALITY_ALERT_TICKS {
+                // Leave the last tick pending until the database confirms the
+                // close (or no open alert), including on a fresh daemon.
+                QualityTransition::RecoveryDue
             } else {
+                *high = next;
                 QualityTransition::NoChange
             }
         } else {
@@ -80,10 +75,13 @@ impl QualityAlertState {
         }
     }
 
+    fn finish_recovery(&mut self, server_id: &ServerId) {
+        self.high.insert(server_id.clone(), QUALITY_ALERT_TICKS);
+    }
+
     fn prune(&mut self, live: &std::collections::HashSet<ServerId>) {
         self.low.retain(|id, _| live.contains(id));
         self.high.retain(|id, _| live.contains(id));
-        self.degraded.retain(|id, _| live.contains(id));
     }
 }
 
@@ -337,6 +335,47 @@ fn parse_ping_output(output: &str) -> Option<IcmpResult> {
     })
 }
 
+fn quality_alert_payload(score: &ServiceQualityScore) -> serde_json::Value {
+    serde_json::json!({
+        "score": score.score,
+        "availability_pct": score.availability_pct,
+        "packet_loss_pct": score.packet_loss_pct,
+        "failed_tcp_connection_pct": score.packet_loss_pct,
+        "window_hours": score.window_hours,
+        "last_sample_at": score.last_sample_at,
+        "p95_rtt_ms": score.p95_rtt_ms,
+        "jitter_ms": score.jitter_ms,
+        "samples": score.sample_count,
+        "vantage": score.vantage,
+        "low_threshold": QUALITY_ALERT_LOW,
+        "recover_threshold": QUALITY_ALERT_RECOVER,
+    })
+}
+
+async fn reconcile_quality_recovery(
+    inv: &SqliteInventory,
+    server: &ServerId,
+    score: &ServiceQualityScore,
+) -> anyhow::Result<bool> {
+    let Some((alert_id, message_id)) = inv.close_quality_alert(server).await? else {
+        return Ok(true);
+    };
+    let edited = timeout(
+        Duration::from_secs(10),
+        crate::node_probe_poller::edit_quality_recovery(
+            inv,
+            server,
+            &message_id,
+            &quality_alert_payload(score),
+        ),
+    )
+    .await??;
+    if edited {
+        inv.complete_quality_edit(alert_id).await?;
+    }
+    Ok(edited)
+}
+
 async fn dispatch_quality_alert(
     inv: &SqliteInventory,
     server: &Server,
@@ -344,7 +383,7 @@ async fn dispatch_quality_alert(
     state: &mut QualityAlertState,
 ) {
     match state.observe(&server.id, score.score) {
-        QualityTransition::Degraded | QualityTransition::StillDegraded => {
+        QualityTransition::Degraded => {
             let summary = format!(
                 "service-path quality {} / 100 from {} over {}h, checked {} (availability {:.1}%, failed TCP connections {:.1}%, p95 {} ms)",
                 score.score.unwrap_or(0),
@@ -359,24 +398,11 @@ async fn dispatch_quality_alert(
                     .p95_rtt_ms
                     .map_or_else(|| "—".to_string(), |v| v.to_string()),
             );
-            let payload = serde_json::json!({
-                "score": score.score,
-                "availability_pct": score.availability_pct,
-                "packet_loss_pct": score.packet_loss_pct,
-                "failed_tcp_connection_pct": score.packet_loss_pct,
-                "window_hours": score.window_hours,
-                "last_sample_at": score.last_sample_at,
-                "p95_rtt_ms": score.p95_rtt_ms,
-                "jitter_ms": score.jitter_ms,
-                "samples": score.sample_count,
-                "vantage": score.vantage,
-                "low_threshold": QUALITY_ALERT_LOW,
-                "recover_threshold": QUALITY_ALERT_RECOVER,
-            });
+            let payload = quality_alert_payload(score);
             let payload_json = payload.to_string();
-            if let Ok(Some(id)) = inv
+            let id = match inv
                 .insert_alert_if_no_unacked(
-                    "server.quality.degraded",
+                    QUALITY_ALERT_KIND,
                     Some(&server.id),
                     "warning",
                     &summary,
@@ -384,73 +410,45 @@ async fn dispatch_quality_alert(
                 )
                 .await
             {
-                crate::node_probe_poller::audit_alert_fire(
-                    inv,
-                    &server.id,
-                    id,
-                    "server.quality.degraded",
-                    &summary,
-                )
-                .await;
-
-                crate::node_probe_poller::push_alert(
-                    inv,
-                    "server.quality.degraded",
-                    "warning",
-                    crate::node_probe_poller::AlertSubject::Server(&server.id),
-                    &payload,
-                    Some(id),
-                )
-                .await;
-            }
-        }
-        QualityTransition::Recovered => {
-            let has_open = match inv
-                .has_unacked_alert("server.quality.degraded", Some(&server.id))
-                .await
-            {
-                Ok(open) => open,
-                Err(e) => {
+                Ok(Some(id)) => id,
+                Ok(None) => return,
+                Err(error) => {
                     tracing::warn!(
                         target = "vpnctld::quality",
                         server = %server.id.0,
-                        error = %e,
-                        "could not query open quality alerts"
+                        %error,
+                        "could not insert quality alert"
                     );
-                    false
+                    return;
                 }
             };
-            if has_open {
-                let payload = serde_json::json!({
-                    "score": score.score,
-                    "availability_pct": score.availability_pct,
-                    "packet_loss_pct": score.packet_loss_pct,
-                "failed_tcp_connection_pct": score.packet_loss_pct,
-                "window_hours": score.window_hours,
-                "last_sample_at": score.last_sample_at,
-                    "p95_rtt_ms": score.p95_rtt_ms,
-                    "jitter_ms": score.jitter_ms,
-                    "samples": score.sample_count,
-                    "vantage": score.vantage,
-                    "low_threshold": QUALITY_ALERT_LOW,
-                    "recover_threshold": QUALITY_ALERT_RECOVER,
-                });
-                crate::node_probe_poller::recover_alert(
-                    inv,
-                    "server.quality.degraded",
-                    "server.quality.degraded",
-                    &payload,
-                    &server.id,
-                    None,
-                )
-                .await;
-                crate::node_probe_poller::auto_ack(
-                    inv,
-                    &server.id,
-                    "server.quality.degraded",
-                    "service-path score stayed above the recovery threshold",
-                )
-                .await;
+            crate::node_probe_poller::audit_alert_fire(
+                inv,
+                &server.id,
+                id,
+                QUALITY_ALERT_KIND,
+                &summary,
+            )
+            .await;
+
+            crate::node_probe_poller::push_alert(
+                inv,
+                QUALITY_ALERT_KIND,
+                "warning",
+                crate::node_probe_poller::AlertSubject::Server(&server.id),
+                &payload,
+                Some(id),
+            )
+            .await;
+        }
+        QualityTransition::RecoveryDue => {
+            match reconcile_quality_recovery(inv, &server.id, score).await {
+                Ok(true) => state.finish_recovery(&server.id),
+                Ok(false) => {} // Delivery disabled. Recheck on the next healthy sample.
+                Err(error) => tracing::warn!(
+                    target = "vpnctld::quality", server = %server.id.0, %error,
+                    "quality recovery pending until the next healthy sample"
+                ),
             }
         }
         QualityTransition::NoChange => {}
@@ -568,7 +566,7 @@ mod tests {
         assert_eq!(state.observe(&id, Some(65)), QualityTransition::NoChange);
         assert_eq!(state.observe(&id, Some(75)), QualityTransition::NoChange);
         assert_eq!(state.observe(&id, Some(90)), QualityTransition::NoChange);
-        assert_eq!(state.observe(&id, Some(80)), QualityTransition::Recovered);
+        assert_eq!(state.observe(&id, Some(80)), QualityTransition::RecoveryDue);
     }
 
     #[test]
@@ -586,7 +584,10 @@ mod tests {
         let mut state = QualityAlertState::default();
         assert_eq!(state.observe(&id, Some(90)), QualityTransition::NoChange);
         assert_eq!(state.observe(&id, Some(90)), QualityTransition::NoChange);
-        assert_eq!(state.observe(&id, Some(90)), QualityTransition::Recovered);
+        assert_eq!(state.observe(&id, Some(90)), QualityTransition::RecoveryDue);
+        // A failed database close or message edit keeps the next sample due.
+        assert_eq!(state.observe(&id, Some(90)), QualityTransition::RecoveryDue);
+        state.finish_recovery(&id);
         assert_eq!(state.observe(&id, Some(90)), QualityTransition::NoChange);
     }
 
@@ -921,7 +922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_with_open_alert_recovers() {
+    async fn restart_with_open_alert_retries_failed_close_on_next_healthy_tick() {
         let tmp = tempfile::tempdir().unwrap();
         let inv = SqliteInventory::open(&tmp.path().join("inv.db"))
             .await
@@ -976,10 +977,35 @@ mod tests {
             last_sample_at: None,
         };
 
-        dispatch_quality_alert(&inv, &server, &good_score, &mut state).await;
-        dispatch_quality_alert(&inv, &server, &good_score, &mut state).await;
-        dispatch_quality_alert(&inv, &server, &good_score, &mut state).await;
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(tmp.path().join("inv.db")),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_close BEFORE UPDATE OF acked_at ON admin_alerts
+             BEGIN SELECT RAISE(ABORT, 'synthetic close failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            dispatch_quality_alert(&inv, &server, &good_score, &mut state).await;
+        }
+        assert_eq!(inv.unacked_alert_count().await.unwrap(), 1);
+        assert!(
+            !inv.recent_audit(20)
+                .await
+                .unwrap()
+                .iter()
+                .any(|a| a.action == "alert.auto_ack")
+        );
 
+        sqlx::query("DROP TRIGGER fail_close")
+            .execute(&pool)
+            .await
+            .unwrap();
+        dispatch_quality_alert(&inv, &server, &good_score, &mut state).await;
         let open_after = inv.recent_alerts(10, false).await.unwrap();
         assert!(
             open_after.is_empty(),
@@ -992,12 +1018,14 @@ mod tests {
             .unwrap();
         assert_eq!(mid.as_deref(), Some("tg-msg-restart-999"));
 
+        dispatch_quality_alert(&inv, &server, &good_score, &mut state).await;
         let audits = inv.recent_audit(20).await.unwrap();
-        assert!(
+        assert_eq!(
             audits
                 .iter()
-                .any(|a| a.action == "alert.auto_ack" && a.target.as_deref() == Some("de")),
-            "audit log must contain alert.auto_ack for the recovered persisted alert"
+                .filter(|a| a.action == "alert.auto_ack" && a.target.as_deref() == Some("de"))
+                .count(),
+            1
         );
     }
 }
