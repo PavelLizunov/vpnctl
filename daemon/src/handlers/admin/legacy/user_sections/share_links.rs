@@ -106,164 +106,11 @@ pub(crate) fn share_link_card(link: &str, footnote: &Markup, lang: Locale) -> Ma
     }
 }
 
-fn user_for_server_render(
-    user: &vpnctl_core::User,
-    peers: &[vpnctl_core::User],
-    server_id: &vpnctl_core::ServerId,
-) -> vpnctl_core::User {
-    let per_server_uuid = peers
-        .iter()
-        .find(|p| p.id == user.id)
-        .map(|p| p.uuid.as_str());
-    match per_server_uuid {
-        Some(uuid) => user.with_per_server_uuid(uuid),
-        None => {
-            if !peers.is_empty() {
-                tracing::warn!(
-                    target = "vpnctld::admin",
-                    server = %server_id,
-                    user = %user.id,
-                    "peer list for server does not contain target user; \
-                     falling back to global user.uuid (caller bug — peers \
-                     built for wrong server, or grant revoked mid-render)"
-                );
-            }
-            user.clone()
-        }
-    }
-}
-
-pub(crate) async fn collect_amnezia_links(
-    state: &AppState,
-    user: &vpnctl_core::User,
-    servers: &[vpnctl_core::Server],
-    secrets_per_server: &HashMap<vpnctl_core::ServerId, HashMap<String, String>>,
-    peers_per_server: &HashMap<vpnctl_core::ServerId, Vec<vpnctl_core::User>>,
-) -> Vec<(vpnctl_core::ServerId, String)> {
-    if user.disabled {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for server in servers {
-        if !server.enabled_protocols.iter().any(|p| p.0 == "wireguard") {
-            continue;
-        }
-        if state
-            .inv
-            .is_server_auto_suppressed(&server.id)
-            .await
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let visible_protocols = state
-            .inv
-            .visible_protocols_for_subscription(&user.id, &server.id)
-            .await
-            .unwrap_or_default();
-        let wg_pid = vpnctl_core::ProtocolId("wireguard".into());
-        if !visible_protocols.contains(&wg_pid) {
-            continue;
-        }
-        let Some(secrets) = secrets_per_server.get(&server.id) else {
-            tracing::warn!(target = "vpnctld::admin", server = %server.id, "secrets missing for granted WG server (amnezia link)");
-            continue;
-        };
-        let peers: &[vpnctl_core::User] = peers_per_server
-            .get(&server.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let wg_octets = match state.inv.wg_octets_for_server(&server.id).await {
-            Ok(octets) => octets,
-            Err(e) => {
-                tracing::warn!(target = "vpnctld::admin", server = %server.id, error = %e, "WireGuard address assignment failed");
-                continue;
-            }
-        };
-        let ctx =
-            vpnctl_core::RenderCtx::with_peers(server, secrets, peers).with_wg_octets(wg_octets);
-        let per_server_user = user_for_server_render(user, peers, &server.id);
-        match vpnctl_protocols::amnezia_share_link(&ctx, &per_server_user) {
-            Ok(link) => out.push((server.id.clone(), link)),
-            Err(e) => {
-                tracing::warn!(
-                    target = "vpnctld::admin",
-                    server = %server.id,
-                    user = %user.id,
-                    error = %e,
-                    "amnezia_share_link failed, skipping Flow C entry"
-                );
-            }
-        }
-    }
-    out
-}
-
-pub(crate) async fn collect_awg_links(
-    state: &AppState,
-    user: &vpnctl_core::User,
-    servers: &[vpnctl_core::Server],
-    secrets_per_server: &HashMap<vpnctl_core::ServerId, HashMap<String, String>>,
-    peers_per_server: &HashMap<vpnctl_core::ServerId, Vec<vpnctl_core::User>>,
-) -> Vec<(vpnctl_core::ServerId, String)> {
-    if user.disabled {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for server in servers {
-        let is_amnezia = server.kernels.iter().any(|k| k.0 == "amneziawg");
-        let serves_wg = server.enabled_protocols.iter().any(|p| p.0 == "wireguard");
-        if !is_amnezia || !serves_wg {
-            continue;
-        }
-        if state
-            .inv
-            .is_server_auto_suppressed(&server.id)
-            .await
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let visible_protocols = state
-            .inv
-            .visible_protocols_for_subscription(&user.id, &server.id)
-            .await
-            .unwrap_or_default();
-        let wg_pid = vpnctl_core::ProtocolId("wireguard".into());
-        if !visible_protocols.contains(&wg_pid) {
-            continue;
-        }
-        let Some(secrets) = secrets_per_server.get(&server.id) else {
-            continue;
-        };
-        let peers: &[vpnctl_core::User] = peers_per_server
-            .get(&server.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let wg_octets = match state.inv.wg_octets_for_server(&server.id).await {
-            Ok(octets) => octets,
-            Err(e) => {
-                tracing::warn!(target = "vpnctld::admin", server = %server.id, error = %e, "WireGuard address assignment failed");
-                continue;
-            }
-        };
-        let ctx =
-            vpnctl_core::RenderCtx::with_peers(server, secrets, peers).with_wg_octets(wg_octets);
-        let per_server_user = user_for_server_render(user, peers, &server.id);
-        match vpnctl_protocols::awg_share_link(&ctx, &per_server_user) {
-            Ok(link) => out.push((server.id.clone(), link)),
-            Err(e) => {
-                tracing::debug!(
-                    target = "vpnctld::admin",
-                    server = %server.id,
-                    user = %user.id,
-                    error = %e,
-                    "awg_share_link skipped (no obfs / no server-gen privkey)"
-                );
-            }
-        }
-    }
-    out
+#[derive(Default)]
+pub(crate) struct DeliveryLinks {
+    pub(crate) protocols: Vec<(vpnctl_core::ServerId, vpnctl_core::ProtocolId, String)>,
+    pub(crate) amnezia: Vec<(vpnctl_core::ServerId, String)>,
+    pub(crate) awg: Vec<(vpnctl_core::ServerId, String)>,
 }
 
 pub(crate) async fn collect_share_links(
@@ -272,36 +119,27 @@ pub(crate) async fn collect_share_links(
     servers: &[vpnctl_core::Server],
     secrets_per_server: &HashMap<vpnctl_core::ServerId, HashMap<String, String>>,
     peers_per_server: &HashMap<vpnctl_core::ServerId, Vec<vpnctl_core::User>>,
-) -> Vec<(vpnctl_core::ServerId, vpnctl_core::ProtocolId, String)> {
+) -> Result<DeliveryLinks, vpnctl_inventory::SqliteInventoryError> {
+    let mut links = DeliveryLinks::default();
     if user.disabled {
-        return Vec::new();
+        return Ok(links);
     }
-    let mut out = Vec::new();
     for server in servers {
-        if state
-            .inv
-            .is_server_auto_suppressed(&server.id)
-            .await
-            .unwrap_or(false)
-        {
+        let Some(peers) = peers_per_server.get(&server.id) else {
+            continue;
+        };
+        // This later read contains the grant-specific UUID and only enabled
+        // accounts. A revoke between the two reads must not expose a global UUID.
+        let Some(per_server_user) = peers.iter().find(|p| p.id == user.id && !p.disabled) else {
+            continue;
+        };
+        if state.inv.is_server_auto_suppressed(&server.id).await? {
             continue;
         }
-        let visible_protocols = state
-            .inv
-            .visible_protocols_for_subscription(&user.id, &server.id)
-            .await
-            .unwrap_or_default();
-        let visible_set: std::collections::HashSet<vpnctl_core::ProtocolId> =
-            visible_protocols.into_iter().collect();
-
         let Some(secrets) = secrets_per_server.get(&server.id) else {
             tracing::warn!(target = "vpnctld::admin", server = %server.id, "secrets missing for granted server");
             continue;
         };
-        let peers: &[vpnctl_core::User] = peers_per_server
-            .get(&server.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         let wg_octets = match state.inv.wg_octets_for_server(&server.id).await {
             Ok(octets) => octets,
             Err(e) => {
@@ -309,9 +147,14 @@ pub(crate) async fn collect_share_links(
                 continue;
             }
         };
+        let visible_set: std::collections::HashSet<_> = state
+            .inv
+            .visible_protocols_for_granted_peer(per_server_user, &server.id)
+            .await?
+            .into_iter()
+            .collect();
         let ctx =
             vpnctl_core::RenderCtx::with_peers(server, secrets, peers).with_wg_octets(wg_octets);
-        let per_server_user = user_for_server_render(user, peers, &server.id);
         for pid in &server.enabled_protocols {
             if !visible_set.contains(pid) {
                 continue;
@@ -320,8 +163,8 @@ pub(crate) async fn collect_share_links(
                 tracing::warn!(target = "vpnctld::admin", protocol = %pid, "protocol not registered");
                 continue;
             };
-            match proto.share_link(&ctx, &per_server_user) {
-                Ok(link) => out.push((server.id.clone(), pid.clone(), link)),
+            match proto.share_link(&ctx, per_server_user) {
+                Ok(link) => links.protocols.push((server.id.clone(), pid.clone(), link)),
                 Err(vpnctl_core::CoreError::ShareLinkUnavailable(_)) => continue,
                 Err(e) => {
                     tracing::warn!(
@@ -334,6 +177,37 @@ pub(crate) async fn collect_share_links(
                 }
             }
         }
+        let wireguard = vpnctl_core::ProtocolId("wireguard".into());
+        if !server.enabled_protocols.contains(&wireguard) || !visible_set.contains(&wireguard) {
+            continue;
+        }
+        match vpnctl_protocols::amnezia_share_link(&ctx, per_server_user) {
+            Ok(link) => links.amnezia.push((server.id.clone(), link)),
+            Err(e) => {
+                tracing::warn!(
+                    target = "vpnctld::admin",
+                    server = %server.id,
+                    user = %user.id,
+                    error = %e,
+                    "amnezia_share_link failed, skipping Flow C entry"
+                );
+            }
+        }
+        if !server.kernels.iter().any(|k| k.0 == "amneziawg") {
+            continue;
+        }
+        match vpnctl_protocols::awg_share_link(&ctx, per_server_user) {
+            Ok(link) => links.awg.push((server.id.clone(), link)),
+            Err(e) => {
+                tracing::debug!(
+                    target = "vpnctld::admin",
+                    server = %server.id,
+                    user = %user.id,
+                    error = %e,
+                    "awg_share_link skipped (no obfs / no server-gen privkey)"
+                );
+            }
+        }
     }
-    out
+    Ok(links)
 }

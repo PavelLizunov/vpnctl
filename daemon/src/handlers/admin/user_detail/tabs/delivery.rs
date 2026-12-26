@@ -549,32 +549,7 @@ pub(crate) fn render_delivery_tab(
                                         ))
                                     }
                                     @for (sid, _pid, link) in &wg_links {
-                                        details style="margin-bottom: 4px; border-bottom: 1px dotted var(--rule);" {
-                                            summary style="cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--ink); padding: 5px 0;" {
-                                                (icon("server")) (crate::i18n::tr(lang, "server ", "сервер ")) b { (crate::handlers::admin::helpers::named_server(sid, names)) }
-                                                span style="color: var(--mute);" {
-                                                    " · " (link.len()) (crate::i18n::tr(lang, " chars", " символов")) " · QR"
-                                                }
-                                            }
-                                            div style="margin: 8px 0 12px;" {
-                                                div style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin-bottom: 6px;" {
-                                                    a href=(format!("/admin/users/{}/wireguard/conf/{}",
-                                                                    path_segment_encode(&user.id.0),
-                                                                    path_segment_encode(&sid.0)))
-                                                      download=(format!("{}-{}.conf", user.id.0, sid.0))
-                                                      style="color: var(--mute); text-decoration: underline;" {
-                                                        (icon("download")) (crate::i18n::tr(lang, "download .conf", "скачать .conf"))
-                                                    }
-                                                }
-                                                (share_link_card(link, &html! {
-                                                    (crate::i18n::tr(
-                                                        lang,
-                                                        "Click the box above to select-all + copy.",
-                                                        "Кликни на блок выше, чтобы выделить и скопировать.",
-                                                    ))
-                                                }, lang))
-                                            }
-                                        }
+                                        (server_link(sid, link, Some(user), names, lang))
                                     }
                                 }
                             }
@@ -639,32 +614,7 @@ pub(crate) fn render_delivery_tab(
                                         (crate::i18n::tr(lang, " import path. Expand a server for its QR.", ". Разверни сервер, чтобы показать QR."))
                                     }
                                     @for (sid, link) in amnezia_links {
-                                        details style="margin-bottom: 4px; border-bottom: 1px dotted var(--rule);" {
-                                            summary style="cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--ink); padding: 5px 0;" {
-                                                (icon("server")) (crate::i18n::tr(lang, "server ", "сервер ")) b { (crate::handlers::admin::helpers::named_server(sid, names)) }
-                                                span style="color: var(--mute);" {
-                                                    " · " (link.len()) (crate::i18n::tr(lang, " chars", " символов")) " · QR"
-                                                }
-                                            }
-                                            div style="margin: 8px 0 12px;" {
-                                                div style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin-bottom: 6px;" {
-                                                    a href=(format!("/admin/users/{}/wireguard/conf/{}",
-                                                                    path_segment_encode(&user.id.0),
-                                                                    path_segment_encode(&sid.0)))
-                                                      download=(format!("{}-{}.conf", user.id.0, sid.0))
-                                                      style="color: var(--mute); text-decoration: underline;" {
-                                                        (icon("download")) (crate::i18n::tr(lang, "download .conf", "скачать .conf"))
-                                                    }
-                                                }
-                                                (share_link_card(link, &html! {
-                                                    (crate::i18n::tr(
-                                                        lang,
-                                                        "Click the box above to select-all + copy.",
-                                                        "Кликни на блок выше, чтобы выделить и скопировать.",
-                                                    ))
-                                                }, lang))
-                                            }
-                                        }
+                                        (server_link(sid, link, Some(user), names, lang))
                                     }
                                 }
                             }
@@ -681,23 +631,7 @@ pub(crate) fn render_delivery_tab(
                                         ))
                                     }
                                     @for (sid, link) in awg_links {
-                                        details style="margin-bottom: 4px; border-bottom: 1px dotted var(--rule);" {
-                                            summary style="cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--ink); padding: 5px 0;" {
-                                                (icon("server")) (crate::i18n::tr(lang, "server ", "сервер ")) b { (crate::handlers::admin::helpers::named_server(sid, names)) }
-                                                span style="color: var(--mute);" {
-                                                    " · " (link.len()) (crate::i18n::tr(lang, " chars", " символов")) " · QR"
-                                                }
-                                            }
-                                            div style="margin: 8px 0 12px;" {
-                                                (share_link_card(link, &html! {
-                                                    (crate::i18n::tr(
-                                                        lang,
-                                                        "Click the box above to select-all + copy.",
-                                                        "Кликни на блок выше, чтобы выделить и скопировать.",
-                                                    ))
-                                                }, lang))
-                                            }
-                                        }
+                                        (server_link(sid, link, None, names, lang))
                                     }
                                 }
                             }
@@ -777,6 +711,45 @@ pub(crate) fn render_delivery_tab(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+fn server_link(
+    sid: &ServerId,
+    link: &str,
+    download_for: Option<&User>,
+    names: &crate::handlers::admin::helpers::ServerNames,
+    lang: Locale,
+) -> Markup {
+    html! {
+        details style="margin-bottom: 4px; border-bottom: 1px dotted var(--rule);" {
+            summary style="cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--ink); padding: 5px 0;" {
+                (icon("server")) (crate::i18n::tr(lang, "server ", "сервер ")) b { (crate::handlers::admin::helpers::named_server(sid, names)) }
+                span style="color: var(--mute);" {
+                    " · " (link.len()) (crate::i18n::tr(lang, " chars", " символов")) " · QR"
+                }
+            }
+            div style="margin: 8px 0 12px;" {
+                @if let Some(user) = download_for {
+                    div style="font-family: var(--mono); font-size: 11px; color: var(--mute); margin-bottom: 6px;" {
+                        a href=(format!("/admin/users/{}/wireguard/conf/{}",
+                                        path_segment_encode(&user.id.0),
+                                        path_segment_encode(&sid.0)))
+                          download=(format!("{}-{}.conf", user.id.0, sid.0))
+                          style="color: var(--mute); text-decoration: underline;" {
+                            (icon("download")) (crate::i18n::tr(lang, "download .conf", "скачать .conf"))
+                        }
+                    }
+                }
+                (share_link_card(link, &html! {
+                    (crate::i18n::tr(
+                        lang,
+                        "Click the box above to select-all + copy.",
+                        "Кликни на блок выше, чтобы выделить и скопировать.",
+                    ))
+                }, lang))
             }
         }
     }

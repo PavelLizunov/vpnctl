@@ -34,8 +34,18 @@
 - The grant gate is web-only and deferred remediation works: inventory/CLI
   grants stay unchanged, and a later successful SSH check immediately enables
   web grants without a controller change.
+- Direct link and file delivery uses the enabled peer for the requested
+  server. Recheck that peer when reading protocol visibility. Revoking a
+  grant also clears its protocol overrides. That must never re-enable a
+  previously denied protocol during delivery.
 
 ## Interface / data contract
+
+`visible_protocols_for_granted_peer(peer, server)` checks the grant, enabled
+account, effective UUID, TUIC and WireGuard material in the same read as
+visibility. A missing or stale peer returns no protocols. Database errors
+stop delivery. The existing protocol preview without a grant and the bytes
+of valid client configurations remain unchanged.
 
 ```text
 grant_targets::GrantReadiness
@@ -73,6 +83,9 @@ delivery readiness
 
 ## Verification checklist
 
+- [ ] Hold the previous peer, change its effective UUID, disable the account
+      or revoke the grant, and verify no links are issued. Verify an active
+      grant still uses its own UUID and respects protocol denials.
 - [ ] Servers page wizard precedes the register-only accordion and register-only
       is a secondary action with an explicit bootstrap caveat.
 - [ ] Add-user shows ready/skipped targets and grant-all creates grants only on

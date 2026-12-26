@@ -256,3 +256,62 @@ async fn visible_protocols_returns_server_list_without_grant() {
         vec!["tuic-v5", "vless+reality"]
     );
 }
+
+#[tokio::test]
+async fn visible_protocols_for_granted_peer_checks_current_grant_and_override_cascade() {
+    let dir = TempDir::new().unwrap();
+    let inv = setup(&dir, &["tuic-v5", "vless+reality"]).await;
+    let sid = s("vps-x");
+    let alice = User {
+        tuic_password: Some("fixture-tuic".into()),
+        wireguard_pubkey: Some("fixture-public".into()),
+        wireguard_private: Some("fixture-private".into()),
+        ..usr("alice")
+    };
+    let uid = u("alice");
+    inv.add_user(&alice).await.unwrap();
+    inv.grant(&uid, &sid).await.unwrap();
+    over(&inv, "alice", "vless+reality", true).await;
+
+    let allowed = async |peer: &User| {
+        inv.visible_protocols_for_granted_peer(peer, &sid)
+            .await
+            .unwrap()
+    };
+    let peer = inv.users_for_server(&sid).await.unwrap().pop().unwrap();
+    assert_eq!(allowed(&peer).await, vec![p("tuic-v5")]);
+
+    let mut old = peer.clone();
+    old.tuic_password = None;
+    assert!(allowed(&old).await.is_empty(), "stale TUIC credentials");
+    inv.set_user_wireguard_keypair(&uid, "new-public", "fixture-private")
+        .await
+        .unwrap();
+    assert!(
+        allowed(&peer).await.is_empty(),
+        "stale WireGuard public key"
+    );
+    let rotated = inv.users_for_server(&sid).await.unwrap().pop().unwrap();
+    inv.set_user_wireguard_keypair(&uid, "new-public", "new-private")
+        .await
+        .unwrap();
+    assert!(
+        allowed(&rotated).await.is_empty(),
+        "stale WireGuard private key"
+    );
+    let updated = inv.users_for_server(&sid).await.unwrap().pop().unwrap();
+    assert_eq!(allowed(&updated).await, vec![p("tuic-v5")]);
+
+    inv.set_grant_client_uuid(&uid, &sid, "00000000-0000-4000-8000-000000000002")
+        .await
+        .unwrap();
+    assert!(allowed(&updated).await.is_empty(), "stale grant UUID");
+    let fresh = inv.users_for_server(&sid).await.unwrap().pop().unwrap();
+    assert_eq!(allowed(&fresh).await, vec![p("tuic-v5")]);
+    inv.set_user_disabled(&uid, true).await.unwrap();
+    assert!(allowed(&fresh).await.is_empty(), "disabled user");
+    inv.set_user_disabled(&uid, false).await.unwrap();
+
+    inv.revoke(&uid, &sid).await.unwrap();
+    assert!(allowed(&fresh).await.is_empty(), "revoked grant");
+}

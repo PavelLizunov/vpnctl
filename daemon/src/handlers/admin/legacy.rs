@@ -175,6 +175,68 @@ mod helper_tests {
         }
     }
 
+    #[tokio::test]
+    async fn delivery_links_require_the_granted_peer_after_listing_servers() -> anyhow::Result<()> {
+        use std::{collections::HashMap, sync::Arc};
+
+        let dir = tempfile::tempdir()?;
+        let inv = vpnctl_inventory::SqliteInventory::open(&dir.path().join("test.db")).await?;
+        let (state, writer) = crate::app::make_app_state_for_tests(
+            inv.clone(),
+            Arc::new(crate::app::build_registry()?),
+        );
+        let server: vpnctl_core::Server = serde_json::from_value(serde_json::json!({
+            "id": "edge", "address": "192.0.2.1", "ssh_user": "root", "ssh_port": 22,
+            "kernels": ["sing-box"], "enabled_protocols": ["vless+reality"]
+        }))?;
+        let account = user("alice", "00000000-0000-4000-8000-000000000001");
+        let scoped = "00000000-0000-4000-8000-000000000002";
+        inv.add_server(&server).await?;
+        inv.add_user(&account).await?;
+        inv.grant(&account.id, &server.id).await?;
+        let listed = inv.servers_for_user(&account.id).await?;
+        let secrets = HashMap::from([(
+            server.id.clone(),
+            HashMap::from([
+                ("vless.public_key".into(), "synthetic".into()),
+                ("vless.short_id".into(), "deadbeef".into()),
+            ]),
+        )]);
+        let mut peers = HashMap::from([(server.id.clone(), Vec::new())]);
+        let missing =
+            super::collect_share_links(&state, &account, &listed, &secrets, &peers).await?;
+        assert!(
+            missing.protocols.is_empty(),
+            "missing peer exposed a global link"
+        );
+
+        inv.set_grant_client_uuid(&account.id, &server.id, scoped)
+            .await?;
+        peers.insert(server.id.clone(), inv.users_for_server(&server.id).await?);
+        let links = super::collect_share_links(&state, &account, &listed, &secrets, &peers).await?;
+        assert_eq!(links.protocols.len(), 1);
+        assert!(links.protocols[0].2.contains(scoped));
+        assert!(!links.protocols[0].2.contains(&account.uuid));
+
+        // Keep the stale server and peer snapshots held by an open Delivery request.
+        inv.set_grant_protocol_override(
+            &account.id,
+            &server.id,
+            &server.enabled_protocols[0],
+            true,
+        )
+        .await?;
+        inv.revoke(&account.id, &server.id).await?;
+        let stale = super::collect_share_links(&state, &account, &listed, &secrets, &peers).await?;
+        assert!(
+            stale.protocols.is_empty(),
+            "revoked grant still produced a link"
+        );
+        writer.abort();
+        let _ = writer.await;
+        Ok(())
+    }
+
     fn uuid_set(uuids: &[&str]) -> std::collections::BTreeSet<String> {
         uuids.iter().map(|s| s.to_string()).collect()
     }

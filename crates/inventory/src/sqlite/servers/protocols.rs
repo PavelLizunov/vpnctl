@@ -1,7 +1,7 @@
 use crate::sqlite::{Result, SqliteInventory, SqliteInventoryError};
 use sqlx::Row;
 use std::collections::HashMap;
-use vpnctl_core::{KernelId, ProtocolId, ServerId, UserId};
+use vpnctl_core::{KernelId, ProtocolId, ServerId, User, UserId};
 
 impl SqliteInventory {
     pub async fn add_server_kernel(&self, server: &ServerId, kernel: &KernelId) -> Result<u64> {
@@ -270,11 +270,42 @@ impl SqliteInventory {
         uid: &UserId,
         sid: &ServerId,
     ) -> Result<Vec<ProtocolId>> {
+        self.visible_protocols(uid, sid, None).await
+    }
+
+    /// Check the effective peer and the visibility rules in one SQLite read.
+    /// A revoke deletes its overrides, so preview visibility alone is not
+    /// enough to authorize handing out an already loaded peer's credentials.
+    pub async fn visible_protocols_for_granted_peer(
+        &self,
+        peer: &User,
+        sid: &ServerId,
+    ) -> Result<Vec<ProtocolId>> {
+        if peer.disabled {
+            return Ok(Vec::new());
+        }
+        self.visible_protocols(&peer.id, sid, Some(peer)).await
+    }
+
+    async fn visible_protocols(
+        &self,
+        uid: &UserId,
+        sid: &ServerId,
+        peer: Option<&User>,
+    ) -> Result<Vec<ProtocolId>> {
         let rows = sqlx::query(
             "SELECT sp.protocol_id
              FROM server_protocols sp
              WHERE sp.server_id = ?2
                AND sp.hidden = 0
+               AND (?3 IS NULL OR EXISTS (
+                   SELECT 1 FROM grants g
+                   JOIN users u ON u.id = g.user_id
+                   WHERE g.user_id = ?1 AND g.server_id = ?2 AND u.disabled = 0
+                     AND COALESCE(g.client_uuid, u.uuid) = ?3
+                     AND u.tuic_password IS ?4 AND u.wireguard_pubkey IS ?5
+                     AND u.wireguard_private IS ?6
+               ))
                AND NOT EXISTS (
                    SELECT 1 FROM grant_protocol_overrides gpo
                    WHERE gpo.user_id = ?1
@@ -286,6 +317,10 @@ impl SqliteInventory {
         )
         .bind(&uid.0)
         .bind(&sid.0)
+        .bind(peer.map(|p| p.uuid.as_str()))
+        .bind(peer.and_then(|p| p.tuic_password.as_deref()))
+        .bind(peer.and_then(|p| p.wireguard_pubkey.as_deref()))
+        .bind(peer.and_then(|p| p.wireguard_private.as_deref()))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
