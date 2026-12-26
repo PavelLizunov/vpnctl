@@ -1,3 +1,12 @@
+use axum::http::HeaderMap;
+
+/// Return a text header only if the request supplies exactly one value.
+pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
 pub fn decode_form_value(s: &str) -> String {
     let mut decoded: Vec<u8> = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();

@@ -63,6 +63,7 @@ use vpnctl_inventory::is_p100_token;
 use super::client_nodes::limits;
 use super::nina_assistant::{ApiError, AuthorizedAccount, authorized_account, read_report};
 use crate::app::AppState;
+use crate::http_util::single_header;
 
 const STATUS_PATH: &str = "/api/v1/suflyor/p100/status";
 const CATALOG_PATH: &str = "/api/v1/suflyor/p100/catalog";
@@ -513,12 +514,7 @@ async fn authorize_inference(
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let values = headers.get_all(header::AUTHORIZATION);
-    let mut values = values.iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
+    let value = single_header(headers, header::AUTHORIZATION.as_str())?;
     let (scheme, token) = value.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }

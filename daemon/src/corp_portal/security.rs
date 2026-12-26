@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{COOKIE, HOST, ORIGIN};
 use crate::handlers::auth::{VERIFY_PERMITS, bounded_corp_password_hash, bounded_password_work};
+use crate::http_util::single_header;
 
 pub fn resolve_client_ip(
     headers: &HeaderMap,
@@ -29,16 +30,6 @@ pub(super) fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         _ => ip,
-    }
-}
-
-pub(super) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        None
-    } else {
-        Some(value)
     }
 }
 

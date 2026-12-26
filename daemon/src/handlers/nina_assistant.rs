@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use super::client_nodes::{Identity, limits};
 use crate::app::AppState;
+use crate::http_util::single_header;
 
 const PATH: &str = "/api/v1/assistant/diagnose";
 const OPENCODE_GO: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
@@ -343,20 +344,13 @@ pub(super) fn configure_route(
         )
 }
 
-fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let all = headers.get_all(name);
-    let mut values = all.iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
-}
-
 fn credential(headers: &HeaderMap) -> Option<(Identity, &str)> {
-    let identity = match header_value(headers, "x-vpnctl-identity")? {
+    let identity = match single_header(headers, "x-vpnctl-identity")? {
         "subscription" => Identity::Subscription,
         "device" => Identity::Device,
         _ => return None,
     };
-    let (scheme, token) = header_value(headers, "authorization")?.split_once(' ')?;
+    let (scheme, token) = single_header(headers, "authorization")?.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("bearer") && identity.valid(token)).then_some((identity, token))
 }
 
