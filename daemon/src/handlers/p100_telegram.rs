@@ -24,6 +24,7 @@ use vpnctl_inventory::{
 use super::client_nodes::limits;
 use super::nina_assistant::{ApiError, AuthorizedAccount, authorized_account};
 use crate::app::AppState;
+use crate::http_util::single_header;
 use crate::i18n::Locale;
 
 const REQUEST_PATH: &str = "/api/v1/suflyor/p100/request";
@@ -526,12 +527,6 @@ async fn process_webhook(
         .await
         .map_err(|rejection| json_error(&rejection))?;
     process_update(&state, &runtime, update).await
-}
-
-fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
 }
 
 fn secret_matches(presented: &str, expected: &str) -> bool {

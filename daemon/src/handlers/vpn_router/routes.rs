@@ -13,6 +13,7 @@ use super::compat::{
     CALLSIGN_REFRESH_CAPABILITY, has_client_capability, is_vpn_client_ua, is_vpnrouter_client_ua,
 };
 use crate::app::AppState;
+use crate::http_util::single_header;
 
 #[derive(Serialize)]
 pub(crate) struct AppConfigResponse {
@@ -99,12 +100,6 @@ pub(crate) fn ip_to_throttle(
 
 pub(crate) async fn get_config_root_catchall(headers: HeaderMap) -> Response {
     unregistered_response(&headers)
-}
-
-fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
 }
 
 pub(crate) async fn get_config(

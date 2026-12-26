@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 690 (427 prod / 263 test)
-- **Total Rust LOC:** 298,619 (162,693 prod / 135,926 test)
+- **Total Rust LOC:** 298,600 (162,674 prod / 135,926 test)
 - **Database Migrations:** 89
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
 
@@ -23,8 +23,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 8,821 (20) | 2,675 (10) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 5,803 (29) | 8,250 (21) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,201 (5) | **4,912** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 109,663 (255) | 83,593 (126) | **193,256** |
-| **Total** | | | | **162,693 (427)** | **135,926 (263)** | **298,619** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 109,644 (255) | 83,593 (126) | **193,237** |
+| **Total** | | | | **162,674 (427)** | **135,926 (263)** | **298,600** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -50,7 +50,7 @@
 | `crates/kernels/src/caddy/tests.rs` | 1,760 | `crates/kernels` | Prod |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
 | `daemon/src/node_probe_poller/alerts.rs` | 1,687 | `daemon` | Prod |
-| `daemon/src/handlers/p100_telegram.rs` | 1,674 | `daemon` | Prod |
+| `daemon/src/handlers/p100_telegram.rs` | 1,669 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,662 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |

@@ -19,13 +19,14 @@ use vpnctl_inventory::{
 use zeroize::Zeroizing;
 
 use super::eligibility::eligible_servers;
-use super::security::{self, equal_secret, now, single_header};
+use super::security::{self, equal_secret, now};
 use super::{COOKIE, MAX_BODY, PortalState, SESSION_SECONDS, views};
 use crate::AppState;
 use crate::corp_policy::{
     PolicyPayload, PolicyRule, PolicySigningKey, normalize_site, seed_rules, validate_rules,
     verify_envelope,
 };
+use crate::http_util::single_header;
 
 type PortalResult<T> = Result<T, Box<Response>>;
 
