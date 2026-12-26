@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 696 (409 prod / 287 test)
-- **Total Rust LOC:** 300,864 (144,612 prod / 156,252 test)
+- **Total Rust LOC:** 300,864 (144,611 prod / 156,253 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
@@ -21,11 +21,11 @@
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
 | `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 21,189 (75) | 41,312 (96) | **62,501** |
-| `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 4,459 (17) | 7,037 (13) | **11,496** |
+| `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,635 (6) | 1,207 (6) | **4,842** |
 | `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 100,405 (243) | 93,800 (140) | **194,205** |
-| **Total** | | | | **144,612 (409)** | **156,252 (287)** | **300,864** |
+| **Total** | | | | **144,611 (409)** | **156,253 (287)** | **300,864** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -38,7 +38,7 @@
 | `crates/inventory/tests/services/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
 | `daemon/src/handlers/p100/upstream.rs` | 2,448 | `daemon` | Prod |
 | `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
-| `crates/kernels/src/sing_box/tests.rs` | 2,248 | `crates/kernels` | Test |
+| `crates/kernels/src/sing_box/tests.rs` | 2,249 | `crates/kernels` | Test |
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
 | `crates/inventory/src/sqlite/tests.rs` | 2,213 | `crates/inventory` | Test |
 | `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |

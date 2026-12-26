@@ -3,6 +3,7 @@
 use super::guards::*;
 use super::scripts::*;
 use super::*;
+use crate::firewall::firewall_open_script;
 use serde_json::Value;
 use std::collections::HashMap;
 use vpnctl_core::{Server, ServerId, UserId};
