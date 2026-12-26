@@ -15,17 +15,17 @@
 
 | Crate | Path | Version | Targets | Prod LOC (Files) | Test LOC (Files) | Total LOC |
 |---|---|---|---|---|---|---|
-| `vpnctl` | `cli` | 0.9.0 | bin, 2 tests | 6,881 (20) | 1,631 (3) | **8,512** |
-| `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.9.0 | lib, 2 tests | 1,483 (6) | 1,476 (2) | **2,959** |
-| `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,351 (13) | 28 (1) | **1,379** |
-| `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
-| `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
-| `vpnctl-http` | `crates/http` | 0.9.0 | lib, 1 test | 18 (1) | 135 (1) | **153** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 21,224 (75) | 41,371 (96) | **62,595** |
-| `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
-| `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
-| `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,635 (6) | 1,207 (6) | **4,842** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 100,166 (244) | 93,822 (140) | **193,988** |
+| `vpnctl` | `cli` | 0.10.0 | bin, 2 tests | 6,881 (20) | 1,631 (3) | **8,512** |
+| `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.10.0 | lib, 2 tests | 1,483 (6) | 1,476 (2) | **2,959** |
+| `vpnctl-core` | `crates/core` | 0.10.0 | lib, 1 test | 1,351 (13) | 28 (1) | **1,379** |
+| `vpnctl-crypto` | `crates/crypto` | 0.10.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
+| `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.10.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
+| `vpnctl-http` | `crates/http` | 0.10.0 | lib, 1 test | 18 (1) | 135 (1) | **153** |
+| `vpnctl-inventory` | `crates/inventory` | 0.10.0 | lib, 7 tests | 21,224 (75) | 41,371 (96) | **62,595** |
+| `vpnctl-kernels` | `crates/kernels` | 0.10.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
+| `vpnctl-protocols` | `crates/protocols` | 0.10.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
+| `vpnctl-ssh` | `crates/ssh` | 0.10.0 | lib, 4 tests | 3,635 (6) | 1,207 (6) | **4,842** |
+| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,166 (244) | 93,822 (140) | **193,988** |
 | **Total** | | | | **144,425 (411)** | **156,469 (288)** | **300,894** |
 
 ## Largest Rust Modules (Top 25)

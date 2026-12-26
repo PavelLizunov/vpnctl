@@ -31,12 +31,22 @@ Operating in production across multiple nodes, with a bilingual EN/RU
 admin UI, cumulative per-user sing-box V2Ray Stats accounting, and per-node
 clash-api health probing.
 
-Release and build are separate identities. A release is a tagged revision with
-published artifacts; the build is the stamp the running binary reports. v0.9.0
-is the [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0),
-built and tested from source `3b22340`. See
-[Production health check](#production-health-check) for how the build stamp is
-derived and why two daemons with the same SemVer need it to be compared.
+The workspace version is **0.10.0**. A release identifies a tagged source
+revision and its downloads. The build stamp identifies the running binary.
+Use the [health check](#production-health-check) to compare installations.
+The [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0)
+was v0.9.0, built from `3b22340`.
+
+Upgrading from v0.9.0 advances the inventory schema from 87 to 90.
+Keep a verified pre-upgrade snapshot and test the
+[restore procedure](specs/backup-restore.md) before upgrading. To roll back,
+restore that snapshot with the previous release. Existing accounts keep VPN
+eligibility by default. Review [account plans](specs/user-vpn-entitlement.md)
+before granting server access to AI subscribers.
+
+Automatic cleanup of audit and completed Suflyor P100 history starts disabled.
+See [Backups and recovery](#backups-and-recovery) for the restore check and
+explicit opt-in.
 
 ### Project size
 
@@ -54,7 +64,7 @@ A quick sense of scale (the authoritative protocol/kernel lists live in
 | Area | State |
 |---|---|
 | Workspace + traits + CI | ✅ |
-| SSH transport (subprocess `/usr/bin/ssh`, glibc 2.36 compatible) | ✅ |
+| SSH transport — system `ssh` for the daemon and CLI operations such as deploy, `russh` for CLI bootstrap and migration | ✅ |
 | `vpnctl` CLI — server / user / grant / deploy / sub / status / migrate / bootstrap | ✅ |
 | `vpnctld` daemon — REST API + `/sub/<token>` + Admin UI + per-IP rate-limit + persistent bans | ✅ |
 | Inventory — sqlx + SQLite, migrations, audit_log, retention scheduler | ✅ |
@@ -192,7 +202,7 @@ with an HTTP/3 listener on UDP/8444 and a pinned node certificate.
 settings for both protocols. Deploy settings changes before distributing
 profiles. VPNRouter clients opt in with `trusttunnel-v1` or `mieru-v1`.
 
-### Known gaps (still open after v0.9.0)
+### Known gaps
 
 - **Wave-3 EN/RU translation** — server-detail Kernels / Enabled-
   protocols / drift / deploy-key body (~600 lines) and user-detail
@@ -254,11 +264,10 @@ vpnctl/
 │   │                     build provenance (build_version)
 │   ├── crypto/           UUID v4, x25519, REALITY short_id, password gen
 │   ├── host-fingerprint/ ssh-keyscan wrapper + SHA256 validate_shape
-│   ├── ssh/              SshTransport trait + russh implementations
-│   ├── protocols/        vless+reality, tuic-v5, hysteria2, ss-2022, wg,
-│   │                     amneziawg2, amneziawg3, anytls, trojan, naive, vless-ws,
-│   │                     vless+xhttp, dnstt, vmess, turnrelay
-│   ├── kernels/          sing-box (full), amneziawg, caddy, xray, dnstt, turnrelay
+│   ├── http/             shared HTTP client defaults for the CLI and daemon
+│   ├── ssh/              SshTransport, system SSH and russh
+│   ├── protocols/        wire formats and client configuration renderers
+│   ├── kernels/          node engines and shared protocol registry
 │   ├── inventory/        SqliteInventory, migrations, audit_log
 │   └── boosty-bridge/    Boosty subscription → user reconcile/sync
 ├── cli/                  clap binary `vpnctl`
@@ -298,13 +307,13 @@ provenance: the same SemVer plus the short Git SHA the binary was built from
 (`+unknown` when `VPNCTL_BUILD_SHA` is unset, even inside a Git checkout):
 
 ```json
-{"status":"ok","version":"0.9.0","build":"0.9.0+a1b2c3d"}
+{"status":"ok","version":"0.10.0","build":"0.10.0+a1b2c3d"}
 ```
 
 **Release rule.** SemVer (`version`) changes only intentionally, when a
 release is cut — it is the operator-facing contract. The build SHA (`build`)
 is included only when `VPNCTL_BUILD_SHA` is set at compile time, so two daemons
-that both report `version: 0.9.0` can be distinguished by their supplied build SHA.
+that both report `version: 0.10.0` can be distinguished by their supplied build SHA.
 The same `<semver>+<sha>` stamp is shown in the admin UI footer/masthead and by
 `vpnctl --version`, giving one provenance string across the deployed daemon
 and CLI. GitHub Actions sets `VPNCTL_BUILD_SHA` for the release build.
@@ -432,6 +441,7 @@ VPNCTL_TEST_KEY=$HOME/.ssh/id_ed25519 \
 - **v0.7** add-server wizard + protocol breadth (8 protocols) + monitoring + audit + UA fingerprint + Phase H node probe ✅
 - **v0.8** restore close-out · uptime SLO chips · bulk-ack alerts · subscription-server migration · DPI-risk tiers · bilingual EN/RU ✅
 - **v0.9** Xray/XHTTP · Boosty automation · fleet kernel versions and quality ranking · [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0) ✅
+- **v0.10** Mobile exit selection · VPNRouter diagnostics · Suflyor model switching · audited backup downloads · optional 90-day history cleanup ✅
 - **v1.0** _"everything in roadmap shipped + months of operating experience without rolling back"_
 
 ## License
