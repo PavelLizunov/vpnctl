@@ -242,83 +242,30 @@ async fn user_delivery_ru_only_lists_servers_still_waiting_for_settings() {
 }
 
 #[tokio::test]
-async fn user_detail_tabs_render_gate_and_mark_active() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 2, 1, &[(0, 0)]).await;
-    let app = router(s);
-    let cases = [
-        (
+async fn user_detail_tabs_and_bare_url_contract() {
+    with_fresh_state(|state| async move {
+        seed(&state.inv, 2, 1, &[(0, 0)]).await;
+        let app = router(state);
+        let overview = fetch_html(app.clone(), "/admin/users/u0").await;
+        assert_tab_page(
+            &overview,
             "/admin/users/u0/overview",
-            "overview",
             "Access state",
             "WireGuard keypair",
-        ),
-        (
-            "/admin/users/u0/delivery",
-            "delivery",
-            "WireGuard keypair",
-            r#"id="server-access""#,
-        ),
-        (
-            "/admin/users/u0/access",
-            "access",
-            r#"id="server-access""#,
-            "WireGuard keypair",
-        ),
-        (
-            "/admin/users/u0/activity",
-            "activity",
-            "Sub-access log",
-            "WireGuard keypair",
-        ),
-        (
-            "/admin/users/u0/traffic",
-            "traffic",
-            "Recorded VPN traffic",
-            "WireGuard keypair",
-        ),
-    ];
-    for (path, slug, present, absent) in cases {
-        let html = fetch_html(app.clone(), path).await;
-        assert!(
-            html.contains(r#"class="ed-tabs""#),
-            "{path}: tab bar (.ed-tabs) missing"
         );
-        let active = format!(r#"ed-tab--on" href="/admin/users/u0/{slug}""#);
-        assert!(
-            html.contains(&active),
-            "{path}: {slug} tab not marked active"
-        );
-        assert!(
-            html.contains(present),
-            "{path}: missing its own section marker {present:?}"
-        );
-        assert!(
-            !html.contains(absent),
-            "{path}: leaked a foreign tab's section {absent:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn user_detail_bare_url_renders_overview_tab() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 2, 1, &[(0, 0)]).await;
-    let html = fetch_html(router(s), "/admin/users/u0").await;
-    assert!(
-        html.contains(r#"ed-tab--on" href="/admin/users/u0/overview""#),
-        "bare URL must mark the overview tab active"
-    );
-    assert!(
-        html.contains("Access state"),
-        "bare URL must render the overview tab's sections"
-    );
-    assert!(
-        !html.contains("WireGuard keypair"),
-        "bare URL (overview) must not render the delivery tab"
-    );
+        for (slug, present, absent) in [
+            ("overview", "Access state", "WireGuard keypair"),
+            ("delivery", "WireGuard keypair", r#"id="server-access""#),
+            ("access", r#"id="server-access""#, "WireGuard keypair"),
+            ("activity", "Sub-access log", "WireGuard keypair"),
+            ("traffic", "Recorded VPN traffic", "WireGuard keypair"),
+        ] {
+            let path = format!("/admin/users/u0/{slug}");
+            let html = fetch_html(app.clone(), &path).await;
+            assert_tab_page(&html, &path, present, absent);
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -539,67 +486,44 @@ async fn pr_user_lifecycle_section_renders_facts() {
 }
 
 #[tokio::test]
-async fn pr_user_info_cards_headlines_en() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    s.inv
-        .log_sub_access(
-            &UserId("u0".into()),
-            "192.0.2.10",
-            Some("Hiddify/Android/2.5.0"),
-            200,
-            100,
-        )
-        .await
-        .unwrap();
-    let app = router(s);
-    let overview = fetch_html(app.clone(), "/admin/users/u0").await;
-    let traffic = fetch_html(app, "/admin/users/u0/traffic").await;
-    for (html, needle) in [
-        (&overview, "Presence"),
-        (&traffic, "Recorded VPN traffic"),
-        (&overview, "Sharing verdict"),
-        (&overview, "Lifecycle"),
-        (&overview, "Traffic limit"),
-    ] {
-        assert!(
-            html.contains(needle),
-            "PR-User EN headline drifted — missing: {needle:?}"
+async fn pr_user_info_cards_headlines_en_and_ru() {
+    with_fresh_state(|state| async move {
+        seed(&state.inv, 1, 1, &[(0, 0)]).await;
+        state
+            .inv
+            .log_sub_access(
+                &UserId("u0".into()),
+                "192.0.2.10",
+                Some("Hiddify/Android/2.5.0"),
+                200,
+                100,
+            )
+            .await
+            .unwrap();
+        let app = router(state);
+        let overview = fetch_html(app.clone(), "/admin/users/u0").await;
+        let traffic = fetch_html(app.clone(), "/admin/users/u0/traffic").await;
+        let overview_ru =
+            fetch_html_with_cookie(app.clone(), "/admin/users/u0", "vpnctl_lang=ru").await;
+        let traffic_ru =
+            fetch_html_with_cookie(app, "/admin/users/u0/traffic", "vpnctl_lang=ru").await;
+        assert_fragments(
+            &overview,
+            &["Presence", "Sharing verdict", "Lifecycle", "Traffic limit"],
         );
-    }
-}
-
-#[tokio::test]
-async fn pr_user_info_cards_headlines_ru() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 1, &[(0, 0)]).await;
-    s.inv
-        .log_sub_access(
-            &UserId("u0".into()),
-            "192.0.2.10",
-            Some("Hiddify/Android/2.5.0"),
-            200,
-            100,
-        )
-        .await
-        .unwrap();
-    let app = router(s);
-    let overview = fetch_html_with_cookie(app.clone(), "/admin/users/u0", "vpnctl_lang=ru").await;
-    let traffic = fetch_html_with_cookie(app, "/admin/users/u0/traffic", "vpnctl_lang=ru").await;
-    for (html, needle) in [
-        (&overview, "Присутствие"),
-        (&traffic, "Учтённый VPN-трафик"),
-        (&overview, "Вердикт по расшариванию"),
-        (&overview, "Жизненный цикл"),
-        (&overview, "Лимит трафика"),
-    ] {
-        assert!(
-            html.contains(needle),
-            "PR-User RU headline drifted — missing: {needle:?}"
+        assert!(traffic.contains("Recorded VPN traffic"));
+        assert_fragments(
+            &overview_ru,
+            &[
+                "Присутствие",
+                "Вердикт по расшариванию",
+                "Жизненный цикл",
+                "Лимит трафика",
+            ],
         );
-    }
+        assert!(traffic_ru.contains("Учтённый VPN-трафик"));
+    })
+    .await;
 }
 
 #[tokio::test]

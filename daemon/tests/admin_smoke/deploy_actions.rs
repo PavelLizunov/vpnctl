@@ -5,26 +5,11 @@ use http_body_util::BodyExt;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
+use vpnctl_core::{ServerId, User, UserId};
 use vpnctld::router;
 use vpnctld::wizard_bootstrap::DeployGuard;
 
 use crate::common::*;
-
-fn test_server(id: &str, address: &str) -> Server {
-    Server {
-        id: ServerId(id.into()),
-        address: address.into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    }
-}
 
 async fn response_body_string(resp: Response) -> String {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -544,24 +529,28 @@ async fn user_deploy_pending_sse_idempotent_after_server_deploy() {
 }
 
 #[tokio::test]
-async fn user_deploy_pending_sse_unknown_user_404s() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    let app = router(s);
-
-    let sse_uri = ticketed_sse_uri(&app, "/admin/users/no-such-user-999/deploy-pending/sse").await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(sse_uri)
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+async fn deploy_sse_unknown_entity_returns_404_table() {
+    for path in [
+        "/admin/users/no-such-user-999/deploy-pending/sse",
+        "/admin/servers/no-such-srv/deploy/sse",
+        "/admin/servers/no-such-server-uk/update-kernels/sse",
+    ] {
+        with_fresh_state(|state| async move {
+            let app = router(state);
+            let uri = ticketed_sse_uri(&app, path).await;
+            let resp = app
+                .oneshot(
+                    Request::get(uri)
+                        .header("host", "localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -596,27 +585,6 @@ async fn user_deploy_pending_sse_refuses_cross_origin_trigger() {
         .unwrap();
 
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn server_deploy_sse_unknown_server_404s() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    let app = router(s);
-
-    let sse_uri = ticketed_sse_uri(&app, "/admin/servers/no-such-srv/deploy/sse").await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(sse_uri)
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -682,28 +650,6 @@ async fn server_deploy_sse_waits_for_in_flight_deploy() {
         !body.contains("deploy already running"),
         "must not fail while the other deploy finishes: {body}"
     );
-}
-
-#[tokio::test]
-async fn server_update_kernels_sse_unknown_server_404s() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    let app = router(s);
-
-    let sse_uri =
-        ticketed_sse_uri(&app, "/admin/servers/no-such-server-uk/update-kernels/sse").await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(sse_uri)
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

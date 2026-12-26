@@ -10,121 +10,60 @@ use vpnctld::router;
 use super::common::*;
 
 #[tokio::test]
-async fn settings_tabs_render_gate_and_mark_active() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let cases = [
-        (
-            "/admin/settings/appearance",
-            "appearance",
-            "Appearance — theme + accent",
-            "Backups — inventory snapshots",
-        ),
-        (
-            "/admin/settings/backups",
-            "backups",
-            "Backups — inventory snapshots",
-            "Appearance — theme + accent",
-        ),
-        (
-            "/admin/settings/notifications",
-            "notifications",
-            r#"id="telegram-notifications""#,
-            "Appearance — theme + accent",
-        ),
-        (
-            "/admin/settings/system",
-            "system",
-            r#"id="deploy-ssh-key""#,
-            "Appearance — theme + accent",
-        ),
-    ];
-    for (path, slug, present, absent) in cases {
-        let html = fetch_html(app.clone(), path).await;
-        assert!(
-            html.contains(r#"class="ed-tabs""#),
-            "{path}: tab bar (.ed-tabs) missing"
+async fn settings_tabs_pickers_and_labels_contract() {
+    with_fresh_state(|state| async move {
+        let app = router(state);
+        let en = fetch_html(app.clone(), "/admin/settings").await;
+        let ru = fetch_html_with_cookie(app.clone(), "/admin/settings", "vpnctl_lang=ru").await;
+        let appearance = "Appearance — theme + accent";
+        let backups = "Backups — inventory snapshots";
+        assert_tab_page(&en, "/admin/settings/appearance", appearance, backups);
+        assert_fragments(
+            &en,
+            &[
+                r#"action="/admin/tweak/theme""#,
+                r#"action="/admin/tweak/accent""#,
+            ],
         );
-        let active = format!(r#"ed-tab--on" href="/admin/settings/{slug}""#);
-        assert!(
-            html.contains(&active),
-            "{path}: {slug} tab not marked active"
-        );
-        assert!(
-            html.contains(present),
-            "{path}: missing its own section marker {present:?}"
-        );
-        assert!(
-            !html.contains(absent),
-            "{path}: leaked a foreign tab's section {absent:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn settings_bare_url_renders_appearance_tab() {
-    let dir = TempDir::new().unwrap();
-    let html = fetch_html(router(state(&dir).await), "/admin/settings").await;
-    assert!(
-        html.contains(r#"ed-tab--on" href="/admin/settings/appearance""#),
-        "bare URL must mark the appearance tab active"
-    );
-    assert!(
-        html.contains("Appearance — theme + accent"),
-        "bare URL must render the appearance tab's sections"
-    );
-    assert!(
-        !html.contains("Backups — inventory snapshots"),
-        "bare URL (appearance) must not render the backups tab"
-    );
-}
-
-#[tokio::test]
-async fn settings_tab_labels_copy_contract() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let en = fetch_html(app.clone(), "/admin/settings").await;
-    let ru = fetch_html_with_cookie(app, "/admin/settings", "vpnctl_lang=ru").await;
-    for (slug, icon, en_label, ru_label) in [
-        ("appearance", "palette", "Appearance", "Внешний вид"),
-        ("backups", "archive", "Backups", "Бэкапы"),
-        ("notifications", "bell", "Notifications", "Уведомления"),
-        ("system", "settings-2", "System", "Система"),
-    ] {
-        for (html, label) in [(&en, en_label), (&ru, ru_label)] {
-            assert_tab_link(html, "/admin/settings", slug, icon, label);
+        for name in [
+            "default",
+            "newsprint",
+            "foxed",
+            "ink",
+            "rust",
+            "forest",
+            "plum",
+        ] {
+            assert!(
+                en.contains(&format!(r#"value="{name}""#)),
+                "missing picker option {name}"
+            );
         }
-    }
-}
-
-#[tokio::test]
-async fn admin_settings_page_hosts_theme_and_accent_pickers() {
-    let dir = TempDir::new().unwrap();
-    let html = fetch_html(router(state(&dir).await), "/admin/settings").await;
-    assert!(
-        html.contains("Appearance — theme + accent"),
-        "Settings page must have the Appearance section heading"
-    );
-    assert!(
-        html.contains("action=\"/admin/tweak/theme\""),
-        "Settings page must carry the theme form"
-    );
-    assert!(
-        html.contains("action=\"/admin/tweak/accent\""),
-        "Settings page must carry the accent form"
-    );
-    for name in &["default", "newsprint", "foxed", "ink"] {
-        assert!(
-            html.contains(&format!("value=\"{name}\"")),
-            "Settings page missing theme/accent option button '{name}'"
-        );
-    }
-    for name in &["rust", "forest", "plum"] {
-        assert!(
-            html.contains(&format!("value=\"{name}\"")),
-            "Settings page missing accent option button '{name}'"
-        );
-    }
+        for (slug, present, absent) in [
+            ("appearance", appearance, backups),
+            ("backups", backups, appearance),
+            (
+                "notifications",
+                r#"id="telegram-notifications""#,
+                appearance,
+            ),
+            ("system", r#"id="deploy-ssh-key""#, appearance),
+        ] {
+            let path = format!("/admin/settings/{slug}");
+            let html = fetch_html(app.clone(), &path).await;
+            assert_tab_page(&html, &path, present, absent);
+        }
+        for (slug, icon, en_label, ru_label) in [
+            ("appearance", "palette", "Appearance", "Внешний вид"),
+            ("backups", "archive", "Backups", "Бэкапы"),
+            ("notifications", "bell", "Notifications", "Уведомления"),
+            ("system", "settings-2", "System", "Система"),
+        ] {
+            assert_tab_link(&en, "/admin/settings", slug, icon, en_label);
+            assert_tab_link(&ru, "/admin/settings", slug, icon, ru_label);
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -442,54 +442,42 @@ async fn admin_wizard_step2_displays_selected_non_root_user_without_password() {
 }
 
 #[tokio::test]
-async fn admin_wizard_step2_rejects_missing_session_400() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/admin/servers/new/step-2")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::BAD_REQUEST,
-        "step-2 must 400 without a session"
-    );
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let text = std::str::from_utf8(&body).unwrap();
-    assert!(
-        text.starts_with("vpnctl admin: wizard session expired"),
-        "canonical missing-session body required, got {text:?}"
-    );
-}
-
-#[tokio::test]
-async fn admin_wizard_step2_rejects_bogus_cookie_400() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/admin/servers/new/step-2")
-                .header("host", "localhost")
-                .header("cookie", "vpnctl_wizard=not-a-real-session-id")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::BAD_REQUEST,
-        "unknown session ids must 400 (no session enumeration leak)"
-    );
+async fn admin_wizard_session_guards_reject_missing_and_bogus_cookies() {
+    for (path, bogus, missing) in [
+        (
+            "/admin/servers/new/step-2",
+            "vpnctl_wizard=not-a-real-session-id",
+            "vpnctl admin: wizard session expired",
+        ),
+        (
+            "/admin/servers/new/step-2/sse",
+            "vpnctl_wizard=bogus",
+            "vpnctl admin: wizard session missing",
+        ),
+    ] {
+        for cookie in [None, Some(bogus)] {
+            with_fresh_state(|state| async move {
+                let mut req = Request::get(path).header("host", "localhost");
+                if let Some(value) = cookie {
+                    req = req.header("cookie", value);
+                }
+                let resp = router(state)
+                    .oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {cookie:?}");
+                if cookie.is_none() {
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    let text = std::str::from_utf8(&body).unwrap();
+                    assert!(
+                        text.starts_with(missing),
+                        "{path}: wrong missing-session response: {text:?}"
+                    );
+                }
+            })
+            .await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -565,57 +553,6 @@ async fn admin_wizard_step2_progress_rows_follow_bootstrap_phases() {
         "wizard rows must follow the bootstrap pipeline, with probe before deployment"
     );
     assert_eq!(html.matches("aria-label=\"Pending\"").count(), phases.len());
-}
-
-#[tokio::test]
-async fn admin_wizard_sse_rejects_missing_session_400() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/admin/servers/new/step-2/sse")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::BAD_REQUEST,
-        "SSE endpoint must 400 without a session cookie"
-    );
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let text = std::str::from_utf8(&body).unwrap();
-    assert!(
-        text.starts_with("vpnctl admin: wizard session missing"),
-        "canonical missing-session body required, got {text:?}"
-    );
-}
-
-#[tokio::test]
-async fn admin_wizard_sse_rejects_bogus_cookie_400() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/admin/servers/new/step-2/sse")
-                .header("host", "localhost")
-                .header("cookie", "vpnctl_wizard=bogus")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::BAD_REQUEST,
-        "SSE endpoint must 400 on unknown session id"
-    );
 }
 
 #[tokio::test]

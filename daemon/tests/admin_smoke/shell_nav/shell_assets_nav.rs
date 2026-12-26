@@ -297,49 +297,31 @@ async fn admin_page_icons_are_decorative_and_reference_existing_symbols() {
 }
 
 #[tokio::test]
-async fn admin_root_renders_editorial_shell() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "expected 200, got {:?}",
-        resp.status()
-    );
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
-
-    assert!(html.contains(r#"class="ed-tb""#), "missing topbar in html");
-    assert!(html.contains(r#"class="ed-tb__nav""#), "missing topbar nav");
-    assert!(
-        html.contains(r#"id="tb-search""#),
-        "missing topbar search input"
-    );
-    assert!(html.contains("vpnctl"), "missing wordmark text");
-    assert!(
-        !html.contains(">Tweaks<"),
-        "dashboard must not carry the (deprecated) floating Tweaks chip"
-    );
-    assert!(
-        !html.contains("↑ Tweaks"),
-        "dashboard must not carry the (deprecated) collapse pill"
-    );
-    assert!(
-        html.contains(r#"class="ed""#),
-        "expected default page class to be just 'ed', got: {}",
-        &html[..html.len().min(500)]
-    );
+async fn admin_shell_nav_and_footer_contract() {
+    with_fresh_state(|state| async move {
+        let html = fetch_html(router(state), "/admin/").await;
+        assert_fragments(
+            &html,
+            &[
+                r#"class="ed""#,
+                r#"class="ed-tb""#,
+                r#"class="ed-tb__nav""#,
+                r#"id="tb-search""#,
+                "vpnctl",
+                r#"href="/admin/""#,
+                r#"href="/admin/monitoring""#,
+                r#"href="/admin/servers""#,
+                r#"href="/admin/users""#,
+                r#"href="/admin/audit""#,
+                r#"href="/admin/settings""#,
+                "axum + maud",
+            ],
+        );
+        for stale in [">Tweaks<", "↑ Tweaks", r#"class="""#, "axum + maud + htmx"] {
+            assert!(!html.contains(stale), "unexpected shell fragment {stale:?}");
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -566,36 +548,6 @@ async fn admin_assets_are_versioned_preloaded_and_cacheable() {
 }
 
 #[tokio::test]
-async fn admin_nav_anchors_have_hrefs() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
-
-    for href in [
-        "href=\"/admin/\"",
-        "href=\"/admin/monitoring\"",
-        "href=\"/admin/servers\"",
-        "href=\"/admin/users\"",
-        "href=\"/admin/audit\"",
-        "href=\"/admin/settings\"",
-    ] {
-        assert!(html.contains(href), "missing nav href: {href}");
-    }
-}
-
-#[tokio::test]
 async fn admin_section_routes_accept_trailing_slash() {
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);
@@ -625,30 +577,6 @@ async fn admin_section_routes_accept_trailing_slash() {
             resp.status()
         );
     }
-}
-
-#[tokio::test]
-async fn admin_inactive_nav_anchors_have_no_empty_class() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
-
-    assert!(
-        !html.contains("class=\"\""),
-        "inactive nav anchors leaked an empty class attribute"
-    );
 }
 
 #[tokio::test]
@@ -771,20 +699,24 @@ async fn admin_pages_link_favicon_and_asset_is_served() {
 }
 
 #[tokio::test]
-async fn admin_audit_empty_state_renders_nudge() {
-    let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let html = fetch_html(app, "/admin/audit").await;
-    assert!(
-        html.contains("No audit rows yet"),
-        "empty-state nudge missing"
-    );
-    assert!(
-        html.contains(r#"action="/admin/audit""#),
-        "filter form action drifted"
-    );
-    assert!(html.contains(">filter<"), "filter button label drifted");
-    assert!(html.contains(">export csv<"), "csv export link missing");
+async fn admin_audit_empty_page_and_filter_explainers() {
+    with_fresh_state(|state| async move {
+        let html = fetch_html(router(state), "/admin/audit").await;
+        assert_fragments(
+            &html,
+            &[
+                "No audit rows yet",
+                r#"action="/admin/audit""#,
+                ">filter<",
+                ">export csv<",
+                "server. / user.grant / user. / settings.",
+                "admin = web UI",
+                "dot-separated domain.subdomain.verb",
+                "Apply actor + action-prefix filters",
+            ],
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1142,43 +1074,5 @@ async fn admin_audit_timeline_shows_payload_summary_with_protocol() {
     assert!(
         html.contains("newly_added=true"),
         "timeline must show added flag"
-    );
-}
-
-#[tokio::test]
-async fn tooltips_audit_filter_form_carries_explainers() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    let html = fetch_html(router(s), "/admin/audit").await;
-    assert!(
-        html.contains("server. / user.grant / user. / settings."),
-        "audit filter placeholder must list concrete dot-prefixes"
-    );
-    assert!(
-        html.contains("admin = web UI"),
-        "actor select must explain the 3 actor values"
-    );
-    assert!(
-        html.contains("dot-separated domain.subdomain.verb"),
-        "action input must surface the audit naming convention"
-    );
-    assert!(
-        html.contains("Apply actor + action-prefix filters"),
-        "filter button must carry its purpose tooltip"
-    );
-}
-
-#[tokio::test]
-async fn tooltips_footer_drops_htmx_lie() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    let html = fetch_html(router(s), "/admin/").await;
-    assert!(
-        html.contains("axum + maud"),
-        "footer should claim the stack we actually ship"
-    );
-    assert!(
-        !html.contains("axum + maud + htmx"),
-        "footer must NOT claim htmx — we don't ship it"
     );
 }

@@ -219,46 +219,25 @@ async fn admin_server_detail_lists_all_users_with_grant_buttons() {
 }
 
 #[tokio::test]
-async fn server_detail_uptime_section_omitted_when_no_probes() {
-    let dir = TempDir::new().unwrap();
-    let st = state(&dir).await;
-    st.inv
-        .add_server(&Server {
-            id: ServerId("nuevo".into()),
-            address: "203.0.113.99".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
+async fn server_detail_unprobed_empty_protocols_omits_uptime_and_trend() {
+    for (id, address) in [("nuevo", "203.0.113.99"), ("freshly", "203.0.113.10")] {
+        with_fresh_state(|state| async move {
+            let server = server_with_protocols(id, address, &["sing-box"], &[]);
+            state.inv.add_server(&server).await.unwrap();
+            let html = fetch_html(router(state), &format!("/admin/servers/{id}")).await;
+            for hidden in [
+                r#"id="uptime-section""#,
+                "Uptime · sing-box service",
+                r#"id="resource-trend""#,
+            ] {
+                assert!(
+                    !html.contains(hidden),
+                    "{id}: unexpected {hidden} without probe data"
+                );
+            }
         })
-        .await
-        .unwrap();
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/servers/nuevo")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
-    assert!(
-        !html.contains("id=\"uptime-section\""),
-        "uptime section must NOT render for a server with zero node_health rows"
-    );
-    assert!(
-        !html.contains("Uptime · sing-box service"),
-        "uptime section eyebrow must NOT render when section is suppressed"
-    );
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -346,216 +325,80 @@ async fn server_detail_uptime_section_renders_with_probe_data() {
 }
 
 #[tokio::test]
-async fn server_detail_resource_trend_omitted_when_no_probe_data() {
-    let dir = TempDir::new().unwrap();
-    let st = state(&dir).await;
-    st.inv
-        .add_server(&Server {
-            id: ServerId("freshly".into()),
-            address: "203.0.113.10".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        })
-        .await
-        .unwrap();
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/servers/freshly")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
-    assert!(
-        !html.contains("id=\"resource-trend\""),
-        "no probe data → resource-trend section must be omitted"
-    );
-}
-
-#[tokio::test]
-async fn server_detail_info_cards_headlines_match_voice() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let app = router(s);
-    let proto = fetch_html(app.clone(), "/admin/servers/s0/protocols").await;
-    let act = fetch_html(app.clone(), "/admin/servers/s0/activity").await;
-    let status = fetch_html(app, "/admin/servers/s0").await;
-    for (html, needle) in [
-        (&proto, "Drift detail · on-node UUIDs"),
-        (&proto, "Kernel rollup · sing-box"),
-        (&act, "Top users · last 24h"),
-        (&act, "Full server traffic · "),
-        (&act, "TCP / UDP split"),
-        (&status, "drift-summary"),
-        (&act, "Audit timeline · this server"),
-    ] {
-        assert!(
-            html.contains(needle),
-            "PR-Server headline drifted — missing: {needle:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn server_detail_info_cards_headlines_ru() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let app = router(s);
-    let proto =
-        fetch_html_with_cookie(app.clone(), "/admin/servers/s0/protocols", "vpnctl_lang=ru").await;
-    let act =
-        fetch_html_with_cookie(app.clone(), "/admin/servers/s0/activity", "vpnctl_lang=ru").await;
-    let status = fetch_html_with_cookie(app, "/admin/servers/s0", "vpnctl_lang=ru").await;
-    for (html, needle) in [
-        (&proto, "Детальный дрейф · UUID на ноде"),
-        (&proto, "Версии ядер · sing-box"),
-        (&act, "Топ пользователей · за 24ч"),
-        (&act, "Полный расход серверов · "),
-        (&act, "Разбивка TCP / UDP"),
-        (&status, "drift-summary"),
-        (&act, "Лента аудита · этот сервер"),
-    ] {
-        assert!(
-            html.contains(needle),
-            "PR-Server RU headline drifted — missing: {needle:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn server_detail_tabs_render_gate_and_mark_active() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let app = router(s);
-    let cases = [
-        (
+async fn server_detail_tabs_chrome_and_localized_headlines_contract() {
+    with_fresh_state(|state| async move {
+        seed(&state.inv, 1, 0, &[]).await;
+        let app = router(state);
+        let deploy = r#"data-sse-url="/admin/servers/s0/deploy/sse""#;
+        let status = fetch_html(app.clone(), "/admin/servers/s0").await;
+        assert_tab_page(
+            &status,
             "/admin/servers/s0/status",
-            "status",
-            "drift-summary",
+            r#"id="drift-summary""#,
             "Enabled protocols",
-        ),
-        (
-            "/admin/servers/s0/activity",
-            "activity",
-            "Live activity · last 24h",
-            "Enabled protocols",
-        ),
-        (
-            "/admin/servers/s0/protocols",
-            "protocols",
-            "Enabled protocols",
-            "Live activity · last 24h",
-        ),
-        (
-            "/admin/servers/s0/grants",
-            "grants",
-            "users granted",
-            "Enabled protocols",
-        ),
-        (
-            "/admin/servers/s0/setup",
-            "setup",
-            "delete this server",
-            "Enabled protocols",
-        ),
-    ];
-    for (path, slug, present, absent) in cases {
-        let html = fetch_html(app.clone(), path).await;
-        assert!(
-            html.contains(r#"class="ed-tabs""#),
-            "{path}: tab bar (.ed-tabs) missing"
-        );
-        let active = format!(r#"ed-tab--on" href="/admin/servers/s0/{slug}""#);
-        assert!(
-            html.contains(&active),
-            "{path}: {slug} tab not marked active"
         );
         assert!(
-            html.contains(present),
-            "{path}: missing its own section marker {present:?}"
+            status.contains(deploy),
+            "bare server URL: deploy action missing"
         );
-        assert!(
-            !html.contains(absent),
-            "{path}: leaked a foreign tab's section {absent:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn server_detail_bare_url_renders_status_tab() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let html = fetch_html(router(s), "/admin/servers/s0").await;
-    assert!(
-        html.contains(r#"ed-tab--on" href="/admin/servers/s0/status""#),
-        "bare URL must mark the status tab active"
-    );
-    assert!(
-        html.contains(r#"id="drift-summary""#),
-        "bare URL must render the status tab's sections"
-    );
-    assert!(
-        !html.contains("Enabled protocols"),
-        "bare URL (status) must not render the protocols tab"
-    );
-}
-
-#[tokio::test]
-async fn server_detail_deploy_chrome_present_on_every_tab() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let app = router(s);
-    let deploy = r#"data-sse-url="/admin/servers/s0/deploy/sse""#;
-    for path in [
-        "/admin/servers/s0",
-        "/admin/servers/s0/status",
-        "/admin/servers/s0/activity",
-        "/admin/servers/s0/protocols",
-        "/admin/servers/s0/grants",
-        "/admin/servers/s0/setup",
-    ] {
-        let html = fetch_html(app.clone(), path).await;
-        assert!(
-            html.contains(deploy),
-            "{path}: deploy button missing from chrome (regressed §9)"
-        );
-    }
-}
-
-#[tokio::test]
-async fn server_detail_tab_labels_copy_contract() {
-    let dir = TempDir::new().unwrap();
-    let s = state(&dir).await;
-    seed(&s.inv, 1, 0, &[]).await;
-    let app = router(s);
-    let en = fetch_html(app.clone(), "/admin/servers/s0").await;
-    let ru = fetch_html_with_cookie(app, "/admin/servers/s0", "vpnctl_lang=ru").await;
-    for (slug, icon, en_label, ru_label) in [
-        ("status", "activity", "Status", "Статус"),
-        ("activity", "activity", "Activity", "Активность"),
-        ("protocols", "network", "Protocols", "Протоколы"),
-        ("grants", "key-round", "Grants · 0", "Доступы · 0"),
-        ("setup", "settings-2", "Setup", "Настройка"),
-    ] {
-        for (html, label) in [(&en, en_label), (&ru, ru_label)] {
-            assert_tab_link(html, "/admin/servers/s0", slug, icon, label);
+        for (slug, present, absent) in [
+            ("status", "drift-summary", "Enabled protocols"),
+            ("activity", "Live activity · last 24h", "Enabled protocols"),
+            ("protocols", "Enabled protocols", "Live activity · last 24h"),
+            ("grants", "users granted", "Enabled protocols"),
+            ("setup", "delete this server", "Enabled protocols"),
+        ] {
+            let path = format!("/admin/servers/s0/{slug}");
+            let html = fetch_html(app.clone(), &path).await;
+            assert_tab_page(&html, &path, present, absent);
+            assert!(html.contains(deploy), "{path}: deploy action missing");
+            match slug {
+                "protocols" => assert_fragments(
+                    &html,
+                    &["Drift detail · on-node UUIDs", "Kernel rollup · sing-box"],
+                ),
+                "activity" => assert_fragments(
+                    &html,
+                    &[
+                        "Top users · last 24h",
+                        "Full server traffic · ",
+                        "TCP / UDP split",
+                        "Audit timeline · this server",
+                    ],
+                ),
+                _ => {}
+            }
         }
-    }
+        let ru = fetch_html_with_cookie(app.clone(), "/admin/servers/s0", "vpnctl_lang=ru").await;
+        let protocols_ru =
+            fetch_html_with_cookie(app.clone(), "/admin/servers/s0/protocols", "vpnctl_lang=ru")
+                .await;
+        let activity_ru =
+            fetch_html_with_cookie(app, "/admin/servers/s0/activity", "vpnctl_lang=ru").await;
+        assert!(ru.contains("drift-summary"));
+        assert_fragments(
+            &protocols_ru,
+            &["Детальный дрейф · UUID на ноде", "Версии ядер · sing-box"],
+        );
+        assert_fragments(
+            &activity_ru,
+            &[
+                "Топ пользователей · за 24ч",
+                "Полный расход серверов · ",
+                "Разбивка TCP / UDP",
+                "Лента аудита · этот сервер",
+            ],
+        );
+        for (slug, icon, en_label, ru_label) in [
+            ("status", "activity", "Status", "Статус"),
+            ("activity", "activity", "Activity", "Активность"),
+            ("protocols", "network", "Protocols", "Протоколы"),
+            ("grants", "key-round", "Grants · 0", "Доступы · 0"),
+            ("setup", "settings-2", "Setup", "Настройка"),
+        ] {
+            assert_tab_link(&status, "/admin/servers/s0", slug, icon, en_label);
+            assert_tab_link(&ru, "/admin/servers/s0", slug, icon, ru_label);
+        }
+    })
+    .await;
 }
