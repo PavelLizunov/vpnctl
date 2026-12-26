@@ -496,8 +496,6 @@ async fn admin_assets_are_versioned_preloaded_and_cacheable() {
         "ibm-plex-sans-400-normal-latin",
         "ibm-plex-mono-400-normal-cyrillic",
         "ibm-plex-mono-400-normal-latin",
-        "newsreader-300-600-normal-latin",
-        "newsreader-300-600-italic-latin",
     ] {
         let tag = format!(
             "<link rel=\"preload\" as=\"font\" type=\"font/woff2\" crossorigin href=\"/admin/assets/fonts/{font}.woff2\">"

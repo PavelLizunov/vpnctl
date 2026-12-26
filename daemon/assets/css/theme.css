@@ -24,7 +24,7 @@
   --control-height: 36px;
   --control-font-size: 14px;
 
-  --serif: "Newsreader", "Source Serif Pro", "Iowan Old Style", Georgia, serif;
+  --serif: Georgia, "PT Serif", "Noto Serif", "Liberation Serif", serif;
   --sans:  "IBM Plex Sans", -apple-system, "Segoe UI", system-ui, sans-serif;
   --mono:  "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
