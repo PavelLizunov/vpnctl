@@ -1,66 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use testcontainers::core::{ContainerPort, WaitFor};
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerRequest, GenericImage, ImageExt};
 use vpnctl_core::SshTransport;
 use vpnctld::ssh_subprocess::SubprocessSshTransport;
 
-const TEST_USER: &str = "vpnctltest";
-const SSHD_INTERNAL_PORT: u16 = 2222;
-
-fn fresh_keypair(dir: &TempDir, name: &str) -> (PathBuf, String) {
-    let priv_path = dir.path().join(name);
-    let status = Command::new("ssh-keygen")
-        .arg("-t")
-        .arg("ed25519")
-        .arg("-N")
-        .arg("")
-        .arg("-q")
-        .arg("-f")
-        .arg(&priv_path)
-        .arg("-C")
-        .arg("vpnctl-subprocess-e2e-test")
-        .status()
-        .expect("ssh-keygen invocation");
-    assert!(status.success(), "ssh-keygen failed: {status:?}");
-    let pub_str = std::fs::read_to_string(priv_path.with_extension("pub"))
-        .expect("read pubkey")
-        .trim()
-        .to_string();
-    (priv_path, pub_str)
-}
-
-fn make_sshd_image(
-    user_name: &str,
-    pub_key: &str,
-    sudo_access: bool,
-) -> ContainerRequest<GenericImage> {
-    let mut image: ContainerRequest<GenericImage> =
-        GenericImage::new("lscr.io/linuxserver/openssh-server", "latest")
-            .with_exposed_port(ContainerPort::Tcp(SSHD_INTERNAL_PORT))
-            .with_wait_for(WaitFor::message_on_stdout("[ls.io-init] done."))
-            .with_env_var("PUID", if user_name == "root" { "0" } else { "1000" })
-            .with_env_var("PGID", if user_name == "root" { "0" } else { "1000" })
-            .with_env_var("USER_NAME", user_name)
-            .with_env_var("PASSWORD_ACCESS", "false");
-
-    if !pub_key.is_empty() {
-        image = image.with_env_var("PUBLIC_KEY", pub_key);
-    }
-    if sudo_access {
-        image = image.with_env_var("SUDO_ACCESS", "true");
-    } else {
-        image = image.with_env_var("SUDO_ACCESS", "false");
-    }
-
-    image
-}
+#[path = "../../crates/ssh/tests/support/sshd.rs"]
+mod sshd;
+use sshd::{Sshd, TEST_USER, fresh_keypair};
 
 #[tokio::test]
 #[ignore = "requires Docker daemon; run with --ignored"]
@@ -69,23 +17,37 @@ async fn subprocess_ssh_root_roundtrip() {
     let (priv_path, pub_str) = fresh_keypair(&tmp, "id_root");
     let known_hosts_path = tmp.path().join("known_hosts");
 
-    let image = make_sshd_image("root", &pub_str, false);
-    let container = image.start().await.expect("start sshd container");
-    let host_port = container
-        .get_host_port_ipv4(SSHD_INTERNAL_PORT)
-        .await
-        .expect("port mapping");
+    let container = Sshd::start("root", &pub_str, None, false);
+    let host_port = container.port;
 
     let transport = SubprocessSshTransport::new("127.0.0.1", "root", priv_path)
         .port(host_port)
-        .known_hosts(known_hosts_path)
+        .known_hosts(known_hosts_path.clone())
         .timeout(Duration::from_secs(30));
 
     let uname = transport.exec("uname -s").await.expect("uname");
     assert_eq!(uname.trim(), "Linux", "uname output: {uname:?}");
 
-    let id_out = transport.exec("id -u").await.expect("id -u");
-    assert_eq!(id_out.trim(), "0", "root id must be 0");
+    // Check the actual login identity without privileged command wrapping.
+    let id_out = transport.exec_unprivileged("id -u").await.expect("id -u");
+    assert_eq!(
+        id_out.trim(),
+        "0",
+        "root login must have UID 0 without sudo"
+    );
+
+    let (other, _) = fresh_keypair(&tmp, "unauthorized");
+    let denied = SubprocessSshTransport::new("127.0.0.1", "root", other)
+        .port(host_port)
+        .known_hosts(known_hosts_path)
+        .timeout(Duration::from_secs(30))
+        .exec_unprivileged("id -u")
+        .await
+        .expect_err("an unregistered root key must be rejected");
+    assert!(
+        denied.to_string().contains("publickey"),
+        "expected key authentication failure: {denied}"
+    );
 
     let whoami_out = transport.exec("whoami").await.expect("whoami");
     assert_eq!(whoami_out.trim(), "root", "whoami must be root");
@@ -117,12 +79,8 @@ async fn subprocess_ssh_non_root_passwordless_sudo_roundtrip() {
     let (priv_path, pub_str) = fresh_keypair(&tmp, "id_user");
     let known_hosts_path = tmp.path().join("known_hosts");
 
-    let image = make_sshd_image(TEST_USER, &pub_str, true);
-    let container = image.start().await.expect("start sshd container");
-    let host_port = container
-        .get_host_port_ipv4(SSHD_INTERNAL_PORT)
-        .await
-        .expect("port mapping");
+    let container = Sshd::start(TEST_USER, &pub_str, None, true);
+    let host_port = container.port;
 
     let transport = SubprocessSshTransport::new("127.0.0.1", TEST_USER, priv_path)
         .port(host_port)
@@ -177,12 +135,8 @@ async fn subprocess_ssh_strict_host_key_verification() {
     let (priv_path, pub_str) = fresh_keypair(&tmp, "id_shk");
     let known_hosts_path = tmp.path().join("known_hosts");
 
-    let image = make_sshd_image(TEST_USER, &pub_str, true);
-    let container = image.start().await.expect("start sshd container");
-    let host_port = container
-        .get_host_port_ipv4(SSHD_INTERNAL_PORT)
-        .await
-        .expect("port mapping");
+    let container = Sshd::start(TEST_USER, &pub_str, None, true);
+    let host_port = container.port;
 
     assert!(
         !known_hosts_path.exists(),
