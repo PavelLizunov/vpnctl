@@ -107,7 +107,7 @@ impl Gateway {
         let value = Zeroizing::new(format!("Bearer {key}"));
         let mut authorization = header::HeaderValue::from_str(&value)?;
         authorization.set_sensitive(true);
-        let client = Client::builder()
+        let client = vpnctl_http::client_builder()?
             .no_proxy()
             .redirect(redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))

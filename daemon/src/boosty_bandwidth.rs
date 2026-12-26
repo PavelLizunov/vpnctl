@@ -161,7 +161,8 @@ pub(crate) enum RosterIssue {
 
 impl Roster {
     pub(crate) async fn fetch(url: &str) -> Result<Self, RosterIssue> {
-        let client = reqwest::Client::builder()
+        let client = vpnctl_http::client_builder()
+            .map_err(|_| RosterIssue::Unavailable)?
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))

@@ -71,7 +71,8 @@ impl Client {
         {
             return Err(Failure::new(FailureCode::InvalidResponse));
         }
-        let mut builder = reqwest::Client::builder()
+        let mut builder = vpnctl_http::client_builder()
+            .map_err(|_| Failure::new(FailureCode::Unavailable))?
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(65))

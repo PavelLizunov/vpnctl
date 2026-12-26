@@ -64,7 +64,7 @@ pub(crate) async fn run(dir: Option<PathBuf>) -> Result<()> {
     std::fs::create_dir_all(&dir).with_context(|| format!("create geoip dir {}", dir.display()))?;
     println!("vpnctl geoip-update — target dir: {}", dir.display());
 
-    let client = reqwest::Client::builder()
+    let client = vpnctl_http::client_builder()?
         .https_only(true)
         .user_agent("vpnctl-geoip-update/0.1 (+https://github.com/PavelLizunov/vpnctl)")
         .timeout(std::time::Duration::from_secs(300))

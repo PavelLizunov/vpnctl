@@ -1304,7 +1304,7 @@ struct TelegramApi {
 
 impl TelegramApi {
     fn new(runtime: &P100Runtime) -> Result<Self, P100Error> {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = vpnctl_http::client_builder().map_err(|_| P100Error::Unavailable)?
             // Only the explicitly configured P100 proxy may egress. Ambient
             // HTTP(S)_PROXY values must not silently route the Bot API.
             .no_proxy()

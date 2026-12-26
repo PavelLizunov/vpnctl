@@ -201,14 +201,16 @@ fn valid_nonnegative(value: f64) -> bool {
 
 impl Balances {
     pub(in super::super) async fn fetch() -> Self {
-        let Ok(client) = Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-        else {
+        let Some(client) = vpnctl_http::client_builder().ok().and_then(|builder| {
+            builder
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(HTTP_TIMEOUT)
+                .build()
+                .ok()
+        }) else {
             return Self {
                 serverscamp: Err(ReadIssue::RequestFailed),
                 serverspace: Err(ReadIssue::RequestFailed),

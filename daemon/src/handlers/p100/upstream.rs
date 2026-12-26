@@ -1583,7 +1583,7 @@ impl Upstream {
             }
             None => None,
         };
-        let client = Client::builder()
+        let client = vpnctl_http::client_builder()?
             .no_proxy()
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
