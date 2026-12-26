@@ -334,7 +334,7 @@ pub(crate) async fn wizard_step2_stub(
                     }
                 }
                 div style="margin-top: 12px;" {
-                    a href="/admin/servers/new"
+                    a id="wizard-restart" href="/admin/servers/new"
                       style="font-family: var(--mono); font-size: 11px; color: var(--mute); text-decoration: none;" {
                         (icon("arrow-left")) (crate::i18n::tr(lang, "start over", "начать заново"))
                     }
@@ -344,7 +344,8 @@ pub(crate) async fn wizard_step2_stub(
                 div.ed-art-eyebrow {
                     (crate::i18n::tr(lang, "Setup log", "Журнал настройки"))
                 }
-                pre id="wizard-log"
+                pre id="wizard-log" role="log"
+                    aria-label=(crate::i18n::tr(lang, "Setup log", "Журнал настройки"))
                     data-sse-autostart="/admin/servers/new/step-2/sse"
                     data-steps-box="wizard-steps"
                     style="margin: 8px 0 0; padding: 14px 18px; border: 1px solid var(--rule); background: var(--paper-tint); font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--ink); height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;" {

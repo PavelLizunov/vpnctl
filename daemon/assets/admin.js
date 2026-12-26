@@ -25,105 +25,152 @@
       });
   }
 
+  function cancelReload() {
+    clearTimeout(reloadTimer);
+    reloadTimer = null;
+  }
+
+  function progressLog(log, preserveScroll) {
+    if (log) {
+      log.hidden = false;
+      log.textContent = "";
+    }
+    return function (text, color) {
+      if (!log) return;
+      var follow = !preserveScroll || log.scrollHeight - log.clientHeight - log.scrollTop < 3;
+      var row = document.createElement("div");
+      row.textContent = text;
+      if (color) row.style.color = color;
+      log.appendChild(row);
+      if (follow) log.scrollTop = log.scrollHeight;
+    };
+  }
+
+  function progressEvent(ev, kind) {
+    try {
+      var data = JSON.parse(ev.data);
+      // Some operations omit kind. A serialisation fallback can explicitly
+      // carry kind "step" even under a terminal SSE event name.
+      if (data && typeof data === "object" && !Array.isArray(data)
+          && (data.kind === undefined || data.kind === kind)) return data;
+    } catch (_) {}
+    return null;
+  }
+
+  function alreadyDeploying(message) {
+    return typeof message === "string" &&
+      (message.includes("deploy already running") ||
+       message.includes("another deploy started for this server"));
+  }
+
+  function followProgress(url, line, handlers) {
+    var es;
+    try {
+      es = new EventSource(url);
+    } catch (_) {
+      handlers.lost();
+      return;
+    }
+    var done = false;
+    es.addEventListener("step", function (ev) {
+      if (done) return;
+      var step = progressEvent(ev, "step");
+      if (!step || typeof step.message !== "string") return;
+      line((step.phase ? "[" + step.phase + "] " : "") + step.message,
+        step.stream === "stderr" ? "var(--acc-bad, #97233f)" : null);
+      if (handlers.step) handlers.step(step);
+    });
+    function finish(kind, ev) {
+      if (done) return;
+      done = true;
+      // EventSource also emits "error" without data on disconnect. Stop
+      // automatic reconnects before handling this single-use operation.
+      es.close();
+      var result = progressEvent(ev, kind);
+      if (result) handlers[kind](result);
+      else handlers.lost();
+    }
+    es.addEventListener("ok", function (ev) { finish("ok", ev); });
+    es.addEventListener("error", function (ev) { finish("error", ev); });
+  }
+
   function wireSse(btn) {
     var url = btn.getAttribute("data-sse-url");
     if (!url) return;
+    var inPlace = btn.hasAttribute("data-deploy-panel");
     var logId = btn.getAttribute("data-log") || "deploy-log";
 
     btn.addEventListener("click", function (e) {
       e.preventDefault();
-      clearTimeout(reloadTimer);
-      reloadTimer = null;
-      var log = document.getElementById(logId);
-      if (log) {
-        log.hidden = false;
-        log.textContent = "";
-      }
+      if (btn.disabled) return;
+      cancelReload();
+      var line = progressLog(document.getElementById(logId), inPlace);
       var label = btn.querySelector("[data-icon-label]") || btn;
-      var idleLabel = label.textContent;
+      var action = inPlace ? deployProgress(line) : reloadProgress(btn, label, line);
       btn.disabled = true;
-      label.textContent = btn.getAttribute("data-busy-label") || "working…";
+      if (inPlace) btn.classList.add("is-loading");
+      label.textContent = btn.getAttribute(inPlace ? "data-label-busy" : "data-busy-label") || "working…";
 
-      var done = false;
-
-      function line(text, color) {
-        if (!log) return;
-        var row = document.createElement("div");
-        row.textContent = text;
-        if (color) row.style.color = color;
-        log.appendChild(row);
-        log.scrollTop = log.scrollHeight;
-      }
-
-      withTicket(url, start, function (msg) {
-        line("✗ " + msg, "var(--acc-bad, #97233f)");
-        btn.disabled = false;
-        label.textContent = btn.getAttribute("data-retry-label") || idleLabel;
-      });
-
-      function start(ticketedUrl) {
-        var es = new EventSource(ticketedUrl);
-
-        es.addEventListener("step", function (ev) {
-          try {
-            var d = JSON.parse(ev.data);
-            var color = d.stream === "stderr" ? "var(--acc-bad, #97233f)" : null;
-            line((d.phase ? "[" + d.phase + "] " : "") + d.message, color);
-          } catch (_) {
-            line(ev.data);
-          }
-        });
-
-        es.addEventListener("ok", function (ev) {
-          done = true;
-          var redirect = null;
-          var okMsg = null;
-          try {
-            var okd = JSON.parse(ev.data);
-            redirect = okd.redirect;
-            okMsg = okd.message;
-          } catch (_) {}
-          line("✓ " + (okMsg || "complete."), "var(--acc-good, #2c5f2d)");
-          es.close();
-          label.textContent = document.documentElement.lang === "ru" ? "готово — перезагрузка…" : "done — reloading…";
-          var iconUse = btn.querySelector(".ed-icon use");
-          if (iconUse) iconUse.setAttribute("href", "/admin/assets/icons.svg#check");
-          var reloadSelf = btn.getAttribute("data-reload-self");
-          setTimeout(function () {
-            if (reloadSelf || !redirect) window.location.reload();
-            else window.location = redirect;
-          }, 1200);
-        });
-
-        es.addEventListener("error", function (ev) {
-          if (done) return;
-          done = true;
-          if (ev && ev.data) {
-            var msg = "deploy failed";
-            try {
-              msg = JSON.parse(ev.data).message || msg;
-            } catch (_) {}
-            if (msg.indexOf("deploy already running") !== -1) {
-              line("ℹ " + (document.documentElement.lang === "ru" ? "деплой уже выполняется — ожидаем завершения…" : "deploy is already in progress — waiting for completion…"), "var(--ink)");
-              es.close();
-              setTimeout(function () { window.location.reload(); }, 2000);
+      withTicket(url, function (ticketedUrl) {
+        followProgress(ticketedUrl, line, {
+          step: action.step,
+          ok: function (result) {
+            line("✓ " + (result.message || deployText("Complete.", "Готово.")), "var(--acc-good, #2c5f2d)");
+            action.ok(result);
+            var iconUse = btn.querySelector(".ed-icon use");
+            if (iconUse) iconUse.setAttribute("href", "/admin/assets/icons.svg#check");
+          },
+          error: function (result) {
+            var msg = typeof result.message === "string" && result.message
+              ? result.message : deployText("deploy failed", "деплой не удался");
+            if (alreadyDeploying(msg)) {
+              action.alreadyRunning();
               return;
             }
             line("✗ " + msg, "var(--acc-bad, #97233f)");
-          } else {
-            line(document.documentElement.lang === "ru"
-              ? "✗ соединение потеряно — операция может ещё выполняться; перезагрузите страницу, чтобы увидеть её состояние"
-              : "✗ connection lost — the operation may still be running; reload the page to see its state", "var(--acc-bad, #97233f)");
-            es.close();
-            label.textContent = document.documentElement.lang === "ru" ? "соединение потеряно — перезагрузите страницу" : "connection lost — reload page";
-            return;
-          }
-          es.close();
-          btn.disabled = false;
-          label.textContent = btn.getAttribute("data-retry-label") || idleLabel;
+            action.error(msg);
+          },
+          lost: action.lost
         });
-      }
+      }, function (msg) {
+        line("✗ " + msg, "var(--acc-bad, #97233f)");
+        action.refused();
+      });
     });
+  }
+
+  function reloadProgress(btn, label, line) {
+    var idleLabel = label.textContent;
+    function retry() {
+      btn.disabled = false;
+      label.textContent = btn.getAttribute("data-retry-label") || idleLabel;
+    }
+    return {
+      ok: function (result) {
+        label.textContent = deployText("done — reloading…", "готово — перезагрузка…");
+        var reloadSelf = btn.getAttribute("data-reload-self");
+        setTimeout(function () {
+          if (reloadSelf || !result.redirect) window.location.reload();
+          else window.location = result.redirect;
+        }, 1200);
+      },
+      alreadyRunning: function () {
+        line("ℹ " + deployText(
+          "deploy is already in progress — waiting for completion…",
+          "деплой уже выполняется — ожидаем завершения…"
+        ), "var(--ink)");
+        setTimeout(function () { window.location.reload(); }, 2000);
+      },
+      error: retry,
+      refused: retry,
+      lost: function () {
+        line("✗ " + deployText(
+          "Connection lost. The operation may still be running. Reload the page to check.",
+          "Связь потеряна, операция может ещё выполняться. Обновите страницу, чтобы проверить результат."
+        ), "var(--acc-bad, #97233f)");
+        label.textContent = deployText("connection lost — reload page", "соединение потеряно — перезагрузите страницу");
+      }
+    };
   }
 
   // Deploy runs in place: the URL, form drafts, focus and scroll stay put while
@@ -336,7 +383,7 @@
       deployField(panel, "[data-deploy-stage-time]", deployText(" · just now", " · только что"));
       deployField(panel, "[data-deploy-note]", deployText(
         "deployment failed — reading the authoritative status…",
-        "деплой не завершён — читаю авторитетный статус…"
+        "Не удалось применить настройки. Проверяю состояние сервера…"
       ));
       var errorRow = panel.querySelector("[data-deploy-error]");
       if (errorRow) {
@@ -347,139 +394,81 @@
     syncDeployButton();
   }
 
-  function wireDeploySse(btn) {
-    var url = btn.getAttribute("data-sse-url");
-    if (!url) return;
-    btn.addEventListener("click", function (e) {
-      e.preventDefault();
-      if (btn.disabled) return;
-      clearTimeout(reloadTimer);
-      reloadTimer = null;
-      clearTimeout(deployPollTimer);
-      deployPollTimer = null;
-      var log = document.getElementById(btn.getAttribute("data-log") || "deploy-log");
-      if (log) {
-        log.hidden = false;
-        log.textContent = "";
-      }
-      var panel = deployPanel();
-      var startedGeneration = panel ? deployGeneration(panel) : 0;
-      var label = btn.querySelector("[data-icon-label]") || btn;
-      btn.disabled = true;
-      btn.classList.add("is-loading");
-      label.textContent = btn.getAttribute("data-label-busy") || "working…";
-      var done = false;
+  function deployProgress(line) {
+    clearTimeout(deployPollTimer);
+    deployPollTimer = null;
+    var panel = deployPanel();
+    var startedGeneration = panel ? deployGeneration(panel) : 0;
 
-      function line(text, color) {
-        if (!log) return;
-        var atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 3;
-        var row = document.createElement("div");
-        row.textContent = text;
-        if (color) row.style.color = color;
-        log.appendChild(row);
-        if (atBottom) log.scrollTop = log.scrollHeight;
-      }
+    function refresh(uncertain) {
+      refreshDeployStatus(function () { scheduleDeployPoll(); }, uncertain);
+    }
 
-      withTicket(url, start, function (msg) {
-        line("✗ " + msg, "var(--acc-bad, #97233f)");
+    return {
+      step: function (step) {
+        var current = deployPanel();
+        if (current) {
+          var generation = deployGeneration(current);
+          var state = current.getAttribute("data-deploy-state");
+          if (generation > startedGeneration && (state === "running" || state === "queued")) {
+            // The first poll may already carry this operation's generation.
+            startedGeneration = generation;
+          }
+        }
+        applyDeployStep(step, startedGeneration);
+        scheduleDeployPoll(2000);
+      },
+      ok: function () {
+        var current = deployPanel();
+        if (current && deployGeneration(current) <= startedGeneration) {
+          current.setAttribute("data-deploy-state", "running");
+          current.setAttribute("data-deploy-can-start", "false");
+          deployField(current, "[data-deploy-badge]", deployText("running", "выполняется"));
+          deployField(current, "[data-deploy-stage-phase]", "confirm");
+          deployField(current, "[data-deploy-stage-message]", deployText(
+            "deployment complete — confirming the recorded result…",
+            "деплой завершён — сверяю записанный результат…"
+          ));
+          deployField(current, "[data-deploy-note]", deployText(
+            "Checking the recorded status. This page stays open.",
+            "Проверяю результат. Страница останется открытой."
+          ));
+        }
+        syncDeployButton();
+        refresh();
+      },
+      alreadyRunning: function () {
+        line("ℹ " + deployText(
+          "another deploy is running — waiting for its status…",
+          "уже выполняется другой деплой — ждём его статус…"
+        ), "var(--ink)");
+        scheduleDeployPoll(2000);
+        refresh();
+      },
+      error: function (msg) {
+        applyDeployFailure(msg, startedGeneration);
+        refresh();
+      },
+      refused: function () {
         markDeployUncertain(deployText(
           "the deploy could not be started — status is unknown",
           "не удалось запустить деплой — статус неизвестен"
         ));
-        refreshDeployStatus(function () { scheduleDeployPoll(); }, true);
-      });
-
-      function start(ticketedUrl) {
-        var es = new EventSource(ticketedUrl);
-
-        es.addEventListener("step", function (ev) {
-          var step = null;
-          try { step = JSON.parse(ev.data); } catch (_) {}
-          var panelForStep = deployPanel();
-          if (panelForStep) {
-            var stepGeneration = deployGeneration(panelForStep);
-            var stepState = panelForStep.getAttribute("data-deploy-state");
-            if (stepGeneration > startedGeneration
-              && (stepState === "running" || stepState === "queued")) {
-              // The first poll may already carry this operation's generation.
-              startedGeneration = stepGeneration;
-            }
-          }
-          if (step) {
-            line((step.phase ? "[" + step.phase + "] " : "") + step.message,
-              step.stream === "stderr" ? "var(--acc-bad, #97233f)" : null);
-            applyDeployStep(step, startedGeneration);
-          } else {
-            line(ev.data);
-          }
-          scheduleDeployPoll(2000);
-        });
-
-        es.addEventListener("ok", function (ev) {
-          done = true;
-          var okMsg = null;
-          try { okMsg = JSON.parse(ev.data).message; } catch (_) {}
-          line("✓ " + (okMsg || "complete."), "var(--acc-good, #2c5f2d)");
-          es.close();
-          var panelNow = deployPanel();
-          var currentTabOperation = panelNow && deployGeneration(panelNow) <= startedGeneration;
-          if (panelNow && currentTabOperation) {
-            panelNow.setAttribute("data-deploy-state", "running");
-            panelNow.setAttribute("data-deploy-can-start", "false");
-            deployField(panelNow, "[data-deploy-badge]", deployText("running", "выполняется"));
-            deployField(panelNow, "[data-deploy-stage-phase]", "confirm");
-            deployField(panelNow, "[data-deploy-stage-message]", deployText(
-              "deployment complete — confirming the recorded result…",
-              "деплой завершён — сверяю записанный результат…"
-            ));
-            deployField(panelNow, "[data-deploy-note]", deployText(
-              "this page stays open; the authoritative status is being refreshed",
-              "страница остаётся открытой; сверяю авторитетный статус"
-            ));
-          }
-          syncDeployButton();
-          var iconUse = btn.querySelector(".ed-icon use");
-          if (iconUse) iconUse.setAttribute("href", "/admin/assets/icons.svg#check");
-          refreshDeployStatus(function () { scheduleDeployPoll(); });
-        });
-
-        es.addEventListener("error", function (ev) {
-          if (done) return;
-          done = true;
-          if (ev && ev.data) {
-            var msg = deployText("deploy failed", "деплой не удался");
-            try { msg = JSON.parse(ev.data).message || msg; } catch (_) {}
-            if (msg.indexOf("deploy already running") !== -1) {
-              line("ℹ " + deployText(
-                "another deploy is running — waiting for its status…",
-                "уже выполняется другой деплой — ждём его статус…"
-              ), "var(--ink)");
-              es.close();
-              scheduleDeployPoll(2000);
-              refreshDeployStatus(function () { scheduleDeployPoll(); });
-              return;
-            }
-            line("✗ " + msg, "var(--acc-bad, #97233f)");
-            es.close();
-            applyDeployFailure(msg, startedGeneration);
-            refreshDeployStatus(function () { scheduleDeployPoll(); });
-            return;
-          }
-          line("✗ " + deployText(
-            "connection lost — the operation may still be running; this page keeps checking its status",
-            "соединение потеряно — операция может ещё выполняться; страница продолжает проверять статус"
-          ), "var(--acc-bad, #97233f)");
-          es.close();
-          markDeployUncertain(deployText(
-            "connection lost — the operation may still be running; status unknown while the page retries",
-            "соединение потеряно — операция может ещё выполняться; статус неизвестен, страница повторяет проверку"
-          ));
-          refreshDeployStatus(function () { scheduleDeployPoll(); }, true);
-        });
+        refresh(true);
+      },
+      lost: function () {
+        line("✗ " + deployText(
+          "Connection lost. The operation may still be running. This page will keep checking.",
+          "Связь потеряна, операция может ещё выполняться. Продолжаю проверять её состояние."
+        ), "var(--acc-bad, #97233f)");
+        markDeployUncertain(deployText(
+          "Connection lost. The operation may still be running. Checking again.",
+          "Связь потеряна, операция может ещё выполняться. Проверяю состояние ещё раз."
+        ));
+        refresh(true);
       }
-    });
+    };
   }
-
 
   function protocolFocusTarget(section, next) {
     const active = document.activeElement;
@@ -600,8 +589,8 @@
   function wireAutoSse(pre) {
     var url = pre.getAttribute("data-sse-autostart");
     if (!url) return;
-    clearTimeout(reloadTimer);
-    reloadTimer = null;
+    cancelReload();
+    var line = progressLog(pre, false);
     var stepsBox = pre.getAttribute("data-steps-box");
     var steps = stepsBox ? document.getElementById(stepsBox) : null;
     var order = [];
@@ -609,13 +598,6 @@
       var rows = steps.querySelectorAll("[data-step-phase]");
       for (var r = 0; r < rows.length; r++)
         order.push(rows[r].getAttribute("data-step-phase"));
-    }
-    function line(text, color) {
-      var row = document.createElement("div");
-      row.textContent = text;
-      if (color) row.style.color = color;
-      pre.appendChild(row);
-      pre.scrollTop = pre.scrollHeight;
     }
     function markPhase(phase, finished) {
       if (!steps) return;
@@ -638,44 +620,47 @@
         }
       }
     }
-    pre.textContent = "";
-    var done = false;
-    var es = new EventSource(url);
-    es.addEventListener("step", function (ev) {
-      try {
-        var d = JSON.parse(ev.data);
-        markPhase(d.phase);
-        line((d.phase ? "[" + d.phase + "] " : "") + d.message);
-      } catch (_) {
-        line(ev.data);
+    // This session is consumed as soon as the stream starts. Reloading
+    // the wizard would start another stream with an expired session.
+    function showServerList() {
+      var link = document.createElement("a");
+      link.href = "/admin/servers";
+      link.textContent = deployText("View server list", "Открыть список серверов");
+      link.style.color = "var(--acc)";
+      pre.appendChild(link);
+      pre.scrollTop = pre.scrollHeight;
+      var restart = document.getElementById("wizard-restart");
+      if (restart) restart.hidden = true;
+    }
+    followProgress(url, line, {
+      step: function (step) { markPhase(step.phase); },
+      ok: function (result) {
+        markPhase(null, true);
+        line("✓ " + deployText("Setup complete.", "Сервер настроен."), "var(--green)");
+        var redirect = typeof result.redirect === "string" && result.redirect.startsWith("/admin/servers/")
+          ? result.redirect : "/admin/servers";
+        setTimeout(function () { window.location = redirect; }, 1400);
+      },
+      error: function (result) {
+        if (alreadyDeploying(result.message)) {
+          line(deployText(
+            "Another operation may be running on this server. Check its status in the server list.",
+            "Возможно, на сервере уже идёт другая операция. Проверьте его состояние в списке серверов."
+          ), "var(--warm)");
+          showServerList();
+          return;
+        }
+        var msg = deployText("Server setup failed.", "Не удалось настроить сервер.");
+        if (typeof result.message === "string" && result.message) msg += " " + result.message;
+        line("✗ " + msg, "var(--red)");
+      },
+      lost: function () {
+        line(deployText(
+          "Connection lost. Server setup may still be running.",
+          "Связь потеряна. Настройка сервера может продолжаться."
+        ), "var(--warm)");
+        showServerList();
       }
-    });
-    es.addEventListener("ok", function (ev) {
-      done = true;
-      markPhase(null, true);
-      var redirect = null;
-      try {
-        redirect = JSON.parse(ev.data).redirect;
-      } catch (_) {}
-      line("✓ complete.", "var(--green)");
-      es.close();
-      if (redirect) setTimeout(function () { window.location = redirect; }, 1400);
-      else setTimeout(function () { window.location.reload(); }, 1400);
-    });
-    es.addEventListener("error", function (ev) {
-      if (done) return;
-      var msg = "bootstrap failed — see the log above";
-      if (ev && ev.data) {
-        try { msg = JSON.parse(ev.data).message || msg; } catch (_) {}
-      }
-      if (msg.indexOf("deploy already running") !== -1) {
-        line("ℹ " + (document.documentElement.lang === "ru" ? "деплой уже выполняется — ожидаем завершения…" : "deploy is already in progress — waiting for completion…"), "var(--ink)");
-        es.close();
-        setTimeout(function () { window.location.reload(); }, 2000);
-        return;
-      }
-      line("✗ " + msg, "var(--red)");
-      es.close();
     });
   }
 
@@ -1243,23 +1228,18 @@
     wireFormSubmitFeedback();
     wireBoostyQuickConnect();
     var nodes = document.querySelectorAll("[data-sse-url]");
-    for (var i = 0; i < nodes.length; i++) {
-      if (!nodes[i].hasAttribute("data-deploy-panel")) wireSse(nodes[i]);
-    }
+    for (var i = 0; i < nodes.length; i++) wireSse(nodes[i]);
     var reloads = document.querySelectorAll("[data-reload-after]");
     if (reloads.length) {
       var secs = parseInt(reloads[0].getAttribute("data-reload-after"), 10) || 5;
       reloadTimer = setTimeout(function () { window.location.reload(); }, secs * 1000);
     }
-    var deployButtons = document.querySelectorAll("[data-deploy-panel]");
-    for (var d = 0; d < deployButtons.length; d++) wireDeploySse(deployButtons[d]);
     if (deployPanel()) {
       // Keep any unrelated status refresh unless a deploy is actually active;
       // an active deploy must not reload the page under the operator.
       var deployState = currentDeployState();
       if (deployState === "running" || deployState === "queued" || deployState === "unknown") {
-        clearTimeout(reloadTimer);
-        reloadTimer = null;
+        cancelReload();
       }
       wireDeployControls();
       scheduleDeployPoll();
