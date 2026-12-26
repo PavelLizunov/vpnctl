@@ -271,8 +271,12 @@ The CI job installs `musl-tools`, `cmake`, and the Rust
 `x86_64-unknown-linux-musl` target. Set `VPNCTL_BUILD_SHA` at compile time
 so the daemon and CLI report the source revision.
 
-For production, select an accepted `main` commit with green CI. Use its
-`vpnctl-daemon-<sha>` and `vpnctl-node-<sha>` artifacts. GitHub Actions
+For production, select one successful push run of `ci.yml` for the accepted
+`main` commit. Download both `vpnctl-daemon-<sha>` and `vpnctl-node-<sha>`
+from that run, using the full 40-character commit ID. See the
+[artifact gate](ci-artifact-gate.md) for retries and candidate archives.
+Keep `serverscamp-replacement-probe.py` beside `vpnctld` so the installer
+can discover it. GitHub Actions
 retains these artifacts for seven days. If they have expired, rebuild both
 sets at the same SHA on the HomeLab worker using the `static-musl` and
 `managed-node-artifacts` jobs in [CI](../../.github/workflows/ci.yml) as the

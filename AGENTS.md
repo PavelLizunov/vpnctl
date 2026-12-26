@@ -78,12 +78,16 @@ operational history lives in git history, not in a memory file.
    hotfix may skip the review-agent ONLY if all three hold: ≤ 5 lines, exactly
    one surface touched, no output pinned by byte-equality tests changes.
 
-CI additionally runs gitleaks and three Docker-backed SSH suites:
+CI additionally runs gitleaks and three Docker-backed SSH suites. Use a local
+Docker daemon, Bash and OpenSSH client tools. The shared test fixture pulls a
+digest-pinned image and publishes only on loopback. It runs the root login with
+key-only authentication and verifies UID 0 without sudo. The historical status
+name stays unchanged for the required GitHub check.
 
 ```sh
-docker pull lscr.io/linuxserver/openssh-server:latest
+bash crates/ssh/tests/support/sshd.sh --pull
 cargo test -p vpnctl-ssh --test e2e_sshd -- --ignored --nocapture
-cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture --skip subprocess_ssh_root_roundtrip
+cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture
 cargo test -p vpnctl-ssh --test spec_password_auth -- --ignored --nocapture
 ```
 

@@ -6,7 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
+  RUST_TOOLCHAIN: '1.101.0'
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   VPNCTL_CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -19,16 +27,18 @@ jobs:
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: record checked source SHA
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: project map is current
         run: python3 scripts/project-map.py --check
       - name: bundled CSS is current
@@ -47,14 +57,16 @@ jobs:
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: record checked source SHA
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
       - run: |
           set +e
@@ -69,16 +81,18 @@ jobs:
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: record checked source SHA
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: |
           set +e
           cargo clippy --workspace --all-targets -- -D warnings
@@ -92,14 +106,17 @@ jobs:
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: record checked source SHA
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: backup script regression tests
         run: |
           sudo apt-get update
@@ -130,22 +147,32 @@ jobs:
     # Playwright 1.56.1 supports Ubuntu 24.04; ubuntu-latest can move ahead.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - name: record checked source SHA
+        id: record-sha
+        run: python3 scripts/ci-just-ci-gate.py --record-sha
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: configure temporary browser paths
         run: |
-          echo "CORP_UI_OUTPUT_DIR=$RUNNER_TEMP/corp-ui-fixtures" >> "$GITHUB_ENV"
-          echo "CORP_DIAGNOSTICS_UI_OUTPUT_DIR=$RUNNER_TEMP/corp-diagnostics-ui-fixtures" >> "$GITHUB_ENV"
-          echo "CORP_OPERATOR_UI_OUTPUT_DIR=$RUNNER_TEMP/corp-operator-ui-fixtures" >> "$GITHUB_ENV"
-          echo "CORP_UI_SCREENSHOT_DIR=$RUNNER_TEMP/corp-ui-screenshots" >> "$GITHUB_ENV"
-          echo "CORP_UI_TOOLING_DIR=$RUNNER_TEMP/corp-ui-tooling" >> "$GITHUB_ENV"
+          {
+            echo "CORP_UI_OUTPUT_DIR=$RUNNER_TEMP/corp-ui-fixtures"
+            echo "CORP_DIAGNOSTICS_UI_OUTPUT_DIR=$RUNNER_TEMP/corp-diagnostics-ui-fixtures"
+            echo "CORP_OPERATOR_UI_OUTPUT_DIR=$RUNNER_TEMP/corp-operator-ui-fixtures"
+            echo "CORP_UI_SCREENSHOT_DIR=$RUNNER_TEMP/corp-ui-screenshots"
+            echo "CORP_UI_TOOLING_DIR=$RUNNER_TEMP/corp-ui-tooling"
+          } >> "$GITHUB_ENV"
       - name: export pages from real synthetic router tests
         run: cargo test -p vpnctld --test spec_corp_policy_http --test spec_corp_operator --test spec_corp_egress --test corp_diagnostics_ui_fixture
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.21.1'
       - name: install pinned browser tooling outside the checkout
@@ -156,7 +183,7 @@ jobs:
         run: node scripts/corp-portal-ui.mjs
       - name: upload synthetic screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corp-portal-ui-${{ env.VPNCTL_CI_SOURCE_SHA }}
           path: ${{ env.CORP_UI_SCREENSHOT_DIR }}
@@ -169,32 +196,42 @@ jobs:
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: record checked source SHA
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha
-      - uses: EmbarkStudios/cargo-deny-action@v2
-      - uses: taiki-e/install-action@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
         with:
-          tool: cargo-audit@0.23.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-deny@0.22.2, cargo-audit@0.23.0
+          fallback: none
+      - name: cargo deny
+        run: |
+          set +e
+          cargo deny check
+          status=$?
+          echo "cargo deny check exit_code=$status"
+          exit "$status"
       - name: Verify inherited advisory coverage
         run: python3 -m unittest discover -s scripts/tests -p 'test_date_fork_advisories.py' -v
       - name: Audit upstream ancestry of maintained date forks
         run: python3 scripts/audit-date-forks.py --output "$RUNNER_TEMP/date-fork-audit.lock"
-      - name: record successful deny gate
-        run: echo 'cargo deny check exit_code=0 (cargo-deny action)'
 
   just-ci:
     name: just ci
     runs-on: ubuntu-latest
-    needs: [check, fmt, clippy, test, deny, controller-ha]
+    needs: [check, fmt, clippy, test, deny, controller-ha, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
     if: ${{ always() }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: verify aggregated CI gates on the candidate
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
@@ -202,21 +239,29 @@ jobs:
 
   static-musl:
     name: static musl release
+    # No intermediary upload. Both deliveries stay on this runner until all
+    # blocking jobs and both packages' own checks have succeeded.
+    needs: just-ci
     runs-on: ubuntu-24.04 # Use Ubuntu's baseline amd64 musl packages.
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - name: verify release checkout before building
+        run: python3 scripts/ci-just-ci-gate.py --record-sha
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: static-musl
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: just
+          tool: just@1.60.0
+          fallback: none
       - name: musl build dependencies
         run: |
           # These packages come from Ubuntu. Unrelated runner feeds can return 403 during update.
@@ -242,22 +287,58 @@ jobs:
             fi
             qemu-x86_64 -cpu Nehalem "$artifact" --version
           done
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      # The managed-runtime tests ran on another runner. Reacquire the same
+      # checksum-pinned release instead of uploading an unverified staging ZIP.
+      - name: build static stats helper
+        run: tools/singbox-stats-helper/build.sh "$RUNNER_TEMP/singbox-stats-helper"
+      - name: acquire pinned managed sing-box
+        env:
+          OUT: ${{ runner.temp }}/sing-box
+          FORCE_BUILD: '0'
+        run: tools/singbox-attr-patch/build.sh
+      - name: verify checked sources before staging
+        run: |
+          test "$(git rev-parse HEAD)" = "$VPNCTL_CI_SOURCE_SHA"
+          git diff --exit-code HEAD --
       - name: stage exact-source daemon delivery
         run: |
+          set -euo pipefail
           delivery="$RUNNER_TEMP/vpnctl-daemon-delivery"
           mkdir -p "$delivery"
           cp target/x86_64-unknown-linux-musl/release/vpnctld target/x86_64-unknown-linux-musl/release/vpnctl "$delivery/"
-          cp -a daemon/assets "$delivery/assets"
+          git archive "$VPNCTL_CI_SOURCE_SHA" daemon/assets | tar -xf - --strip-components=1 -C "$delivery"
           install -m 0755 scripts/serverscamp-replacement-probe.py "$delivery/serverscamp-replacement-probe.py"
           printf '%s\n' "$VPNCTL_CI_SOURCE_SHA" > "$delivery/source-sha.txt"
           cd "$delivery"
-          find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+          find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/daemon.sha256"
+          mv "$RUNNER_TEMP/daemon.sha256" SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: verify ServersCamp probe configuration and DNS reconciliation
         run: python3 -m unittest discover -s scripts/tests -p 'test_serverscamp_replacement_probe.py'
-      - uses: actions/upload-artifact@v4
+      - name: stage exact-source node delivery
+        run: |
+          set -euo pipefail
+          delivery="$RUNNER_TEMP/vpnctl-node-delivery"
+          mkdir -p "$delivery"
+          cp "$RUNNER_TEMP/sing-box" "$RUNNER_TEMP/singbox-stats-helper" "$delivery/"
+          printf '%s\n' "$VPNCTL_CI_SOURCE_SHA" > "$delivery/source-sha.txt"
+          cd "$delivery"
+          sha256sum sing-box singbox-stats-helper source-sha.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vpnctl-daemon-${{ env.VPNCTL_CI_SOURCE_SHA }}
           path: ${{ runner.temp }}/vpnctl-daemon-delivery
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vpnctl-node-${{ env.VPNCTL_CI_SOURCE_SHA }}
+          path: ${{ runner.temp }}/vpnctl-node-delivery
           if-no-files-found: error
           retention-days: 7
 
@@ -265,11 +346,17 @@ jobs:
     name: managed sing-box accounting artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
-      - uses: actions/setup-go@v6
+          persist-credentials: false
+      - name: record checked source SHA
+        id: record-sha
+        run: python3 scripts/ci-just-ci-gate.py --record-sha
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.26.x'
           cache: false
@@ -278,8 +365,6 @@ jobs:
         run: |
           go test -mod=readonly ./...
           go mod verify
-      - name: build static stats helper
-        run: tools/singbox-stats-helper/build.sh /tmp/singbox-stats-helper
       - name: acquire pinned managed sing-box
         env:
           OUT: /tmp/sing-box
@@ -290,64 +375,79 @@ jobs:
           OUT: /tmp/sing-box-from-source
           FORCE_BUILD: '1'
         run: tools/singbox-attr-patch/build.sh
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: corp-managed-runtime
       - name: verify Corp probes with the managed runtime
         env:
           VPNCTL_CORP_TEST_SING_BOX: /tmp/sing-box
         run: cargo test -p vpnctld --test spec_corp_probe_runtime managed_ -- --ignored
-      - name: stage exact-source node delivery
-        run: |
-          delivery="$RUNNER_TEMP/vpnctl-node-delivery"
-          mkdir -p "$delivery"
-          cp /tmp/sing-box /tmp/singbox-stats-helper "$delivery/"
-          printf '%s\n' "$VPNCTL_CI_SOURCE_SHA" > "$delivery/source-sha.txt"
-          cd "$delivery"
-          sha256sum sing-box singbox-stats-helper source-sha.txt > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vpnctl-node-${{ env.VPNCTL_CI_SOURCE_SHA }}
-          path: ${{ runner.temp }}/vpnctl-node-delivery
-          if-no-files-found: error
-          retention-days: 7
-
 
   gitleaks:
     name: gitleaks
     runs-on: ubuntu-latest
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
           fetch-depth: 0   # required for `gitleaks detect` to scan history
-      - uses: gitleaks/gitleaks-action@v2
+      - name: record checked source SHA
+        id: record-sha
+        run: python3 scripts/ci-just-ci-gate.py --record-sha
+      - name: scan the event commits, including merge resolutions
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          # The PR commit list can move or span several API pages. Scan the
+          # immutable event range locally without a token or a PR write grant.
+          range="$VPNCTL_CI_SOURCE_SHA"
+          if [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            git cat-file -e "$BASE_SHA^{commit}"
+            range="$BASE_SHA..$VPNCTL_CI_SOURCE_SHA"
+          fi
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact --config .gitleaks.toml --log-opts="--diff-merges=first-parent $range" .
 
   e2e:
+    # Keep the existing required status name after retiring the Rust dependency.
     name: e2e (testcontainers — Docker required)
     runs-on: ubuntu-latest
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - name: record checked source SHA
+        id: record-sha
+        run: python3 scripts/ci-just-ci-gate.py --record-sha
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: pre-pull sshd image (cuts test latency, surfaces network errors here)
         run: |
           for i in 1 2 3 4 5; do
-            docker pull lscr.io/linuxserver/openssh-server:latest && exit 0
+            bash crates/ssh/tests/support/sshd.sh --pull && exit 0
             sleep $((i * 20))
           done
           exit 1
       - name: e2e_sshd
         run: cargo test -p vpnctl-ssh --test e2e_sshd -- --ignored --nocapture
       - name: subprocess_ssh_e2e
-        # The linuxserver image never finishes init for USER_NAME=root, so the
-        # root round trip is skipped here; the sudo and host-key tests run.
-        run: cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture --skip subprocess_ssh_root_roundtrip
+        run: cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture
       - name: spec_password_auth (independent test-writer-agent suite)
         run: cargo test -p vpnctl-ssh --test spec_password_auth -- --ignored --nocapture
 
@@ -357,12 +457,15 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
           fetch-depth: 0   # merge-base / diff against base needs full history
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: install cargo-mutants
         run: cargo install --locked cargo-mutants --version ^25
       - name: run mutation tests on protocols crate
@@ -375,9 +478,10 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: parse + import-check
         run: |
           python3 -m py_compile scripts/layout_check.py
@@ -401,9 +505,10 @@ jobs:
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
+          persist-credentials: false
       - name: record checked source SHA
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha

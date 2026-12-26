@@ -145,7 +145,11 @@ def scan_rust_loc(
                 matched_crate = cpath
                 break
 
-        is_test = "/tests/" in rel_path or rel_path.endswith("_test.rs") or rel_path.endswith("_tests.rs")
+        is_test = (
+            "tests" in Path(rel_path).parts
+            or Path(rel_path).name in {"test.rs", "tests.rs"}
+            or rel_path.endswith(("_test.rs", "_tests.rs"))
+        )
         file_records.append({
             "path": rel_path,
             "lines": lines,
@@ -264,6 +268,7 @@ def generate_project_map_markdown(
         f"- **Workspace Crates:** {len(crates)}",
         f"- **Tracked Rust Files:** {total_rust_files} ({total_prod_files} prod / {total_test_files} test)",
         f"- **Total Rust LOC:** {total_rust_loc:,} ({total_prod_loc:,} prod / {total_test_loc:,} test)",
+        "- Counts classify whole files. Inline tests in production files stay in the production total.",
         f"- **Database Migrations:** {len(migrations)}",
         f"- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** {len(routes)}",
         "",

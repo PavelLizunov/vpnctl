@@ -11,7 +11,9 @@ import re
 import stat
 import subprocess
 import tempfile
+import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE_SCRIPT = ROOT / "scripts" / "ci-just-ci-gate.py"
@@ -27,6 +29,7 @@ def _load_module(name: str, path: Path):
 
 
 gate = _load_module("ci_just_ci_gate", GATE_SCRIPT)
+candidate = _load_module("ci_candidate_gate", ROOT / "scripts" / "ci-candidate-gate.py")
 mutants = _load_module("mutants_protocols", MUTANTS_SCRIPT)
 
 SHA_A = "a" * 40
@@ -486,14 +489,152 @@ sys.exit(0)
                     self.assertIn(needle, err.getvalue())
 
 
+class CandidateCiTest(unittest.TestCase):
+    def setUp(self):
+        self.repo = "test/vpnctl"
+        self.ref = "refs/pull/42/merge"
+        self.run_info = {
+            "id": 100, "run_number": 5, "run_attempt": 1,
+            "path": ".github/workflows/ci.yml",
+            "event": "pull_request", "head_branch": "feature",
+            "head_sha": SHA_A, "head_repository": {"full_name": self.repo},
+            "pull_requests": [{"number": 42, "base": {"ref": "main"}}],
+            "status": "completed", "conclusion": "success",
+        }
+        self.jobs = [
+            {"run_id": 100, "run_attempt": 1, "head_sha": SHA_A, "name": name,
+             "status": "completed", "conclusion": "success"}
+            for name in sorted(candidate.REQUIRED_CHECKS)
+        ]
+
+    def test_pr_waits_for_exact_run_and_rechecks_before_upload(self):
+        pending = dict(self.run_info, status="in_progress", conclusion=None)
+        with patch.object(candidate, "api_items", side_effect=[
+            [pending], [self.run_info], self.jobs, [self.run_info],
+        ]) as api, patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
+            candidate.require_ci(self.repo, SHA_A, "42", self.ref)
+        wait.assert_called_once()
+        self.assertIn(f"/workflows/ci.yml/runs?head_sha={SHA_A}", api.call_args_list[0].args[0])
+        self.assertIn("/actions/runs/100/jobs?filter=all", api.call_args_list[2].args[0])
+
+    def test_wrong_source_event_fork_workflow_or_pr_cannot_authorize(self):
+        for change in (
+            {"head_sha": SHA_B}, {"head_repository": {"full_name": "fork/vpnctl"}},
+            {"head_repository": None}, {"event": "push", "head_branch": "main"},
+            {"event": "pull_request_target"}, {"path": ".github/workflows/other.yml"},
+            {"pull_requests": [{"number": 1, "base": {"ref": "main"}}]},
+            {"pull_requests": [{"number": 42, "base": {"ref": "other"}}]},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "No matching CI"):
+                candidate.matching_run([dict(self.run_info, **change)], self.repo, SHA_A, "42", self.ref)
+
+    def test_main_or_tag_dispatch_needs_a_main_push_not_pr_evidence(self):
+        push = dict(self.run_info, event="push", head_branch="main", pull_requests=[])
+        for ref in ("refs/heads/main", "refs/tags/v1"):
+            self.assertEqual(candidate.matching_run([push], self.repo, SHA_A, "", ref), push)
+            with self.assertRaises(RuntimeError):
+                candidate.matching_run([self.run_info], self.repo, SHA_A, "", ref)
+        self.assertEqual(
+            candidate.matching_run([self.run_info], self.repo, SHA_A, "", "refs/heads/feature"),
+            self.run_info,
+        )
+        with self.assertRaises(RuntimeError):
+            candidate.matching_run([self.run_info], self.repo, SHA_A, "", "refs/heads/other")
+
+    def test_newer_failed_or_restarted_run_invalidates_old_green(self):
+        failed = dict(self.run_info, id=101, run_number=6, conclusion="failure")
+        restarted = dict(self.run_info, run_attempt=2, status="in_progress", conclusion=None)
+        for replies, reason in (
+            ([[failed, self.run_info], self.jobs, [failed, self.run_info]], "did not succeed"),
+            ([[self.run_info], self.jobs, [restarted]], "CI changed"),
+            ([[self.run_info], self.jobs, [failed, self.run_info]], "CI changed"),
+        ):
+            with self.subTest(reason=reason), patch.object(candidate, "api_items", side_effect=replies):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    candidate.require_ci(self.repo, SHA_A, "42", self.ref)
+
+    def test_skipped_missing_failed_or_foreign_jobs_block_even_a_green_run(self):
+        for job in self.jobs:
+            others = [item for item in self.jobs if item != job]
+            for change in (None, {"conclusion": "skipped"}, {"conclusion": "failure"},
+                           {"conclusion": "cancelled"}, {"status": "in_progress"},
+                           {"head_sha": SHA_B}, {"run_id": 101}, {"run_attempt": 2}):
+                broken = others if change is None else others + [dict(job, **change)]
+                with self.subTest(job=job["name"], change=change), self.assertRaises(RuntimeError):
+                    candidate.verify_jobs(self.run_info, broken)
+
+    def test_partial_rerun_inherits_only_unsuperseded_successes(self):
+        run = dict(self.run_info, run_attempt=2)
+        first, *rest = self.jobs
+        retry = dict(first, run_attempt=2)
+        candidate.verify_jobs(run, [retry, dict(first, conclusion="failure"), *rest])
+        with self.assertRaises(RuntimeError):
+            candidate.verify_jobs(run, [*self.jobs, dict(retry, conclusion="cancelled")])
+        with self.assertRaises(RuntimeError):
+            candidate.verify_jobs(run, [*self.jobs, first])
+
+
 class CiWorkflowContractTest(unittest.TestCase):
+    def test_delivery_and_candidate_depend_on_all_blocking_checks(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        workflow = (ROOT / ".github" / "workflows" / "build-candidate.yml").read_text()
+        hard = set(gate.REQUIRED_JOBS) | {"just-ci", "static-musl"}
+        job_ids = set(re.findall(r"^  ([\w-]+):$", ci.split("\njobs:\n", 1)[1], re.MULTILINE))
+        self.assertEqual(job_ids - {"mutants", "layout-check-smoke"}, hard)
+        self.assertEqual({
+            re.search(r"^    name: (.+)$", _extract_job_block(ci, job), re.MULTILINE)[1]
+            for job in hard
+        }, candidate.REQUIRED_CHECKS)
+        release = _extract_job_block(ci, "static-musl")
+        self.assertIn("needs: just-ci", release)
+        self.assertNotIn("continue-on-error:", release)
+        self.assertNotIn("if: always()", release)
+        self.assertIn("python3 scripts/ci-just-ci-gate.py --record-sha", release)
+        self.assertEqual(release.count("uses: actions/upload-artifact@"), 2)
+        self.assertEqual(ci.count("uses: actions/upload-artifact@"), 3)  # plus Corp screenshots
+        for part in ("daemon", "node"):
+            self.assertIn("name: vpnctl-" + part + "-${{ env.VPNCTL_CI_SOURCE_SHA }}", release)
+            self.assertLess(release.index("stage exact-source " + part), release.index("uses: actions/upload-artifact@"))
+        archive = _extract_job_block(workflow, "candidate")
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", archive)
+        self.assertIn("PR_NUMBER: ${{ github.event.pull_request.number }}", archive)
+        self.assertNotIn("continue-on-error:", archive)
+        self.assertLess(archive.index("python3 -I scripts/ci-candidate-gate.py"), archive.index("uses: actions/upload-artifact@"))
+        self.assertEqual(archive.count("uses: actions/upload-artifact@"), 1)
+
+    def test_workflows_pin_rust_and_actions_and_only_cancel_superseded_prs(self):
+        channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        self.assertRegex(channel, r"^\d+\.\d+\.\d+$")
+        for filename, group in (("ci.yml", "ci"), ("build-candidate.yml", "candidate")):
+            with self.subTest(workflow=filename):
+                workflow = (ROOT / ".github" / "workflows" / filename).read_text()
+                self.assertIn(f"  RUST_TOOLCHAIN: '{channel}'", workflow)
+                self.assertIn("\npermissions:\n  contents: read\n\n", workflow)
+                self.assertNotRegex(workflow, r"(?m): (?:write|write-all)\s*$")
+                self.assertIn(
+                    f"group: {group}-" + "${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+                    workflow,
+                )
+                self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", workflow)
+                actions = re.findall(r"^\s*(?:- )?uses: (\S+)", workflow, re.MULTILINE)
+                self.assertTrue(actions)
+                for ref in actions:
+                    if not ref.startswith("./"):
+                        self.assertRegex(ref, r"^[\w.-]+/[\w./-]+@[a-f0-9]{40}$")
+                self.assertEqual(workflow.count("actions/checkout@"), workflow.count("persist-credentials: false"))
+                self.assertGreater(workflow.count("dtolnay/rust-toolchain@"), 0)
+                self.assertEqual(
+                    workflow.count("dtolnay/rust-toolchain@"),
+                    workflow.count("toolchain: ${{ env.RUST_TOOLCHAIN }}"),
+                )
+
     def test_ci_yml_just_ci_aggregates_required_jobs_with_sha_checks(self):
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
         just_ci = _extract_job_block(text, "just-ci")
         self.assertIn("name: just ci", just_ci)
         self.assertIn(
-            "needs: [check, fmt, clippy, test, deny, controller-ha]",
+            "needs: [" + ", ".join(gate.REQUIRED_JOBS) + "]",
             just_ci,
         )
         self.assertIn("if: ${{ always() }}", just_ci)

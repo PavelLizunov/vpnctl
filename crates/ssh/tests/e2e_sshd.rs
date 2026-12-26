@@ -1,62 +1,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::process::Command;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use testcontainers::core::{ContainerPort, WaitFor};
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{GenericImage, ImageExt};
-
 use vpnctl_core::SshTransport;
 use vpnctl_ssh::RusshTransportBuilder;
 
-const TEST_USER: &str = "vpnctltest";
-const SSHD_INTERNAL_PORT: u16 = 2222;
-
-fn fresh_keypair(dir: &TempDir) -> (std::path::PathBuf, String) {
-    let priv_path = dir.path().join("id_ed25519");
-    let status = Command::new("ssh-keygen")
-        .arg("-t")
-        .arg("ed25519")
-        .arg("-N")
-        .arg("")
-        .arg("-q")
-        .arg("-f")
-        .arg(&priv_path)
-        .arg("-C")
-        .arg("vpnctl-e2e-test")
-        .status()
-        .expect("ssh-keygen invocation");
-    assert!(status.success(), "ssh-keygen failed: {status:?}");
-    let pub_str = std::fs::read_to_string(priv_path.with_extension("pub"))
-        .expect("read pubkey")
-        .trim()
-        .to_string();
-    (priv_path, pub_str)
-}
+#[path = "support/sshd.rs"]
+mod sshd;
+use sshd::{Sshd, TEST_USER, fresh_keypair};
 
 #[tokio::test]
 #[ignore = "requires Docker daemon; run with --ignored"]
 async fn ssh_transport_full_roundtrip_against_real_sshd() {
     let tmp = TempDir::new().expect("tmpdir");
-    let (priv_path, pub_str) = fresh_keypair(&tmp);
+    let (priv_path, pub_str) = fresh_keypair(&tmp, "id_ed25519");
 
-    let image = GenericImage::new("lscr.io/linuxserver/openssh-server", "latest")
-        .with_exposed_port(ContainerPort::Tcp(SSHD_INTERNAL_PORT))
-        .with_wait_for(WaitFor::message_on_stdout("[ls.io-init] done."))
-        .with_env_var("PUID", "1000")
-        .with_env_var("PGID", "1000")
-        .with_env_var("USER_NAME", TEST_USER)
-        .with_env_var("PUBLIC_KEY", &pub_str)
-        .with_env_var("PASSWORD_ACCESS", "false")
-        .with_env_var("SUDO_ACCESS", "true");
-
-    let container = image.start().await.expect("start sshd container");
-    let host_port = container
-        .get_host_port_ipv4(SSHD_INTERNAL_PORT)
-        .await
-        .expect("port mapping");
+    let container = Sshd::start(TEST_USER, &pub_str, None, true);
+    let host_port = container.port;
 
     let transport = RusshTransportBuilder::new("127.0.0.1", TEST_USER, priv_path)
         .port(host_port)

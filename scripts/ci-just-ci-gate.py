@@ -28,6 +28,10 @@ REQUIRED_JOBS: tuple[str, ...] = (
     "test",
     "deny",
     "controller-ha",
+    "corp-portal-ui",
+    "gitleaks",
+    "e2e",
+    "managed-node-artifacts",
 )
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")

@@ -39,6 +39,17 @@ Review and prepare the candidate before committing.
    `just ci`, or publish a draft PR for the equivalent GitHub Actions checks.
    Docs-only changes may skip steps 1–2 and still require fmt-check.
 
+### Toolchain and permissions
+
+Use Rust 1.101.0 via rustup for builds, lint, and tests. The minimum in
+`Cargo.toml` is a separate compatibility declaration. Update the pinned
+channel in `rust-toolchain.toml` and both workflows together in a dedicated
+PR. Resolve external actions to full commit IDs from upstream releases
+(dereference annotated tags) and review changes before updating.
+CI reads repository contents without leaving credentials in the checkout.
+Each new PR run replaces its previous run. Pushes to main and manual runs
+have distinct concurrency groups, including while queued.
+
 ### Remote builds and tests
 
 Run compilation, release packaging, and tests that compile Rust on a HomeLab

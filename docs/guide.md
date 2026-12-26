@@ -47,7 +47,7 @@ A quick sense of scale (the authoritative protocol/kernel lists live in
 |---|---|
 | Protocols × Kernels | **15 protocols** × **7 kernels**, fully orthogonal (see [Architecture](#architecture)) |
 | Inventory | SQLite via `sqlx`, audit-on-mutation |
-| Toolchain | Rust **1.89+**, edition **2024** · static musl Linux x86_64 binaries (`x86_64-unknown-linux-musl`) |
+| Toolchain | Rust **1.89+**, edition **2024** · builds and CI pin Rust **1.101.0** · static musl Linux x86_64 binaries (`x86_64-unknown-linux-musl`) |
 
 ### What ships today
 
