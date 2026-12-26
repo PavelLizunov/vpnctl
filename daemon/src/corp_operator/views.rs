@@ -7,6 +7,46 @@ use maud::{DOCTYPE, html};
 
 use crate::handlers::admin::{helpers::theme_accent, ui::root_class};
 
+// This page is reachable before authentication. Keep the same message for
+// all missing or invalid settings and leave out operator and inventory data.
+pub(super) fn not_configured(headers: &HeaderMap) -> Response {
+    use crate::handlers::admin::helpers::theme_accent_lang;
+    use crate::i18n::tr;
+
+    let (theme, accent, lang) = theme_accent_lang(headers);
+    let root = root_class(&theme, &accent);
+    let title = tr(lang, "Corp is not configured", "Раздел Corp не настроен");
+    let body = html! {
+        (DOCTYPE)
+        html lang=(lang.html_lang()) class=(root) {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { (title) }
+                link rel="stylesheet" href="/admin/assets/css/theme.css";
+                link rel="stylesheet" href="/admin/assets/css/components.css";
+            }
+            body class=(root) {
+                main.ed-main {
+                    h1.ed-art-h1 { (title) }
+                    p.ed-art-deck {
+                        (tr(lang,
+                            "Corp requires an HTTPS address for the admin panel and operator sign-in.",
+                            "Для работы раздела нужны HTTPS-адрес панели и вход оператора по паролю.",
+                        ))
+                    }
+                    p {
+                        a.ed-abtn href="/admin/" {
+                            (tr(lang, "Back to the dashboard", "Вернуться в панель"))
+                        }
+                    }
+                }
+            }
+        }
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Html(body.into_string())).into_response()
+}
+
 pub(super) fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
