@@ -193,6 +193,9 @@ async fn retained_contents(pool: &SqlitePool) -> Vec<(String, Vec<Vec<String>>)>
             || table == "server_security_reports"
             || table == "new_server_bandwidth_default"
             || table == "user_admin_notes"
+            // Migration 90 creates a random database identity. Check the
+            // complete initial policy separately in assert_current_migrations.
+            || table == "history_retention"
         {
             continue;
         }
@@ -234,6 +237,7 @@ async fn expected_upgraded_contents(legacy_pool: &SqlitePool) -> Vec<(String, Ve
             "serverscamp_auto_policies",
             "serverscamp_auto_starts",
             "serverscamp_replacements",
+            "suflyor_p100_replay",
             "suflyor_p100_requests",
             "suflyor_p100_telegram_outbox",
             "suflyor_p100_telegram_updates",
@@ -263,6 +267,22 @@ async fn assert_current_migrations(pool: &SqlitePool) {
     assert_eq!(
         audience_migration.description,
         "server subscription audience"
+    );
+    let history = marker(pool, 90).await;
+    assert!(history.success);
+    assert_eq!(history.description, "history retention");
+    let policies: Vec<bool> = sqlx::query_scalar(
+        "SELECT id = 1 AND typeof(inventory_id) = 'blob' AND length(inventory_id) = 16
+            AND enabled = 0 AND revision = 0 AND last_batch_hour IS NULL AND last_backup_id = 0
+         FROM history_retention",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        policies,
+        [true],
+        "upgrade must leave cleanup off and unused"
     );
     let access_plan = marker(pool, 89).await;
     assert!(access_plan.success);
