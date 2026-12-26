@@ -132,6 +132,26 @@ See the [backup/restore contract](specs/backup-restore.md) for the daemon's
 hourly SQLite snapshots, the separate daily encrypted DR bundles, their
 retention and off-site delivery, and the full recovery procedure.
 
+Automatic cleanup of audit and Suflyor P100 history is **off by default**.
+Before enabling it, keep a verified recovery copy. In **Settings → Backups**,
+create a local snapshot and run the restore self-test. Review the counts and
+confirm the successful check within 15 minutes. Select **Enable automatic
+cleanup**. The panel repeats the check and restores the same database in
+isolation. If the snapshot changes or verification fails, create and check a
+new one. This drill does not verify the separate encrypted recovery bundle.
+
+The next successful hourly backup can remove a bounded batch of history
+older than 90 days. Records still needed for deployment, delivery and replay
+protection survive. The latest completed decision stays visible to Suflyor
+after local Telegram message details and the original link are removed.
+Cleanup does not erase messages on Telegram or old backups.
+Review `backup.history_retention.purge` in **Audit** for
+the counts. **Turn off cleanup** stops future batches. To recover a removed
+record, inspect a pre-cleanup copy in isolation. A full rollback also reverts
+later changes and may restore an earlier cleanup setting. Check that setting
+again after recovery or HA failover. An older binary needs its pre-migration
+backup. See [history retention](specs/history-retention.md).
+
 ### AmneziaWG 2.0 / 3.1 integration
 
 The `amneziawg2` and `amneziawg3` protocols use separate sing-box endpoints,

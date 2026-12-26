@@ -94,6 +94,11 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
     let backup_dir = vpnctl_inventory::backup_dir_from_env();
     let snapshots = vpnctl_inventory::list_snapshots(&backup_dir).map_err(|e| e.to_string());
 
+    let history_policy = if tab == SettingsTab::Backups {
+        state.inv.history_retention().await.ok()
+    } else {
+        None
+    };
     let last_self_test = state
         .inv
         .recent_audit_paginated(1, 0, None, Some("backup.self_test"), None, None)
@@ -352,6 +357,7 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                 }
             }
 
+            (crate::handlers::admin::backup::history_retention_section(lang, history_policy))
             (settings_disaster_recovery_section(lang, last_self_test.as_ref()))
 
     }

@@ -23,7 +23,11 @@ startup is introduced. A check is not a VPN handshake or an automatic repair.
   Retry-After. Rejected starts do not clear existing results or write audit rows.
 - Results are stored using the existing audit journal, under
   `server.cheburcheck.started` and `server.cheburcheck.result`, not new health or
-  assurance rows. Existing audit retention applies. Start/result payloads carry
+  assurance rows. There is no automatic expiry by default. With
+  [history cleanup](history-retention.md) explicitly enabled, events older
+  than 90 days are eligible for removal in bounded batches after successful
+  backups. Once both observations expire, the page returns to `not_checked`.
+  Start/result payloads carry
   a matching run ID, inventory address, chosen IP and timestamps. A latest start
   without a matching result after restart is interrupted, not healthy/running.
   Concurrent GETs at normal completion must see running or finished, never a

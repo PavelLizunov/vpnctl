@@ -420,12 +420,15 @@ pub(crate) fn spawn_backup_scheduler_with(
             tick.tick().await;
             let snapshot_result = vpnctl_inventory::snapshot_now(&inv, &backup_dir).await;
 
-            let verify_gate: Option<VerifyGate> = match snapshot_result.as_ref() {
-                Ok(path) => Some(decide_prune_after_verify(
-                    &vpnctl_inventory::verify_snapshot(path).await,
-                )),
+            let verification = match snapshot_result.as_ref() {
+                Ok(path) => Some(vpnctl_inventory::verify_snapshot(path).await),
                 Err(_) => None,
             };
+            let verify_gate = verification.as_ref().map(decide_prune_after_verify);
+            let status = verification
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .map(|report| report.overall.label());
 
             let verified_path = snapshot_result
                 .as_ref()
@@ -474,6 +477,7 @@ pub(crate) fn spawn_backup_scheduler_with(
                         "snapshot_path": snapshot_path,
                         "snapshot_err": snapshot_err,
                         "verify_err": verify_err,
+                        "verification": status,
                         "pruned": pruned,
                         "prune_err": prune_err,
                     })),
@@ -484,6 +488,15 @@ pub(crate) fn spawn_backup_scheduler_with(
                     target = "vpnctld::backup",
                     error = %e,
                     "audit write failed for backup.snapshot"
+                );
+            } else if status == Some("ok")
+                && prune_result.is_ok()
+                && let Some(path) = verified_path
+                && inv.purge_verified_history(path).await.is_err()
+            {
+                tracing::warn!(
+                    target = "vpnctld::retention",
+                    "history cleanup failed; will retry after the next verified snapshot"
                 );
             }
         }
