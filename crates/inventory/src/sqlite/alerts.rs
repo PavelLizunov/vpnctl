@@ -6,6 +6,26 @@ use vpnctl_core::ServerId;
 const TELEGRAM_ALERT_KIND_FILTER: &str =
     "kind != 'user.sub_no_traffic' AND kind NOT GLOB 'user.sub_no_traffic:*'";
 
+// Only retry acknowledged service recoveries that started a delivery
+// round. Never replay legacy edits or announce an obsolete recovery after
+// another incident. Both the queue and the atomic claim check this rule.
+const TELEGRAM_RETRY_FILTER: &str = "(acked_at IS NULL
+    OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0)
+    OR (telegram_attempts > 0 AND telegram_next_attempt_at IS NOT NULL
+        AND severity = 'info' AND server_id IS NOT NULL
+        AND kind IN ('server.singbox.up', 'server.fail2ban.up', 'server.disk.recovered',
+                     'server.mem.recovered', 'server.singbox.log.recovered')
+        AND NOT EXISTS (
+          SELECT 1 FROM admin_alerts newer WHERE newer.server_id = admin_alerts.server_id
+            AND newer.id > admin_alerts.id
+            AND newer.kind IN (admin_alerts.kind, CASE admin_alerts.kind
+                WHEN 'server.singbox.up' THEN 'server.singbox.down'
+                WHEN 'server.fail2ban.up' THEN 'server.fail2ban.down'
+                WHEN 'server.disk.recovered' THEN 'server.disk.pressure'
+                WHEN 'server.mem.recovered' THEN 'server.mem.pressure'
+                WHEN 'server.singbox.log.recovered' THEN 'server.singbox.log.too_big'
+            END))))";
+
 // The queue and the atomic claim must agree, including after a restart.
 // Keep the digest independent. Only a delivered alert can suppress a repeat.
 fn immediate_filter(clock: &str) -> String {
@@ -250,7 +270,7 @@ impl SqliteInventory {
     }
 
     /// Reserve a delivery round for five minutes, including across daemon restarts.
-    /// The initial round may send acknowledged one-shot events; later rounds may not.
+    /// Acknowledged one-shot events are excluded from retries except eligible recoveries.
     pub async fn claim_alert_telegram_delivery(
         &self,
         alert_id: i64,
@@ -265,7 +285,7 @@ impl SqliteInventory {
              WHERE id = ?1 AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
                AND {eligible}
                AND ((?3 = 0 AND telegram_attempts = 0)
-                 OR (?3 = 1 AND (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
+                 OR (?3 = 1 AND {TELEGRAM_RETRY_FILTER}
                      AND julianday(created_at) > julianday(?4, '-24 hours')
                      AND julianday(COALESCE(telegram_next_attempt_at,
                          strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+5 minutes'))) <= julianday(?4)))
@@ -289,7 +309,7 @@ impl SqliteInventory {
         let sql = format!(
             "SELECT id, created_at, kind, server_id, severity, summary, payload_json, acked_at
              FROM admin_alerts
-             WHERE (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
+             WHERE {TELEGRAM_RETRY_FILTER}
                AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
                AND {eligible}
                AND julianday(created_at) > julianday(?1, '-24 hours')
@@ -351,7 +371,7 @@ impl SqliteInventory {
 
         let sql = format!(
             "UPDATE admin_alerts SET telegram_gave_up_at = ?1, telegram_next_attempt_at = NULL
-             WHERE (acked_at IS NULL OR (kind LIKE 'server.path.recovered.%' AND telegram_attempts = 0))
+             WHERE {TELEGRAM_RETRY_FILTER}
                AND telegram_delivered_at IS NULL AND telegram_gave_up_at IS NULL
                AND {eligible}
                AND julianday(created_at) <= julianday(?1, '-24 hours')",
@@ -504,6 +524,78 @@ impl SqliteInventory {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
+    }
+
+    /// A healthy observation can retry an interrupted close or edit. The
+    /// opening message is normally absent (quality warnings are digest-only).
+    /// For an already delivered warning, set an edit marker in the same
+    /// transaction as the close. Delivered rows cannot enter the send queue.
+    pub async fn close_quality_alert(&self, server: &ServerId) -> Result<Option<(i64, String)>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let closed = sqlx::query(
+            "UPDATE admin_alerts
+                SET acked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                    telegram_next_attempt_at = CASE
+                      WHEN telegram_delivered_at IS NOT NULL AND telegram_message_id IS NOT NULL
+                      THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
+              WHERE kind = 'server.quality.degraded' AND server_id = ?1 AND acked_at IS NULL",
+        )
+        .bind(&server.0)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if closed > 0 {
+            let audit = sqlx::query(
+                "INSERT INTO audit_log(actor, action, target, payload)
+                 VALUES ('vpnctld', 'alert.auto_ack', ?1, ?2)",
+            )
+            .bind(&server.0)
+            .bind(
+                serde_json::json!({
+                    "kind": "server.quality.degraded",
+                    "rows_acked": closed,
+                    "reason": "service-path score stayed above the recovery threshold",
+                })
+                .to_string(),
+            )
+            .execute(&mut *tx)
+            .await?;
+            if audit.rows_affected() != 1 {
+                return Err(SqliteInventoryError::Invalid(
+                    "quality close audit skipped".into(),
+                ));
+            }
+        }
+        // An intervening warning supersedes the pending edit even if it
+        // was manually acknowledged. Never pick a message from an older row.
+        let edit = sqlx::query_as(
+            "SELECT id, telegram_message_id FROM admin_alerts
+             WHERE id = (SELECT MAX(id) FROM admin_alerts
+                         WHERE server_id = ?1 AND kind = 'server.quality.degraded')
+               AND telegram_delivered_at IS NOT NULL AND telegram_message_id IS NOT NULL
+               AND telegram_next_attempt_at = acked_at
+               AND julianday(acked_at) > julianday('now', '-24 hours')",
+        )
+        .bind(&server.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(edit)
+    }
+
+    /// An edit receipt belongs only to the original incident.
+    pub async fn complete_quality_edit(&self, alert_id: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE admin_alerts SET telegram_next_attempt_at = NULL
+             WHERE id = ?1 AND kind = 'server.quality.degraded'
+               AND telegram_delivered_at IS NOT NULL AND telegram_message_id IS NOT NULL
+               AND telegram_next_attempt_at = acked_at
+               AND julianday(acked_at) > julianday('now', '-24 hours')",
+        )
+        .bind(alert_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn ack_open_alerts(&self, kind: &str, server_id: Option<&ServerId>) -> Result<u64> {

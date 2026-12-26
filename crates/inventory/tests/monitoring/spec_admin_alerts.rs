@@ -819,6 +819,72 @@ async fn isolated_network_warnings_stay_in_the_digest_across_restart() {
 }
 
 #[tokio::test]
+async fn interrupted_recovery_retries_after_restart_unless_a_newer_outage_wins() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let now = chrono::Utc::now();
+    let mut ids = Vec::new();
+    for name in ["restored", "relapsed"] {
+        inv.add_server(&srv(name)).await.unwrap();
+        let id = inv
+            .insert_alert_acked("server.singbox.up", Some(&sid(name)), "info", "up", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            inv.claim_alert_telegram_delivery(id, now, false)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        ids.push(id);
+    }
+    // Old edits may have succeeded without a recorded id. Never replay them.
+    inv.insert_alert_acked(
+        "server.disk.recovered",
+        Some(&sid("restored")),
+        "info",
+        "legacy",
+        None,
+    )
+    .await
+    .unwrap();
+    drop(inv);
+    let inv = open(&dir).await;
+    let later = now + chrono::Duration::minutes(6);
+    let queue = inv.pending_alert_telegram_deliveries(later).await.unwrap();
+    assert_eq!(queue.len(), 2);
+    inv.insert_alert(
+        "server.singbox.down",
+        Some(&sid("relapsed")),
+        "critical",
+        "down again",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(ids[1], later, true)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        inv.claim_alert_telegram_delivery(ids[0], later, true)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    inv.record_alert_telegram_delivery(ids[0], Some("42"))
+        .await
+        .unwrap();
+    let queue = inv
+        .pending_alert_telegram_deliveries(later + chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    assert!(queue.iter().all(|row| row.kind != "server.singbox.up"));
+}
+
+#[tokio::test]
 async fn ssh_warning_waits_for_loss_of_traffic_evidence_without_touching_an_older_message() {
     let dir = TempDir::new().unwrap();
     let inv = open(&dir).await;
@@ -1130,4 +1196,129 @@ async fn ssh_warning_flap_dampens_repeat_telegram_pages_for_12_hours() {
             .unwrap(),
         Some(1)
     );
+}
+
+async fn auto_acks(inv: &SqliteInventory) -> usize {
+    inv.recent_audit(1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.action == "alert.auto_ack")
+        .count()
+}
+
+#[tokio::test]
+async fn quality_close_is_atomic_idempotent_and_never_edits_manually_acked() {
+    let dir = TempDir::new().unwrap();
+    let inv = open(&dir).await;
+    let s = sid("live");
+    inv.add_server(&srv("live")).await.unwrap();
+
+    // Manual acknowledgment must not auto-ack or produce an edit.
+    let m = fire(&inv, "server.quality.degraded", Some(&s))
+        .await
+        .unwrap();
+    inv.set_alert_telegram_message_id(m, "manual-msg")
+        .await
+        .unwrap();
+    inv.ack_alert(m).await.unwrap();
+    assert_eq!(inv.close_quality_alert(&s).await.unwrap(), None);
+    assert_eq!(auto_acks(&inv).await, 0);
+
+    // No previous Telegram message: closes and auto-acks once, with no edit.
+    fire(&inv, "server.quality.degraded", Some(&s))
+        .await
+        .unwrap();
+    assert_eq!(inv.close_quality_alert(&s).await.unwrap(), None);
+    assert_eq!(inv.unacked_alert_count().await.unwrap(), 0);
+    assert_eq!(auto_acks(&inv).await, 1);
+
+    // Pending edit survives repeated reconciliations and restart, then completes once.
+    let a = fire(&inv, "server.quality.degraded", Some(&s))
+        .await
+        .unwrap();
+    inv.set_alert_telegram_message_id(a, "m-a").await.unwrap();
+    assert_eq!(
+        inv.close_quality_alert(&s).await.unwrap(),
+        Some((a, "m-a".to_string()))
+    );
+    assert_eq!(
+        inv.close_quality_alert(&s).await.unwrap(),
+        Some((a, "m-a".to_string()))
+    );
+    drop(inv);
+    let inv = open(&dir).await;
+    assert_eq!(
+        inv.close_quality_alert(&s).await.unwrap(),
+        Some((a, "m-a".to_string()))
+    );
+    assert_eq!(auto_acks(&inv).await, 2);
+    assert!(inv.complete_quality_edit(a).await.unwrap());
+    assert!(!inv.complete_quality_edit(a).await.unwrap());
+    assert_eq!(inv.close_quality_alert(&s).await.unwrap(), None);
+
+    // Superseded/no-message incidents never return an older pending edit.
+    let old = fire(&inv, "server.quality.degraded", Some(&s))
+        .await
+        .unwrap();
+    inv.set_alert_telegram_message_id(old, "m-old")
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.close_quality_alert(&s).await.unwrap(),
+        Some((old, "m-old".to_string()))
+    );
+    fire(&inv, "server.quality.degraded", Some(&s))
+        .await
+        .unwrap();
+    assert_eq!(inv.close_quality_alert(&s).await.unwrap(), None);
+    let new = fire(&inv, "server.quality.degraded", Some(&s))
+        .await
+        .unwrap();
+    inv.set_alert_telegram_message_id(new, "m-new")
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.close_quality_alert(&s).await.unwrap(),
+        Some((new, "m-new".to_string()))
+    );
+    assert_eq!(auto_acks(&inv).await, 5);
+
+    // Completing the old incident must not consume the newer pending edit.
+    assert!(inv.complete_quality_edit(old).await.unwrap());
+    assert_eq!(
+        inv.close_quality_alert(&s).await.unwrap(),
+        Some((new, "m-new".to_string()))
+    );
+    assert!(inv.complete_quality_edit(new).await.unwrap());
+    assert_eq!(inv.close_quality_alert(&s).await.unwrap(), None);
+    let expired = fire(&inv, "server.quality.degraded", Some(&s))
+        .await
+        .unwrap();
+    assert!(
+        inv.claim_alert_telegram_delivery(expired, chrono::Utc::now(), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    inv.set_alert_telegram_message_id(expired, "old-message")
+        .await
+        .unwrap();
+    assert!(inv.close_quality_alert(&s).await.unwrap().is_some());
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(super::common::db_path(&dir)),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE admin_alerts SET acked_at=datetime('now','-24 hours'),
+                 telegram_next_attempt_at=datetime('now','-24 hours') WHERE id=?1",
+    )
+    .bind(expired)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(inv.close_quality_alert(&s).await.unwrap().is_none());
+    assert!(!inv.complete_quality_edit(expired).await.unwrap());
+    assert_eq!(auto_acks(&inv).await, 6);
 }

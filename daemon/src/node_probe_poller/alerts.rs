@@ -461,6 +461,48 @@ pub(crate) async fn push_alert(
     payload: &serde_json::Value,
     alert_id: Option<i64>,
 ) {
+    dispatch_immediate(
+        inv,
+        kind,
+        severity,
+        subject,
+        payload,
+        alert_id,
+        Delivery::Send,
+    )
+    .await;
+}
+
+enum Delivery {
+    Send,
+    EditOnly(String),
+    EditOrSend(String),
+}
+
+impl Delivery {
+    fn recovery(resolves_kind: &str, message_id: Option<String>) -> Option<Self> {
+        let edit_only = matches!(
+            resolves_kind,
+            "server.unreachable" | "server.quality.degraded"
+        ) || resolves_kind.starts_with("protocol.assurance.failed.");
+        match (message_id, edit_only) {
+            (Some(id), true) => Some(Self::EditOnly(id)),
+            (Some(id), false) => Some(Self::EditOrSend(id)),
+            (None, true) => None,
+            (None, false) => Some(Self::Send),
+        }
+    }
+}
+
+async fn dispatch_immediate(
+    inv: &SqliteInventory,
+    kind: &str,
+    severity: &str,
+    subject: AlertSubject<'_>,
+    payload: &serde_json::Value,
+    alert_id: Option<i64>,
+    delivery: Delivery,
+) {
     if is_panel_only(kind) {
         return;
     }
@@ -502,7 +544,6 @@ pub(crate) async fn push_alert(
         chrono::Utc::now(),
     )
     .await;
-    let silent = alert_text::is_silent(severity);
     let kind = kind.to_string();
     let severity = severity.to_string();
     let inv = inv.clone();
@@ -513,12 +554,12 @@ pub(crate) async fn push_alert(
             &kind,
             &severity,
             &text,
-            silent,
-            std::time::Duration::from_secs(30),
+            &delivery,
+            Duration::from_secs(30),
         )
         .await;
         if result.is_ok() {
-            tracing::info!(target = "vpnctld::alert_sink", %kind, "pushed via {}", sink_name);
+            tracing::info!(target = "vpnctld::alert_sink", %kind, "delivered via {}", sink_name);
         }
         if let Some(aid) = alert_id {
             if let Err(error) =
@@ -527,7 +568,7 @@ pub(crate) async fn push_alert(
                 tracing::warn!(target = "vpnctld::alert_sink", %error, "failed to record alert delivery result");
             }
         } else if let Err(error) = result {
-            tracing::warn!(target = "vpnctld::alert_sink", %kind, %error, "push to {} failed", sink_name);
+            tracing::warn!(target = "vpnctld::alert_sink", %kind, %error, "delivery via {} failed", sink_name);
         }
     });
 }
@@ -550,7 +591,7 @@ async fn record_delivery_result(
                 .await
         }
         Err(error) => {
-            tracing::warn!(target = "vpnctld::alert_sink", alert_id, %error, "alert delivery failed; retry scheduled");
+            tracing::warn!(target = "vpnctld::alert_sink", alert_id, %error, "alert delivery failed; retries depend on alert eligibility");
             inv.defer_alert_telegram_delivery(alert_id, now + telegram_retry_delay(attempts))
                 .await
         }
@@ -625,12 +666,31 @@ async fn send_with_retry(
     kind: &str,
     severity: &str,
     text: &str,
-    silent: bool,
-    retry_delay: std::time::Duration,
+    delivery: &Delivery,
+    retry_delay: Duration,
 ) -> Result<Option<String>, crate::alert_sink::AlertSinkError> {
+    // Retry a failed fallback without re-editing or resending a successful
+    // edit. Quiet incidents must never turn into standalone messages.
+    if let Delivery::EditOrSend(mid) = delivery {
+        match sink.edit_text(mid, text).await {
+            Ok(()) => return Ok(Some(mid.clone())),
+            Err(error) => tracing::warn!(
+                target = "vpnctld::alert_sink",
+                kind,
+                %error,
+                "recovery edit failed; sending a separate recovery"
+            ),
+        }
+    }
     let mut retries_left = 2;
     loop {
-        match sink.send_text(kind, severity, text, silent).await {
+        let result = if let Delivery::EditOnly(mid) = delivery {
+            sink.edit_text(mid, text).await.map(|()| Some(mid.clone()))
+        } else {
+            sink.send_text(kind, severity, text, alert_text::is_silent(severity))
+                .await
+        };
+        match result {
             Err(error) if retries_left > 0 => {
                 retries_left -= 1;
                 tracing::warn!(
@@ -638,13 +698,38 @@ async fn send_with_retry(
                     kind,
                     retries_left,
                     %error,
-                    "alert push failed; retrying after delay"
+                    "alert delivery failed; retrying after delay"
                 );
                 tokio::time::sleep(retry_delay).await;
             }
             result => return result,
         }
     }
+}
+
+/// Reconcile only the original Telegram message. Retry on a future healthy
+/// sample after a transport error, a disabled sink or an interrupted receipt.
+pub(crate) async fn edit_quality_recovery(
+    inv: &SqliteInventory,
+    server: &ServerId,
+    message_id: &str,
+    payload: &serde_json::Value,
+) -> anyhow::Result<bool> {
+    let Some(sink) = build_alert_sink(inv).await? else {
+        return Ok(false);
+    };
+    let text = telegram_alert_text(
+        inv,
+        "server.quality.degraded",
+        "info",
+        AlertSubject::Server(server),
+        payload,
+        telegram_locale(inv).await,
+        chrono::Utc::now(),
+    )
+    .await;
+    sink.edit_text(message_id, &text).await?;
+    Ok(true)
 }
 
 pub(crate) async fn recover_alert(
@@ -655,12 +740,6 @@ pub(crate) async fn recover_alert(
     server_id: &ServerId,
     fallback_alert_id: Option<i64>,
 ) {
-    // Quiet incidents may never have had an opening message.
-    let edit_only = matches!(
-        resolves_kind,
-        "server.unreachable" | "server.quality.degraded"
-    ) || resolves_kind.starts_with("protocol.assurance.failed.");
-    let subject = AlertSubject::Server(server_id);
     let message_id = match inv
         .latest_alert_message_id(resolves_kind, Some(server_id))
         .await
@@ -677,68 +756,19 @@ pub(crate) async fn recover_alert(
         }
     };
 
-    let Some(mid) = message_id else {
-        if edit_only {
-            return;
-        }
-        push_alert(
-            inv,
-            recovery_kind,
-            "info",
-            subject,
-            payload,
-            fallback_alert_id,
-        )
-        .await;
+    let Some(delivery) = Delivery::recovery(resolves_kind, message_id) else {
         return;
     };
-
-    let sink = match build_alert_sink(inv).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!(
-                target = "vpnctld::alert_sink",
-                error = %e,
-                "build_alert_sink failed; skipping recovery edit"
-            );
-            return;
-        }
-    };
-    let loc = telegram_locale(inv).await;
-    let text = telegram_alert_text(
+    dispatch_immediate(
         inv,
         recovery_kind,
         "info",
-        subject,
+        AlertSubject::Server(server_id),
         payload,
-        loc,
-        chrono::Utc::now(),
+        fallback_alert_id,
+        delivery,
     )
     .await;
-    let recovery_kind = recovery_kind.to_string();
-    tokio::spawn(async move {
-        let sink_name = sink.name();
-        if let Err(e) = sink.edit_text(&mid, &text).await {
-            tracing::warn!(
-                target = "vpnctld::alert_sink",
-                kind = %recovery_kind,
-                error = %e,
-                "edit-on-recover via {} failed",
-                sink_name
-            );
-            if !edit_only {
-                let _ = sink.send_text(&recovery_kind, "info", &text, true).await;
-            }
-        } else {
-            tracing::info!(
-                target = "vpnctld::alert_sink",
-                kind = %recovery_kind,
-                "edited original alert message to recovered via {}",
-                sink_name
-            );
-        }
-    });
 }
 
 fn monitoring_label(alert: &vpnctl_inventory::AdminAlert, loc: Locale) -> Option<String> {
@@ -1032,9 +1062,12 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Default)]
     struct FlakySink {
         calls: AtomicUsize,
         failures: usize,
+        edits: AtomicUsize,
+        edit_failures: usize,
     }
 
     #[async_trait::async_trait]
@@ -1042,10 +1075,11 @@ mod tests {
         async fn send_text(
             &self,
             _kind: &str,
-            _severity: &str,
+            severity: &str,
             _text: &str,
-            _silent: bool,
+            silent: bool,
         ) -> Result<Option<String>, crate::alert_sink::AlertSinkError> {
+            assert_eq!(silent, severity == "info");
             if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
                 Err(crate::alert_sink::AlertSinkError::Misconfigured)
             } else {
@@ -1055,9 +1089,13 @@ mod tests {
 
         async fn edit_text(
             &self,
-            _message_id: &str,
-            _text: &str,
+            message_id: &str,
+            text: &str,
         ) -> Result<(), crate::alert_sink::AlertSinkError> {
+            assert_eq!((message_id, text), ("41", "recovered"));
+            if self.edits.fetch_add(1, Ordering::SeqCst) < self.edit_failures {
+                return Err(crate::alert_sink::AlertSinkError::Misconfigured);
+            }
             Ok(())
         }
 
@@ -1070,15 +1108,15 @@ mod tests {
     async fn failed_push_retries_and_returns_message_id() {
         for failures in 0..=2 {
             let sink = FlakySink {
-                calls: AtomicUsize::new(0),
                 failures,
+                ..Default::default()
             };
             let message_id = send_with_retry(
                 &sink,
                 "test",
                 "warning",
                 "test alert",
-                false,
+                &Delivery::Send,
                 std::time::Duration::ZERO,
             )
             .await
@@ -1091,8 +1129,8 @@ mod tests {
     #[tokio::test]
     async fn failed_push_stops_after_three_attempts() {
         let sink = FlakySink {
-            calls: AtomicUsize::new(0),
             failures: usize::MAX,
+            ..Default::default()
         };
         assert!(
             send_with_retry(
@@ -1100,13 +1138,68 @@ mod tests {
                 "test",
                 "warning",
                 "test alert",
-                false,
+                &Delivery::Send,
                 std::time::Duration::ZERO,
             )
             .await
             .is_err()
         );
         assert_eq!(sink.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn recovery_retries_only_the_allowed_operation_and_keeps_the_delivered_id() {
+        for (opening_id, edit_failures, failures, edits, sends, delivered_id) in [
+            (None, 0, 0, 0, 1, Some("123")),
+            (Some("41"), 0, 0, 1, 0, Some("41")),
+            (Some("41"), 1, 2, 1, 3, Some("123")),
+            (Some("41"), 1, 3, 1, 3, None),
+        ] {
+            let sink = FlakySink {
+                failures,
+                edit_failures,
+                ..Default::default()
+            };
+            let delivery =
+                Delivery::recovery("server.singbox.down", opening_id.map(str::to_owned)).unwrap();
+            let result = send_with_retry(
+                &sink,
+                "server.singbox.up",
+                "info",
+                "recovered",
+                &delivery,
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(result.is_ok(), delivered_id.is_some());
+            assert_eq!(result.ok().flatten().as_deref(), delivered_id);
+            assert_eq!(sink.edits.load(Ordering::SeqCst), edits);
+            assert_eq!(sink.calls.load(Ordering::SeqCst), sends);
+        }
+
+        for kind in [
+            "server.unreachable",
+            "server.quality.degraded",
+            "protocol.assurance.failed.fixture",
+        ] {
+            assert!(Delivery::recovery(kind, None).is_none());
+            let delivery = Delivery::recovery(kind, Some("41".into())).unwrap();
+            for edit_failures in [1, 3] {
+                let sink = FlakySink {
+                    edit_failures,
+                    ..Default::default()
+                };
+                let result =
+                    send_with_retry(&sink, kind, "info", "recovered", &delivery, Duration::ZERO)
+                        .await;
+                assert_eq!(result.is_ok(), edit_failures < 3);
+                assert_eq!(
+                    sink.edits.load(Ordering::SeqCst),
+                    (edit_failures + 1).min(3)
+                );
+                assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
+            }
+        }
     }
 
     async fn pending_delivery() -> (
@@ -1376,15 +1469,15 @@ mod tests {
     async fn failed_delivery_is_retried_after_reopen_and_marked_delivered() {
         let (dir, inv, id, now) = pending_delivery().await;
         let sink = FlakySink {
-            calls: AtomicUsize::new(0),
             failures: 3,
+            ..Default::default()
         };
         let result = send_with_retry(
             &sink,
             "test",
             "warning",
             "test alert",
-            false,
+            &Delivery::Send,
             std::time::Duration::ZERO,
         )
         .await;
@@ -1433,8 +1526,8 @@ mod tests {
     async fn failed_delivery_backs_off_and_gives_up_after_24_hours() {
         let (_dir, inv, id, now) = pending_delivery().await;
         let sink = FlakySink {
-            calls: AtomicUsize::new(0),
             failures: usize::MAX,
+            ..Default::default()
         };
         let failure = Err(crate::alert_sink::AlertSinkError::Misconfigured);
         record_delivery_result(&inv, id, 1, &failure, now)
@@ -1483,10 +1576,7 @@ mod tests {
         let (_dir, inv, id, now) = pending_delivery().await;
         inv.defer_alert_telegram_delivery(id, now).await.unwrap();
         inv.set_telegram_config(None, None, None).await.unwrap();
-        let sink = FlakySink {
-            calls: AtomicUsize::new(0),
-            failures: 0,
-        };
+        let sink = FlakySink::default();
         retry_alert_deliveries(&inv).await.unwrap();
         retry_alert_deliveries_with_sink(&inv, Some(&sink), now + chrono::Duration::hours(25))
             .await

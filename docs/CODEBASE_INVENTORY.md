@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 10
 - **Tracked Rust Files:** 696 (409 prod / 287 test)
-- **Total Rust LOC:** 300,246 (144,333 prod / 155,913 test)
+- **Total Rust LOC:** 300,647 (144,543 prod / 156,104 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
@@ -20,12 +20,12 @@
 | `vpnctl-core` | `crates/core` | 0.9.0 | lib, 1 test | 1,351 (13) | 28 (1) | **1,379** |
 | `vpnctl-crypto` | `crates/crypto` | 0.9.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.9.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
-| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 21,097 (75) | 41,121 (96) | **62,218** |
+| `vpnctl-inventory` | `crates/inventory` | 0.9.0 | lib, 7 tests | 21,189 (75) | 41,312 (96) | **62,501** |
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 4,459 (17) | 7,037 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,711 (6) | 1,155 (6) | **4,866** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 100,142 (243) | 93,704 (140) | **193,846** |
-| **Total** | | | | **144,333 (409)** | **155,913 (287)** | **300,246** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 100,260 (243) | 93,704 (140) | **193,964** |
+| **Total** | | | | **144,543 (409)** | **156,104 (287)** | **300,647** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -47,10 +47,10 @@
 | `daemon/src/health_monitor/tests.rs` | 1,853 | `daemon` | Test |
 | `daemon/tests/admin_smoke/users.rs` | 1,805 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
+| `daemon/src/node_probe_poller/alerts.rs` | 1,777 | `daemon` | Prod |
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,772 | `daemon` | Test |
 | `crates/kernels/src/caddy/tests.rs` | 1,760 | `crates/kernels` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
-| `daemon/src/node_probe_poller/alerts.rs` | 1,687 | `daemon` | Prod |
 | `daemon/src/handlers/p100_telegram.rs` | 1,669 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,662 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
