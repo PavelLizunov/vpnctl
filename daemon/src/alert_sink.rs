@@ -44,6 +44,8 @@ pub enum AlertSinkError {
 }
 
 pub fn classify_ssh_failure(stderr: &str) -> String {
+    let local_stop =
+        stderr.ends_with("The local SSH process stopped. The remote command may still be running.");
     if stderr.contains("Permission denied (publickey") {
         "deploy SSH key not authorised on the proxy server. \
          Open the server detail page → «Deploy SSH key — push to this server» \
@@ -53,10 +55,15 @@ pub fn classify_ssh_failure(stderr: &str) -> String {
         "SSH connection refused — the server's sshd isn't listening on the \
          configured port. Check the server's `ssh_port` on /admin/servers/<id> \
          matches what's actually open."
-    } else if stderr.contains("Connection timed out")
-        || stderr.contains("Connection timeout")
-        || stderr.contains("(remote command killed)")
-    {
+    } else if stderr.ends_with("The local SSH helper stopped.") {
+        "The local SSH helper stopped during host key verification."
+    } else if local_stop && stderr.contains("output limit exceeded") {
+        "SSH output limit exceeded. The local SSH process stopped. \
+         A remote command may still be running."
+    } else if local_stop && stderr.contains("timed out after") {
+        "SSH timed out. The local SSH process stopped. \
+         A remote command may still be running."
+    } else if stderr.contains("Connection timed out") || stderr.contains("Connection timeout") {
         "SSH connection or command timed out — check whether the proxy server \
          is reachable and can connect to Telegram."
     } else if stderr.contains("Host key verification failed") {
@@ -694,6 +701,34 @@ mod tests {
         let msg = classify_ssh_failure("ssh: connect to host 1.2.3.4: Connection timed out");
         assert!(msg.contains("timed out"));
         assert!(!msg.contains("1.2.3.4"));
+    }
+
+    #[test]
+    fn classify_ssh_failure_distinguishes_local_limits_without_exposing_the_endpoint() {
+        for stderr in [
+            "ssh pinned host keyscan timed out after 12s. The local SSH helper stopped.",
+            "remote operation timed out after 3s",
+            "remote output limit exceeded",
+        ] {
+            let msg = classify_ssh_failure(stderr);
+            assert!(!msg.contains("remote command may still be running"));
+            assert!(!msg.contains("local SSH process stopped"));
+        }
+        for (cause, expected) in [
+            ("timed out after 300s", "timed out"),
+            (
+                "output limit exceeded (stdout: 10 bytes, stderr: 5 bytes)",
+                "output limit exceeded",
+            ),
+        ] {
+            let msg = classify_ssh_failure(&format!(
+                "ssh root@192.0.2.1:22 {cause}. The local SSH process stopped. The remote command may still be running."
+            ));
+            assert!(msg.contains(expected));
+            assert!(msg.contains("local SSH process stopped"));
+            assert!(msg.contains("remote command may still be running"));
+            assert!(!msg.contains("192.0.2.1"));
+        }
     }
 
     #[test]
