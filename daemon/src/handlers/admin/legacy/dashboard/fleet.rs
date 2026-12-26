@@ -90,7 +90,7 @@ pub(in crate::handlers::admin::legacy) fn server_detail_kernel_inventory_section
                         @let current = installed.zip(requirement).map(|(v, r)| kernel_version_is_current(v, r));
                         tr data-kernel-version=(kid.0) style="border-bottom: 1px dotted var(--rule);" {
                             td style="padding:5px 8px;" { b { (kid.0) } }
-                            td style="padding:5px 8px;" { (installed.unwrap_or("unknown")) }
+                            td style="padding:5px 8px;" { (installed.unwrap_or(tr(lang, "unknown", "неизвестно"))) }
                             td style="padding:5px 8px;" {
                                 @if let Some(req) = requirement {
                                     (match req.policy {

@@ -223,9 +223,21 @@ async fn process(state: &OperatorState, request: Request) -> Result<Response> {
             return Err(fail(StatusCode::BAD_REQUEST));
         }
     }
-    let auth = state.config.auth.as_ref().ok_or_else(unavailable)?;
-    let origin = state.config.origin.as_deref().ok_or_else(unavailable)?;
-    let authority = state.config.authority.as_deref().ok_or_else(unavailable)?;
+    let (Some(auth), Some(origin), Some(authority)) = (
+        state.config.auth.as_ref(),
+        state.config.origin.as_deref(),
+        state.config.authority.as_deref(),
+    ) else {
+        if request.method() == Method::GET
+            && matches!(
+                request.uri().path(),
+                "/admin/corp" | "/admin/corp/companies"
+            )
+        {
+            return Err(Box::new(views::not_configured(headers)));
+        }
+        return Err(unavailable());
+    };
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
