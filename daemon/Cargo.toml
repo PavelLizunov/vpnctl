@@ -34,7 +34,7 @@ thiserror = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path", "query"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server-graceful", "service", "tokio"] }
-tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 tower-http = { version = "0.6", default-features = false, features = ["trace", "limit", "timeout", "fs", "set-header"] }
@@ -54,7 +54,7 @@ zeroize = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 anyhow = "1"
-nix = { version = "0.31", default-features = false, features = ["signal", "process", "user"] }
+nix = { version = "0.31", default-features = false, features = ["fs", "signal", "process", "user"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde-saphyr = { workspace = true, features = ["serialize"] }
@@ -63,6 +63,7 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = { version = "0.10", default-features = false }
 tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io"] }
 futures-core = "0.3"
 maxminddb = { version = "0.31", optional = true }
 tempfile = "3"

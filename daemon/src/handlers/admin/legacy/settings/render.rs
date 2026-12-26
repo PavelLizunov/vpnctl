@@ -290,19 +290,16 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                             }
                             tbody {
                                 @for snap in list.iter().take(60) {
+                                    @let created = crate::handlers::admin::backup::validate_download_name(&snap.file_name, lang).ok();
                                     tr {
                                         td style="padding: 4px 8px; border-bottom: 1px dotted var(--rule);" {
-                                            @match snap
-                                                .created
-                                                .as_deref()
-                                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                            {
-                                                Some(ts) => (format_msk_iso(ts.with_timezone(&chrono::Utc))),
+                                            @match created {
+                                                Some(ts) => (format_msk_iso(ts)),
                                                 None => span.ed-grid__mut
                                                     title=(crate::i18n::tr(
                                                         lang,
-                                                        "The filename does not include a valid date and time.",
-                                                        "Не удалось определить дату и время по имени файла.",
+                                                        "This filename does not match the snapshot format.",
+                                                        "Имя файла не соответствует формату снимка.",
                                                     )) {
                                                     (snap.file_name)
                                                 },
@@ -312,16 +309,20 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                                             (format_size_bytes(snap.size_bytes))
                                         }
                                         td style="padding: 4px 8px; border-bottom: 1px dotted var(--rule);" {
-                                            a href=(format!("/admin/backup/download/{}", path_segment_encode(&snap.file_name)))
-                                               download=(&snap.file_name)
-                                               aria-describedby="snapshot-download-warning"
-                                               title=(crate::i18n::tr(
-                                                   lang,
-                                                   "Download this unencrypted SQLite snapshot",
-                                                   "Скачать незашифрованный снимок SQLite",
-                                               ))
-                                               style="color: var(--ink); text-decoration: underline;" {
-                                                (icon("download")) (crate::i18n::tr(lang, "download", "скачать"))
+                                            @if created.is_some() {
+                                                a href=(format!("/admin/backup/download/{}", path_segment_encode(&snap.file_name)))
+                                                   download=(&snap.file_name)
+                                                   aria-describedby="snapshot-download-warning"
+                                                   title=(crate::i18n::tr(
+                                                       lang,
+                                                       "Download this unencrypted SQLite snapshot",
+                                                       "Скачать незашифрованный снимок SQLite",
+                                                   ))
+                                                   style="color: var(--ink); text-decoration: underline;" {
+                                                    (icon("download")) (crate::i18n::tr(lang, "download", "скачать"))
+                                                }
+                                            } @else {
+                                                (crate::i18n::tr(lang, "Unavailable", "Недоступно"))
                                             }
                                         }
                                     }

@@ -1,9 +1,11 @@
 use crate::handlers::admin::audit::sanitize_header_filename;
 use crate::handlers::admin::icons::icon;
+use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
+use tokio::io::AsyncReadExt;
 use vpnctl_inventory::{CheckResult, CheckStatus, SelfTestReport};
 
 use super::helpers::{
@@ -58,54 +60,146 @@ pub(crate) async fn backup_snapshot_now(
     Redirect::to("/admin/settings/backups#backups-section").into_response()
 }
 
-pub(crate) async fn backup_download(Path(name): Path<String>, headers: HeaderMap) -> Response {
+pub(crate) async fn backup_download(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
     let lang = Locale::from_request(&headers);
-    if !is_safe_snapshot_name(&name) {
-        return bad_request(tr(
-            lang,
-            "Invalid snapshot name. Open Settings → Backups and use the download link in the snapshot list.",
-            "Неверное имя снимка. Откройте «Настройки → Бэкапы» и нажмите «скачать» в строке нужного снимка.",
-        ));
+    if let Err(message) = validate_download_name(&name, lang) {
+        return bad_request(message);
     }
-    let backup_dir = vpnctl_inventory::backup_dir_from_env();
-    let path = backup_dir.join(&name);
-    let canon_dir = match std::fs::canonicalize(&backup_dir) {
-        Ok(p) => p,
-        Err(e) => return download_error(&headers, e),
-    };
-    let canon_path = match std::fs::canonicalize(&path) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let dir = vpnctl_inventory::backup_dir_from_env();
+    let filename = name.clone();
+    let opened = tokio::task::spawn_blocking(move || open_snapshot(&dir, &filename)).await;
+    let (file, size) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(OpenError::Missing)) => {
             return not_found(tr(
                 lang,
                 "Snapshot not found. Refresh Settings → Backups and choose an available snapshot.",
                 "Снимок не найден. Обновите страницу «Настройки → Бэкапы» и выберите доступный снимок.",
             ));
         }
-        Err(e) => return download_error(&headers, e),
+        Ok(Err(OpenError::Unsafe)) => {
+            return bad_request(tr(
+                lang,
+                "This is not a regular snapshot in the backup folder. Choose another snapshot in Settings → Backups.",
+                "В каталоге снимков нет обычного файла с этим именем. Выберите другой снимок в разделе «Настройки → Бэкапы».",
+            ));
+        }
+        Ok(Err(OpenError::Io(error))) => return download_error(&headers, error),
+        Err(_) => {
+            return download_error(&headers, std::io::Error::other("snapshot open task failed"));
+        }
     };
-    if !canon_path.starts_with(&canon_dir) {
-        return bad_request(tr(
-            lang,
-            "This link points outside the backup folder. Choose another snapshot in Settings → Backups.",
-            "Ссылка ведёт за пределы каталога снимков. Выберите другой снимок в разделе «Настройки → Бэкапы».",
-        ));
-    }
-    let bytes = match std::fs::read(&canon_path) {
-        Ok(b) => b,
-        Err(e) => return download_error(&headers, e),
+
+    // Axum dispatches HEAD to the GET handler. Only an actual release of
+    // the body requires an audit. A client can still disconnect afterwards.
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        if state
+            .inv
+            .audit("admin", "backup.download", Some(&name), None)
+            .await
+            .is_err()
+        {
+            return download_error(
+                &headers,
+                std::io::Error::other("snapshot download audit failed"),
+            );
+        }
+        let reader = tokio::fs::File::from_std(file).take(size);
+        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+            reader,
+            64 * 1024,
+        ))
     };
-    let mut resp = (StatusCode::OK, bytes).into_response();
+    let mut resp = body.into_response();
     let headers = resp.headers_mut();
-    if let Ok(v) = HeaderValue::from_str("application/octet-stream") {
-        headers.insert(header::CONTENT_TYPE, v);
-    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     let safe_name = sanitize_header_filename(&name);
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
         headers.insert(header::CONTENT_DISPOSITION, v);
     }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+pub(super) fn validate_download_name(
+    name: &str,
+    lang: Locale,
+) -> Result<chrono::DateTime<chrono::Utc>, &'static str> {
+    // The listing parser also accepts arbitrary timestamp suffixes. Never
+    // copy untrusted text into an audit target or Content-Disposition.
+    if name.len() <= 128
+        && let Some(ts) = vpnctl_inventory::parse_snapshot_filename(name)
+        && let Ok(at) = chrono::DateTime::parse_from_rfc3339(&ts)
+        && vpnctl_inventory::snapshot_filename_at(at.with_timezone(&chrono::Utc)) == name
+    {
+        return Ok(at.with_timezone(&chrono::Utc));
+    }
+    Err(tr(
+        lang,
+        "Invalid snapshot name. Open Settings → Backups and use the download link in the snapshot list.",
+        "Неверное имя снимка. Откройте «Настройки → Бэкапы» и нажмите «скачать» в строке нужного снимка.",
+    ))
+}
+
+enum OpenError {
+    Missing,
+    Unsafe,
+    Io(std::io::Error),
+}
+
+// Anchor the already validated single component at a directory descriptor.
+// Neither a path replacement during audit nor a FIFO can redirect/stall reads.
+fn open_snapshot(dir: &std::path::Path, name: &str) -> Result<(std::fs::File, u64), OpenError> {
+    use nix::errno::Errno;
+    use nix::fcntl::{AtFlags, OFlag, open, openat};
+    use nix::sys::stat::{Mode, fstatat};
+    use std::os::unix::fs::MetadataExt;
+
+    // The operator-configured directory may itself be a symlink. Pin the
+    // directory it resolves to, then never follow a link from a request.
+    let dir = open(
+        dir,
+        OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_PATH,
+        Mode::empty(),
+    )
+    .map_err(|e| OpenError::Io(e.into()))?;
+    let fd = openat(
+        &dir,
+        name,
+        OFlag::O_NOFOLLOW
+            | OFlag::O_CLOEXEC
+            | OFlag::O_RDONLY
+            | OFlag::O_NONBLOCK
+            | OFlag::O_NOCTTY,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        Errno::ENOENT => OpenError::Missing,
+        Errno::ELOOP => OpenError::Unsafe,
+        _ => OpenError::Io(e.into()),
+    })?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(OpenError::Io)?;
+    // The scheduler's verified pin is the only legitimate second link.
+    let links_ok = meta.nlink() == 1
+        || (meta.nlink() == 2
+            && fstatat(&dir, "last-verified.db", AtFlags::AT_SYMLINK_NOFOLLOW)
+                .is_ok_and(|pin| pin.st_dev == meta.dev() && pin.st_ino == meta.ino()));
+    if !meta.is_file() || !links_ok {
+        return Err(OpenError::Unsafe);
+    }
+    Ok((file, meta.len()))
 }
 
 fn download_error(headers: &HeaderMap, error: std::io::Error) -> Response {
@@ -549,28 +643,14 @@ fn freshness_detail(check: &CheckResult, lang: Locale) -> String {
     }
 }
 
-fn is_safe_snapshot_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 128 {
-        return false;
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '/' | '\\' | '\0' | '"' | '\'' | '`'))
-    {
-        return false;
-    }
-    vpnctl_inventory::parse_snapshot_filename(name).is_some()
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{
-        backup_download, download_error, latest_snapshot, render_self_test_report,
-        self_test_check_detail, snapshot_age,
+        download_error, latest_snapshot, render_self_test_report, self_test_check_detail,
+        snapshot_age, validate_download_name,
     };
     use crate::i18n::Locale;
-    use axum::extract::Path;
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use axum::response::Response;
     use vpnctl_inventory::{CheckResult, CheckStatus, SelfTestReport};
@@ -628,8 +708,9 @@ mod tests {
             headers.insert(header::COOKIE, HeaderValue::from_static(cookie));
             headers.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
             let rejected =
-                backup_download(Path("../private-test-name".into()), headers.clone()).await;
-            let body = error_body(rejected, StatusCode::BAD_REQUEST).await;
+                validate_download_name("../private-test-name", Locale::from_request(&headers))
+                    .unwrap_err();
+            let body = error_body(super::bad_request(rejected), StatusCode::BAD_REQUEST).await;
             assert!(body.contains(invalid));
             assert!(!body.contains("private-test-name"));
             let failure = download_error(&headers, std::io::Error::other("private-test-path"));

@@ -3269,6 +3269,182 @@ async fn admin_backup_snapshot_now_posts_and_redirects_back() {
 }
 
 #[tokio::test]
+async fn admin_backup_download_audits_before_streaming_only_the_open_file() {
+    use axum::http::header;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sqlx::Connection;
+    use std::os::unix::fs::symlink;
+
+    const CHILD: &str = "VPNCTL_DOWNLOAD_AUDIT_TEST_CHILD";
+    const USER: &str = "fixture";
+    const PASSWORD: &str = "test-only-download";
+    const NAME: &str = "inv.db.2026-01-01T00-00-00.000Z.bak";
+    let dir = TempDir::new().unwrap();
+    if std::env::var_os(CHILD).is_none() {
+        let configured = dir.path().join("configured");
+        symlink(dir.path(), &configured).unwrap();
+        crate::isolated::run(
+            "settings_integrations::admin_backup_download_audits_before_streaming_only_the_open_file",
+            crate::isolated::admin(CHILD, USER, PASSWORD).env("VPNCTLD_BACKUP_DIR", &configured),
+        );
+        return;
+    }
+
+    let state = state(&dir).await;
+    let app = router(state.clone());
+    let auth = format!("Basic {}", STANDARD.encode(format!("{USER}:{PASSWORD}")));
+    let download = |method: &str, name: &str, authorized: bool| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/admin/backup/download/{name}"))
+            .header(header::HOST, "localhost");
+        if authorized {
+            request = request.header(header::AUTHORIZATION, &auth);
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let backups = vpnctl_inventory::backup_dir_from_env();
+    let path = backups.join(NAME);
+    let private = dir.path().join("private-fixture");
+    std::fs::write(&private, b"private-content").unwrap();
+    let unauthorized = download("GET", NAME, false).await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        download("GET", NAME, true).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let disguised = "inv.db.2026-01-01T00-00-00.000Z.private-text.bak";
+    std::fs::write(backups.join(disguised), b"private-content").unwrap();
+    assert_eq!(
+        download("GET", disguised, true).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    for target in [&private, &backups.join(disguised)] {
+        symlink(target, &path).unwrap();
+        assert_eq!(
+            download("GET", NAME, true).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::hard_link(&private, &path).unwrap();
+    assert_eq!(
+        download("GET", NAME, true).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        download("GET", NAME, true).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    std::fs::remove_dir(&path).unwrap();
+    nix::unistd::mkfifo(
+        &path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let fifo = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        download("GET", NAME, true),
+    )
+    .await;
+    if fifo.is_err() {
+        // Unblock an incorrectly blocking open so the test runtime can shut down.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path);
+    }
+    assert_eq!(fifo.unwrap().unwrap().status(), StatusCode::BAD_REQUEST);
+    std::fs::remove_file(&path).unwrap();
+
+    let original = vec![42_u8; 192 * 1024 + 7];
+    std::fs::write(&path, &original).unwrap();
+    let pin = backups.join("last-verified.db");
+    std::fs::hard_link(&path, &pin).unwrap();
+    let head = download("HEAD", NAME, true).await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert!(
+        head.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    assert!(state.inv.recent_audit(10).await.unwrap().is_empty());
+
+    let mut db = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("inv.db")),
+    )
+    .await
+    .unwrap();
+    for failure in ["IGNORE", "ABORT, 'private-diagnostic'"] {
+        sqlx::query(&format!(
+            "CREATE TRIGGER reject_download BEFORE INSERT ON audit_log
+             WHEN NEW.action = 'backup.download' BEGIN SELECT RAISE({failure}); END"
+        ))
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let denied = download("GET", NAME, true).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!denied.headers().contains_key(header::CONTENT_DISPOSITION));
+        let error = axum::body::to_bytes(denied.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            error.as_ref(),
+            "vpnctl admin: internal error — please retry the action\n".as_bytes()
+        );
+        sqlx::query("DROP TRIGGER reject_download")
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    for count in 1..=2 {
+        let response = download("GET", NAME, true).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            format!("attachment; filename=\"{NAME}\"")
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            original.len().to_string()
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        // Check committed evidence before polling even the first frame.
+        let audit = state.inv.recent_audit(10).await.unwrap();
+        assert_eq!(audit.len(), count);
+        for row in audit {
+            assert_eq!(row.actor, "admin");
+            assert_eq!(row.action, "backup.download");
+            assert_eq!(row.target.as_deref(), Some(NAME));
+            assert_eq!(row.payload, None);
+        }
+        if count == 2 {
+            std::fs::remove_file(&path).unwrap();
+            symlink(&private, &path).unwrap();
+        }
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let chunk = frame.unwrap().into_data().unwrap();
+            assert!(chunk.len() <= 64 * 1024);
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, original);
+    }
+}
+
+#[tokio::test]
 async fn admin_backup_download_rejects_path_traversal() {
     let dir = TempDir::new().unwrap();
     let app = router(state(&dir).await);

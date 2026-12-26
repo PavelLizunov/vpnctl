@@ -39,6 +39,19 @@
   Failure to create the pin is reported and leaves existing snapshots unpruned.
   CLI pruning honours the same pin.
 
+### Admin downloads
+
+- For each authorized GET, open the generated UTC basename relative to the
+  configured backup directory and validate the open regular file. Refuse
+  symlinks, special files and extra hard links except the verified pin.
+  Write one committed `admin` / `backup.download` event with only that
+  basename as target and no payload before releasing the body. An unavailable
+  or ignored audit returns 500 without the file. HEAD and rejected requests
+  do not count. An event records release, not completed network delivery.
+- Stream bounded chunks from that descriptor with the original length,
+  attachment name, octet-stream type and `no-store`. Test authorization,
+  replacement during transfer, special files and audit failures on fixtures.
+
 ### Daily encrypted disaster-recovery bundles
 
 - Producer: `scripts/vpnctl-backup.sh`, scheduled separately by
