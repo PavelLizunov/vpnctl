@@ -278,15 +278,7 @@ fn coordinator() -> &'static Arc<Coordinator> {
 
 fn fleet_permits() -> &'static Semaphore {
     static PERMITS: OnceLock<Semaphore> = OnceLock::new();
-    PERMITS.get_or_init(|| {
-        Semaphore::new(
-            std::env::var("VPNCTL_FLEET_CONCURRENCY")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(4)
-                .max(1),
-        )
-    })
+    PERMITS.get_or_init(|| Semaphore::new(crate::wizard_bootstrap::fleet::concurrency_limit()))
 }
 
 async fn attempt(
