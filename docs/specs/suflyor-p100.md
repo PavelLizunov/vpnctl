@@ -282,7 +282,7 @@ VPNCTLD_P100_ROUTER_URL=http://127.0.0.1:18080
 # Optional stable server alias configured on the router (e.g. aliases: [ninitux-ai]).
 VPNCTLD_P100_MODEL_ALIAS=ninitux-ai
 # Optional space-separated allowlist / denylist of llama-swap model IDs for Suflyor.
-VPNCTLD_P100_ALLOWED_MODELS="Qwen4-35B-A3B-GSQ-RCO-Q3_K NemoChonk-Nano-95B-IQ3_S"
+VPNCTLD_P100_ALLOWED_MODELS="Qwen4-35B-A3B-GSQ-RCO-Q3_K NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S"
 VPNCTLD_P100_EXCLUDED_MODELS="Muse-Glimmer-1.5-30B-INT4-Projection"
 # Optional client-triggered model swap policy: "deny" (default) or "on_demand".
 VPNCTLD_P100_SWAP_POLICY=on_demand
@@ -323,7 +323,16 @@ values disable the gateway with a warning naming only the env variable.
     `id`) to select the primary model; if unresolved or ambiguous, report
     `unknown`.
   - During a local swap, report `loading` and the requested model even while
-    the old worker is still ready or the running list is temporarily empty.
+    the old worker is still ready, the running list is temporarily empty, or
+    the target reports ready before the initial chat has received headers.
+    The target card remains loading. Status and catalog use router metadata
+    alone during that interval. If discovery fails or drops the target, keep
+    its previously admitted card with configured slots and no idle count until
+    the request finishes or is cancelled. Connect returns 409 with Retry-After
+    for competing requests to eligible models, the default model or the alias
+    even when the router cannot answer. A valid catalog still rejects unknown
+    selections. If a swap finishes while discovery is pending, read
+    fresh metadata before contacting a worker. Excluded models stay unavailable.
     Without a local swap, a single eligible `starting` model is reported as
     `loading` only if no eligible model is ready. Never probe starting workers.
   - Without a swap or eligible startup, zero ready eligible models means
@@ -347,7 +356,9 @@ values disable the gateway with a warning naming only the env variable.
     - A permitted swap holds a single-flight swap guard and exclusive admission
       permit until upstream response headers arrive (bounded by
       `VPNCTLD_P100_SWAP_TIMEOUT_SECS`) and records the cooldown timestamp via
-      RAII on completion, timeout, or cancellation.
+      RAII on completion, timeout, or cancellation. Before dispatch, wait for
+      probes using pre-swap worker snapshots to finish so they cannot wake a
+      just-unloaded worker.
 
 Public ingress must route the `/api/v1/suflyor/p100/` prefix to vpnctld,
 preserve `Authorization`, `X-Vpnctl-Identity` and the trusted `X-Real-IP`, keep
