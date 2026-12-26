@@ -362,7 +362,26 @@ impl russh::server::Handler for StalledChannelHandler {
         session: &mut russh::server::Session,
     ) -> std::result::Result<(), Self::Error> {
         session.channel_success(channel)?;
-        let stderr = String::from_utf8_lossy(data).contains("stderr");
+        let command = String::from_utf8_lossy(data);
+        if command.contains("fixture-") {
+            if command.contains("fixture-no-status") {
+                return session.close(channel);
+            }
+            if command.contains("fixture-error") {
+                session.extended_data(channel, 1, b"  denied\n".to_vec())?;
+                session.exit_status_request(channel, 42)?;
+            } else {
+                let output = if command.contains("fixture-binary") {
+                    vec![0, 255, b'x']
+                } else {
+                    data.to_vec()
+                };
+                session.data(channel, output)?;
+                session.exit_status_request(channel, 0)?;
+            }
+            return session.close(channel);
+        }
+        let stderr = command.contains("stderr");
         let limit = if stderr {
             crate::MAX_STDERR_BYTES
         } else {
@@ -481,7 +500,9 @@ async fn exec_timeout_on_stalled_channel_open() {
     match res {
         Err(CoreError::Transport(msg)) => {
             assert!(
-                msg.contains("exec timed out: uname -s"),
+                msg.contains("exec timed out")
+                    && msg.contains("remote command may still be running")
+                    && !msg.contains("uname -s"),
                 "expected exec timeout error, got: {msg}"
             );
         }
@@ -518,7 +539,9 @@ async fn upload_timeout_on_stalled_channel_open() {
     match res {
         Err(CoreError::Transport(msg)) => {
             assert!(
-                msg.contains("upload timed out: /tmp/stalled.txt"),
+                msg.contains("upload timed out")
+                    && msg.contains("remote command may still be running")
+                    && !msg.contains("/tmp/stalled.txt"),
                 "expected upload timeout error, got: {msg}"
             );
         }
@@ -555,7 +578,9 @@ async fn read_file_timeout_on_stalled_channel_open() {
     match res {
         Err(CoreError::Transport(msg)) => {
             assert!(
-                msg.contains("read timed out: /tmp/stalled.txt"),
+                msg.contains("read timed out")
+                    && msg.contains("remote command may still be running")
+                    && !msg.contains("/tmp/stalled.txt"),
                 "expected read timeout error, got: {msg}"
             );
         }
@@ -584,6 +609,33 @@ async fn make_test_transport(user: &str) -> RusshTransport {
         .expect("connect succeeds");
     assert_eq!(transport.target_port(), Some(port));
     transport
+}
+
+#[tokio::test]
+async fn channel_preserves_privileges_bytes_and_exit_status() {
+    let transport = make_test_transport("debian").await;
+    let command = "fixture-command 'quoted'";
+    assert_eq!(transport.exec_unprivileged(command).await.unwrap(), command);
+    assert_eq!(
+        transport.exec(command).await.unwrap(),
+        transport.privileged_command(command)
+    );
+    assert_eq!(
+        transport.read_file("fixture-binary").await.unwrap(),
+        b"\x00\xffx"
+    );
+    assert_eq!(
+        transport.exec("fixture-binary").await.unwrap(),
+        "\0\u{fffd}x"
+    );
+    assert!(matches!(
+        transport.exec_unprivileged("fixture-no-status").await,
+        Err(CoreError::Transport(message)) if message == "exec: no exit status"
+    ));
+    assert!(matches!(
+        transport.read_file("fixture-error").await,
+        Err(CoreError::Transport(message)) if message == "read exit=42: denied"
+    ));
 }
 
 #[tokio::test]
