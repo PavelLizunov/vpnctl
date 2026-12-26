@@ -89,11 +89,11 @@ the SQLite dependency requirement to the fixed `libsqlite3-sys =0.39.1`.
 Remove the root Cargo patch and vendor package when a reviewed published SQLx
 release supports fixed bundled SQLite. Preserve inventory/migration compatibility
 and re-run the gates in `docs/specs/dependency-security-remediation.md`.
-The live-base backport also documents inventory/backup and static musl checks in
-`docs/specs/dependency-security-backports.md`; retain those gates and the reviewed
-`russh 0.65.1` dependency without advisory suppressions. The declared workspace
-Rust version still needs reconciliation with dependency requirements: even the
-previously selected russh required Rust 1.89.
+Keep the inventory, backup and static musl checks described in
+`docs/specs/dependency-security-backports.md`. The workspace declares Rust
+1.89 as its minimum. SSH now uses the stable key libraries without advisory
+exceptions. Keep the application password verifier on Argon2 0.5 until a
+separate compatibility check covers existing admin and operator passwords.
 
 ## VexVPN single-server import compatibility
 

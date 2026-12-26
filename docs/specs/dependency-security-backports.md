@@ -18,10 +18,10 @@ Keep SQLx at 0.8.6; its published SQLite driver cannot select patched
 - Exclude the vendored driver from workspace membership; leave SQLx's other
   packages at 0.8.6. Existing databases, migrations, transactions, and backup
   and restore behavior must keep working.
-- Require russh 0.65.1 or a compatible patched release; adapt in-process test
-  handlers to its verified-public-key callback without changing SSH behavior.
-  Do not raise the workspace's declared Rust version for this dependency bump:
-  the previously selected russh release already required Rust 1.89.
+- Use russh 0.67.1 and ssh-key 0.7.1 with stable RSA 0.10 and PKCS#1 0.8.
+  Preserve the verified-key callback, fingerprints, existing DNSTT identities
+  and client exports. Keep the system SSH transport in the daemon and the
+  Rust transport in the CLI. The minimum supported Rust version remains 1.89.
 
 ## Verification checklist
 
