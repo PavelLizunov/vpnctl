@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 11
 - **Tracked Rust Files:** 699 (411 prod / 288 test)
-- **Total Rust LOC:** 300,893 (144,424 prod / 156,469 test)
+- **Total Rust LOC:** 300,894 (144,425 prod / 156,469 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
@@ -25,8 +25,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.9.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.9.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.9.0 | lib, 4 tests | 3,635 (6) | 1,207 (6) | **4,842** |
-| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 100,165 (244) | 93,822 (140) | **193,987** |
-| **Total** | | | | **144,424 (411)** | **156,469 (288)** | **300,893** |
+| `vpnctld` | `daemon` | 0.9.0 | lib, bin, 34 tests | 100,166 (244) | 93,822 (140) | **193,988** |
+| **Total** | | | | **144,425 (411)** | **156,469 (288)** | **300,894** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -52,7 +52,7 @@
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,772 | `daemon` | Test |
 | `crates/kernels/src/caddy/tests.rs` | 1,760 | `crates/kernels` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
-| `daemon/src/handlers/p100_telegram.rs` | 1,669 | `daemon` | Prod |
+| `daemon/src/handlers/p100_telegram.rs` | 1,670 | `daemon` | Prod |
 | `daemon/tests/admin_smoke/alerts_health.rs` | 1,662 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
