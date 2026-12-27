@@ -1,27 +1,24 @@
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tower::ServiceExt;
 
-use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
+use vpnctl_core::{ProtocolId, ServerId, User, UserId};
 use vpnctl_inventory::SqliteInventory;
 use vpnctl_inventory::sqlite::direct_ipv6::Profile;
 use vpnctl_kernels::SingBox;
 use vpnctl_protocols::{
-    AnyTls, Hysteria2, Trojan, TuicV5, VlessGrpc, VlessReality, VlessWs, VlessXhttp, WireGuard,
+    AnyTls, Hysteria2, Trojan, TuicV5, VlessGrpc, VlessWs, VlessXhttp, WireGuard,
 };
 use vpnctld::router;
 
+use crate::fixtures;
+
 async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteInventory) {
     let inv = crate::inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let mut reg = fixtures::reality_registry();
     reg.register_protocol(Box::new(VlessXhttp::new())).unwrap();
     reg.register_protocol(Box::new(Hysteria2::new())).unwrap();
     reg.register_protocol(Box::new(TuicV5::new())).unwrap();
@@ -29,24 +26,18 @@ async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteIn
     reg.register_protocol(Box::new(Trojan::new())).unwrap();
     reg.register_protocol(Box::new(AnyTls::new())).unwrap();
 
-    let server_direct = Server {
-        id: ServerId("srv-direct".into()),
-        address: "198.51.100.10".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![
-            ProtocolId("vless+reality".into()),
-            ProtocolId("vless+xhttp".into()),
-            ProtocolId("hysteria2".into()),
-            ProtocolId("tuic-v5".into()),
-            ProtocolId("wireguard".into()),
+    let server_direct = fixtures::server(
+        "srv-direct",
+        "198.51.100.10",
+        &["sing-box"],
+        &[
+            "vless+reality",
+            "vless+xhttp",
+            "hysteria2",
+            "tuic-v5",
+            "wireguard",
         ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    );
     inv.add_server(&server_direct).await.unwrap();
     inv.set_server_secret(&server_direct.id, "vless.public_key", "PUB_DIRECT")
         .await
@@ -61,21 +52,12 @@ async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteIn
         .await
         .unwrap();
 
-    let server_entry = Server {
-        id: ServerId("srv-entry".into()),
-        address: "198.51.100.20".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![
-            ProtocolId("tuic-v5".into()),
-            ProtocolId("vless+reality".into()),
-        ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let server_entry = fixtures::server(
+        "srv-entry",
+        "198.51.100.20",
+        &["sing-box"],
+        &["tuic-v5", "vless+reality"],
+    );
     inv.add_server(&server_entry).await.unwrap();
     inv.set_server_secret(&server_entry.id, "vless.public_key", "PUB_ENTRY")
         .await
@@ -84,18 +66,12 @@ async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteIn
         .await
         .unwrap();
 
-    let server_target = Server {
-        id: ServerId("srv-target".into()),
-        address: "198.51.100.30".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let server_target = fixtures::server(
+        "srv-target",
+        "198.51.100.30",
+        &["sing-box"],
+        &["vless+reality"],
+    );
     inv.add_server(&server_target).await.unwrap();
     inv.set_server_secret(&server_target.id, "vless.public_key", "PUB_TARGET")
         .await
@@ -104,16 +80,11 @@ async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteIn
         .await
         .unwrap();
 
-    let user = User {
-        id: UserId("alice".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: Some("pw-alice".into()),
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
+    let user = fixtures::user(
+        "alice",
+        "11111111-2222-3333-4444-555555555555",
+        Some("pw-alice"),
+    );
     inv.add_user(&user).await.unwrap();
     inv.grant(&user.id, &server_direct.id).await.unwrap();
     inv.grant(&user.id, &server_entry.id).await.unwrap();
@@ -123,13 +94,7 @@ async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteIn
         .await
         .unwrap();
 
-    let token = inv
-        .get_user(&user.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(&inv, &user.id).await;
 
     let inv_clone = inv.clone();
     let (state, writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
@@ -142,14 +107,7 @@ async fn request_sub(
     uri: &str,
     user_agent: Option<&str>,
 ) -> (StatusCode, header::HeaderMap, Vec<u8>) {
-    let mut req = Request::builder().uri(uri);
-    if let Some(ua) = user_agent {
-        req = req.header(header::USER_AGENT, ua);
-    }
-    let resp = router(state)
-        .oneshot(req.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(router(state), uri, user_agent).await;
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
@@ -930,35 +888,20 @@ async fn chain_missing_self_and_nested_fail_closed() {
     {
         let dir = TempDir::new().unwrap();
         let inv = crate::inventory::open(&dir).await;
-        let mut reg = Registry::new();
-        reg.register_kernel(Box::new(SingBox::new())).unwrap();
-        reg.register_protocol(Box::new(VlessReality::new()))
-            .unwrap();
+        let reg = fixtures::reality_registry();
 
-        let srv_entry = Server {
-            id: ServerId("srv-entry".into()),
-            address: "198.51.100.20".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
-        let srv_target = Server {
-            id: ServerId("srv-target".into()),
-            address: "198.51.100.30".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
+        let srv_entry = fixtures::server(
+            "srv-entry",
+            "198.51.100.20",
+            &["sing-box"],
+            &["vless+reality"],
+        );
+        let srv_target = fixtures::server(
+            "srv-target",
+            "198.51.100.30",
+            &["sing-box"],
+            &["vless+reality"],
+        );
         inv.add_server(&srv_entry).await.unwrap();
         inv.add_server(&srv_target).await.unwrap();
         inv.set_server_secret(&srv_entry.id, "vless.public_key", "PUB_ENTRY")
@@ -974,29 +917,14 @@ async fn chain_missing_self_and_nested_fail_closed() {
             .await
             .unwrap();
 
-        let user = User {
-            id: UserId("alice".into()),
-            uuid: "11111111-2222-3333-4444-555555555555".into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
-            disabled: false,
-        };
+        let user = fixtures::user("alice", "11111111-2222-3333-4444-555555555555", None);
         inv.add_user(&user).await.unwrap();
         inv.grant(&user.id, &srv_target.id).await.unwrap();
         inv.set_client_detour_via_as("test", &srv_target.id, Some(&srv_entry.id))
             .await
             .unwrap();
 
-        let token = inv
-            .get_user(&user.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .sub_token
-            .unwrap();
+        let token = fixtures::subscription_token(&inv, &user.id).await;
         let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
 
         let uri = format!("/sub/{token}?format=mihomo");
@@ -1016,23 +944,12 @@ async fn chain_missing_self_and_nested_fail_closed() {
     {
         let dir = TempDir::new().unwrap();
         let inv = crate::inventory::open(&dir).await;
-        let mut reg = Registry::new();
-        reg.register_kernel(Box::new(SingBox::new())).unwrap();
-        reg.register_protocol(Box::new(VlessReality::new()))
-            .unwrap();
-
-        let srv = Server {
-            id: ServerId("srv-self".into()),
-            address: "198.51.100.40".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
+        let srv = fixtures::server(
+            "srv-self",
+            "198.51.100.40",
+            &["sing-box"],
+            &["vless+reality"],
+        );
         inv.add_server(&srv).await.unwrap();
         inv.set_server_secret(&srv.id, "vless.public_key", "PUB_SELF")
             .await
@@ -1041,16 +958,7 @@ async fn chain_missing_self_and_nested_fail_closed() {
             .await
             .unwrap();
 
-        let user = User {
-            id: UserId("alice".into()),
-            uuid: "11111111-2222-3333-4444-555555555555".into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
-            disabled: false,
-        };
+        let user = fixtures::user("alice", "11111111-2222-3333-4444-555555555555", None);
         inv.add_user(&user).await.unwrap();
         inv.grant(&user.id, &srv.id).await.unwrap();
         assert!(
@@ -1064,47 +972,11 @@ async fn chain_missing_self_and_nested_fail_closed() {
     {
         let dir = TempDir::new().unwrap();
         let inv = crate::inventory::open(&dir).await;
-        let mut reg = Registry::new();
-        reg.register_kernel(Box::new(SingBox::new())).unwrap();
-        reg.register_protocol(Box::new(VlessReality::new()))
-            .unwrap();
+        let reg = fixtures::reality_registry();
 
-        let srv_a = Server {
-            id: ServerId("srv-a".into()),
-            address: "198.51.100.61".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
-        let srv_b = Server {
-            id: ServerId("srv-b".into()),
-            address: "198.51.100.62".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
-        let srv_c = Server {
-            id: ServerId("srv-c".into()),
-            address: "198.51.100.63".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
+        let srv_a = fixtures::server("srv-a", "198.51.100.61", &["sing-box"], &["vless+reality"]);
+        let srv_b = fixtures::server("srv-b", "198.51.100.62", &["sing-box"], &["vless+reality"]);
+        let srv_c = fixtures::server("srv-c", "198.51.100.63", &["sing-box"], &["vless+reality"]);
         inv.add_server(&srv_a).await.unwrap();
         inv.add_server(&srv_b).await.unwrap();
         inv.add_server(&srv_c).await.unwrap();
@@ -1118,16 +990,7 @@ async fn chain_missing_self_and_nested_fail_closed() {
                 .unwrap();
         }
 
-        let user = User {
-            id: UserId("alice".into()),
-            uuid: "11111111-2222-3333-4444-555555555555".into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
-            disabled: false,
-        };
+        let user = fixtures::user("alice", "11111111-2222-3333-4444-555555555555", None);
         inv.add_user(&user).await.unwrap();
         inv.grant(&user.id, &srv_a.id).await.unwrap();
         inv.grant(&user.id, &srv_b.id).await.unwrap();
@@ -1143,13 +1006,7 @@ async fn chain_missing_self_and_nested_fail_closed() {
             "inventory must refuse nested client detours"
         );
 
-        let token = inv
-            .get_user(&user.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .sub_token
-            .unwrap();
+        let token = fixtures::subscription_token(&inv, &user.id).await;
         let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
 
         let uri = format!("/sub/{token}?format=mihomo");
@@ -1294,45 +1151,23 @@ async fn disabled_no_grant_user_and_unknown_token() {
     {
         let dir = TempDir::new().unwrap();
         let inv = crate::inventory::open(&dir).await;
-        let mut reg = Registry::new();
-        reg.register_kernel(Box::new(SingBox::new())).unwrap();
-        reg.register_protocol(Box::new(VlessReality::new()))
-            .unwrap();
+        let reg = fixtures::reality_registry();
 
-        let srv = Server {
-            id: ServerId("srv1".into()),
-            address: "198.51.100.1".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
+        let srv = fixtures::server("srv1", "198.51.100.1", &["sing-box"], &["vless+reality"]);
         inv.add_server(&srv).await.unwrap();
 
         let user = User {
-            id: UserId("disabled_user".into()),
-            uuid: "22222222-2222-2222-2222-222222222222".into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
             disabled: true,
+            ..fixtures::user(
+                "disabled_user",
+                "22222222-2222-2222-2222-222222222222",
+                None,
+            )
         };
         inv.add_user(&user).await.unwrap();
         inv.grant(&user.id, &srv.id).await.unwrap();
 
-        let token = inv
-            .get_user(&user.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .sub_token
-            .unwrap();
+        let token = fixtures::subscription_token(&inv, &user.id).await;
         let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
 
         let uri = format!("/api/v1/sub/{token}");
@@ -1365,30 +1200,12 @@ async fn disabled_no_grant_user_and_unknown_token() {
     {
         let dir = TempDir::new().unwrap();
         let inv = crate::inventory::open(&dir).await;
-        let mut reg = Registry::new();
-        reg.register_kernel(Box::new(SingBox::new())).unwrap();
-        reg.register_protocol(Box::new(VlessReality::new()))
-            .unwrap();
+        let reg = fixtures::reality_registry();
 
-        let user = User {
-            id: UserId("no_grants".into()),
-            uuid: "33333333-3333-3333-3333-333333333333".into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
-            disabled: false,
-        };
+        let user = fixtures::user("no_grants", "33333333-3333-3333-3333-333333333333", None);
         inv.add_user(&user).await.unwrap();
 
-        let token = inv
-            .get_user(&user.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .sub_token
-            .unwrap();
+        let token = fixtures::subscription_token(&inv, &user.id).await;
         let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
 
         let uri = format!("/api/v1/sub/{token}");
@@ -1451,31 +1268,17 @@ async fn legacy_endpoints_stay_unchanged() {
 
 async fn setup_vless_transport_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteInventory) {
     let inv = crate::inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let mut reg = fixtures::reality_registry();
     reg.register_protocol(Box::new(VlessGrpc::new())).unwrap();
     reg.register_protocol(Box::new(VlessWs::new())).unwrap();
     reg.register_protocol(Box::new(VlessXhttp::new())).unwrap();
 
-    let server = Server {
-        id: ServerId("srv".into()),
-        address: "198.51.100.10".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![
-            ProtocolId("vless+reality".into()),
-            ProtocolId("vless+grpc".into()),
-            ProtocolId("vless-ws".into()),
-            ProtocolId("vless+xhttp".into()),
-        ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let server = fixtures::server(
+        "srv",
+        "198.51.100.10",
+        &["sing-box"],
+        &["vless+reality", "vless+grpc", "vless-ws", "vless+xhttp"],
+    );
     inv.add_server(&server).await.unwrap();
     let certificate = super::tls::pem("CERTIFICATE", super::tls::TLS_CERTIFICATE_DER);
     let key = super::tls::pem("PRIVATE KEY", super::tls::TLS_KEY_DER);
@@ -1494,25 +1297,10 @@ async fn setup_vless_transport_env(dir: &TempDir) -> (vpnctld::AppState, String,
             .unwrap();
     }
 
-    let user = User {
-        id: UserId("alice".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
+    let user = fixtures::user("alice", "11111111-2222-3333-4444-555555555555", None);
     inv.add_user(&user).await.unwrap();
     inv.grant(&user.id, &server.id).await.unwrap();
-    let token = inv
-        .get_user(&user.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(&inv, &user.id).await;
     let (state, writer) = vpnctld::make_app_state_for_tests(inv.clone(), Arc::new(reg));
     writer.abort();
     (state, token, inv)
@@ -1679,21 +1467,12 @@ async fn mihomo_grpc_and_ws_chains_use_dialer_proxy_and_fail_closed() {
     let (state, token, inv) = setup_vless_transport_env(&dir).await;
     let certificate = super::tls::pem("CERTIFICATE", super::tls::TLS_CERTIFICATE_DER);
     let key = super::tls::pem("PRIVATE KEY", super::tls::TLS_KEY_DER);
-    let target = Server {
-        id: ServerId("target".into()),
-        address: "198.51.100.20".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![
-            ProtocolId("vless+grpc".into()),
-            ProtocolId("vless-ws".into()),
-        ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let target = fixtures::server(
+        "target",
+        "198.51.100.20",
+        &["sing-box"],
+        &["vless+grpc", "vless-ws"],
+    );
     inv.add_server(&target).await.unwrap();
     for (key_name, value) in [
         ("vlessgrpc.domain", "fixture.example.com"),

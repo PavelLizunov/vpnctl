@@ -2,6 +2,8 @@
 
 #[path = "vpn_router_endpoint/common.rs"]
 mod common;
+#[path = "common/endpoints.rs"]
+mod fixtures;
 
 #[path = "vpn_router_endpoint/callsign_refresh.rs"]
 mod callsign_refresh;
