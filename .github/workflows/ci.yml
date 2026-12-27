@@ -159,7 +159,7 @@ jobs:
           # Include paths as well as contents, including SQLx migrations,
           # embedded assets and the wrapper. No fallback to a different tree.
           inputs=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock rust-toolchain.toml .cargo \
-            crates cli daemon/src daemon/assets daemon/Cargo.toml vendor scripts/ci-test-rustc.sh \
+            crates cli daemon/src daemon/assets daemon/Cargo.toml vendor scripts/ci-test-rustc.sh scripts/ci-rust-shard.sh \
             | git hash-object --stdin)
           echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
           echo "SCCACHE_DIR=$RUNNER_TEMP/test-libraries" >> "$GITHUB_ENV"
@@ -179,21 +179,19 @@ jobs:
           set -euo pipefail
           evidence=$(mktemp -d)
           export VPNCTL_RUST_LOG="$evidence/targets"
-          status=0
+          set +e
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$GITHUB_WORKSPACE/scripts/ci-rust-shard.sh" \
-            cargo test --workspace --all-targets || status=$?
-          echo "cargo test --workspace --all-targets exit_code=$status"
-          if (( status != 0 )); then exit "$status"; fi
+            cargo test --workspace --all-targets --message-format=json-render-diagnostics |
+            python3 -u scripts/ci-rust-inventory.py "$evidence/compiled"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          echo "cargo test --workspace --all-targets exit_code=${codes[0]}"
+          for code in "${codes[@]}"; do
+            if (( code != 0 )); then exit "$code"; fi
+          done
           grep -q '^ran ' "$VPNCTL_RUST_LOG"
-          if [[ $GITHUB_JOB == test ]]; then
-            # Check the runner's inventory against Cargo's compiled test
-            # artifacts independently, reusing the just-built workspace.
-            cargo test --workspace --all-targets --no-run --message-format=json |
-              jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | .executable | split("/")[-1]' |
-              sort > "$evidence/compiled"
-            cut -d ' ' -f 2 "$VPNCTL_RUST_LOG" | sort > "$evidence/discovered"
-            diff -u "$evidence/compiled" "$evidence/discovered"
-          fi
+          cut -d ' ' -f 2 "$VPNCTL_RUST_LOG" | LC_ALL=C sort > "$evidence/discovered"
+          diff -u "$evidence/compiled" "$evidence/discovered"
           {
             echo 'targets<<EOF'
             cat "$VPNCTL_RUST_LOG"
@@ -213,11 +211,11 @@ jobs:
         if: github.job == 'test'
         run: |
           sccache --show-stats
-          mapfile -d '' -t tests < <(find target/debug -type f -executable -name 'spec_corp_policy_http-*' -print0)
+          mapfile -d '' -t tests < <(find target/debug -type f -executable -name 'vpnctl_inventory-*' -print0)
           if (( ${#tests[@]} == 1 )); then
             readelf -p .comment "${tests[0]}" | grep -i mold || echo "::warning::Test linker marker unavailable"
           else
-            echo "::warning::Expected one Corp test executable, found ${#tests[@]}"
+            echo "::warning::Expected one inventory test executable, found ${#tests[@]}"
           fi
 
   test-daemon:
@@ -393,6 +391,12 @@ jobs:
           persist-credentials: false
       - name: verify release checkout before building
         run: python3 scripts/ci-just-ci-gate.py --record-sha
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: start musl package installation and static stats helper
+        run: scripts/ci-prepare-musl.sh start
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -404,33 +408,8 @@ jobs:
         with:
           tool: just@1.60.0
           fallback: none
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version: '1.26.x'
-          cache: false
-      - name: prepare musl dependencies and build static stats helper
-        run: |
-          set -euo pipefail
-          # The pure Go helper is independent of the Ubuntu musl packages.
-          (
-            tools/singbox-stats-helper/build.sh "$RUNNER_TEMP/singbox-stats-helper"
-            cd tools/singbox-stats-helper
-            go mod verify
-          ) &
-          helper=$!
-          (
-            # Avoid unrelated runner feeds that can fail during update.
-            ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
-            [[ -s "$ubuntu_sources" ]] || ubuntu_sources=/etc/apt/sources.list
-            apt_opts=(-o Dir::Etc::sourcelist="$ubuntu_sources" -o Dir::Etc::sourceparts=- -o Acquire::Languages=none)
-            sudo apt-get "${apt_opts[@]}" update
-            sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends musl-tools cmake qemu-user
-          ) &
-          packages=$!
-          status=0
-          wait "$helper" || status=$?
-          wait "$packages" || status=$?
-          exit "$status"
+      - name: require musl dependencies and verified static stats helper
+        run: scripts/ci-prepare-musl.sh finish
       - name: canonical release build
         env:
           VPNCTL_BUILD_SHA: ${{ env.VPNCTL_CI_SOURCE_SHA }}

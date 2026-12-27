@@ -6,21 +6,30 @@ case "$GITHUB_JOB" in
     test|test-daemon|test-other) ;;
     *) echo 'Unknown Rust test group' >&2; exit 1 ;;
 esac
-log=${VPNCTL_RUST_LOG:?}
-unset VPNCTL_RUST_LOG
 target=${1##*/}
+crate=${target%-*}
+if [[ $1 == --owner ]]; then crate=${2:?}; fi
 case "$CARGO_PKG_NAME" in
     vpnctl|vpnctl-inventory) owner='test' ;;
     vpnctl-boosty-bridge) owner=test-daemon ;;
     vpnctld)
-        case "${target%-*}" in
+        case "$crate" in
             vpnctld|admin_smoke) owner=test-daemon ;;
+            spec_vpnrouter_source_diagnosis) owner='test' ;;
             *) owner=test-other ;;
         esac ;;
     *) owner=test-other ;;
 esac
 
+if [[ $1 == --owner ]]; then
+    echo "$owner"
+    exit 0
+fi
+
+log=${VPNCTL_RUST_LOG:?}
+unset VPNCTL_RUST_LOG
 if [[ $GITHUB_JOB == "$owner" ]]; then
+    [[ -f $1 && -x $1 ]] || { echo "Missing test executable: $target" >&2; exit 1; }
     echo "Executing $target on $owner"
     # Nested Cargo commands must not inherit the outer partition.
     unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER

@@ -50,12 +50,17 @@ Only a successful main push can authorize deployment.
   a timing hint. Keep the real worker sleep fence on the first host.
 - Three isolated hosts run `cargo test --workspace --all-targets`. Cargo's
   target runner assigns whole programs by measured duration. Inventory and
-  CLI run on the first host, the two daemon unit programs, admin smoke and
-  Boosty bridge on the second, everything else on the third. New targets
-  always have an owner. No test filters, thread counts or timeouts change.
+  CLI plus source diagnosis run on the first host, the two daemon unit
+  programs, admin smoke and Boosty bridge on the second, everything else
+  on the third. New targets always have an owner. No test filters, thread
+  counts or timeouts change.
 - Record each program by its full Cargo filename including the build hash
   (the daemon library and binary share a name). Report execution only after
-  success. The first host compares discovery with Cargo's JSON test artifacts.
+  success. Each host compares discovery with the full JSON artifact plan from
+  the same Cargo invocation. Stop parsing at the successful build-finished
+  event. Only the assigned host needs to link and execute a test. Others
+  still type-check it and emit dependency information and metadata. Unknown
+  compiler arguments fall back to the full build. Never fabricate executables.
   Both the branch-required `cargo test` and the `just ci` aggregate check
   identical inventories, three nonempty groups and exactly one execution
   per program. They run independently and both must pass before delivery.
@@ -67,8 +72,10 @@ Only a successful main push can authorize deployment.
   storage by platform, toolchain and workspace inputs including migrations
   and embedded assets. Use mold for workspace test executables only. Always
   run the tests. Release builds use neither this wrapper nor its cache.
-- Prepare the Ubuntu packages in parallel with the static Go helper and
-  module verification. Install the pinned Chromium headless shell alongside
+- Start Ubuntu package installation and the static Go helper before Rust
+  setup. Wait on the job-local lock and require successful exits, module
+  verification and all tools before the release build.
+  Install the pinned Chromium headless shell alongside
   the Corp page export. Wait for both commands in each pair and fail on
   either error. Run diagnostics alongside the portal and operator scenarios
   in separate browser contexts. Keep the same screenshots and report order.

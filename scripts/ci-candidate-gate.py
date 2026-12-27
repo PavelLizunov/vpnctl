@@ -159,9 +159,9 @@ def _require_delivery(repo: str, sha: str, run_id: int, attempt: int) -> None:
         # The aggregate normally takes a few seconds. Limit extra API calls
         # if GitHub queues it for longer, without changing the upload gate.
         if short_polls and all(latest.get(name, {}).get("conclusion") == "success"
-                               for name in required - {"just ci"}):
+                               for name in required - {"just ci", "cargo test"}):
             short_polls -= 1
-            time.sleep(5)
+            time.sleep(2)
         else:
             time.sleep(15)
 
