@@ -1,3 +1,6 @@
+#[path = "../common/inventory.rs"]
+mod inventory;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -10,7 +13,6 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
-use vpnctl_inventory::SqliteInventory;
 use vpnctl_kernels::{AmneziaWg, Caddy, SingBox, Xray};
 use vpnctl_protocols::{Hysteria2, Naive, VlessReality, VlessXhttp, WireGuard};
 use vpnctld::AppState;
@@ -24,9 +26,7 @@ pub(crate) const AWG_DEVICE_ID: &str = "0123456789abcdef0123456789abcdef";
 pub(crate) const XHTTP_DEVICE_ID: &str = "abcdef0123456789abcdef0123456789";
 
 pub(crate) async fn seed_state(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -130,9 +130,7 @@ pub(crate) async fn de_in_subscription(app: axum::Router) -> bool {
 }
 
 pub(crate) async fn seed_state_with_naive(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_kernel(Box::new(Caddy::new())).unwrap();
@@ -239,9 +237,7 @@ pub(crate) async fn seed_hy2_opts(
     tuic_password: Option<&str>,
     obfs: bool,
 ) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -315,9 +311,7 @@ pub(crate) async fn seed_hy2_opts(
 }
 
 pub(crate) async fn seed_state_with_paired_node(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_kernel(Box::new(Caddy::new())).unwrap();
@@ -376,9 +370,7 @@ pub(crate) async fn seed_state_with_paired_node(dir: &TempDir) -> AppState {
 }
 
 pub(crate) async fn seed_state_with_awg(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_kernel(Box::new(AmneziaWg::new())).unwrap();
@@ -462,9 +454,7 @@ pub(crate) async fn seed_state_with_awg(dir: &TempDir) -> AppState {
 }
 
 pub(crate) async fn seed_state_with_xhttp(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_kernel(Box::new(Xray::new())).unwrap();
@@ -540,9 +530,7 @@ pub(crate) async fn seed_state_with_xhttp(dir: &TempDir) -> AppState {
 }
 
 pub(crate) async fn seed_state_with_awg2(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -632,9 +620,7 @@ pub(crate) async fn seed_state_with_awg2(dir: &TempDir) -> AppState {
 }
 
 pub(crate) async fn seed_state_with_awg3(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -731,9 +717,7 @@ pub(crate) async fn seed_state_with_awg3(dir: &TempDir) -> AppState {
 }
 
 pub(crate) async fn seed_state_with_awg2_and_awg3(dir: &TempDir) -> AppState {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))

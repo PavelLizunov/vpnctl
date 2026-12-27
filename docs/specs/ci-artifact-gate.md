@@ -35,6 +35,15 @@ Only a successful main push can authorize deployment.
   It requires a successful main push or a matching same-repository feature PR
   at the exact SHA. Recheck the latest matching run just before upload.
 
+## Test database setup
+
+Only the shared inventory and daemon integration fixtures cache an empty
+SQLite image in each test process. Apply the checked-in migrations through
+0089 once. Give each case a new private file and run the normal inventory
+open, including checksum validation, WAL and a fresh identity from migration
+0090. Never replace an existing file. Creation, permissions, migration and
+restore tests keep their direct setup. No image enters the build cache.
+
 ## Verification
 
 Run actionlint and the CI workflow regression tests. Reject failed, missing,
