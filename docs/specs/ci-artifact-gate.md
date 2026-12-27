@@ -48,12 +48,11 @@ Only a successful main push can authorize deployment.
 
 - Assign cluster cases by measured duration. Discover new cases even without
   a timing hint. Keep the real worker sleep fence on the first host.
-- Three isolated hosts run `cargo test --workspace --all-targets`. Cargo's
-  target runner assigns whole programs by measured duration. Inventory and
-  CLI plus source diagnosis run on the first host, the two daemon unit
-  programs, admin smoke and Boosty bridge on the second, everything else
-  on the third. New targets always have an owner. No test filters, thread
-  counts or timeouts change.
+- Four isolated hosts run `cargo test --workspace --all-targets`. Cargo's
+  target runner assigns whole programs by measured duration. Keep the two
+  daemon unit programs separate from admin smoke. The inventory host
+  owns source diagnosis. The fourth host takes all unassigned programs,
+  including new targets. No test filters, thread counts or timeouts change.
 - Record each program by its full Cargo filename including the build hash
   (the daemon library and binary share a name). Report execution only after
   success. Each host compares discovery with the full JSON artifact plan from
@@ -62,15 +61,18 @@ Only a successful main push can authorize deployment.
   still type-check it and emit dependency information and metadata. Unknown
   compiler arguments fall back to the full build. Never fabricate executables.
   Both the branch-required `cargo test` and the `just ci` aggregate check
-  identical inventories, three nonempty groups and exactly one execution
-  per program. They run independently and both must pass before delivery.
+  identical inventories, four nonempty groups and exactly one execution
+  per program. These Git and Python checks run independently on
+  `ubuntu-slim` and both must pass before delivery.
   The separate trusted catalog test runs
   once on the first host without the runner. Local Cargo commands are unchanged.
 - Workspace, SSH and Corp tests share the workspace feature set, dependencies
   and test profile. Omit debug symbols while preserving assertions and overflow
   checks. Only the first workspace test host saves caches. Key the additional sccache
   storage by platform, toolchain and workspace inputs including migrations
-  and embedded assets. Use mold for workspace test executables only. Always
+  and embedded assets. Omit the workspace runner variable only from the
+  compiler cache process so unsharded jobs can reuse the same libraries.
+  Report cache statistics on each host. Use mold for test executables only. Always
   run the tests. Release builds use neither this wrapper nor its cache.
 - Keep a separate sccache directory for musl release libraries. Match the
   platform, toolchain, release flags and input tree, including migrations and

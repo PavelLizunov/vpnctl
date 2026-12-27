@@ -207,10 +207,13 @@ jobs:
           sudo install -o root -g root -m 0644 daemon/tests/fixtures/vpnrouter-source-catalog.json "$VPNCTL_TEST_TRUSTED_SOURCE_CATALOG"
           # Keep the workspace feature set so Cargo reuses the test executable.
           cargo test --workspace --test spec_vpnrouter_source_diagnosis -- --ignored
-      - name: report compiler cache and test linker
+      - &test-cache-report
+        name: report workspace compiler cache
+        if: always() && steps.test-compiler.outcome == 'success'
+        run: sccache --show-stats
+      - name: report test linker
         if: github.job == 'test'
         run: |
-          sccache --show-stats
           mapfile -d '' -t tests < <(find target/debug -type f -executable -name 'vpnctl_inventory-*' -print0)
           if (( ${#tests[@]} == 1 )); then
             readelf -p .comment "${tests[0]}" | grep -i mold || echo "::warning::Test linker marker unavailable"
@@ -220,6 +223,15 @@ jobs:
 
   test-daemon:
     name: cargo test (daemon)
+    runs-on: ubuntu-latest
+    env: *rust-test-env
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
+      rust_targets: ${{ steps.workspace.outputs.targets }}
+    steps: *rust-test-steps
+
+  test-admin:
+    name: cargo test (admin)
     runs-on: ubuntu-latest
     env: *rust-test-env
     outputs:
@@ -303,6 +315,7 @@ jobs:
           path: ${{ env.CORP_UI_SCREENSHOT_DIR }}
           if-no-files-found: warn
           retention-days: 14
+      - *test-cache-report
 
   deny:
     name: cargo deny
@@ -340,8 +353,8 @@ jobs:
   # as just-ci without waiting for unrelated jobs or serializing both gates.
   rust-suite:
     name: cargo test
-    runs-on: ubuntu-latest
-    needs: [test, test-daemon, test-other]
+    runs-on: ubuntu-slim
+    needs: [test, test-daemon, test-admin, test-other]
     if: ${{ always() }}
     steps:
       - &gate-checkout
@@ -356,8 +369,8 @@ jobs:
 
   just-ci:
     name: just ci
-    runs-on: ubuntu-latest
-    needs: [check, fmt, clippy, test, test-daemon, test-other, deny, controller-ha, controller-ha-recovery, controller-ha-replication, controller-ha-takeover, controller-ha-quorum, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
+    runs-on: ubuntu-slim
+    needs: [check, fmt, clippy, test, test-daemon, test-admin, test-other, deny, controller-ha, controller-ha-recovery, controller-ha-replication, controller-ha-takeover, controller-ha-quorum, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
     if: ${{ always() }}
     steps:
       - *gate-checkout
@@ -649,6 +662,7 @@ jobs:
         env:
           VPNCTL_CORP_TEST_SING_BOX: ${{ runner.temp }}/sing-box
         run: cargo test --workspace --test spec_corp_probe_runtime managed_ -- --ignored
+      - *test-cache-report
 
   mutants:
     name: cargo-mutants (protocols, soft-fail)

@@ -24,4 +24,10 @@ for arg in "$@"; do
         exec "$@" -C link-arg=-fuse-ld=mold
     fi
 done
+# sccache hashes CARGO_* variables. The workspace runner controls execution
+# only. Leave Cargo and its tests alone, but compile the same libraries as
+# the unsharded Corp and SSH jobs.
+if [[ ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER:-} == "$runner" ]]; then
+    unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
+fi
 exec sccache "$@"

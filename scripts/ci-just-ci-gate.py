@@ -4,7 +4,7 @@
 Modes:
   --record-sha  Verify `git rev-parse HEAD` matches `VPNCTL_CI_SOURCE_SHA` and
                 append `sha=<head>` to `GITHUB_OUTPUT`.
-  --rust-only   Apply the same checks to just the three Rust test groups
+  --rust-only   Apply the same checks to just the Rust test groups
                 for the required "cargo test" branch check.
   (default)     Parse `NEEDS_JSON` (`toJSON(needs)`), verify the local checkout
                 and every required upstream job succeeded on the exact
@@ -23,7 +23,7 @@ import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
-RUST_JOBS = ("test", "test-daemon", "test-other")
+RUST_JOBS = ("test", "test-daemon", "test-admin", "test-other")
 
 REQUIRED_JOBS: tuple[str, ...] = (
     "check",

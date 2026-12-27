@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 from io import StringIO
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -42,7 +43,7 @@ def _all_green_needs(sha: str = SHA_A) -> dict[str, dict[str, object]]:
         job_id: {"result": "success", "outputs": {"checked_sha": sha}}
         for job_id in gate.REQUIRED_JOBS
     }
-    targets = {"cli-aa": "test", "vpnctld-bb": "test-daemon",
+    targets = {"cli-aa": "test", "vpnctld-bb": "test-daemon", "admin-ee": "test-admin",
                "future-cc": "test-other", "vpnctld-dd": "test-other"}
     for job in gate.RUST_JOBS:
         needs[job]["outputs"]["rust_targets"] = "\n".join(
@@ -105,17 +106,18 @@ class JustCiGateTest(unittest.TestCase):
 
     def test_required_cargo_test_check_rejects_a_missing_or_failed_group(self):
         needs = {k: v for k, v in _all_green_needs().items() if k in gate.RUST_JOBS}
-        for bad in (None, "missing", "failure", "skipped", "foreign", "incomplete"):
-            with self.subTest(bad=bad), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        cases = (None, "missing", "failure", "skipped", "foreign", "incomplete")
+        for group, bad in product(gate.RUST_JOBS, cases):
+            with self.subTest(group=group, bad=bad), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 payload = json.loads(json.dumps(needs))
                 if bad == "missing":
-                    del payload["test-daemon"]
+                    del payload[group]
                 elif bad == "foreign":
-                    payload["test-daemon"]["outputs"]["checked_sha"] = SHA_B
+                    payload[group]["outputs"]["checked_sha"] = SHA_B
                 elif bad == "incomplete":
-                    del payload["test-daemon"]["outputs"]["rust_targets"]
+                    del payload[group]["outputs"]["rust_targets"]
                 elif bad:
-                    payload["test-daemon"]["result"] = bad
+                    payload[group]["result"] = bad
                 code = gate.main([
                     "--rust-only", "--expected-sha", SHA_A, "--head-sha", SHA_A,
                     "--needs-json", json.dumps(payload),
@@ -153,14 +155,15 @@ sys.exit(int(sys.argv[2]))
 """)
             env = dict(os.environ, CARGO_PKG_NAME="new-package", VPNCTL_RUST_LOG=str(log),
                        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=str(runner))
-            for job in ("test", "test-daemon", "test-other"):
+            for job in gate.RUST_JOBS:
                 subprocess.run([runner, program, "one argument", "0"], check=True,
                                env=dict(env, GITHUB_JOB=job), capture_output=True)
             result = subprocess.run([runner, program, "one argument", "17"],
                                     env=dict(env, GITHUB_JOB="test-other"), capture_output=True)
             self.assertEqual(result.returncode, 17)
             self.assertEqual(log.read_text().splitlines(),
-                             ["other future-cc", "other future-cc", "ran future-cc"])
+                             ["ran future-cc" if job == "test-other" else "other future-cc"
+                              for job in gate.RUST_JOBS])
 
     def test_only_the_owner_links_and_other_cargo_commands_keep_linking(self):
         wrapper = ROOT / "scripts/ci-test-rustc.sh"
@@ -169,7 +172,9 @@ sys.exit(int(sys.argv[2]))
             rustc = _make_stub_cargo(Path(tmp) / "rustc", "import json, sys; print(json.dumps(sys.argv[1:]))")
             args = ["--test", "--emit=dep-info,link", "test path.rs"]
             for pkg, crate, owner in (("vpnctl-inventory", "storage", "test"),
-                                      ("vpnctld", "admin_smoke", "test-daemon"),
+                                      ("vpnctl-inventory", "monitoring", "test-admin"),
+                                      ("vpnctld", "admin_smoke", "test-admin"),
+                                      ("vpnctld", "vpnctld", "test-daemon"),
                                       ("vpnctld", "spec_vpnrouter_source_diagnosis", "test"),
                                       ("vpnctld", "future", "test-other")):
                 for job in (*gate.RUST_JOBS, "e2e"):
