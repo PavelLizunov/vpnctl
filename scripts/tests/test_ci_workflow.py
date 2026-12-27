@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -160,6 +161,45 @@ sys.exit(int(sys.argv[2]))
             self.assertEqual(result.returncode, 17)
             self.assertEqual(log.read_text().splitlines(),
                              ["other future-cc", "other future-cc", "ran future-cc"])
+
+    def test_only_the_owner_links_and_other_cargo_commands_keep_linking(self):
+        wrapper = ROOT / "scripts/ci-test-rustc.sh"
+        runner = ROOT / "scripts/ci-rust-shard.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            rustc = _make_stub_cargo(Path(tmp) / "rustc", "import json, sys; print(json.dumps(sys.argv[1:]))")
+            args = ["--test", "--emit=dep-info,link", "test path.rs"]
+            for pkg, crate, owner in (("vpnctl-inventory", "storage", "test"),
+                                      ("vpnctld", "admin_smoke", "test-daemon"),
+                                      ("vpnctld", "spec_vpnrouter_source_diagnosis", "test"),
+                                      ("vpnctld", "future", "test-other")):
+                for job in (*gate.RUST_JOBS, "e2e"):
+                    env = dict(os.environ, GITHUB_JOB=job, CARGO_PKG_NAME=pkg, CARGO_CRATE_NAME=crate,
+                               VPNCTL_RUST_LOG=str(Path(tmp) / "log"),
+                               CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=str(runner) if job != "e2e" else "")
+                    flags = json.loads(subprocess.check_output([wrapper, rustc, *args], env=env))
+                    if job in (owner, "e2e"):
+                        self.assertEqual(flags, [*args, "-C", "link-arg=-fuse-ld=mold"])
+                    else:
+                        self.assertEqual(flags, ["--test", "--emit=dep-info,metadata", "test path.rs"])
+
+    def test_cargo_plan_requires_success_and_ignores_test_output_as_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "plan"
+            binary = _make_stub_cargo(Path(tmp) / "linked-aa", "")
+            artifacts = [dict(reason="compiler-artifact", profile={"test": True}, executable=str(path))
+                         for path in (binary, Path(tmp) / "remote-bb")]
+            output = json.dumps(artifacts[0]) + "\n"
+            for success in (None, False, True):
+                lines = [*artifacts]
+                if success is not None:
+                    lines.append(dict(reason="build-finished", success=success))
+                stream = "".join(json.dumps(item) + "\n" for item in lines)
+                proc = subprocess.run([sys.executable, ROOT / "scripts/ci-rust-inventory.py", manifest],
+                                      input=stream + output, capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, success is True)
+                self.assertEqual(manifest.exists(), success is True)
+            self.assertEqual(manifest.read_text(), "linked-aa\nremote-bb\n")
+            self.assertTrue(proc.stdout.endswith(output))
 
     def test_rejects_skipped_cancelled_failed_and_empty_results(self):
         for bad_result in ("skipped", "cancelled", "failure", "", None):
@@ -740,6 +780,36 @@ class CandidateCiTest(unittest.TestCase):
 
 
 class CiWorkflowContractTest(unittest.TestCase):
+    def test_release_waits_for_both_prerequisites_and_rejects_lost_status(self):
+        prepare = ROOT / "scripts/ci-prepare-musl.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = root / "tools/singbox-stats-helper/build.sh"
+            helper.parent.mkdir(parents=True)
+            _make_stub_cargo(helper, "import pathlib, sys; pathlib.Path(sys.argv[1]).touch(mode=0o755)")
+            for name in ("musl-gcc", "cmake", "qemu-x86_64", "go", "sudo"):
+                _make_stub_cargo(root / name, """
+import os, pathlib, sys
+tool = pathlib.Path(sys.argv[0]).name
+pathlib.Path(os.environ["RUNNER_TEMP"], tool + ".done").touch()
+sys.exit(17 if os.environ["FAIL"] == tool else 0)
+""")
+            for fault in ("", "sudo", "go"):
+                with self.subTest(fault=fault):
+                    env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_ENV=str(root / "env"),
+                               PATH=tmp + os.pathsep + os.environ["PATH"], FAIL=fault)
+                    subprocess.run([prepare, "start"], cwd=tmp, env=env, check=True, timeout=10)
+                    directory = (root / "env").read_text().splitlines()[-1].removeprefix("MUSL_PREP=")
+                    env["MUSL_PREP"] = directory
+                    def finish():
+                        return subprocess.run([prepare, "finish"], cwd=tmp, env=env,
+                                              capture_output=True, timeout=10).returncode
+                    self.assertEqual(finish() == 0, not fault)
+                    for name in ("sudo.done", "go.done"):
+                        (root / name).unlink()
+                    (Path(directory) / "status").unlink()
+                    self.assertNotEqual(finish(), 0)
+
     def test_delivery_and_candidate_depend_on_all_blocking_checks(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         workflow = (ROOT / ".github" / "workflows" / "build-candidate.yml").read_text()
@@ -847,7 +917,10 @@ class CiWorkflowContractTest(unittest.TestCase):
                         self.assertIn("steps: *rust-test-steps", block)
                         block = _extract_job_block(text, "test")
                     self.assertIn("steps: &rust-test-steps", block)
-                    self.assertIn("cargo test --workspace --all-targets ||", block)
+                    self.assertIn("cargo test --workspace --all-targets --message-format=json-render-diagnostics |", block)
+                    self.assertIn('python3 -u scripts/ci-rust-inventory.py "$evidence/compiled"', block)
+                    self.assertIn('codes=("${PIPESTATUS[@]}")', block)
+                    self.assertIn('if (( code != 0 )); then exit "$code"; fi', block)
                     self.assertIn("diff -u \"$evidence/compiled\" \"$evidence/discovered\"", block)
                 if job_id.startswith("controller-ha-"):
                     self.assertIn("steps: *ha-steps", block)
