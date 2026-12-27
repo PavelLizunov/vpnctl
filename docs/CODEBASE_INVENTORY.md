@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 11
-- **Tracked Rust Files:** 703 (411 prod / 292 test)
-- **Total Rust LOC:** 299,446 (144,437 prod / 155,009 test)
+- **Tracked Rust Files:** 704 (411 prod / 293 test)
+- **Total Rust LOC:** 299,501 (144,452 prod / 155,049 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
@@ -15,9 +15,9 @@
 
 | Crate | Path | Version | Targets | Prod LOC (Files) | Test LOC (Files) | Total LOC |
 |---|---|---|---|---|---|---|
-| `vpnctl` | `cli` | 0.10.0 | bin, 2 tests | 6,892 (20) | 1,631 (3) | **8,523** |
+| `vpnctl` | `cli` | 0.10.0 | bin, 2 tests | 6,897 (20) | 1,631 (3) | **8,528** |
 | `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.10.0 | lib, 2 tests | 1,483 (6) | 1,476 (2) | **2,959** |
-| `vpnctl-core` | `crates/core` | 0.10.0 | lib, 1 test | 1,351 (13) | 28 (1) | **1,379** |
+| `vpnctl-core` | `crates/core` | 0.10.0 | lib, 2 tests | 1,359 (13) | 68 (2) | **1,427** |
 | `vpnctl-crypto` | `crates/crypto` | 0.10.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.10.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
 | `vpnctl-http` | `crates/http` | 0.10.0 | lib, 1 test | 18 (1) | 135 (1) | **153** |
@@ -25,8 +25,8 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.10.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.10.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.10.0 | lib, 4 tests | 3,635 (6) | 1,207 (6) | **4,842** |
-| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,167 (244) | 92,305 (143) | **192,472** |
-| **Total** | | | | **144,437 (411)** | **155,009 (292)** | **299,446** |
+| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,169 (244) | 92,305 (143) | **192,474** |
+| **Total** | | | | **144,452 (411)** | **155,049 (293)** | **299,501** |
 
 ## Largest Rust Modules (Top 25)
 

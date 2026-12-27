@@ -72,6 +72,15 @@ Only a successful main push can authorize deployment.
   storage by platform, toolchain and workspace inputs including migrations
   and embedded assets. Use mold for workspace test executables only. Always
   run the tests. Release builds use neither this wrapper nor its cache.
+- Keep a separate sccache directory for musl release libraries. Match the
+  platform, toolchain, release flags and input tree, including migrations and
+  embedded assets. Leave binary crates out of the cache. The CLI and daemon
+  embed the commit at compile time and register it before parsing arguments.
+  The first registration or read freezes the displayed version. A missing
+  stamp or a library used without an entry point reports `+unknown`.
+  Verify the full daemon commit and binary digest through `--ha-artifact`,
+  in addition to checking CLI and health versions with a conflicting runtime
+  environment. These checks apply to the PR package and both CI branches.
 - Start Ubuntu package installation and the static Go helper before Rust
   setup. Wait on the job-local lock and require successful exits, module
   verification and all tools before the release build.

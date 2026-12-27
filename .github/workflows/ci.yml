@@ -406,14 +406,36 @@ jobs:
           key: static-musl
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: just@1.60.0
+          tool: just@1.60.0,sccache@0.23.0
           fallback: none
+      - name: identify release library inputs
+        id: release-libs
+        shell: bash
+        run: |
+          set -euo pipefail
+          inputs=$({
+            git ls-tree -r HEAD -- Cargo.toml Cargo.lock rust-toolchain.toml .cargo \
+              crates cli daemon/src daemon/assets daemon/Cargo.toml vendor justfile || exit 1
+            printf '%s\n' "$RUSTFLAGS" "$CFLAGS" "$CFLAGS_x86_64_unknown_linux_musl" \
+              "$AWS_LC_SYS_CFLAGS_x86_64_unknown_linux_musl"
+          } | git hash-object --stdin)
+          echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/musl-libraries
+          key: musl-libs-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.release-libs.outputs.inputs }}
       - name: require musl dependencies and verified static stats helper
         run: scripts/ci-prepare-musl.sh finish
       - name: canonical release build
         env:
+          # sccache 0.23 excludes binary crates. Always link both executables
+          # from the current checkout with its own compile-time stamp.
+          RUSTC_WORKSPACE_WRAPPER: sccache
+          SCCACHE_DIR: ${{ runner.temp }}/musl-libraries
           VPNCTL_BUILD_SHA: ${{ env.VPNCTL_CI_SOURCE_SHA }}
-        run: just build-release
+        run: |
+          just build-release
+          sccache --show-stats
       - name: verify static linkage, AVX-less startup and loopback health
         env:
           BUILD_TARGET: x86_64-unknown-linux-musl

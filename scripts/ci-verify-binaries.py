@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the actual release executables on an AVX-less CPU and loopback."""
 
+import hashlib
 import json
 import os
 import pathlib
@@ -15,10 +16,24 @@ import urllib.request
 root = pathlib.Path.cwd()
 release = root / "target" / os.environ["BUILD_TARGET"] / "release"
 version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-expected = f"{version}+{os.environ['VPNCTL_BUILD_SHA'][:7]}"
-cli_version = subprocess.check_output([release / "vpnctl", "--version"], text=True).strip()
+sha = os.environ["VPNCTL_BUILD_SHA"]
+expected = f"{version}+{sha[:7]}"
+# A runtime override must never change the build identity.
+override = "f" * 40 if sha[:7] != "fffffff" else "0" * 40
+probe_env = {"PATH": os.environ["PATH"], "VPNCTL_BUILD_SHA": override}
+cli_version = subprocess.check_output(
+    [release / "vpnctl", "--version"], text=True, env=probe_env, timeout=20,
+).strip()
 if cli_version != f"vpnctl {expected}":
     raise SystemExit(f"CLI provenance mismatch: {cli_version}")
+artifact = json.loads(subprocess.check_output(
+    [release / "vpnctld", "--ha-artifact"], env=probe_env, timeout=20,
+))
+with (release / "vpnctld").open("rb") as daemon:
+    digest = hashlib.file_digest(daemon, "sha256").hexdigest()
+if artifact["build_sha"] != sha or artifact["executable_sha256"] != digest:
+    raise SystemExit("Daemon artifact provenance mismatch")
+print("Verified full daemon revision and executable digest")
 # Hosted CPUs can hide nonportable C startup instructions. Require
 # both entry points to run on an AVX-less CPU before publication.
 for binary, wanted in (("vpnctl", f"vpnctl {expected}"), ("vpnctld", f"vpnctld {version}")):
@@ -36,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="candidate-smoke-", dir=os.environ["RUNN
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     runtime_env = {
-        "PATH": os.environ["PATH"],
+        **probe_env,
         "HOME": temporary,
         "XDG_DATA_HOME": temporary,
         "VPNCTLD_DEPLOY_KEY": str(pathlib.Path(temporary) / "deploy-key"),
