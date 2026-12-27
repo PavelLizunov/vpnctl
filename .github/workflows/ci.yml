@@ -416,26 +416,11 @@ jobs:
         run: |
           go test -mod=readonly ./...
           go mod verify
-      - name: acquire pinned managed sing-box
-        env:
-          OUT: /tmp/sing-box
-          FORCE_BUILD: '0'
-        run: tools/singbox-attr-patch/build.sh
       - name: verify pinned managed source build
         env:
           OUT: /tmp/sing-box-from-source
           FORCE_BUILD: '1'
         run: tools/singbox-attr-patch/build.sh
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: corp-managed-runtime
-      - name: verify Corp probes with the managed runtime
-        env:
-          VPNCTL_CORP_TEST_SING_BOX: /tmp/sing-box
-        run: cargo test -p vpnctld --test spec_corp_probe_runtime managed_ -- --ignored
 
   gitleaks:
     name: gitleaks
@@ -516,6 +501,18 @@ jobs:
         run: cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture
       - name: spec_password_auth (independent test-writer-agent suite)
         run: cargo test -p vpnctl-ssh --test spec_password_auth -- --ignored --nocapture
+      # Reuse the vpnctld dependencies compiled for subprocess_ssh_e2e.
+      - name: acquire pinned managed sing-box
+        timeout-minutes: 30
+        env:
+          OUT: ${{ runner.temp }}/sing-box
+          FORCE_BUILD: '0'
+        run: tools/singbox-attr-patch/build.sh
+      - name: verify Corp probes with the managed runtime
+        timeout-minutes: 30
+        env:
+          VPNCTL_CORP_TEST_SING_BOX: ${{ runner.temp }}/sing-box
+        run: cargo test -p vpnctld --test spec_corp_probe_runtime managed_ -- --ignored
 
   mutants:
     name: cargo-mutants (protocols, soft-fail)

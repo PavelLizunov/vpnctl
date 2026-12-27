@@ -18,8 +18,12 @@ Only a successful main push can authorize deployment.
   cluster tests across three isolated runners. Each group must be nonempty,
   every case must run exactly once, and all three results must pass both
   the aggregate and delivery gates. Keep the original fault timeouts.
-- The managed job tests the pinned distribution, source build and Go module.
-  In parallel, `static-musl` builds the daemon, CLI and stats helper, fetches
+- `managed-node-artifacts` tests the Go module and builds the pinned source.
+  The blocking `e2e` job verifies the pinned distribution and runs the
+  [managed probes](corp-policy-managed-verification.md) with the daemon
+  dependencies already compiled for the SSH suite. No binaries move between
+  runners. Both jobs must pass at the checked SHA.
+- In parallel, `static-musl` builds the daemon, CLI and stats helper, fetches
   the pinned distribution, checks AVX-less startup and loopback health,
   and stages both deliveries.
   Before either upload, check the successful aggregate and all its inputs
