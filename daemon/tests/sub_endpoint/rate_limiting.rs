@@ -11,7 +11,6 @@ use http_body_util::BodyExt;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use vpnctl_inventory::SqliteInventory;
 use vpnctl_kernels::SingBox;
 use vpnctl_protocols::{TuicV5, VlessReality};
 use vpnctld::rate_limit::{DEFAULT_BAN_TTL_SECS, K_DENIALS_TO_BAN, RateLimiter};
@@ -22,9 +21,7 @@ use super::common::seed_with_limiter;
 #[tokio::test]
 async fn sub_rate_limit_returns_429_after_burst() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
     let mut reg = vpnctl_core::Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -130,9 +127,7 @@ async fn sub_rate_limit_returns_429_after_burst() {
 #[tokio::test]
 async fn sub_persistent_ban_lands_after_k_consecutive_429s_with_redacted_audit() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
     let mut reg = vpnctl_core::Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))

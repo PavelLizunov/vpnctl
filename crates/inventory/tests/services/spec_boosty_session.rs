@@ -19,7 +19,7 @@ fn initial_settings() -> BoostySettings {
 async fn fixture() -> (TempDir, PathBuf, SqliteInventory, BoostySettings) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("inventory.db");
-    let inventory = SqliteInventory::open(&path).await.unwrap();
+    let inventory = crate::common::open_path(&path).await;
     let expected = initial_settings();
     inventory.set_boosty_settings(&expected).await.unwrap();
     (directory, path, inventory, expected)

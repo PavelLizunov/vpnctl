@@ -20,7 +20,7 @@ impl Fixture {
     async fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("inventory.db");
-        let inv = SqliteInventory::open(&path).await.unwrap();
+        let inv = crate::common::open_path(&path).await;
         let sql = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path))
             .await
             .unwrap();

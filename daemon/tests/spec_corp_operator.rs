@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/inventory_file.rs"]
+mod inventory_file;
+
 // Independent request specifications: fixtures and assertions derive only from
 // docs/specs/corp-policy-{operator,store,wire,http,eligibility}.md.
 use std::sync::{
@@ -153,9 +156,7 @@ impl Drop for Fixture {
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("synthetic.db"))
-            .await
-            .unwrap();
+        let inv = crate::inventory_file::open(&dir.path().join("synthetic.db")).await;
         inv.add_user(&User {
             id: UserId("synthetic-user".into()),
             uuid: "00000000-0000-4000-8000-000000000001".into(),

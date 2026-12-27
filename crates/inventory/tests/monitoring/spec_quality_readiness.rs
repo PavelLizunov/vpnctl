@@ -9,9 +9,7 @@ use vpnctl_inventory::{ServiceQualitySample, SqliteInventory};
 
 async fn fixture() -> (TempDir, SqliteInventory, ServerId) {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
-        .await
-        .unwrap();
+    let inv = crate::common::open(&dir).await;
     let sid = ServerId("quality-spec".into());
     inv.add_server(&Server {
         id: sid.clone(),

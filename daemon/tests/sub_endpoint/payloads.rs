@@ -8,7 +8,6 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
-use vpnctl_inventory::SqliteInventory;
 use vpnctl_kernels::SingBox;
 use vpnctl_protocols::{TuicV5, VlessReality, WireGuard};
 use vpnctld::router;
@@ -231,9 +230,7 @@ async fn sub_valid_token_returns_full_envelope_with_tags() {
 #[tokio::test]
 async fn sub_skips_wireguard_protocol_in_sing_box_envelope() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -326,9 +323,7 @@ async fn sub_skips_wireguard_protocol_in_sing_box_envelope() {
 #[tokio::test]
 async fn sub_token_for_user_with_no_grants_fails_closed_byte_equal() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))

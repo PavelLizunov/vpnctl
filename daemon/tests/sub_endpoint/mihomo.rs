@@ -17,9 +17,7 @@ use vpnctl_protocols::{
 use vpnctld::router;
 
 async fn setup_mihomo_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteInventory) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -931,9 +929,7 @@ async fn chain_same_server_address_entry_and_target() {
 async fn chain_missing_self_and_nested_fail_closed() {
     {
         let dir = TempDir::new().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
+        let inv = crate::inventory::open(&dir).await;
         let mut reg = Registry::new();
         reg.register_kernel(Box::new(SingBox::new())).unwrap();
         reg.register_protocol(Box::new(VlessReality::new()))
@@ -1019,9 +1015,7 @@ async fn chain_missing_self_and_nested_fail_closed() {
 
     {
         let dir = TempDir::new().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
+        let inv = crate::inventory::open(&dir).await;
         let mut reg = Registry::new();
         reg.register_kernel(Box::new(SingBox::new())).unwrap();
         reg.register_protocol(Box::new(VlessReality::new()))
@@ -1069,9 +1063,7 @@ async fn chain_missing_self_and_nested_fail_closed() {
 
     {
         let dir = TempDir::new().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
+        let inv = crate::inventory::open(&dir).await;
         let mut reg = Registry::new();
         reg.register_kernel(Box::new(SingBox::new())).unwrap();
         reg.register_protocol(Box::new(VlessReality::new()))
@@ -1301,9 +1293,7 @@ async fn disabled_no_grant_user_and_unknown_token() {
 
     {
         let dir = TempDir::new().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
+        let inv = crate::inventory::open(&dir).await;
         let mut reg = Registry::new();
         reg.register_kernel(Box::new(SingBox::new())).unwrap();
         reg.register_protocol(Box::new(VlessReality::new()))
@@ -1374,9 +1364,7 @@ async fn disabled_no_grant_user_and_unknown_token() {
 
     {
         let dir = TempDir::new().unwrap();
-        let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-            .await
-            .unwrap();
+        let inv = crate::inventory::open(&dir).await;
         let mut reg = Registry::new();
         reg.register_kernel(Box::new(SingBox::new())).unwrap();
         reg.register_protocol(Box::new(VlessReality::new()))
@@ -1462,9 +1450,7 @@ async fn legacy_endpoints_stay_unchanged() {
 }
 
 async fn setup_vless_transport_env(dir: &TempDir) -> (vpnctld::AppState, String, SqliteInventory) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))

@@ -12,7 +12,6 @@ use tower::ServiceExt;
 use vpnctl_core::{
     Kernel, KernelId, ProtocolId, Registry, RenderCtx, Server, ServerId, User, UserId,
 };
-use vpnctl_inventory::SqliteInventory;
 use vpnctl_kernels::SingBox;
 use vpnctl_protocols::{VlessGrpc, VlessReality};
 use vpnctld::router;
@@ -24,9 +23,7 @@ const UUID: &str = "69fcc06e-70c5-4f78-9dec-38d5636b4115";
 const LINK: &str = "vless://69fcc06e-70c5-4f78-9dec-38d5636b4115@fixture.example.com:8445?encryption=none&security=tls&sni=fixture.example.com&type=grpc&serviceName=vpnctl&alpn=h2#alice";
 
 async fn seed(dir: &TempDir) -> (vpnctld::AppState, String) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))

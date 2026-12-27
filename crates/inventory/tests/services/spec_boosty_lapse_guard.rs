@@ -11,9 +11,7 @@ const CLEARED: &str = "boosty.lapse.cleared";
 
 async fn inventory() -> (TempDir, SqliteInventory) {
     let dir = tempfile::tempdir().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::common::open_inv(&dir).await;
     (dir, inv)
 }
 
