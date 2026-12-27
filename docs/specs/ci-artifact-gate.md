@@ -13,8 +13,10 @@ Only a successful main push can authorize deployment.
   missing, skipped, cancelled, failed or differently stamped checks. Mutation
   and layout smoke tests remain advisory. Keep the complete workspace test
   command, the separate trusted catalog test and all real cluster faults.
-- Run the adapter, backup, Mobile and script regression suites in the blocking
-  `cargo check` job alongside workspace testing. Split the discovered real
+- Run the isolated adapter suite on the blocking `cargo fmt --check` host
+  after verifying its checkout, even if formatting fails. Keep backup,
+  Mobile and script regressions on the `cargo check` host. Neither job
+  waits for the other. Split the discovered real
   cluster tests across five isolated runners. Each group must be nonempty,
   every case must run exactly once, and all five results must pass both
   the aggregate and delivery gates. Keep the original fault timeouts.

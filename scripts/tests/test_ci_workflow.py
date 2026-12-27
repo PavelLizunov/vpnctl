@@ -955,8 +955,12 @@ sys.exit(17 if os.environ["FAIL"] == tool else 0)
             seen.extend(part)
         self.assertCountEqual(ids, seen)
         self.assertEqual(len(seen), len(set(seen)))
-        self.assertIn("python3 -m unittest discover -s scripts/ha -p 'test_*.py'",
-                      _extract_job_block(text, "check"))
+        adapters = "python3 -m unittest discover -s scripts/ha -p 'test_*.py'"
+        self.assertEqual(text.count(adapters), 1)
+        fmt = _extract_job_block(text, "fmt")
+        condition = "if: ${{ !cancelled() && steps.record-sha.outcome == 'success' }}"
+        self.assertIn(f"{condition}\n        run: {adapters}", fmt)
+        self.assertLess(fmt.index("id: record-sha"), fmt.index(adapters))
         self.assertIn("Real worker sleep fence", _extract_job_block(text, "controller-ha"))
         # Future tests are discovered even without a scheduling hint.
         extra = unittest.FunctionTestCase(lambda: None)
