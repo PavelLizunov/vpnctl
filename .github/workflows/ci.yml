@@ -51,8 +51,6 @@ jobs:
           echo "cargo check --workspace --all-targets exit_code=$status"
           exit "$status"
       # Run non-Rust suites alongside the full workspace tests.
-      - name: Isolated adapter contracts
-        run: python3 -m unittest discover -s scripts/ha -p 'test_*.py'
       - name: backup script regression tests
         run: |
           if ! command -v zstd >/dev/null || ! command -v sqlite3 >/dev/null; then
@@ -93,6 +91,11 @@ jobs:
           status=$?
           echo "cargo fmt --all -- --check exit_code=$status"
           exit "$status"
+      # Reuse the short fmt job while cargo check is still running.
+      # Keep reporting adapter failures even after a formatting error.
+      - name: Isolated adapter contracts
+        if: ${{ !cancelled() && steps.record-sha.outcome == 'success' }}
+        run: python3 -m unittest discover -s scripts/ha -p 'test_*.py'
 
   clippy:
     name: cargo clippy -D warnings
