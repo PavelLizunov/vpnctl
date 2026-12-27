@@ -22,6 +22,8 @@ REQUIRED_CHECKS = frozenset({
     "Controller HA fault tests",
     "Controller HA recovery fault tests",
     "Controller HA replication fault tests",
+    "Controller HA takeover fault tests",
+    "Controller HA quorum fault tests",
     "Corp portal browser verification",
     "gitleaks",
     "e2e (testcontainers — Docker required)",

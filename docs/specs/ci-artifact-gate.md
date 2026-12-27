@@ -13,10 +13,10 @@ Only a successful main push can authorize deployment.
   missing, skipped, cancelled, failed or differently stamped checks. Mutation
   and layout smoke tests remain advisory. Keep the complete workspace test
   command, the separate trusted catalog test and all real cluster faults.
-- Run the backup, Mobile and script regression suites in the blocking
+- Run the adapter, backup, Mobile and script regression suites in the blocking
   `cargo check` job alongside workspace testing. Split the discovered real
-  cluster tests across three isolated runners. Each group must be nonempty,
-  every case must run exactly once, and all three results must pass both
+  cluster tests across five isolated runners. Each group must be nonempty,
+  every case must run exactly once, and all five results must pass both
   the aggregate and delivery gates. Keep the original fault timeouts.
 - `managed-node-artifacts` tests the Go module and builds the pinned source.
   The blocking `e2e` job verifies the pinned distribution and runs the
@@ -43,6 +43,22 @@ Only a successful main push can authorize deployment.
 - Manual dispatch still builds independently, including after artifact expiry.
   It requires a successful main push or a matching same-repository feature PR
   at the exact SHA. Recheck the latest matching run just before upload.
+
+## Parallel work and compiler caches
+
+- Assign cluster cases by measured duration. Discover new cases even without
+  a timing hint. Keep the real worker sleep fence on the first host.
+- Workspace, SSH and Corp tests share the workspace feature set, dependencies
+  and test profile. Omit debug symbols while preserving assertions and overflow
+  checks. Only the full test job saves caches. Key the additional sccache
+  storage by platform, toolchain and workspace inputs including migrations
+  and embedded assets. Use mold for workspace test executables only. Always
+  run the tests. Release builds use neither this wrapper nor its cache.
+- Prepare the Ubuntu packages in parallel with the static Go helper and
+  module verification. Install the pinned Chromium headless shell alongside
+  the Corp page export. Wait for both commands in each pair and fail on
+  either error. Run diagnostics alongside the portal and operator scenarios
+  in separate browser contexts. Keep the same screenshots and report order.
 
 ## Test database setup
 

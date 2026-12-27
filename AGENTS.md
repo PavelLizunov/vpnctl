@@ -82,13 +82,14 @@ CI additionally runs gitleaks and three Docker-backed SSH suites. Use a local
 Docker daemon, Bash and OpenSSH client tools. The shared test fixture pulls a
 digest-pinned image and publishes only on loopback. It runs the root login with
 key-only authentication and verifies UID 0 without sudo. The historical status
-name stays unchanged for the required GitHub check.
+name stays unchanged for the required GitHub check. Select the workspace
+feature set and run each named test executable in full.
 
 ```sh
 bash crates/ssh/tests/support/sshd.sh --pull
-cargo test -p vpnctl-ssh --test e2e_sshd -- --ignored --nocapture
-cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture
-cargo test -p vpnctl-ssh --test spec_password_auth -- --ignored --nocapture
+cargo test --workspace --test e2e_sshd -- --ignored --nocapture
+cargo test --workspace --test subprocess_ssh_e2e -- --ignored --nocapture
+cargo test --workspace --test spec_password_auth -- --ignored --nocapture
 ```
 
 Release build is static musl: `just build-release`

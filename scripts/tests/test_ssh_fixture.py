@@ -72,8 +72,8 @@ esac
     def test_docker_job_runs_the_full_documented_suites(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         instructions = (ROOT / "AGENTS.md").read_text()
-        for package, suite in (("vpnctl-ssh", "e2e_sshd"), ("vpnctld", "subprocess_ssh_e2e"),
-                               ("vpnctl-ssh", "spec_password_auth")):
-            command = f"cargo test -p {package} --test {suite} -- --ignored --nocapture"
-            self.assertIn(f"run: {command}\n", ci)
+        e2e = ci.split("\n  e2e:\n", 1)[1].split("\n  mutants:\n", 1)[0]
+        for suite in ("e2e_sshd", "subprocess_ssh_e2e", "spec_password_auth"):
+            command = f"cargo test --workspace --test {suite} -- --ignored --nocapture"
+            self.assertIn(f"run: {command}\n", e2e)
             self.assertIn(f"\n{command}\n", instructions)
