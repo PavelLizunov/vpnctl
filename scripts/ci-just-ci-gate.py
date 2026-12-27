@@ -4,10 +4,12 @@
 Modes:
   --record-sha  Verify `git rev-parse HEAD` matches `VPNCTL_CI_SOURCE_SHA` and
                 append `sha=<head>` to `GITHUB_OUTPUT`.
+  --rust-only   Apply the same checks to just the three Rust test groups
+                for the required "cargo test" branch check.
   (default)     Parse `NEEDS_JSON` (`toJSON(needs)`), verify the local checkout
                 and every required upstream job succeeded on the exact
-                `VPNCTL_CI_SOURCE_SHA`, rejecting skipped/cancelled/failed jobs
-                and missing or mismatched SHAs.
+                `VPNCTL_CI_SOURCE_SHA`, rejecting skipped/cancelled/failed jobs,
+                missing or mismatched SHAs, and incomplete Rust test coverage.
 """
 
 from __future__ import annotations
@@ -21,11 +23,13 @@ import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
+RUST_JOBS = ("test", "test-daemon", "test-other")
+
 REQUIRED_JOBS: tuple[str, ...] = (
     "check",
     "fmt",
     "clippy",
-    "test",
+    *RUST_JOBS,
     "deny",
     "controller-ha",
     "controller-ha-recovery",
@@ -78,12 +82,42 @@ def record_checked_sha(
     return True, f"checked_sha={head_sha}"
 
 
+def _verify_rust_targets(needs: Mapping) -> int:
+    """All hosts must see the same programs and run each one exactly once."""
+    inventory = None
+    completed: set[str] = set()
+    for job in RUST_JOBS:
+        data = needs[job]["outputs"].get("rust_targets")
+        if not isinstance(data, str) or not data:
+            raise ValueError(f"{job}: missing Rust target report")
+        seen: set[str] = set()
+        ran: set[str] = set()
+        for line in data.splitlines():
+            match = re.fullmatch(r"(ran|other) ([\w.-]+-[0-9a-f]+)", line)
+            if not match or match[2] in seen:
+                raise ValueError(f"{job}: invalid or duplicate Rust target")
+            seen.add(match[2])
+            if match[1] == "ran":
+                ran.add(match[2])
+        if not ran:
+            raise ValueError(f"{job}: no Rust targets executed")
+        if inventory is not None and seen != inventory:
+            raise ValueError(f"{job}: Rust target inventory mismatch")
+        inventory = seen
+        if ran & completed:
+            raise ValueError(f"{job}: Rust target executed by multiple jobs")
+        completed.update(ran)
+    if completed != inventory:
+        raise ValueError("some Rust targets were never executed")
+    return len(completed)
+
+
 def evaluate_gate(
     *,
     expected_sha: str,
     head_sha: str,
     needs_payload: Any,
-    required_jobs: Sequence[str] = REQUIRED_JOBS,
+    rust_only: bool = False,
 ) -> tuple[bool, list[str], list[str]]:
     errors: list[str] = []
     report: list[str] = []
@@ -101,6 +135,7 @@ def evaluate_gate(
         errors.append("NEEDS_JSON must decode to a JSON object")
         return False, report, errors
 
+    required_jobs = RUST_JOBS if rust_only else REQUIRED_JOBS
     ordered_jobs = list(required_jobs) + sorted(
         k for k in needs_payload if k not in required_jobs
     )
@@ -138,12 +173,21 @@ def evaluate_gate(
         else:
             report.append(f"[OK]   {job_id}: result=success checked_sha={checked_sha}")
 
+    if not errors:
+        try:
+            count = _verify_rust_targets(needs_payload)
+            report.append(f"[OK]   {count} Rust test programs executed exactly once")
+        except ValueError as exc:
+            errors.append(str(exc))
+
     return len(errors) == 0, report, errors
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rust-only", action="store_true", help="Verify all Rust test groups.")
+    mode.add_argument(
         "--record-sha",
         action="store_true",
         help="Verify checkout HEAD against VPNCTL_CI_SOURCE_SHA and write GITHUB_OUTPUT.",
@@ -169,13 +213,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="JSON payload from `${{ toJSON(needs) }}`.",
     )
     args = parser.parse_args(argv)
+    label = "cargo test" if args.rust_only else "just ci"
 
     try:
         head_sha = args.head_sha if args.head_sha is not None else git_head_sha()
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         if not args.record_sha:
-            print("just ci exit_code=1")
+            print(f"{label} exit_code=1")
         return 1
 
     if args.record_sha:
@@ -195,13 +240,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         needs_payload = json.loads(args.needs_json)
     except json.JSONDecodeError as exc:
         print(f"error: invalid NEEDS_JSON: {exc}", file=sys.stderr)
-        print("just ci exit_code=1")
+        print(f"{label} exit_code=1")
         return 1
 
     ok, report, errors = evaluate_gate(
         expected_sha=args.expected_sha.strip(),
         head_sha=head_sha.strip(),
         needs_payload=needs_payload,
+        rust_only=args.rust_only,
     )
     print(f"candidate_sha={args.expected_sha.strip()}")
     for line in report:
@@ -209,10 +255,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
-        print("just ci exit_code=1")
+        print(f"{label} exit_code=1")
         return 1
 
-    print("just ci exit_code=0")
+    print(f"{label} exit_code=0")
     return 0
 
 
