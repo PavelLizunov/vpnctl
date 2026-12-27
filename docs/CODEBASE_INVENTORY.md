@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 11
-- **Tracked Rust Files:** 701 (411 prod / 290 test)
-- **Total Rust LOC:** 300,934 (144,425 prod / 156,509 test)
+- **Tracked Rust Files:** 703 (411 prod / 292 test)
+- **Total Rust LOC:** 299,435 (144,426 prod / 155,009 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
@@ -21,42 +21,42 @@
 | `vpnctl-crypto` | `crates/crypto` | 0.10.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.10.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
 | `vpnctl-http` | `crates/http` | 0.10.0 | lib, 1 test | 18 (1) | 135 (1) | **153** |
-| `vpnctl-inventory` | `crates/inventory` | 0.10.0 | lib, 7 tests | 21,224 (75) | 41,420 (97) | **62,644** |
+| `vpnctl-inventory` | `crates/inventory` | 0.10.0 | lib, 7 tests | 21,224 (75) | 41,428 (97) | **62,652** |
 | `vpnctl-kernels` | `crates/kernels` | 0.10.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.10.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.10.0 | lib, 4 tests | 3,635 (6) | 1,207 (6) | **4,842** |
-| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,166 (244) | 93,813 (141) | **193,979** |
-| **Total** | | | | **144,425 (411)** | **156,509 (290)** | **300,934** |
+| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,167 (244) | 92,305 (143) | **192,472** |
+| **Total** | | | | **144,426 (411)** | **155,009 (292)** | **299,435** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
-| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,710 | `daemon` | Test |
-| `daemon/src/handlers/p100_spec_tests.rs` | 4,031 | `daemon` | Test |
+| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,604 | `daemon` | Test |
+| `daemon/src/handlers/p100_spec_tests.rs` | 4,029 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Test |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
 | `crates/inventory/tests/services/spec_corp_policy.rs` | 2,574 | `crates/inventory` | Test |
 | `daemon/src/handlers/p100/upstream.rs` | 2,448 | `daemon` | Prod |
-| `daemon/tests/spec_corp_policy_http.rs` | 2,338 | `daemon` | Test |
+| `daemon/tests/spec_corp_policy_http.rs` | 2,363 | `daemon` | Test |
 | `crates/kernels/src/sing_box/tests.rs` | 2,249 | `crates/kernels` | Test |
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
 | `crates/inventory/src/sqlite/tests.rs` | 2,213 | `crates/inventory` | Test |
-| `daemon/tests/spec_corp_operator.rs` | 2,071 | `daemon` | Test |
+| `daemon/tests/spec_corp_operator.rs` | 2,072 | `daemon` | Test |
 | `crates/ssh/src/subprocess.rs` | 1,967 | `crates/ssh` | Prod |
 | `daemon/src/serverscamp/web.rs` | 1,881 | `daemon` | Prod |
-| `daemon/src/health_monitor/tests.rs` | 1,853 | `daemon` | Test |
+| `daemon/src/health_monitor/tests.rs` | 1,851 | `daemon` | Test |
 | `daemon/tests/admin_smoke/users.rs` | 1,805 | `daemon` | Test |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
 | `daemon/src/node_probe_poller/alerts.rs` | 1,777 | `daemon` | Prod |
-| `daemon/tests/sub_endpoint/mihomo.rs` | 1,772 | `daemon` | Test |
 | `crates/kernels/src/caddy/tests.rs` | 1,760 | `crates/kernels` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
 | `daemon/src/handlers/p100_telegram.rs` | 1,670 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,662 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,581 | `daemon` | Test |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,573 | `daemon` | Test |
+| `daemon/src/handlers/admin/legacy/server_detail/config_protocols.rs` | 1,557 | `daemon` | Prod |
 
 ## Database Migrations (90)
 

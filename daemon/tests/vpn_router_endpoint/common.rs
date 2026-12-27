@@ -3,19 +3,20 @@ mod inventory;
 
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tempfile::TempDir;
-use tower::ServiceExt;
 
-use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
+use vpnctl_core::{Registry, ServerId, User};
+use vpnctl_inventory::SqliteInventory;
 use vpnctl_kernels::{AmneziaWg, Caddy, SingBox, Xray};
 use vpnctl_protocols::{Hysteria2, Naive, VlessReality, VlessXhttp, WireGuard};
 use vpnctld::AppState;
+
+use crate::fixtures;
 
 pub(crate) const TEST_DEVICE_ID: &str = "a92b915032b48a2ed45ef72f4171e5f4";
 pub(crate) const ALT_DEVICE_ID: &str = "deadbeefdeadbeefdeadbeefdeadbeef";
@@ -25,66 +26,61 @@ pub(crate) const PAIR_DEVICE_ID: &str = "d1d2d3d4d5d6d7d8d9d0d1d2d3d4d5d6";
 pub(crate) const AWG_DEVICE_ID: &str = "0123456789abcdef0123456789abcdef";
 pub(crate) const XHTTP_DEVICE_ID: &str = "abcdef0123456789abcdef0123456789";
 
-pub(crate) async fn seed_state(dir: &TempDir) -> AppState {
-    let inv = inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+pub(crate) fn tester(tuic_password: Option<&str>) -> User {
+    fixtures::user(
+        "tester-1",
+        "11111111-2222-3333-4444-555555555555",
+        tuic_password,
+    )
+}
 
-    for sid in ["de", "is"] {
-        let server = Server {
-            id: ServerId(sid.into()),
-            address: format!("{sid}.example.com"),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
-        inv.add_server(&server).await.unwrap();
-        inv.set_server_secret(&server.id, "vless.public_key", &format!("PUB_{sid}"))
-            .await
-            .unwrap();
-        inv.set_server_secret(&server.id, "vless.short_id", "12345678")
-            .await
-            .unwrap();
-    }
-
-    let bare_server = Server {
-        id: ServerId("bare".into()),
-        address: "bare.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&bare_server).await.unwrap();
-
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, TEST_DEVICE_ID)
+pub(crate) async fn grant_device(
+    inv: &SqliteInventory,
+    user: &User,
+    device_id: &str,
+    servers: &[&str],
+) {
+    inv.add_user(user).await.unwrap();
+    inv.set_vpn_router_device_id(&user.id, device_id)
         .await
         .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("is".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("bare".into())).await.unwrap();
+    for &sid in servers {
+        inv.grant(&user.id, &ServerId(sid.into())).await.unwrap();
+    }
+}
+
+async fn add_reality_server(inv: &SqliteInventory, sid: &str) {
+    let server = fixtures::server(
+        sid,
+        &format!("{sid}.example.com"),
+        &["sing-box"],
+        &["vless+reality"],
+    );
+    inv.add_server(&server).await.unwrap();
+    inv.set_server_secret(&server.id, "vless.public_key", &format!("PUB_{sid}"))
+        .await
+        .unwrap();
+    inv.set_server_secret(&server.id, "vless.short_id", "12345678")
+        .await
+        .unwrap();
+}
+
+pub(crate) async fn seed_state(dir: &TempDir) -> AppState {
+    let inv = inventory::open(dir).await;
+    let reg = fixtures::reality_registry();
+    for sid in ["de", "is"] {
+        add_reality_server(&inv, sid).await;
+    }
+
+    let bare_server = fixtures::server(
+        "bare",
+        "bare.example.com",
+        &["sing-box"],
+        &["vless+reality"],
+    );
+    inv.add_server(&bare_server).await.unwrap();
+
+    grant_device(&inv, &tester(None), TEST_DEVICE_ID, &["de", "is", "bare"]).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state
@@ -95,16 +91,7 @@ pub(crate) async fn get(
     path: &str,
     user_agent: &str,
 ) -> (StatusCode, Vec<u8>, String) {
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(path)
-                .header("user-agent", user_agent)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(app, path, Some(user_agent)).await;
     let status = resp.status();
     let ct = resp
         .headers()
@@ -138,38 +125,9 @@ pub(crate) async fn seed_state_with_naive(dir: &TempDir) -> AppState {
         .unwrap();
     reg.register_protocol(Box::new(Naive::new())).unwrap();
 
-    let de = Server {
-        id: ServerId("de".into()),
-        address: "de.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&de).await.unwrap();
-    inv.set_server_secret(&de.id, "vless.public_key", "PUB_de")
-        .await
-        .unwrap();
-    inv.set_server_secret(&de.id, "vless.short_id", "12345678")
-        .await
-        .unwrap();
+    add_reality_server(&inv, "de").await;
 
-    let cdn = Server {
-        id: ServerId("cdn".into()),
-        address: "cdn.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("caddy".into())],
-        enabled_protocols: vec![ProtocolId("naive".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let cdn = fixtures::server("cdn", "cdn.example.com", &["caddy"], &["naive"]);
     inv.add_server(&cdn).await.unwrap();
     inv.set_server_secret(&cdn.id, "naive.domain", "cdn.example.com")
         .await
@@ -178,22 +136,13 @@ pub(crate) async fn seed_state_with_naive(dir: &TempDir) -> AppState {
         .await
         .unwrap();
 
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: Some("NAIVE_TEST_PW".into()),
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, NAIVE_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("cdn".into())).await.unwrap();
+    grant_device(
+        &inv,
+        &tester(Some("NAIVE_TEST_PW")),
+        NAIVE_DEVICE_ID,
+        &["de", "cdn"],
+    )
+    .await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state
@@ -238,44 +187,12 @@ pub(crate) async fn seed_hy2_opts(
     obfs: bool,
 ) -> AppState {
     let inv = inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let mut reg = fixtures::reality_registry();
     reg.register_protocol(Box::new(Hysteria2::new())).unwrap();
 
-    let de = Server {
-        id: ServerId("de".into()),
-        address: "de.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&de).await.unwrap();
-    inv.set_server_secret(&de.id, "vless.public_key", "PUB_de")
-        .await
-        .unwrap();
-    inv.set_server_secret(&de.id, "vless.short_id", "12345678")
-        .await
-        .unwrap();
+    add_reality_server(&inv, "de").await;
 
-    let hy = Server {
-        id: ServerId("hy".into()),
-        address: "hy.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("hysteria2".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let hy = fixtures::server("hy", "hy.example.com", &["sing-box"], &["hysteria2"]);
     inv.add_server(&hy).await.unwrap();
     inv.set_server_secret(&hy.id, "tls.cert_sha256", &"ab".repeat(32))
         .await
@@ -289,22 +206,7 @@ pub(crate) async fn seed_hy2_opts(
             .unwrap();
     }
 
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: tuic_password.map(str::to_string),
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, HY2_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("hy".into())).await.unwrap();
+    grant_device(&inv, &tester(tuic_password), HY2_DEVICE_ID, &["de", "hy"]).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state
@@ -320,18 +222,12 @@ pub(crate) async fn seed_state_with_paired_node(dir: &TempDir) -> AppState {
     reg.register_protocol(Box::new(Naive::new())).unwrap();
     reg.register_protocol(Box::new(Hysteria2::new())).unwrap();
 
-    let cdn = Server {
-        id: ServerId("cdn".into()),
-        address: "213.155.15.93".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("caddy".into()), KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("naive".into()), ProtocolId("hysteria2".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let cdn = fixtures::server(
+        "cdn",
+        "213.155.15.93",
+        &["caddy", "sing-box"],
+        &["naive", "hysteria2"],
+    );
     inv.add_server(&cdn).await.unwrap();
     inv.set_server_secret(&cdn.id, "tls.cert_sha256", &"ab".repeat(32))
         .await
@@ -349,67 +245,14 @@ pub(crate) async fn seed_state_with_paired_node(dir: &TempDir) -> AppState {
         .await
         .unwrap();
 
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: Some("PW".into()),
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, PAIR_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("cdn".into())).await.unwrap();
+    grant_device(&inv, &tester(Some("PW")), PAIR_DEVICE_ID, &["cdn"]).await;
 
     let (state, _w) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state
 }
 
-pub(crate) async fn seed_state_with_awg(dir: &TempDir) -> AppState {
-    let inv = inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_kernel(Box::new(AmneziaWg::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
-    reg.register_protocol(Box::new(WireGuard::new())).unwrap();
-
-    let de = Server {
-        id: ServerId("de".into()),
-        address: "de.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&de).await.unwrap();
-    inv.set_server_secret(&de.id, "vless.public_key", "PUB_de")
-        .await
-        .unwrap();
-    inv.set_server_secret(&de.id, "vless.short_id", "12345678")
-        .await
-        .unwrap();
-
-    let aw = Server {
-        id: ServerId("aw".into()),
-        address: "203.0.113.50".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("amneziawg".into())],
-        enabled_protocols: vec![ProtocolId("wireguard".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+pub(crate) async fn add_legacy_awg(inv: &SqliteInventory) -> ServerId {
+    let aw = fixtures::server("aw", "203.0.113.50", &["amneziawg"], &["wireguard"]);
     inv.add_server(&aw).await.unwrap();
     for (k, v) in [
         (
@@ -428,26 +271,33 @@ pub(crate) async fn seed_state_with_awg(dir: &TempDir) -> AppState {
     ] {
         inv.set_server_secret(&aw.id, k, v).await.unwrap();
     }
-    inv.set_server_display_name(&aw.id, Some("Iceland"))
+    aw.id
+}
+
+pub(crate) fn legacy_awg_user() -> User {
+    User {
+        wireguard_pubkey: Some("qXFvJL5KLmM3Of9hVo5GmJ4n0LB9rWYfV4ZE1XGZJks=".into()),
+        wireguard_private: Some("0000000000000000000000000000000000000000000=".into()),
+        ..tester(None)
+    }
+}
+
+pub(crate) async fn seed_state_with_awg(dir: &TempDir) -> AppState {
+    let inv = inventory::open(dir).await;
+    let mut reg = Registry::new();
+    reg.register_kernel(Box::new(SingBox::new())).unwrap();
+    reg.register_kernel(Box::new(AmneziaWg::new())).unwrap();
+    reg.register_protocol(Box::new(VlessReality::new()))
+        .unwrap();
+    reg.register_protocol(Box::new(WireGuard::new())).unwrap();
+
+    add_reality_server(&inv, "de").await;
+    let aw = add_legacy_awg(&inv).await;
+    inv.set_server_display_name(&aw, Some("Iceland"))
         .await
         .unwrap();
 
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
-        wireguard_pubkey: Some("qXFvJL5KLmM3Of9hVo5GmJ4n0LB9rWYfV4ZE1XGZJks=".into()),
-        wireguard_private: Some("0000000000000000000000000000000000000000000=".into()),
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, AWG_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("aw".into())).await.unwrap();
+    grant_device(&inv, &legacy_awg_user(), AWG_DEVICE_ID, &["de", &aw.0]).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state
@@ -462,38 +312,9 @@ pub(crate) async fn seed_state_with_xhttp(dir: &TempDir) -> AppState {
         .unwrap();
     reg.register_protocol(Box::new(VlessXhttp::new())).unwrap();
 
-    let de = Server {
-        id: ServerId("de".into()),
-        address: "de.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&de).await.unwrap();
-    inv.set_server_secret(&de.id, "vless.public_key", "PUB_de")
-        .await
-        .unwrap();
-    inv.set_server_secret(&de.id, "vless.short_id", "12345678")
-        .await
-        .unwrap();
+    add_reality_server(&inv, "de").await;
 
-    let xr = Server {
-        id: ServerId("xr".into()),
-        address: "203.0.113.60".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("xray".into())],
-        enabled_protocols: vec![ProtocolId("vless+xhttp".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let xr = fixtures::server("xr", "203.0.113.60", &["xray"], &["vless+xhttp"]);
     inv.add_server(&xr).await.unwrap();
     for (k, v) in [
         ("vless.public_key", "PUB_xr"),
@@ -508,334 +329,81 @@ pub(crate) async fn seed_state_with_xhttp(dir: &TempDir) -> AppState {
         .await
         .unwrap();
 
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, XHTTP_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("xr".into())).await.unwrap();
+    grant_device(&inv, &tester(None), XHTTP_DEVICE_ID, &["de", "xr"]).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state
 }
 
-pub(crate) async fn seed_state_with_awg2(dir: &TempDir) -> AppState {
-    let inv = inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
-    reg.register_protocol(Box::new(vpnctl_protocols::AmneziaWg2::new()))
-        .unwrap();
-
-    let de = Server {
-        id: ServerId("de".into()),
-        address: "de.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&de).await.unwrap();
-    inv.set_server_secret(&de.id, "vless.public_key", "PUB_de")
-        .await
-        .unwrap();
-    inv.set_server_secret(&de.id, "vless.short_id", "12345678")
-        .await
-        .unwrap();
-
-    let aw2 = Server {
-        id: ServerId("is-new".into()),
-        address: "203.0.113.60".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("amneziawg2".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&aw2).await.unwrap();
-    inv.set_server_secret(
-        &aw2.id,
-        "amneziawg2.server_public_key",
-        "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &aw2.id,
-        "amneziawg2.server_private_key",
-        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &aw2.id,
-        "amneziawg2.profile_seed",
-        "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_display_name(&aw2.id, Some("Iceland2"))
-        .await
-        .unwrap();
-
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
-        wireguard_pubkey: Some("qXFvJL5KLmM3Of9hVo5GmJ4n0LB9rWYfV4ZE1XGZJks=".into()),
-        wireguard_private: Some("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=".into()),
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, AWG_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("is-new".into()))
-        .await
-        .unwrap();
-
-    let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
-    state
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AwgProfile {
+    V2,
+    V3,
+    Dual,
 }
 
-pub(crate) async fn seed_state_with_awg3(dir: &TempDir) -> AppState {
+pub(crate) async fn seed_modern_awg(dir: &TempDir, profile: AwgProfile) -> AppState {
     let inv = inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
-    reg.register_protocol(Box::new(vpnctl_protocols::AmneziaWg3::new()))
-        .unwrap();
-
-    let de = Server {
-        id: ServerId("de".into()),
-        address: "de.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
+    let mut reg = fixtures::reality_registry();
+    let (v2, v3, label) = match profile {
+        AwgProfile::V2 => (true, false, "Iceland2"),
+        AwgProfile::V3 => (false, true, "Iceland3"),
+        AwgProfile::Dual => (true, true, "Iceland Dual"),
     };
-    inv.add_server(&de).await.unwrap();
-    inv.set_server_secret(&de.id, "vless.public_key", "PUB_de")
-        .await
-        .unwrap();
-    inv.set_server_secret(&de.id, "vless.short_id", "12345678")
-        .await
-        .unwrap();
+    let mut protocols = Vec::new();
+    if v2 {
+        reg.register_protocol(Box::new(vpnctl_protocols::AmneziaWg2::new()))
+            .unwrap();
+        protocols.push("amneziawg2");
+    }
+    if v3 {
+        reg.register_protocol(Box::new(vpnctl_protocols::AmneziaWg3::new()))
+            .unwrap();
+        protocols.push("amneziawg3");
+    }
 
-    let aw3 = Server {
-        id: ServerId("is-new".into()),
-        address: "203.0.113.60".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("amneziawg3".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&aw3).await.unwrap();
-    inv.set_server_secret(
-        &aw3.id,
-        "amneziawg3.server_public_key",
-        "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &aw3.id,
-        "amneziawg3.server_private_key",
-        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &aw3.id,
-        "amneziawg3.profile_seed",
-        "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &aw3.id,
-        "amneziawg3.header_protection_key",
-        "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_display_name(&aw3.id, Some("Iceland3"))
-        .await
-        .unwrap();
-
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
-        wireguard_pubkey: Some("qXFvJL5KLmM3Of9hVo5GmJ4n0LB9rWYfV4ZE1XGZJks=".into()),
-        wireguard_private: Some("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=".into()),
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, AWG_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("is-new".into()))
-        .await
-        .unwrap();
-
-    let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
-    state
-}
-
-pub(crate) async fn seed_state_with_awg2_and_awg3(dir: &TempDir) -> AppState {
-    let inv = inventory::open(dir).await;
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
-    reg.register_protocol(Box::new(vpnctl_protocols::AmneziaWg2::new()))
-        .unwrap();
-    reg.register_protocol(Box::new(vpnctl_protocols::AmneziaWg3::new()))
-        .unwrap();
-
-    let de = Server {
-        id: ServerId("de".into()),
-        address: "de.example.com".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&de).await.unwrap();
-    inv.set_server_secret(&de.id, "vless.public_key", "PUB_de")
-        .await
-        .unwrap();
-    inv.set_server_secret(&de.id, "vless.short_id", "12345678")
-        .await
-        .unwrap();
-
-    let node = Server {
-        id: ServerId("is-new".into()),
-        address: "203.0.113.60".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![
-            ProtocolId("amneziawg2".into()),
-            ProtocolId("amneziawg3".into()),
-        ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    add_reality_server(&inv, "de").await;
+    let node = fixtures::server("is-new", "203.0.113.60", &["sing-box"], &protocols);
     inv.add_server(&node).await.unwrap();
-    inv.set_server_secret(
-        &node.id,
-        "amneziawg2.server_public_key",
-        "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &node.id,
-        "amneziawg2.server_private_key",
-        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &node.id,
-        "amneziawg2.profile_seed",
-        "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
-    )
-    .await
-    .unwrap();
-
-    inv.set_server_secret(
-        &node.id,
-        "amneziawg3.server_public_key",
-        "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &node.id,
-        "amneziawg3.server_private_key",
-        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &node.id,
-        "amneziawg3.profile_seed",
-        "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
-    )
-    .await
-    .unwrap();
-    inv.set_server_secret(
-        &node.id,
-        "amneziawg3.header_protection_key",
-        "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY=",
-    )
-    .await
-    .unwrap();
-
-    inv.set_server_display_name(&node.id, Some("Iceland Dual"))
+    for protocol in protocols {
+        for (key, value) in [
+            (
+                "server_public_key",
+                "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+            ),
+            (
+                "server_private_key",
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            ),
+            (
+                "profile_seed",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+            ),
+        ] {
+            inv.set_server_secret(&node.id, &format!("{protocol}.{key}"), value)
+                .await
+                .unwrap();
+        }
+    }
+    if v3 {
+        inv.set_server_secret(
+            &node.id,
+            "amneziawg3.header_protection_key",
+            "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY=",
+        )
+        .await
+        .unwrap();
+    }
+    inv.set_server_display_name(&node.id, Some(label))
         .await
         .unwrap();
 
     let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
         wireguard_pubkey: Some("qXFvJL5KLmM3Of9hVo5GmJ4n0LB9rWYfV4ZE1XGZJks=".into()),
         wireguard_private: Some("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=".into()),
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
+        ..tester(None)
     };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, AWG_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &ServerId("de".into())).await.unwrap();
-    inv.grant(&user.id, &ServerId("is-new".into()))
-        .await
-        .unwrap();
+    grant_device(&inv, &user, AWG_DEVICE_ID, &["de", "is-new"]).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     state

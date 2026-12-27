@@ -82,7 +82,7 @@ mod spec {
     async fn state() -> State {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("inventory.db");
-        let inv = SqliteInventory::open(&path).await.unwrap();
+        let inv = crate::common::open_path(&path).await;
         inv.add_user(&user()).await.unwrap();
         State {
             _dir: dir,

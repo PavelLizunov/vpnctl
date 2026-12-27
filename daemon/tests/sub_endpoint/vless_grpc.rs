@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -9,45 +7,29 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use vpnctl_core::{
-    Kernel, KernelId, ProtocolId, Registry, RenderCtx, Server, ServerId, User, UserId,
-};
-use vpnctl_inventory::SqliteInventory;
+use vpnctl_core::{Kernel, ProtocolId, RenderCtx, ServerId, UserId};
 use vpnctl_kernels::SingBox;
-use vpnctl_protocols::{VlessGrpc, VlessReality};
+use vpnctl_protocols::VlessGrpc;
 use vpnctld::router;
 
 use super::tls;
+use crate::fixtures;
 
 const DOMAIN: &str = "fixture.example.com";
 const UUID: &str = "69fcc06e-70c5-4f78-9dec-38d5636b4115";
 const LINK: &str = "vless://69fcc06e-70c5-4f78-9dec-38d5636b4115@fixture.example.com:8445?encryption=none&security=tls&sni=fixture.example.com&type=grpc&serviceName=vpnctl&alpn=h2#alice";
 
 async fn seed(dir: &TempDir) -> (vpnctld::AppState, String) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let inv = crate::inventory::open(dir).await;
+    let mut reg = fixtures::reality_registry();
     reg.register_protocol(Box::new(VlessGrpc::new())).unwrap();
 
-    let server = Server {
-        id: ServerId("srv".into()),
-        address: "10.0.0.1".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![
-            ProtocolId("vless+reality".into()),
-            ProtocolId("vless+grpc".into()),
-        ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let server = fixtures::server(
+        "srv",
+        "10.0.0.1",
+        &["sing-box"],
+        &["vless+reality", "vless+grpc"],
+    );
     inv.add_server(&server).await.unwrap();
     let certificate = tls::pem("CERTIFICATE", tls::TLS_CERTIFICATE_DER);
     let key = tls::pem("PRIVATE KEY", tls::TLS_KEY_DER);
@@ -61,41 +43,17 @@ async fn seed(dir: &TempDir) -> (vpnctld::AppState, String) {
         inv.set_server_secret(&server.id, key, value).await.unwrap();
     }
 
-    let user = User {
-        id: UserId("alice".into()),
-        uuid: UUID.into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
+    let user = fixtures::user("alice", UUID, None);
     inv.add_user(&user).await.unwrap();
     inv.grant(&user.id, &server.id).await.unwrap();
-    let token = inv
-        .get_user(&user.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(&inv, &user.id).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     (state, token)
 }
 
 async fn fetch(state: &vpnctld::AppState, path: &str, ua: &str) -> String {
-    let response = router(state.clone())
-        .oneshot(
-            Request::builder()
-                .uri(path)
-                .header("user-agent", ua)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = fixtures::get_response(router(state.clone()), path, Some(ua)).await;
     assert_eq!(response.status(), StatusCode::OK, "{path}");
     let body = response.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(body.to_vec()).unwrap()

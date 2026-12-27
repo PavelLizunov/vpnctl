@@ -1,19 +1,16 @@
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header::CONTENT_TYPE};
+use axum::http::{StatusCode, header::CONTENT_TYPE};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tempfile::TempDir;
-use tower::ServiceExt;
 
-use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
-use vpnctl_inventory::SqliteInventory;
-use vpnctl_kernels::SingBox;
-use vpnctl_protocols::{TuicV5, VlessReality, WireGuard};
+use vpnctl_core::{ProtocolId, ServerId, User, UserId};
+use vpnctl_protocols::{TuicV5, WireGuard};
 use vpnctld::router;
 
 use super::common::seed;
+use crate::fixtures;
 
 fn empty_singbox_bytes() -> Vec<u8> {
     serde_json::json!({
@@ -66,16 +63,7 @@ async fn confirmed_tcp_outage_hides_routes_and_recovery_restores_exact_response_
             _ => (format!("/api/v1/app/config/{device}"), "v2rayN/7.0"),
         };
         let fetch = || async {
-            let response = router(state.clone())
-                .oneshot(
-                    Request::builder()
-                        .uri(&path)
-                        .header("user-agent", ua)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let response = fixtures::get_response(router(state.clone()), &path, Some(ua)).await;
             assert_eq!(response.status(), StatusCode::OK, "{format}");
             response.into_body().collect().await.unwrap().to_bytes()
         };
@@ -144,15 +132,7 @@ async fn health_returns_stable_runtime_contract() {
     let (state, _) = seed(&dir).await;
     let app = router(state);
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(app, "/api/v1/health", None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers().get(CONTENT_TYPE).unwrap(),
@@ -173,15 +153,7 @@ async fn sub_unknown_token_returns_404() {
     let (state, _) = seed(&dir).await;
     let app = router(state);
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/sub/definitely-not-a-real-token")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(app, "/sub/definitely-not-a-real-token", None).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
@@ -200,16 +172,7 @@ async fn sub_valid_token_returns_full_envelope_with_tags() {
         .unwrap();
     let app = router(state);
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/sub/{token}"))
-                .header("user-agent", "SingBox/1.14.0")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(app, &format!("/sub/{token}"), Some("SingBox/1.14.0")).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let v: Value = serde_json::from_slice(&body).unwrap();
@@ -231,30 +194,16 @@ async fn sub_valid_token_returns_full_envelope_with_tags() {
 #[tokio::test]
 async fn sub_skips_wireguard_protocol_in_sing_box_envelope() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
+    let mut reg = fixtures::reality_registry();
     reg.register_protocol(Box::new(WireGuard::new())).unwrap();
 
-    let server = Server {
-        id: ServerId("mixed".into()),
-        address: "10.0.0.52".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![
-            ProtocolId("vless+reality".into()),
-            ProtocolId("wireguard".into()),
-        ],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let server = fixtures::server(
+        "mixed",
+        "10.0.0.52",
+        &["sing-box"],
+        &["vless+reality", "wireguard"],
+    );
     inv.add_server(&server).await.unwrap();
     inv.set_server_secret(&server.id, "vless.public_key", "PUB_TEST")
         .await
@@ -271,36 +220,17 @@ async fn sub_skips_wireguard_protocol_in_sing_box_envelope() {
     .unwrap();
 
     let user = User {
-        id: UserId("u1".into()),
-        uuid: "uuid-u1".into(),
-        tuic_password: None,
         wireguard_pubkey: Some("qXFvJL5KLmM3Of9hVo5GmJ4n0LB9rWYfV4ZE1XGZJks=".into()),
         wireguard_private: Some("0000000000000000000000000000000000000000000=".into()),
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
+        ..fixtures::user("u1", "uuid-u1", None)
     };
     inv.add_user(&user).await.unwrap();
     inv.grant(&user.id, &server.id).await.unwrap();
-    let token = inv
-        .get_user(&user.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(&inv, &user.id).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     let app = router(state);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/sub/{token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(app, &format!("/sub/{token}"), None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let v: Value = serde_json::from_slice(&body).unwrap();
@@ -326,46 +256,17 @@ async fn sub_skips_wireguard_protocol_in_sing_box_envelope() {
 #[tokio::test]
 async fn sub_token_for_user_with_no_grants_fails_closed_byte_equal() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
-    let mut reg = Registry::new();
-    reg.register_kernel(Box::new(SingBox::new())).unwrap();
-    reg.register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
+    let mut reg = fixtures::reality_registry();
     reg.register_protocol(Box::new(TuicV5::new())).unwrap();
-    let user = User {
-        id: UserId("solo".into()),
-        uuid: "uuid-solo".into(),
-        tuic_password: Some("pw".into()),
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
+    let user = fixtures::user("solo", "uuid-solo", Some("pw"));
     inv.add_user(&user).await.unwrap();
-    let token = inv
-        .get_user(&user.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(&inv, &user.id).await;
 
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
     let app = router(state);
     for query in ["", "?format=sing-box"] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/sub/{token}{query}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = fixtures::get_response(app.clone(), &format!("/sub/{token}{query}"), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), empty_singbox_bytes().as_slice());
@@ -384,16 +285,7 @@ async fn disabled_user_singbox_fails_closed_byte_equal() {
     let app = router(state);
 
     for query in ["", "?format=sing-box"] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/sub/{token}{query}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = fixtures::get_response(app.clone(), &format!("/sub/{token}{query}"), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), empty_singbox_bytes().as_slice());
@@ -406,15 +298,7 @@ async fn public_endpoints_carry_security_response_headers() {
     let (state, _token) = seed(&dir).await;
     let app = router(state);
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(app, "/api/v1/health", None).await;
 
     assert_eq!(
         resp.headers().get("x-content-type-options").unwrap(),
@@ -429,15 +313,7 @@ async fn public_endpoints_carry_security_response_headers() {
     let dir2 = TempDir::new().unwrap();
     let (state2, token2) = seed(&dir2).await;
     let app2 = router(state2);
-    let resp = app2
-        .oneshot(
-            Request::builder()
-                .uri(format!("/sub/{token2}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = fixtures::get_response(app2, &format!("/sub/{token2}"), None).await;
 
     assert_eq!(
         resp.headers().get("x-content-type-options").unwrap(),
@@ -456,16 +332,8 @@ async fn ss2022_mode_preserves_legacy_http_bytes_and_revokes_rendered_users() {
     use vpnctl_core::RenderCtx;
 
     async fn fetch(state: &vpnctld::AppState, path: &str) -> Vec<u8> {
-        let response = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header("user-agent", "v2rayN/6.62")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response =
+            fixtures::get_response(router(state.clone()), path, Some("v2rayN/6.62")).await;
         assert_eq!(response.status(), StatusCode::OK);
         response
             .into_body()
@@ -615,13 +483,7 @@ async fn stock_vmess_subscription_relabels_duplicate_tags_and_honors_visibility(
     user.uuid = "00000000-0000-4000-8000-000000000042".into();
     user.sub_token = None;
     inv.add_user(&user).await.unwrap();
-    let token = inv
-        .get_user(&uid)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(inv, &uid).await;
     let mut server = inv
         .get_server(&ServerId("srv".into()))
         .await
@@ -645,15 +507,12 @@ async fn stock_vmess_subscription_relabels_duplicate_tags_and_honors_visibility(
         let state = state.clone();
         let token = token.clone();
         async move {
-            let response = router(state)
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/sub/{token}?format=sing-box"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let response = fixtures::get_response(
+                router(state),
+                &format!("/sub/{token}?format=sing-box"),
+                None,
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::OK);
             let json: Value =
                 serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())

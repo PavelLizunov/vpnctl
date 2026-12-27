@@ -1,40 +1,27 @@
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tempfile::TempDir;
-use tower::ServiceExt;
-use vpnctl_core::{KernelId, ProtocolId, RenderCtx, Server, ServerId, User, UserId};
-use vpnctl_inventory::SqliteInventory;
+use vpnctl_core::{ProtocolId, RenderCtx, Server, UserId};
 use vpnctld::{AppState, router};
 
 use super::tls;
+use crate::fixtures;
 
 const ALICE_UUID: &str = "11111111-2222-4333-8444-555555555555";
 const BOB_UUID: &str = "22222222-2222-4333-8444-555555555555";
 const BOB_GRANT_UUID: &str = "33333333-2222-4333-8444-555555555555";
 
 async fn subscription(state: &AppState, user: &UserId) -> Value {
-    let token = state
-        .inv
-        .get_user(user)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
-    let response = router(state.clone())
-        .oneshot(
-            Request::builder()
-                .uri(format!("/sub/{token}?format=sing-box"))
-                .header("user-agent", "sing-box/1.14.0")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let token = fixtures::subscription_token(&state.inv, user).await;
+    let response = fixtures::get_response(
+        router(state.clone()),
+        &format!("/sub/{token}?format=sing-box"),
+        Some("sing-box/1.14.0"),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
@@ -84,23 +71,15 @@ fn inbound_uuids(profile: &Value) -> Vec<&str> {
 #[tokio::test]
 async fn explicit_grpc_deny_only_removes_the_matching_users_access_until_cleared() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
     let registry = Arc::new(vpnctl_kernels::build_registry().unwrap());
     let grpc = ProtocolId("vless+grpc".into());
-    let server = Server {
-        id: ServerId("shared".into()),
-        address: "203.0.113.21".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: vec![ProtocolId("vless+reality".into()), grpc.clone()],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let server = fixtures::server(
+        "shared",
+        "203.0.113.21",
+        &["sing-box"],
+        &["vless+reality", &grpc.0],
+    );
     inv.add_server(&server).await.unwrap();
     let certificate = tls::pem("CERTIFICATE", tls::TLS_CERTIFICATE_DER);
     let key = tls::pem("PRIVATE KEY", tls::TLS_KEY_DER);
@@ -120,18 +99,9 @@ async fn explicit_grpc_deny_only_removes_the_matching_users_access_until_cleared
     let alice = UserId("alice".into());
     let bob = UserId("bob".into());
     for (id, uuid) in [(&alice, ALICE_UUID), (&bob, BOB_UUID)] {
-        inv.add_user(&User {
-            id: id.clone(),
-            uuid: uuid.into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
-            disabled: false,
-        })
-        .await
-        .unwrap();
+        inv.add_user(&fixtures::user(&id.0, uuid, None))
+            .await
+            .unwrap();
         inv.grant(id, &server.id).await.unwrap();
     }
     inv.set_grant_client_uuid(&bob, &server.id, BOB_GRANT_UUID)

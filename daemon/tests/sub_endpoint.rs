@@ -6,6 +6,10 @@ mod awg_compatibility;
 mod client_detour;
 #[path = "sub_endpoint/common.rs"]
 mod common;
+#[path = "common/endpoints.rs"]
+mod fixtures;
+#[path = "common/inventory.rs"]
+mod inventory;
 #[path = "sub_endpoint/mihomo.rs"]
 mod mihomo;
 #[path = "sub_endpoint/payloads.rs"]

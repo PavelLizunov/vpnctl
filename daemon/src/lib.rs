@@ -40,6 +40,9 @@ mod singbox_stats;
 pub mod snapshot_cache;
 mod ssh_access;
 pub mod ssh_subprocess;
+#[cfg(test)]
+#[path = "../tests/common/inventory_file.rs"]
+mod test_inventory;
 pub mod ua;
 pub mod wg_stats_poller;
 pub mod wizard;

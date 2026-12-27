@@ -85,9 +85,7 @@ const POLICY_B: &str = "22222222-2222-4222-8222-222222222222";
 #[tokio::test]
 async fn company_journals_sessions_egress_and_legacy_are_isolated() {
     let dir = tempfile::tempdir().unwrap();
-    let db = SqliteInventory::open(&dir.path().join("inventory.db"))
-        .await
-        .unwrap();
+    let db = crate::common::open(&dir).await;
     db.add_user(&user("alice", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
         .await
         .unwrap();
@@ -330,7 +328,7 @@ async fn disabling_and_deleting_bound_users_only_revoke_their_own_sessions() {
     use sqlx::Connection as _;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory.db");
-    let db = SqliteInventory::open(&path).await.unwrap();
+    let db = crate::common::open_path(&path).await;
     db.add_user(&user("alice", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
         .await
         .unwrap();

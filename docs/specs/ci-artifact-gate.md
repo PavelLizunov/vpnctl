@@ -46,12 +46,24 @@ Only a successful main push can authorize deployment.
 
 ## Test database setup
 
-Only the shared inventory and daemon integration fixtures cache an empty
-SQLite image in each test process. Apply the checked-in migrations through
-0089 once. Give each case a new private file and run the normal inventory
-open, including checksum validation, WAL and a fresh identity from migration
-0090. Never replace an existing file. Creation, permissions, migration and
-restore tests keep their direct setup. No image enters the build cache.
+Inventory and daemon integration tests and the daemon's `#[cfg(test)]` fixtures
+can cache an empty SQLite image per test process. Apply the checked-in
+migrations through 0089 once. Reject an image containing the inventory
+identity table. Give each case a private file at its original path and run
+the normal inventory open, including checksum validation, WAL and a fresh
+identity from migration 0090. Create users and keys separately for each case.
+Never replace an existing file. Creation, permissions, migration and restore
+tests keep their direct setup. No image enters the build cache.
+
+## Corp request timeout
+
+Only the workspace test job sets `VPNCTL_TEST_CORP_VIRTUAL_TIME=1`. The stalled
+request test pauses Tokio time on the first body read, after login and
+authorization. It checks the 15-second deadline and resumes the clock before
+querying SQLite. The mandatory Corp browser job runs the same test with real
+time on the same SHA. Both runs require the body read, HTTP 408, security
+headers, a generic Russian error and an unchanged revision. Keep the
+20-second outer timeout in both modes.
 
 ## Verification
 

@@ -18,7 +18,7 @@ mod tests {
     async fn fresh_inventory() -> (TempDir, SqliteInventory, SqlitePool) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("inventory.sqlite");
-        let inventory = SqliteInventory::open(&db_path).await.unwrap();
+        let inventory = crate::common::open_path(&db_path).await;
         let pool = SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
             .await
             .unwrap();

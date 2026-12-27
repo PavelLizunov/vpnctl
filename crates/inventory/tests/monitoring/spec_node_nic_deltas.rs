@@ -19,7 +19,7 @@ impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nic-deltas.sqlite");
-        let inv = SqliteInventory::open(&path).await.unwrap();
+        let inv = crate::common::open_path(&path).await;
         let sid = ServerId("nic-delta-spec-node".to_owned());
         inv.add_server(&Server {
             id: sid.clone(),

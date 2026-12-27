@@ -9,7 +9,7 @@ use vpnctl_inventory::SqliteInventory;
 async fn inventory() -> (TempDir, SqliteInventory, SqlitePool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inv.db");
-    let inv = SqliteInventory::open(&path).await.unwrap();
+    let inv = crate::common::open_path(&path).await;
     let pool = SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();

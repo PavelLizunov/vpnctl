@@ -1,20 +1,17 @@
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tempfile::TempDir;
-use tower::ServiceExt;
 
-use vpnctl_core::{KernelId, ProtocolId, Registry, RenderCtx, Server, ServerId, User, UserId};
-use vpnctl_inventory::{SqliteInventory, bootstrap_server_secrets};
-use vpnctl_kernels::SingBox;
-use vpnctl_protocols::{
-    AmneziaWg2, AmneziaWg3, Hysteria2, TuicV5, VlessReality, VlessWs, VlessXhttp, WireGuard,
-};
+use vpnctl_core::{ProtocolId, RenderCtx, ServerId, User, UserId};
+use vpnctl_inventory::bootstrap_server_secrets;
+use vpnctl_protocols::{AmneziaWg2, AmneziaWg3, Hysteria2, TuicV5, VlessWs, VlessXhttp, WireGuard};
 use vpnctld::{AppState, router};
+
+use crate::fixtures;
 
 const SERVER_ID: &str = "awg-compat";
 const LEGACY_PROTOCOLS: [&str; 6] = [
@@ -27,14 +24,8 @@ const LEGACY_PROTOCOLS: [&str; 6] = [
 ];
 
 async fn seed(dir: &TempDir) -> (AppState, String, String) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
-    let mut registry = Registry::new();
-    registry.register_kernel(Box::new(SingBox::new())).unwrap();
-    registry
-        .register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let inv = crate::inventory::open(dir).await;
+    let mut registry = fixtures::reality_registry();
     registry
         .register_protocol(Box::new(VlessXhttp::new()))
         .unwrap();
@@ -55,21 +46,7 @@ async fn seed(dir: &TempDir) -> (AppState, String, String) {
         .register_protocol(Box::new(AmneziaWg3::new()))
         .unwrap();
 
-    let mut server = Server {
-        id: ServerId(SERVER_ID.into()),
-        address: "203.0.113.7".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("sing-box".into())],
-        enabled_protocols: LEGACY_PROTOCOLS
-            .iter()
-            .map(|id| ProtocolId((*id).into()))
-            .collect(),
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
+    let mut server = fixtures::server(SERVER_ID, "203.0.113.7", &["sing-box"], &LEGACY_PROTOCOLS);
     inv.add_server(&server).await.unwrap();
     inv.set_server_secret(&server.id, "vlessws.domain", "ws.example.com")
         .await
@@ -102,13 +79,7 @@ async fn seed(dir: &TempDir) -> (AppState, String, String) {
         .await
         .unwrap();
     inv.grant(&user.id, &server.id).await.unwrap();
-    let token = inv
-        .get_user(&user.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(&inv, &user.id).await;
 
     server.enabled_protocols.extend([
         ProtocolId("amneziawg2".into()),
@@ -143,14 +114,7 @@ async fn seed(dir: &TempDir) -> (AppState, String, String) {
 }
 
 async fn body(state: &AppState, uri: &str, ua: Option<&str>, content_type: &str) -> Vec<u8> {
-    let mut request = Request::builder().uri(uri);
-    if let Some(ua) = ua {
-        request = request.header(header::USER_AGENT, ua);
-    }
-    let response = router(state.clone())
-        .oneshot(request.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = fixtures::get_response(router(state.clone()), uri, ua).await;
     let endpoint = if uri.starts_with("/api/v1/app/config/") {
         "app-config"
     } else {
