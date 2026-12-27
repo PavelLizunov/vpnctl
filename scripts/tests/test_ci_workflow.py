@@ -767,7 +767,7 @@ class CiWorkflowContractTest(unittest.TestCase):
                     block,
                 )
                 self.assertNotIn("continue-on-error: true", block)
-                if job_id == "controller-ha-recovery":
+                if job_id in ("controller-ha-recovery", "controller-ha-replication"):
                     self.assertIn("steps: *ha-steps", block)
                     block = _extract_job_block(text, "controller-ha")
                     self.assertIn("steps: &ha-steps", block)
@@ -783,12 +783,16 @@ class CiWorkflowContractTest(unittest.TestCase):
         suite = loader.discover(str(ROOT / "scripts/ha"), "test_isolated_cluster.py")
         self.assertFalse(loader.errors)
         ids = [case.id() for case in shard._cases(suite)]
-        parts = [[case.id() for case in shard._shard(suite, i)] for i in (0, 1)]
-        self.assertTrue(all(parts))
-        self.assertCountEqual(ids, parts[0] + parts[1])
+        jobs = ("controller-ha", "controller-ha-recovery", "controller-ha-replication")
         text = (ROOT / ".github/workflows/ci.yml").read_text()
-        for index, job in enumerate(("controller-ha", "controller-ha-recovery")):
+        seen = []
+        for index, job in enumerate(jobs):
+            self.assertIn(job, gate.REQUIRED_JOBS)
             self.assertIn(f"HA_SHARD: '{index}'", _extract_job_block(text, job))
+            part = [case.id() for case in shard._shard(suite, index)]
+            self.assertTrue(part)
+            seen.extend(part)
+        self.assertCountEqual(ids, seen)
 
     def test_ci_yml_mutants_and_justfile_pass_diff_file_without_masking_errors(self):
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

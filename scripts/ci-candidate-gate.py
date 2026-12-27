@@ -21,6 +21,7 @@ REQUIRED_CHECKS = frozenset({
     "cargo deny",
     "Controller HA fault tests",
     "Controller HA recovery fault tests",
+    "Controller HA replication fault tests",
     "Corp portal browser verification",
     "gitleaks",
     "e2e (testcontainers — Docker required)",
@@ -126,6 +127,7 @@ def _require_delivery(repo: str, sha: str, run_id: int, attempt: int) -> None:
         return run
 
     run = check_run()
+    short_polls = 12
     while True:
         jobs = api_items(f"{path}/jobs?filter=all&per_page=100", "jobs")
         latest = _latest_jobs(run, jobs, REQUIRED_CHECKS)
@@ -149,8 +151,14 @@ def _require_delivery(repo: str, sha: str, run_id: int, attempt: int) -> None:
             check_run()
             print(f"Verified CI gates for run {run_id} attempt {attempt} on {sha}")
             return
-        # Bounded by the workflow step timeout. Never export a staging artifact.
-        time.sleep(15)
+        # The aggregate normally takes a few seconds. Limit extra API calls
+        # if GitHub queues it for longer, without changing the upload gate.
+        if short_polls and all(latest.get(name, {}).get("conclusion") == "success"
+                               for name in required - {"just ci"}):
+            short_polls -= 1
+            time.sleep(5)
+        else:
+            time.sleep(15)
 
 
 def require_ci(repo: str, sha: str, pr: str, ref: str) -> None:

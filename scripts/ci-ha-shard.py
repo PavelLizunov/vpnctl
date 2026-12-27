@@ -17,9 +17,15 @@ def _cases(suite):
 def _shard(suite, index):
     # Discover before splitting so new tests run without a second allowlist.
     tests = sorted(_cases(suite), key=lambda case: case.id())
-    if index not in (0, 1) or len(tests) < 2:
-        raise ValueError("expected two nonempty HA shards")
-    return unittest.TestSuite(tests[index::2])
+    count = 3
+    if not 0 <= index < count or len(tests) < count:
+        raise ValueError("expected three nonempty HA shards")
+    # Contiguous groups keep the slow manager, quorum and stalled replication
+    # scenarios on different machines. Round both boundaries down to partition
+    # every suite, even when the number of tests is not divisible by three.
+    start = len(tests) * index // count
+    end = len(tests) * (index + 1) // count
+    return unittest.TestSuite(tests[start:end])
 
 
 if __name__ == "__main__":

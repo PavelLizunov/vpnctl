@@ -13,6 +13,11 @@ Only a successful main push can authorize deployment.
   missing, skipped, cancelled, failed or differently stamped checks. Mutation
   and layout smoke tests remain advisory. Keep the complete workspace test
   command, the separate trusted catalog test and all real cluster faults.
+- Run the backup, Mobile and script regression suites in the blocking
+  `cargo check` job alongside workspace testing. Split the discovered real
+  cluster tests across three isolated runners. Each group must be nonempty,
+  every case must run exactly once, and all three results must pass both
+  the aggregate and delivery gates. Keep the original fault timeouts.
 - The managed job tests the pinned distribution, source build and Go module.
   In parallel, `static-musl` builds the daemon, CLI and stats helper, fetches
   the pinned distribution, checks AVX-less startup and loopback health,
