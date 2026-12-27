@@ -120,20 +120,7 @@ async fn background_pollers_spawn_cancellable_tasks() {
 #[tokio::test]
 async fn admin_alerts_empty_state_renders_with_copy_contract() {
     let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/alerts")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "expected 200 alerts page");
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(state(&dir).await), "/admin/alerts").await;
 
     assert!(
         html.contains("no unacked alerts"),
@@ -179,20 +166,7 @@ async fn admin_alerts_renders_unreachable_kind_row() {
     .await
     .unwrap();
 
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/alerts")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/alerts").await;
     assert!(
         html.contains("server.unreachable"),
         "feed must render the kind: {html:?}"
@@ -281,19 +255,7 @@ async fn dispatch_alerts_banned_self_writes_row_with_payload() {
     assert_eq!(alerts[0].kind, "server.fail2ban.banned_self");
     assert_eq!(alerts[0].severity, "critical");
 
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/alerts")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/alerts").await;
     assert!(
         html.contains("server.fail2ban.banned_self"),
         "feed must render the kind"
@@ -525,20 +487,7 @@ async fn admin_alerts_renders_banned_self_kind_row() {
     .await
     .unwrap();
 
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/alerts")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/alerts").await;
     assert!(
         html.contains("server.fail2ban.banned_self"),
         "feed must render the kind"
@@ -1374,20 +1323,7 @@ async fn alerts_page_renders_ack_all_button_when_unacked_total_nonzero() {
             .await
             .unwrap();
     }
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/alerts")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/alerts").await;
     assert!(
         html.contains(r#"action="/admin/alerts/ack-all""#),
         "page must include a form POSTing to /admin/alerts/ack-all"
@@ -1414,19 +1350,7 @@ async fn alerts_page_ack_all_uses_data_confirm_not_inline_js() {
         .insert_alert("test.x", None, "warning", "x", None)
         .await
         .unwrap();
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/alerts")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/alerts").await;
     assert!(
         html.contains(r#"data-confirm="Ack all unacked alerts?"#),
         "ack-all form must carry the confirm message in data-confirm"
@@ -1441,20 +1365,7 @@ async fn alerts_page_ack_all_uses_data_confirm_not_inline_js() {
 async fn alerts_page_omits_ack_all_button_when_no_unacked() {
     let dir = TempDir::new().unwrap();
     let st = state(&dir).await;
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/alerts")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/alerts").await;
     assert!(
         !html.contains(r#"action="/admin/alerts/ack-all""#),
         "ack-all form must NOT render when unacked_total = 0"

@@ -6,7 +6,7 @@
 
 - **Workspace Crates:** 11
 - **Tracked Rust Files:** 702 (411 prod / 291 test)
-- **Total Rust LOC:** 300,936 (144,426 prod / 156,510 test)
+- **Total Rust LOC:** 300,672 (144,426 prod / 156,246 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
@@ -25,14 +25,14 @@
 | `vpnctl-kernels` | `crates/kernels` | 0.10.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.10.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.10.0 | lib, 4 tests | 3,635 (6) | 1,207 (6) | **4,842** |
-| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,167 (244) | 93,806 (142) | **193,973** |
-| **Total** | | | | **144,426 (411)** | **156,510 (291)** | **300,936** |
+| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,167 (244) | 93,542 (142) | **193,709** |
+| **Total** | | | | **144,426 (411)** | **156,246 (291)** | **300,672** |
 
 ## Largest Rust Modules (Top 25)
 
 | File | LOC | Crate | Role |
 |---|---|---|---|
-| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,710 | `daemon` | Test |
+| `daemon/tests/admin_smoke/settings_integrations.rs` | 4,604 | `daemon` | Test |
 | `daemon/src/handlers/p100_spec_tests.rs` | 4,029 | `daemon` | Test |
 | `daemon/src/serverscamp/tests.rs` | 2,611 | `daemon` | Test |
 | `daemon/tests/admin_smoke/servers.rs` | 2,576 | `daemon` | Test |
@@ -53,10 +53,10 @@
 | `daemon/tests/sub_endpoint/mihomo.rs` | 1,758 | `daemon` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
 | `daemon/src/handlers/p100_telegram.rs` | 1,670 | `daemon` | Prod |
-| `daemon/tests/admin_smoke/alerts_health.rs` | 1,662 | `daemon` | Test |
 | `daemon/tests/admin_smoke/user_detail/traffic_activity.rs` | 1,613 | `daemon` | Test |
 | `daemon/tests/admin_smoke/server_detail/setup_config.rs` | 1,597 | `daemon` | Test |
 | `daemon/src/handlers/vpnrouter_assistant_spec_tests.rs` | 1,581 | `daemon` | Test |
+| `daemon/tests/admin_smoke/alerts_health.rs` | 1,573 | `daemon` | Test |
 
 ## Database Migrations (90)
 
