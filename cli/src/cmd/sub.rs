@@ -290,6 +290,17 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].protocol, "vless+reality");
         assert!(links[0].link.starts_with("vless://"));
+
+        for protocol in ["amneziawg2", "amneziawg3"] {
+            inv.add_server_protocol(&sid, &ProtocolId(protocol.into()))
+                .await
+                .unwrap();
+        }
+        let mixed = collect_links(&inv, &registry, &user, false).await.unwrap();
+        assert_eq!(
+            serde_json::to_vec(&mixed).unwrap(),
+            serde_json::to_vec(&links).unwrap()
+        );
     }
 
     #[tokio::test]

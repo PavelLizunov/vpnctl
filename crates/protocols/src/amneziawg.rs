@@ -81,8 +81,8 @@ macro_rules! impl_protocol {
             }
 
             fn share_link(&self, _ctx: &RenderCtx<'_>, _user: &User) -> Result<String> {
-                Err(render_error(
-                    "share links are unsupported; use the ready-to-import AmneziaWG .conf download with a client supporting the specified version",
+                Err(CoreError::ShareLinkUnavailable(
+                    "use the ready-to-import AmneziaWG .conf download with a client supporting the specified version".into(),
                 ))
             }
         }
