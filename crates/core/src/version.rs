@@ -6,11 +6,21 @@
 //! traceable to the exact commit it came from.
 //!
 //! No build script and no runtime `git`: the SemVer is `CARGO_PKG_VERSION`
-//! and the SHA is read at compile time from `VPNCTL_BUILD_SHA`, which the
-//! deployment script exports before `cargo build` (see `scripts/deploy.sh`).
-//! Builds that don't export it (release tarball, ad-hoc `cargo build`)
-//! fall back to `+unknown` — provenance is best-effort, never a build
-//! blocker.
+//! and each executable embeds `VPNCTL_BUILD_SHA` at compile time. Keeping
+//! the commit out of the library lets Cargo reuse unchanged dependencies.
+//! Missing or malformed stamps fall back to `+unknown`.
+
+use std::sync::OnceLock;
+
+static VERSION: OnceLock<String> = OnceLock::new();
+
+/// Register the executable's compile-time stamp before parsing any arguments.
+/// A second registration or an earlier read leaves the first value intact.
+pub fn init_build_version(sha: Option<&'static str>) -> Result<(), &'static str> {
+    VERSION
+        .set(with_provenance(env!("CARGO_PKG_VERSION"), sha))
+        .map_err(|_| "build version already initialized")
+}
 
 /// The full provenance string for the running binary:
 /// `<semver>+<short-sha>`, or `<semver>+unknown` when no SHA was supplied
@@ -22,10 +32,8 @@
 /// no per-call allocation.
 #[must_use]
 pub fn build_version() -> &'static str {
-    use std::sync::OnceLock;
-    static VERSION: OnceLock<String> = OnceLock::new();
     VERSION
-        .get_or_init(|| with_provenance(env!("CARGO_PKG_VERSION"), option_env!("VPNCTL_BUILD_SHA")))
+        .get_or_init(|| with_provenance(env!("CARGO_PKG_VERSION"), None))
         .as_str()
 }
 

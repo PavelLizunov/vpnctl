@@ -220,6 +220,11 @@ fn resolve_update_target(
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if let Err(message) = vpnctl_core::version::init_build_version(option_env!("VPNCTL_BUILD_SHA"))
+    {
+        eprintln!("vpnctl: {message}");
+        return std::process::ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
 
     let res: anyhow::Result<()> = match cli.cmd {

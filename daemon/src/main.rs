@@ -40,6 +40,8 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    vpnctl_core::version::init_build_version(option_env!("VPNCTL_BUILD_SHA"))
+        .map_err(anyhow::Error::msg)?;
     let cli = Cli::parse();
     if cli.ha_artifact {
         use std::io::Write;
