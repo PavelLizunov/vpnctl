@@ -280,7 +280,9 @@ can discover it. GitHub Actions
 retains these artifacts for seven days. If they have expired, rebuild both
 sets at the same SHA on the HomeLab worker using the `static-musl` and
 `managed-node-artifacts` jobs in [CI](../../.github/workflows/ci.yml) as the
-build recipe. Before installation, verify both `source-sha.txt` files against
+build recipe. Run the [managed probes](corp-policy-managed-verification.md)
+from `e2e` against the checksum-verified distribution. Before installation,
+verify both `source-sha.txt` files against
 the intended commit and run `sha256sum -c SHA256SUMS` in each artifact directory.
 
 On the production host, use the four-argument form of `scripts/deploy.sh`

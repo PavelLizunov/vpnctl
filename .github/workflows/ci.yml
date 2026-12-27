@@ -50,6 +50,23 @@ jobs:
           status=$?
           echo "cargo check --workspace --all-targets exit_code=$status"
           exit "$status"
+      # Run non-Rust suites alongside the full workspace tests.
+      - name: backup script regression tests
+        run: |
+          if ! command -v zstd >/dev/null || ! command -v sqlite3 >/dev/null; then
+            ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+            [[ -s "$ubuntu_sources" ]] || ubuntu_sources=/etc/apt/sources.list
+            apt_opts=(-o Dir::Etc::sourcelist="$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${apt_opts[@]}" update
+            sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends zstd sqlite3
+          fi
+          bash -n scripts/vpnctl-backup.sh
+          bash -n scripts/tests/test_vpnctl_backup.sh
+          bash scripts/tests/test_vpnctl_backup.sh
+      - name: Mobile exit policy and failover tests
+        run: scripts/mobile/test
+      - name: script and docs regression tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   fmt:
     name: cargo fmt --check
@@ -102,6 +119,9 @@ jobs:
 
   test:
     name: cargo test
+    env:
+      # Keep debug assertions and overflow checks, omit test DWARF.
+      CARGO_PROFILE_TEST_DEBUG: '0'
     runs-on: ubuntu-latest
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
@@ -117,16 +137,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: backup script regression tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd sqlite3
-          bash -n scripts/vpnctl-backup.sh scripts/tests/test_vpnctl_backup.sh
-          bash scripts/tests/test_vpnctl_backup.sh
-      - name: Mobile exit policy and failover tests
-        run: scripts/mobile/test
-      - name: script and docs regression tests
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - run: |
           set +e
           cargo test --workspace --all-targets
@@ -140,7 +150,8 @@ jobs:
         run: |
           sudo install -d -o root -g root -m 0755 /run/vpnctl-ci
           sudo install -o root -g root -m 0644 daemon/tests/fixtures/vpnrouter-source-catalog.json "$VPNCTL_TEST_TRUSTED_SOURCE_CATALOG"
-          cargo test -p vpnctld --test spec_vpnrouter_source_diagnosis -- --ignored
+          # Keep the workspace feature set so Cargo reuses the test executable.
+          cargo test --workspace --test spec_vpnrouter_source_diagnosis -- --ignored
 
   corp-portal-ui:
     name: Corp portal browser verification
@@ -225,7 +236,7 @@ jobs:
   just-ci:
     name: just ci
     runs-on: ubuntu-latest
-    needs: [check, fmt, clippy, test, deny, controller-ha, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
+    needs: [check, fmt, clippy, test, deny, controller-ha, controller-ha-recovery, controller-ha-replication, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
     if: ${{ always() }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -239,11 +250,22 @@ jobs:
 
   static-musl:
     name: static musl release
-    # No intermediary upload. Both deliveries stay on this runner until all
-    # blocking jobs and both packages' own checks have succeeded.
-    needs: just-ci
+    # Compile alongside tests. The last pre-upload step checks this run's
+    # exact aggregate. Both packages stay private to the runner until then.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      daemon: ${{ steps.daemon.outputs.artifact-id }}
+      node: ${{ steps.node.outputs.artifact-id }}
+    env:
+      RUSTFLAGS: '-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-bmi1,-bmi2'
+      CFLAGS: '-march=x86-64 -mtune=generic'
+      CFLAGS_x86_64_unknown_linux_musl: '-march=x86-64 -mtune=generic'
+      AWS_LC_SYS_CFLAGS_x86_64_unknown_linux_musl: '-march=x86-64 -mtune=generic'
+      GOTOOLCHAIN: local
     runs-on: ubuntu-24.04 # Use Ubuntu's baseline amd64 musl packages.
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -273,9 +295,11 @@ jobs:
       - name: canonical release build
         env:
           VPNCTL_BUILD_SHA: ${{ env.VPNCTL_CI_SOURCE_SHA }}
-          CFLAGS: -march=x86-64
         run: just build-release
-      - name: verify static linkage and startup on a CPU without AVX
+      - name: verify static linkage, AVX-less startup and loopback health
+        env:
+          BUILD_TARGET: x86_64-unknown-linux-musl
+          VPNCTL_BUILD_SHA: ${{ env.VPNCTL_CI_SOURCE_SHA }}
         run: |
           for binary in vpnctld vpnctl; do
             artifact="target/x86_64-unknown-linux-musl/release/$binary"
@@ -285,16 +309,18 @@ jobs:
               echo "$binary unexpectedly requires a dynamic interpreter" >&2
               exit 1
             fi
-            qemu-x86_64 -cpu Nehalem "$artifact" --version
           done
+          python3 -I scripts/ci-verify-binaries.py
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.26.x'
           cache: false
-      # The managed-runtime tests ran on another runner. Reacquire the same
+      # The managed-runtime tests run on another runner. Reacquire the same
       # checksum-pinned release instead of uploading an unverified staging ZIP.
       - name: build static stats helper
-        run: tools/singbox-stats-helper/build.sh "$RUNNER_TEMP/singbox-stats-helper"
+        run: |
+          tools/singbox-stats-helper/build.sh "$RUNNER_TEMP/singbox-stats-helper"
+          (cd tools/singbox-stats-helper && go mod verify)
       - name: acquire pinned managed sing-box
         env:
           OUT: ${{ runner.temp }}/sing-box
@@ -329,18 +355,43 @@ jobs:
           cd "$delivery"
           sha256sum sing-box singbox-stats-helper source-sha.txt > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: require the checked aggregate of this run before either upload
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci-candidate-gate.py --delivery
+      - id: daemon
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vpnctl-daemon-${{ env.VPNCTL_CI_SOURCE_SHA }}
           path: ${{ runner.temp }}/vpnctl-daemon-delivery
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          overwrite: true
+          compression-level: 1
+      - id: node
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vpnctl-node-${{ env.VPNCTL_CI_SOURCE_SHA }}
           path: ${{ runner.temp }}/vpnctl-node-delivery
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
+          compression-level: 1
+
+  candidate:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.gitleaks.outputs.skip_candidate != 'true'
+    needs: [just-ci, static-musl, gitleaks]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/build-candidate.yml
+    with:
+      daemon: ${{ needs.static-musl.outputs.daemon }}
+      node: ${{ needs.static-musl.outputs.node }}
 
   managed-node-artifacts:
     name: managed sing-box accounting artifacts
@@ -365,32 +416,18 @@ jobs:
         run: |
           go test -mod=readonly ./...
           go mod verify
-      - name: acquire pinned managed sing-box
-        env:
-          OUT: /tmp/sing-box
-          FORCE_BUILD: '0'
-        run: tools/singbox-attr-patch/build.sh
       - name: verify pinned managed source build
         env:
           OUT: /tmp/sing-box-from-source
           FORCE_BUILD: '1'
         run: tools/singbox-attr-patch/build.sh
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: corp-managed-runtime
-      - name: verify Corp probes with the managed runtime
-        env:
-          VPNCTL_CORP_TEST_SING_BOX: /tmp/sing-box
-        run: cargo test -p vpnctld --test spec_corp_probe_runtime managed_ -- --ignored
 
   gitleaks:
     name: gitleaks
     runs-on: ubuntu-latest
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
+      skip_candidate: ${{ steps.paths.outputs.skip_candidate }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -400,6 +437,20 @@ jobs:
       - name: record checked source SHA
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha
+      # Reuse the full history here for the former candidate path filter.
+      # A missing output or an ambiguous diff must still build the archive.
+      - name: Check candidate inputs
+        id: paths
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet --no-renames "$BASE_SHA...$VPNCTL_CI_SOURCE_SHA" -- \
+              daemon cli crates Cargo.toml Cargo.lock rust-toolchain.toml justfile \
+              tools/singbox-attr-patch tools/singbox-stats-helper scripts/deploy.sh \
+              'scripts/ci-*.py' .github/workflows; then
+            echo "skip_candidate=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: scan the event commits, including merge resolutions
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -450,6 +501,18 @@ jobs:
         run: cargo test -p vpnctld --test subprocess_ssh_e2e -- --ignored --nocapture
       - name: spec_password_auth (independent test-writer-agent suite)
         run: cargo test -p vpnctl-ssh --test spec_password_auth -- --ignored --nocapture
+      # Reuse the vpnctld dependencies compiled for subprocess_ssh_e2e.
+      - name: acquire pinned managed sing-box
+        timeout-minutes: 30
+        env:
+          OUT: ${{ runner.temp }}/sing-box
+          FORCE_BUILD: '0'
+        run: tools/singbox-attr-patch/build.sh
+      - name: verify Corp probes with the managed runtime
+        timeout-minutes: 30
+        env:
+          VPNCTL_CORP_TEST_SING_BOX: ${{ runner.temp }}/sing-box
+        run: cargo test -p vpnctld --test spec_corp_probe_runtime managed_ -- --ignored
 
   mutants:
     name: cargo-mutants (protocols, soft-fail)
@@ -504,7 +567,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
-    steps:
+    env:
+      HA_SHARD: '0'
+    steps: &ha-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
@@ -513,6 +578,7 @@ jobs:
         id: record-sha
         run: python3 scripts/ci-just-ci-gate.py --record-sha
       - name: Isolated adapter contracts
+        if: env.HA_SHARD == '1'
         run: python3 -m unittest discover -s scripts/ha -p 'test_*.py'
       - name: Fetch pinned official Consul fixture
         run: |
@@ -523,6 +589,27 @@ jobs:
       - name: Real three-voter and cgroup faults
         run: |
           sudo env VPNCTL_HA_CONSUL_BINARY=/tmp/ha-consul/consul VPNCTL_HA_SYSTEMD_TESTS=1 \
-            python3 -m unittest discover -s scripts/ha -p test_isolated_cluster.py -v
+            python3 scripts/ci-ha-shard.py "$HA_SHARD"
+      - name: Real worker sleep fence
+        if: env.HA_SHARD == '0'
+        run: |
           sudo env VPNCTL_HA_SYSTEMD_TESTS=1 \
             python3 -m unittest discover -s scripts/ha -p test_worker_sleep.py -v
+
+  controller-ha-recovery:
+    name: Controller HA recovery fault tests
+    runs-on: ubuntu-latest
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
+    env:
+      HA_SHARD: '1'
+    steps: *ha-steps
+
+  controller-ha-replication:
+    name: Controller HA replication fault tests
+    runs-on: ubuntu-latest
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
+    env:
+      HA_SHARD: '2'
+    steps: *ha-steps

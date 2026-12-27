@@ -59,3 +59,8 @@ needless_pass_by_value = "warn"
 # Run the real password checks at release speed in tests only.
 [profile.test.package."argon2@0.5.3"]
 opt-level = 3
+
+# Every fresh file-backed inventory replays the real SQLite migrations.
+# Optimize the bundled engine in tests without changing SQL or durability.
+[profile.test.package.libsqlite3-sys]
+opt-level = 2

@@ -28,6 +28,8 @@ REQUIRED_JOBS: tuple[str, ...] = (
     "test",
     "deny",
     "controller-ha",
+    "controller-ha-recovery",
+    "controller-ha-replication",
     "corp-portal-ui",
     "gitleaks",
     "e2e",

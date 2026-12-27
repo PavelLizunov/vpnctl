@@ -11,7 +11,7 @@ This adds tests and CI wiring, not a new production API or target override.
 ## Independent test contract
 
 Extend the independent runtime spec tests with ignored tests explicitly required
-by the managed-artifact CI job. The test-only environment variable
+by the blocking `e2e` job. The test-only environment variable
 `VPNCTL_CORP_TEST_SING_BOX` names the already acquired checksum-verified binary;
 missing/invalid value fails these tests. Ordinary synthetic tests do not acquire
 or require that artifact. All setup data/CA/private keys stay in private TempDir.
@@ -48,8 +48,10 @@ Their deployed endpoint compatibility remains an explicit delivery gate.
 
 ## Verification
 
-The existing managed-artifact CI job acquires `/tmp/sing-box` with checksum
-verification, installs the already supported Rust toolchain/cache, and runs the
-explicit ignored managed tests. Failure blocks the gate. Local work permits
+After the SSH suites, the `e2e` job acquires the pinned distribution in
+`RUNNER_TEMP`, verifies its checksum and runs both ignored managed tests
+with the same Rust toolchain and target directory. The independent
+`managed-node-artifacts` job still builds the pinned source and verifies the
+Go module. Either failure blocks both deliveries. Local work permits
 format/syntax/map/whitespace/secret checks only. Independent diff-only review and
 all canonical exact-SHA backend checks remain mandatory. No local test/build runs.
