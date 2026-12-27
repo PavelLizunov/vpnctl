@@ -182,11 +182,12 @@ jobs:
       - name: report compiler cache and test linker
         run: |
           sccache --show-stats
-          for test_bin in target/debug/deps/spec_corp_policy_http-*; do
-            [[ -f $test_bin && -x $test_bin ]] || continue
-            readelf -p .comment "$test_bin" | grep -i mold || echo "Linker marker unavailable"
-            break
-          done
+          mapfile -d '' -t tests < <(find target/debug -type f -executable -name 'spec_corp_policy_http-*' -print0)
+          if (( ${#tests[@]} == 1 )); then
+            readelf -p .comment "${tests[0]}" | grep -i mold || echo "::warning::Test linker marker unavailable"
+          else
+            echo "::warning::Expected one Corp test executable, found ${#tests[@]}"
+          fi
 
   corp-portal-ui:
     name: Corp portal browser verification
