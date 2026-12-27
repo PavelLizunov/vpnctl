@@ -18,6 +18,7 @@ REQUIRED_CHECKS = frozenset({
     "cargo fmt --check",
     "cargo clippy -D warnings",
     "cargo test",
+    "cargo test (inventory)",
     "cargo test (daemon)",
     "cargo test (other)",
     "cargo deny",

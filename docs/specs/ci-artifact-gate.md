@@ -56,8 +56,10 @@ Only a successful main push can authorize deployment.
 - Record each program by its full Cargo filename including the build hash
   (the daemon library and binary share a name). Report execution only after
   success. The first host compares discovery with Cargo's JSON test artifacts.
-  The aggregate requires identical inventories, three nonempty groups and
-  exactly one execution per program. The separate trusted catalog test runs
+  Both the branch-required `cargo test` and the `just ci` aggregate check
+  identical inventories, three nonempty groups and exactly one execution
+  per program. They run independently and both must pass before delivery.
+  The separate trusted catalog test runs
   once on the first host without the runner. Local Cargo commands are unchanged.
 - Workspace, SSH and Corp tests share the workspace feature set, dependencies
   and test profile. Omit debug symbols while preserving assertions and overflow

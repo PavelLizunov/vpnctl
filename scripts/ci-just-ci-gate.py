@@ -4,6 +4,8 @@
 Modes:
   --record-sha  Verify `git rev-parse HEAD` matches `VPNCTL_CI_SOURCE_SHA` and
                 append `sha=<head>` to `GITHUB_OUTPUT`.
+  --rust-only   Apply the same checks to just the three Rust test groups
+                for the required "cargo test" branch check.
   (default)     Parse `NEEDS_JSON` (`toJSON(needs)`), verify the local checkout
                 and every required upstream job succeeded on the exact
                 `VPNCTL_CI_SOURCE_SHA`, rejecting skipped/cancelled/failed jobs,
@@ -19,7 +21,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 RUST_JOBS = ("test", "test-daemon", "test-other")
 
@@ -115,6 +117,7 @@ def evaluate_gate(
     expected_sha: str,
     head_sha: str,
     needs_payload: Any,
+    rust_only: bool = False,
 ) -> tuple[bool, list[str], list[str]]:
     errors: list[str] = []
     report: list[str] = []
@@ -132,8 +135,9 @@ def evaluate_gate(
         errors.append("NEEDS_JSON must decode to a JSON object")
         return False, report, errors
 
-    ordered_jobs = list(REQUIRED_JOBS) + sorted(
-        k for k in needs_payload if k not in REQUIRED_JOBS
+    required_jobs = RUST_JOBS if rust_only else REQUIRED_JOBS
+    ordered_jobs = list(required_jobs) + sorted(
+        k for k in needs_payload if k not in required_jobs
     )
 
     for job_id in ordered_jobs:
@@ -181,7 +185,9 @@ def evaluate_gate(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rust-only", action="store_true", help="Verify all Rust test groups.")
+    mode.add_argument(
         "--record-sha",
         action="store_true",
         help="Verify checkout HEAD against VPNCTL_CI_SOURCE_SHA and write GITHUB_OUTPUT.",
@@ -207,13 +213,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="JSON payload from `${{ toJSON(needs) }}`.",
     )
     args = parser.parse_args(argv)
+    label = "cargo test" if args.rust_only else "just ci"
 
     try:
         head_sha = args.head_sha if args.head_sha is not None else git_head_sha()
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         if not args.record_sha:
-            print("just ci exit_code=1")
+            print(f"{label} exit_code=1")
         return 1
 
     if args.record_sha:
@@ -233,13 +240,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         needs_payload = json.loads(args.needs_json)
     except json.JSONDecodeError as exc:
         print(f"error: invalid NEEDS_JSON: {exc}", file=sys.stderr)
-        print("just ci exit_code=1")
+        print(f"{label} exit_code=1")
         return 1
 
     ok, report, errors = evaluate_gate(
         expected_sha=args.expected_sha.strip(),
         head_sha=head_sha.strip(),
         needs_payload=needs_payload,
+        rust_only=args.rust_only,
     )
     print(f"candidate_sha={args.expected_sha.strip()}")
     for line in report:
@@ -247,10 +255,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
-        print("just ci exit_code=1")
+        print(f"{label} exit_code=1")
         return 1
 
-    print("just ci exit_code=0")
+    print(f"{label} exit_code=0")
     return 0
 
 

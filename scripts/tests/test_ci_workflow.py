@@ -102,6 +102,25 @@ class JustCiGateTest(unittest.TestCase):
         for job_id in gate.REQUIRED_JOBS:
             self.assertIn(f"[OK]   {job_id}:", out.getvalue())
 
+    def test_required_cargo_test_check_rejects_a_missing_or_failed_group(self):
+        needs = {k: v for k, v in _all_green_needs().items() if k in gate.RUST_JOBS}
+        for bad in (None, "missing", "failure", "skipped", "foreign", "incomplete"):
+            with self.subTest(bad=bad), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                payload = json.loads(json.dumps(needs))
+                if bad == "missing":
+                    del payload["test-daemon"]
+                elif bad == "foreign":
+                    payload["test-daemon"]["outputs"]["checked_sha"] = SHA_B
+                elif bad == "incomplete":
+                    del payload["test-daemon"]["outputs"]["rust_targets"]
+                elif bad:
+                    payload["test-daemon"]["result"] = bad
+                code = gate.main([
+                    "--rust-only", "--expected-sha", SHA_A, "--head-sha", SHA_A,
+                    "--needs-json", json.dumps(payload),
+                ])
+                self.assertEqual(code, 0 if bad is None else 1)
+
     def test_incomplete_or_duplicate_rust_execution_blocks_delivery(self):
         original = _all_green_needs()["test-other"]["outputs"]["rust_targets"]
         for report, reason in (
@@ -724,7 +743,7 @@ class CiWorkflowContractTest(unittest.TestCase):
     def test_delivery_and_candidate_depend_on_all_blocking_checks(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         workflow = (ROOT / ".github" / "workflows" / "build-candidate.yml").read_text()
-        hard = set(gate.REQUIRED_JOBS) | {"just-ci", "static-musl"}
+        hard = set(gate.REQUIRED_JOBS) | {"rust-suite", "just-ci", "static-musl"}
         job_ids = set(re.findall(r"^  ([\w-]+):$", ci.split("\njobs:\n", 1)[1], re.MULTILINE))
         self.assertEqual(job_ids - {"mutants", "layout-check-smoke", "candidate"}, hard)
         self.assertEqual({
@@ -793,6 +812,14 @@ class CiWorkflowContractTest(unittest.TestCase):
 
     def test_ci_yml_just_ci_aggregates_required_jobs_with_sha_checks(self):
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        rust = _extract_job_block(text, "rust-suite")
+        self.assertIn("    name: cargo test\n", rust)
+        self.assertIn("needs: [" + ", ".join(gate.RUST_JOBS) + "]", rust)
+        self.assertIn("if: ${{ always() }}", rust)
+        self.assertIn("NEEDS_JSON: ${{ toJSON(needs) }}", rust)
+        self.assertIn("run: python3 scripts/ci-just-ci-gate.py --rust-only", rust)
+        self.assertNotIn("continue-on-error", rust)
 
         just_ci = _extract_job_block(text, "just-ci")
         self.assertIn("name: just ci", just_ci)
