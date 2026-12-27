@@ -20,6 +20,7 @@ REQUIRED_CHECKS = frozenset({
     "cargo test",
     "cargo test (inventory)",
     "cargo test (daemon)",
+    "cargo test (admin)",
     "cargo test (other)",
     "cargo deny",
     "Controller HA fault tests",
@@ -132,7 +133,7 @@ def _require_delivery(repo: str, sha: str, run_id: int, attempt: int) -> None:
         return run
 
     run = check_run()
-    short_polls = 12
+    short_polls = 24
     while True:
         jobs = api_items(f"{path}/jobs?filter=all&per_page=100", "jobs")
         latest = _latest_jobs(run, jobs, REQUIRED_CHECKS)
@@ -156,12 +157,13 @@ def _require_delivery(repo: str, sha: str, run_id: int, attempt: int) -> None:
             check_run()
             print(f"Verified CI gates for run {run_id} attempt {attempt} on {sha}")
             return
-        # The aggregate normally takes a few seconds. Limit extra API calls
-        # if GitHub queues it for longer, without changing the upload gate.
-        if short_polls and all(latest.get(name, {}).get("conclusion") == "success"
-                               for name in required - {"just ci", "cargo test"}):
+        # Poll more often near the end, with a bounded request budget
+        # even if GitHub queues a final check for several minutes.
+        pending = sum(latest.get(name, {}).get("conclusion") != "success"
+                      for name in required - {"just ci", "cargo test"})
+        if short_polls and pending <= 3:
             short_polls -= 1
-            time.sleep(2)
+            time.sleep(4 if pending else 1)
         else:
             time.sleep(15)
 

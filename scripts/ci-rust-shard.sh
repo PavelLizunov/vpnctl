@@ -3,21 +3,19 @@
 # package, working directory, executable and arguments on every host.
 set -euo pipefail
 case "$GITHUB_JOB" in
-    test|test-daemon|test-other) ;;
+    test|test-daemon|test-admin|test-other) ;;
     *) echo 'Unknown Rust test group' >&2; exit 1 ;;
 esac
 target=${1##*/}
 crate=${target%-*}
 if [[ $1 == --owner ]]; then crate=${2:?}; fi
-case "$CARGO_PKG_NAME" in
-    vpnctl|vpnctl-inventory) owner='test' ;;
-    vpnctl-boosty-bridge) owner=test-daemon ;;
-    vpnctld)
-        case "$crate" in
-            vpnctld|admin_smoke) owner=test-daemon ;;
-            spec_vpnrouter_source_diagnosis) owner='test' ;;
-            *) owner=test-other ;;
-        esac ;;
+case "$CARGO_PKG_NAME:$crate" in
+    vpnctl-inventory:monitoring|vpnctl-ssh:*|vpnctld:admin_smoke|vpnctld:vpn_router_endpoint)
+        owner=test-admin ;;
+    vpnctl:*|vpnctl-inventory:*|vpnctld:spec_vpnrouter_source_diagnosis)
+        owner='test' ;;
+    vpnctl-boosty-bridge:*|vpnctld:vpnctld|vpnctld:spec_corp_probe_runtime|vpnctld:spec_ha_transport)
+        owner=test-daemon ;;
     *) owner=test-other ;;
 esac
 
