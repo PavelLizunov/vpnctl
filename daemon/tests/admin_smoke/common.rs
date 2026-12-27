@@ -1,3 +1,6 @@
+#[path = "../common/inventory.rs"]
+mod inventory;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -33,9 +36,7 @@ where
 }
 
 async fn state_with_writer(dir: &TempDir) -> (AppState, tokio::task::JoinHandle<()>) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_kernel(Box::new(vpnctl_kernels::AmneziaWg::new()))

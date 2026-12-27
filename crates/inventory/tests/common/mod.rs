@@ -1,23 +1,23 @@
 //! File-backed fixtures. Keep the filename used by each test's raw SQL connection.
-#![allow(clippy::expect_used)]
 
 use std::path::PathBuf;
 
 use tempfile::TempDir;
 use vpnctl_inventory::SqliteInventory;
 
+#[path = "../support/seed.rs"]
+mod seed;
+
+static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 pub(crate) fn db_path(dir: &TempDir) -> PathBuf {
     dir.path().join("inventory.db")
 }
 
 pub(crate) async fn open(dir: &TempDir) -> SqliteInventory {
-    SqliteInventory::open(&db_path(dir))
-        .await
-        .expect("open inventory.db")
+    seed::open(&db_path(dir), &MIGRATIONS).await
 }
 
 pub(crate) async fn open_inv(dir: &TempDir) -> SqliteInventory {
-    SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .expect("open inv.db")
+    seed::open(&dir.path().join("inv.db"), &MIGRATIONS).await
 }

@@ -6,7 +6,9 @@ use super::common::{open, raw_pool, server, server_coeff, ud, user};
 #[tokio::test]
 async fn migration_0067_corrects_only_provable_daily_seeds() {
     let dir = TempDir::new().unwrap();
-    let inv = open(&dir).await;
+    let inv = vpnctl_inventory::SqliteInventory::open(&super::common::db_path(&dir))
+        .await
+        .unwrap();
     for id in ["s1", "s2"] {
         inv.add_server(&server(id)).await.unwrap();
     }

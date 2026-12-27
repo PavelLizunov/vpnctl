@@ -1,16 +1,8 @@
-use std::path::PathBuf;
+pub(crate) use crate::common::{db_path, open};
 
 use tempfile::TempDir;
 use vpnctl_core::{KernelId, Server, ServerId, User, UserId};
-use vpnctl_inventory::{SqliteInventory, VpnStatsDelta};
-
-pub(crate) fn db_path(dir: &TempDir) -> PathBuf {
-    dir.path().join("inventory.db")
-}
-
-pub(crate) async fn open(dir: &TempDir) -> SqliteInventory {
-    SqliteInventory::open(&db_path(dir)).await.expect("open")
-}
+use vpnctl_inventory::VpnStatsDelta;
 
 pub(crate) async fn raw_pool(dir: &TempDir) -> sqlx::SqlitePool {
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path(dir).display()))

@@ -1,3 +1,6 @@
+#[path = "../common/inventory.rs"]
+mod inventory;
+
 use std::sync::Arc;
 
 use tempfile::TempDir;
@@ -9,9 +12,7 @@ use vpnctl_protocols::{TuicV5, VlessReality};
 use vpnctld::AppState;
 
 pub(crate) async fn seed(dir: &TempDir) -> (AppState, String) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .expect("open db");
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
@@ -69,9 +70,7 @@ pub(crate) async fn seed_with_limiter(
     dir: &TempDir,
     limiter: Arc<vpnctld::rate_limit::RateLimiter>,
 ) -> (SqliteInventory, AppState, String) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = inventory::open(dir).await;
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(SingBox::new())).unwrap();
     reg.register_protocol(Box::new(VlessReality::new()))
