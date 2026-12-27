@@ -6,8 +6,8 @@ Modes:
                 append `sha=<head>` to `GITHUB_OUTPUT`.
   (default)     Parse `NEEDS_JSON` (`toJSON(needs)`), verify the local checkout
                 and every required upstream job succeeded on the exact
-                `VPNCTL_CI_SOURCE_SHA`, rejecting skipped/cancelled/failed jobs
-                and missing or mismatched SHAs.
+                `VPNCTL_CI_SOURCE_SHA`, rejecting skipped/cancelled/failed jobs,
+                missing or mismatched SHAs, and incomplete Rust test coverage.
 """
 
 from __future__ import annotations
@@ -19,13 +19,15 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
+
+RUST_JOBS = ("test", "test-daemon", "test-other")
 
 REQUIRED_JOBS: tuple[str, ...] = (
     "check",
     "fmt",
     "clippy",
-    "test",
+    *RUST_JOBS,
     "deny",
     "controller-ha",
     "controller-ha-recovery",
@@ -78,12 +80,41 @@ def record_checked_sha(
     return True, f"checked_sha={head_sha}"
 
 
+def _verify_rust_targets(needs: Mapping) -> int:
+    """All hosts must see the same programs and run each one exactly once."""
+    inventory = None
+    completed: set[str] = set()
+    for job in RUST_JOBS:
+        data = needs[job]["outputs"].get("rust_targets")
+        if not isinstance(data, str) or not data:
+            raise ValueError(f"{job}: missing Rust target report")
+        seen: set[str] = set()
+        ran: set[str] = set()
+        for line in data.splitlines():
+            match = re.fullmatch(r"(ran|other) ([\w.-]+-[0-9a-f]+)", line)
+            if not match or match[2] in seen:
+                raise ValueError(f"{job}: invalid or duplicate Rust target")
+            seen.add(match[2])
+            if match[1] == "ran":
+                ran.add(match[2])
+        if not ran:
+            raise ValueError(f"{job}: no Rust targets executed")
+        if inventory is not None and seen != inventory:
+            raise ValueError(f"{job}: Rust target inventory mismatch")
+        inventory = seen
+        if ran & completed:
+            raise ValueError(f"{job}: Rust target executed by multiple jobs")
+        completed.update(ran)
+    if completed != inventory:
+        raise ValueError("some Rust targets were never executed")
+    return len(completed)
+
+
 def evaluate_gate(
     *,
     expected_sha: str,
     head_sha: str,
     needs_payload: Any,
-    required_jobs: Sequence[str] = REQUIRED_JOBS,
 ) -> tuple[bool, list[str], list[str]]:
     errors: list[str] = []
     report: list[str] = []
@@ -101,8 +132,8 @@ def evaluate_gate(
         errors.append("NEEDS_JSON must decode to a JSON object")
         return False, report, errors
 
-    ordered_jobs = list(required_jobs) + sorted(
-        k for k in needs_payload if k not in required_jobs
+    ordered_jobs = list(REQUIRED_JOBS) + sorted(
+        k for k in needs_payload if k not in REQUIRED_JOBS
     )
 
     for job_id in ordered_jobs:
@@ -137,6 +168,13 @@ def evaluate_gate(
             report.append(f"[FAIL] {job_id}: {detail}")
         else:
             report.append(f"[OK]   {job_id}: result=success checked_sha={checked_sha}")
+
+    if not errors:
+        try:
+            count = _verify_rust_targets(needs_payload)
+            report.append(f"[OK]   {count} Rust test programs executed exactly once")
+        except ValueError as exc:
+            errors.append(str(exc))
 
     return len(errors) == 0, report, errors
 

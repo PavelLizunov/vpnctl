@@ -48,9 +48,20 @@ Only a successful main push can authorize deployment.
 
 - Assign cluster cases by measured duration. Discover new cases even without
   a timing hint. Keep the real worker sleep fence on the first host.
+- Three isolated hosts run `cargo test --workspace --all-targets`. Cargo's
+  target runner assigns whole programs by measured duration. Inventory and
+  CLI run on the first host, the two daemon unit programs, admin smoke and
+  Boosty bridge on the second, everything else on the third. New targets
+  always have an owner. No test filters, thread counts or timeouts change.
+- Record each program by its full Cargo filename including the build hash
+  (the daemon library and binary share a name). Report execution only after
+  success. The first host compares discovery with Cargo's JSON test artifacts.
+  The aggregate requires identical inventories, three nonempty groups and
+  exactly one execution per program. The separate trusted catalog test runs
+  once on the first host without the runner. Local Cargo commands are unchanged.
 - Workspace, SSH and Corp tests share the workspace feature set, dependencies
   and test profile. Omit debug symbols while preserving assertions and overflow
-  checks. Only the full test job saves caches. Key the additional sccache
+  checks. Only the first workspace test host saves caches. Key the additional sccache
   storage by platform, toolchain and workspace inputs including migrations
   and embedded assets. Use mold for workspace test executables only. Always
   run the tests. Release builds use neither this wrapper nor its cache.
@@ -73,7 +84,7 @@ tests keep their direct setup. No image enters the build cache.
 
 ## Corp request timeout
 
-Only the workspace test job sets `VPNCTL_TEST_CORP_VIRTUAL_TIME=1`. The stalled
+Only the workspace test jobs set `VPNCTL_TEST_CORP_VIRTUAL_TIME=1`. The stalled
 request test pauses Tokio time on the first body read, after login and
 authorization. It checks the 15-second deadline and resumes the clock before
 querying SQLite. The mandatory Corp browser job runs the same test with real

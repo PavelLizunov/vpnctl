@@ -121,7 +121,7 @@ jobs:
 
   test:
     name: cargo test
-    env:
+    env: &rust-test-env
       # Keep debug assertions and overflow checks, omit test DWARF.
       CARGO_PROFILE_TEST_DEBUG: '0'
       # The mandatory Corp browser job runs the same timeout on a real clock.
@@ -129,7 +129,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
-    steps:
+      rust_targets: ${{ steps.workspace.outputs.targets }}
+    steps: &rust-test-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.VPNCTL_CI_SOURCE_SHA }}
@@ -141,6 +142,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: ${{ github.job == 'test' }}
       - &test-tools
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
@@ -161,17 +165,43 @@ jobs:
           echo "SCCACHE_DIR=$RUNNER_TEMP/test-libraries" >> "$GITHUB_ENV"
           echo "RUSTC_WORKSPACE_WRAPPER=$GITHUB_WORKSPACE/scripts/ci-test-rustc.sh" >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.job == 'test'
         with: &test-libraries
           path: ${{ runner.temp }}/test-libraries
           key: test-libs-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.test-compiler.outputs.inputs }}
-      - run: |
-          set +e
-          cargo test --workspace --all-targets
-          status=$?
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.job != 'test'
+        with: *test-libraries
+      - name: run workspace tests for this group
+        id: workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence=$(mktemp -d)
+          export VPNCTL_RUST_LOG="$evidence/targets"
+          status=0
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$GITHUB_WORKSPACE/scripts/ci-rust-shard.sh" \
+            cargo test --workspace --all-targets || status=$?
           echo "cargo test --workspace --all-targets exit_code=$status"
-          exit "$status"
+          if (( status != 0 )); then exit "$status"; fi
+          grep -q '^ran ' "$VPNCTL_RUST_LOG"
+          if [[ $GITHUB_JOB == test ]]; then
+            # Check the runner's inventory against Cargo's compiled test
+            # artifacts independently, reusing the just-built workspace.
+            cargo test --workspace --all-targets --no-run --message-format=json |
+              jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | .executable | split("/")[-1]' |
+              sort > "$evidence/compiled"
+            cut -d ' ' -f 2 "$VPNCTL_RUST_LOG" | sort > "$evidence/discovered"
+            diff -u "$evidence/compiled" "$evidence/discovered"
+          fi
+          {
+            echo 'targets<<EOF'
+            cat "$VPNCTL_RUST_LOG"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
 
       - name: load a trusted source catalog through the public daemon router
+        if: github.job == 'test'
         env:
           VPNCTL_TEST_TRUSTED_SOURCE_CATALOG: /run/vpnctl-ci/source-catalog.json
         run: |
@@ -180,6 +210,7 @@ jobs:
           # Keep the workspace feature set so Cargo reuses the test executable.
           cargo test --workspace --test spec_vpnrouter_source_diagnosis -- --ignored
       - name: report compiler cache and test linker
+        if: github.job == 'test'
         run: |
           sccache --show-stats
           mapfile -d '' -t tests < <(find target/debug -type f -executable -name 'spec_corp_policy_http-*' -print0)
@@ -188,6 +219,24 @@ jobs:
           else
             echo "::warning::Expected one Corp test executable, found ${#tests[@]}"
           fi
+
+  test-daemon:
+    name: cargo test (daemon)
+    runs-on: ubuntu-latest
+    env: *rust-test-env
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
+      rust_targets: ${{ steps.workspace.outputs.targets }}
+    steps: *rust-test-steps
+
+  test-other:
+    name: cargo test (other)
+    runs-on: ubuntu-latest
+    env: *rust-test-env
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
+      rust_targets: ${{ steps.workspace.outputs.targets }}
+    steps: *rust-test-steps
 
   corp-portal-ui:
     name: Corp portal browser verification
@@ -292,7 +341,7 @@ jobs:
   just-ci:
     name: just ci
     runs-on: ubuntu-latest
-    needs: [check, fmt, clippy, test, deny, controller-ha, controller-ha-recovery, controller-ha-replication, controller-ha-takeover, controller-ha-quorum, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
+    needs: [check, fmt, clippy, test, test-daemon, test-other, deny, controller-ha, controller-ha-recovery, controller-ha-replication, controller-ha-takeover, controller-ha-quorum, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
     if: ${{ always() }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

@@ -18,6 +18,8 @@ REQUIRED_CHECKS = frozenset({
     "cargo fmt --check",
     "cargo clippy -D warnings",
     "cargo test",
+    "cargo test (daemon)",
+    "cargo test (other)",
     "cargo deny",
     "Controller HA fault tests",
     "Controller HA recovery fault tests",

@@ -37,10 +37,17 @@ SHA_B = "b" * 40
 
 
 def _all_green_needs(sha: str = SHA_A) -> dict[str, dict[str, object]]:
-    return {
+    needs = {
         job_id: {"result": "success", "outputs": {"checked_sha": sha}}
         for job_id in gate.REQUIRED_JOBS
     }
+    targets = {"cli-aa": "test", "vpnctld-bb": "test-daemon",
+               "future-cc": "test-other", "vpnctld-dd": "test-other"}
+    for job in gate.RUST_JOBS:
+        needs[job]["outputs"]["rust_targets"] = "\n".join(
+            f"{'ran' if job == owner else 'other'} {name}" for name, owner in targets.items()
+        )
+    return needs
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -94,6 +101,46 @@ class JustCiGateTest(unittest.TestCase):
         self.assertIn("just ci exit_code=0", out.getvalue())
         for job_id in gate.REQUIRED_JOBS:
             self.assertIn(f"[OK]   {job_id}:", out.getvalue())
+
+    def test_incomplete_or_duplicate_rust_execution_blocks_delivery(self):
+        original = _all_green_needs()["test-other"]["outputs"]["rust_targets"]
+        for report, reason in (
+            (None, "missing Rust target"),
+            (original.replace("ran ", "other "), "no Rust targets"),
+            (original.replace("ran future", "other future"), "never executed"),
+            (original.replace("other cli", "ran cli"), "multiple jobs"),
+            (original.replace("cli-aa", "cli-ab"), "inventory mismatch"),
+            (original + "\nran future-cc", "duplicate Rust target"),
+        ):
+            with self.subTest(reason=reason):
+                needs = _all_green_needs()
+                needs["test-other"]["outputs"]["rust_targets"] = report
+                ok, _, errors = gate.evaluate_gate(
+                    expected_sha=SHA_A, head_sha=SHA_A, needs_payload=needs,
+                )
+                self.assertFalse(ok)
+                self.assertIn(reason, errors[0])
+
+    def test_cargo_runner_preserves_arguments_and_rejects_a_failed_program(self):
+        runner = ROOT / "scripts/ci-rust-shard.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "targets"
+            program = _make_stub_cargo(Path(tmp) / "future-cc", """
+import os, sys
+assert "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER" not in os.environ
+assert sys.argv[1] == "one argument"
+sys.exit(int(sys.argv[2]))
+""")
+            env = dict(os.environ, CARGO_PKG_NAME="new-package", VPNCTL_RUST_LOG=str(log),
+                       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=str(runner))
+            for job in ("test", "test-daemon", "test-other"):
+                subprocess.run([runner, program, "one argument", "0"], check=True,
+                               env=dict(env, GITHUB_JOB=job), capture_output=True)
+            result = subprocess.run([runner, program, "one argument", "17"],
+                                    env=dict(env, GITHUB_JOB="test-other"), capture_output=True)
+            self.assertEqual(result.returncode, 17)
+            self.assertEqual(log.read_text().splitlines(),
+                             ["other future-cc", "other future-cc", "ran future-cc"])
 
     def test_rejects_skipped_cancelled_failed_and_empty_results(self):
         for bad_result in ("skipped", "cancelled", "failure", "", None):
@@ -767,6 +814,14 @@ class CiWorkflowContractTest(unittest.TestCase):
                     block,
                 )
                 self.assertNotIn("continue-on-error: true", block)
+                if job_id in gate.RUST_JOBS:
+                    self.assertIn("rust_targets: ${{ steps.workspace.outputs.targets }}", block)
+                    if job_id != "test":
+                        self.assertIn("steps: *rust-test-steps", block)
+                        block = _extract_job_block(text, "test")
+                    self.assertIn("steps: &rust-test-steps", block)
+                    self.assertIn("cargo test --workspace --all-targets ||", block)
+                    self.assertIn("diff -u \"$evidence/compiled\" \"$evidence/discovered\"", block)
                 if job_id.startswith("controller-ha-"):
                     self.assertIn("steps: *ha-steps", block)
                     block = _extract_job_block(text, "controller-ha")
