@@ -81,7 +81,7 @@ impl Fixture {
     pub(super) async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("metadata-test.db");
-        let inv = SqliteInventory::open(&path).await.unwrap();
+        let inv = crate::test_inventory::open(&path).await;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(

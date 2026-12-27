@@ -381,9 +381,7 @@ fn bytes_as_gib_formats_one_decimal() {
 
 async fn fresh_inv() -> (TempDir, SqliteInventory) {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::test_inventory::open(&dir.path().join("inv.db")).await;
     (dir, inv)
 }
 

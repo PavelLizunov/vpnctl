@@ -55,7 +55,7 @@ impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("inventory.sqlite3");
-        let inv = SqliteInventory::open(&path).await.unwrap();
+        let inv = crate::common::open_path(&path).await;
         let sid = ServerId("traffic-spec-server".into());
         inv.add_server(&fixture_server(&sid)).await.unwrap();
         let db = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path))

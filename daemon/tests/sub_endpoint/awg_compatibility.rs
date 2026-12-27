@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use vpnctl_core::{KernelId, ProtocolId, Registry, RenderCtx, Server, ServerId, User, UserId};
-use vpnctl_inventory::{SqliteInventory, bootstrap_server_secrets};
+use vpnctl_inventory::bootstrap_server_secrets;
 use vpnctl_kernels::SingBox;
 use vpnctl_protocols::{
     AmneziaWg2, AmneziaWg3, Hysteria2, TuicV5, VlessReality, VlessWs, VlessXhttp, WireGuard,
@@ -27,9 +27,7 @@ const LEGACY_PROTOCOLS: [&str; 6] = [
 ];
 
 async fn seed(dir: &TempDir) -> (AppState, String, String) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(dir).await;
     let mut registry = Registry::new();
     registry.register_kernel(Box::new(SingBox::new())).unwrap();
     registry

@@ -122,6 +122,8 @@ jobs:
     env:
       # Keep debug assertions and overflow checks, omit test DWARF.
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # The mandatory Corp browser job runs the same timeout on a real clock.
+      VPNCTL_TEST_CORP_VIRTUAL_TIME: '1'
     runs-on: ubuntu-latest
     outputs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}

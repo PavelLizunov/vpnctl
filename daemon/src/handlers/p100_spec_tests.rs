@@ -486,9 +486,7 @@ impl Fixture {
         make_p100: impl FnOnce(&MockStrata) -> Arc<P100>,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let inventory = SqliteInventory::open(&directory.path().join("inventory.db"))
-            .await
-            .unwrap();
+        let inventory = crate::test_inventory::open(&directory.path().join("inventory.db")).await;
         let strata = MockStrata::start(strata).await;
         let telegram_api = MockTelegram::start().await;
         let runtime = test_runtime(&telegram_api);

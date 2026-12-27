@@ -1,4 +1,4 @@
-//! Shared only by integration tests that need an empty, migrated inventory.
+//! Shared by tests that need an empty, migrated inventory.
 #![allow(clippy::expect_used)]
 
 use std::{borrow::Cow, io::Write, path::Path};
@@ -28,6 +28,16 @@ async fn empty_schema(published: &Migrator) -> SqliteOwnedBuf {
         .run_direct(&mut db)
         .await
         .expect("migrate test schema");
+    let has_identity: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'history_retention')",
+    )
+    .fetch_one(&mut db)
+    .await
+    .expect("check test schema before copying");
+    assert!(
+        !has_identity,
+        "test schema would copy the inventory identity"
+    );
     db.serialize(None).await.expect("serialize test schema")
 }
 

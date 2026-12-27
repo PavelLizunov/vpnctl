@@ -1,3 +1,6 @@
+#[path = "common/inventory_file.rs"]
+mod inventory_file;
+
 // Independent request-level tests derived only from the Corp HTTP, wire and storage contracts.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod spec {
@@ -29,7 +32,7 @@ mod spec {
     use vpnctl_core::{KernelId, ProtocolId, Server, ServerId, User, UserId};
     use vpnctl_inventory::{
         CorpCredentials, CorpPublication, CorpReaderToken, CorpSetup, CorpSigningKey,
-        CorpVerifiedEgress, SqliteInventory,
+        CorpVerifiedEgress,
     };
     use vpnctld::{
         AppState, app,
@@ -118,9 +121,7 @@ mod spec {
     impl Fixture {
         async fn new(binding: bool, eligible: bool) -> Self {
             let dir = TempDir::new().unwrap();
-            let inv = SqliteInventory::open(&dir.path().join("inventory.db"))
-                .await
-                .unwrap();
+            let inv = crate::inventory_file::open(&dir.path().join("inventory.db")).await;
             inv.add_user(&user()).await.unwrap();
             let credentials = credentials();
             if binding {
@@ -1878,9 +1879,24 @@ mod spec {
 
     #[tokio::test]
     async fn corp_timeout_keeps_security_headers_and_russian_generic_error() {
+        use tokio::time::{self, Duration, Instant};
+        use tokio_stream::StreamExt;
+
         let fixture = Fixture::new(true, true).await;
         let (cookie, csrf) = fixture.login().await;
-        let body = Body::from_stream(tokio_stream::pending::<Result<Bytes, std::io::Error>>());
+        let virtual_time = std::env::var("VPNCTL_TEST_CORP_VIRTUAL_TIME").as_deref() == Ok("1");
+        assert!(!virtual_time || std::env::var_os("CORP_UI_OUTPUT_DIR").is_none());
+
+        // Only advance the timer once the real authorization and SQLite
+        // work has finished and the handler is waiting for the request body.
+        let (reading, mut read) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(tokio_stream::once(reading).then(move |reading| {
+            reading.send(()).unwrap();
+            if virtual_time {
+                time::pause();
+            }
+            std::future::pending::<Result<Bytes, std::io::Error>>()
+        }));
         let request = browser_request(
             "POST",
             "/api/corp/normalize",
@@ -1888,10 +1904,19 @@ mod spec {
             Some(&cookie),
             Some(&csrf),
         );
-        let response =
-            tokio::time::timeout(std::time::Duration::from_secs(20), fixture.call(request))
-                .await
-                .unwrap();
+        let start = Instant::now();
+        let response = time::timeout(Duration::from_secs(20), fixture.call(request))
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        read.try_recv()
+            .expect("the handler must have read the body");
+        if virtual_time {
+            time::resume();
+            // Allow for Tokio's millisecond resolution and route dispatch.
+            assert!(elapsed < Duration::from_millis(15_500), "{elapsed:?}");
+        }
+        assert!(elapsed >= Duration::from_secs(15), "{elapsed:?}");
         assert_eq!(response.status, StatusCode::REQUEST_TIMEOUT);
         russian_api_error(&response);
         assert_eq!(

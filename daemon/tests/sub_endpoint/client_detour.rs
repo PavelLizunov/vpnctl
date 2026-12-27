@@ -11,15 +11,13 @@ use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
-use vpnctl_inventory::{ServiceQualitySample, SqliteInventory};
+use vpnctl_inventory::ServiceQualitySample;
 use vpnctl_kernels::SingBox;
 use vpnctl_protocols::{Hysteria2, Naive, TuicV5, VlessReality, VlessWs, VlessXhttp};
 use vpnctld::{AppState, router};
 
 async fn seed(dir: &TempDir, grant_entry: bool) -> (AppState, String, JoinHandle<()>) {
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(dir).await;
     let mut registry = Registry::new();
     registry.register_kernel(Box::new(SingBox::new())).unwrap();
     registry

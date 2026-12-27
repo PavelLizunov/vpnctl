@@ -29,9 +29,7 @@ impl Fixture {
         token_prefix: &'static str,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let inventory = SqliteInventory::open(&directory.path().join("inventory.db"))
-            .await
-            .unwrap();
+        let inventory = crate::test_inventory::open(&directory.path().join("inventory.db")).await;
         let registry = Arc::new(crate::app::build_registry().unwrap());
         let (state, writer) = crate::app::make_app_state_for_tests(inventory.clone(), registry);
         Self {

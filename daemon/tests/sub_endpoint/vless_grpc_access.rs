@@ -7,7 +7,6 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
 use vpnctl_core::{KernelId, ProtocolId, RenderCtx, Server, ServerId, User, UserId};
-use vpnctl_inventory::SqliteInventory;
 use vpnctld::{AppState, router};
 
 use super::tls;
@@ -84,9 +83,7 @@ fn inbound_uuids(profile: &Value) -> Vec<&str> {
 #[tokio::test]
 async fn explicit_grpc_deny_only_removes_the_matching_users_access_until_cleared() {
     let dir = TempDir::new().unwrap();
-    let inv = SqliteInventory::open(&dir.path().join("inv.db"))
-        .await
-        .unwrap();
+    let inv = crate::inventory::open(&dir).await;
     let registry = Arc::new(vpnctl_kernels::build_registry().unwrap());
     let grpc = ProtocolId("vless+grpc".into());
     let server = Server {
