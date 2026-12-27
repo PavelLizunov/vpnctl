@@ -507,6 +507,10 @@ class CandidateCiTest(unittest.TestCase):
             for name in sorted(candidate.REQUIRED_CHECKS)
         ]
 
+        self.checks = [j for j in self.jobs if j["name"] != "static musl release"]
+        self.builder = dict(self.jobs[0], name="static musl release", id=303,
+                            status="in_progress", conclusion=None)
+
     def _delivery_api(self, run, *pages, attempt_jobs=()):
         replies = iter(pages)
 
@@ -523,7 +527,7 @@ class CandidateCiTest(unittest.TestCase):
 
     def test_parallel_delivery_waits_for_this_aggregate_and_ignores_itself(self):
         run = dict(self.run_info, status="in_progress", conclusion=None)
-        checks = [j for j in self.jobs if j["name"] != "static musl release"]
+        checks = self.checks + [self.builder]
         waiting = [j for j in checks if j["name"] != "just ci"]
         with self._delivery_api(run, waiting, checks) as api, \
                 patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
@@ -532,24 +536,43 @@ class CandidateCiTest(unittest.TestCase):
         self.assertEqual(api.call_args_list[0].args[0], "repos/test/vpnctl/actions/runs/100")
         self.assertIn("/runs/100/jobs?filter=all", api.call_args_list[1].args[0])
 
+    def test_queued_aggregate_must_finish_before_the_active_release_can_upload(self):
+        run = dict(self.run_info, status="queued", conclusion=None)
+        jobs = self.checks + [self.builder]
+        waiting = [dict(j, status="queued", conclusion=None)
+                   if j["name"] == "just ci" else j for j in jobs]
+        with self._delivery_api(run, waiting, jobs), \
+                patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
+            candidate._require_delivery(self.repo, SHA_A, 100, 1)
+        wait.assert_called_once()
+        for change in (None, {"status": "completed"}, {"head_sha": SHA_B}, {"run_id": 101},
+                       {"run_attempt": 2}, {"conclusion": "failure"}):
+            stale = self.checks + ([] if change is None else [dict(self.builder, **change)])
+            with self.subTest(change=change), patch.object(candidate, "api_items", side_effect=[
+                [run], stale, [dict(run, status="in_progress")],
+            ]), self.assertRaises(RuntimeError):
+                candidate._require_delivery(self.repo, SHA_A, 100, 1)
+
     def test_parallel_delivery_rejects_failed_foreign_or_restarted_evidence(self):
         run = dict(self.run_info, status="in_progress", conclusion=None)
         for change in ({"conclusion": "failure"}, {"conclusion": "skipped"},
                        {"conclusion": "cancelled"}, {"head_sha": SHA_B}, {"run_id": 101}):
-            broken = [dict(j, **change) if j["name"] == "cargo test" else j for j in self.jobs]
+            broken = [dict(j, **change) if j["name"] == "cargo test" else j for j in self.checks]
+            broken.append(self.builder)
             with self.subTest(change=change), patch.object(candidate, "api_items", side_effect=[
                 [run], broken, [run],
             ]), self.assertRaises(RuntimeError):
                 candidate._require_delivery(self.repo, SHA_A, 100, 1)
         for change in ({"id": 101}, {"head_sha": SHA_B}, {"run_attempt": 2}, {"status": "completed"}):
             with self.subTest(change=change), patch.object(candidate, "api_items", side_effect=[
-                [run], self.jobs, [dict(run, **change)],
+                [run], self.checks + [self.builder], [dict(run, **change)],
             ]), self.assertRaisesRegex(RuntimeError, "Wrong CI run"):
                 candidate._require_delivery(self.repo, SHA_A, 100, 1)
 
     def test_partial_retry_needs_aggregate_at_least_as_new_as_retried_tests(self):
         run = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
-        changed = self.jobs + [dict(job, run_attempt=2) for job in self.jobs if job["name"] == "cargo test"]
+        changed = self.jobs + [dict(self.builder, run_attempt=2)]
+        changed += [dict(job, run_attempt=2) for job in self.checks if job["name"] == "cargo test"]
         complete = changed + [dict(job, run_attempt=2) for job in self.jobs if job["name"] == "just ci"]
         with self._delivery_api(run, changed, complete), \
                 patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
@@ -568,8 +591,7 @@ class CandidateCiTest(unittest.TestCase):
 
     def test_retry_of_only_the_delivery_requires_explicit_attempt_evidence(self):
         run = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
-        this = next(dict(j, id=303, run_attempt=2, status="in_progress", conclusion=None)
-                    for j in self.jobs if j["name"] == "static musl release")
+        this = dict(self.builder, run_attempt=2)
         jobs = self.jobs + [this]
         failure = next(dict(j, run_attempt=2, conclusion="failure") for j in self.jobs
                        if j["name"] == "cargo test")

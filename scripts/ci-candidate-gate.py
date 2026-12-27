@@ -114,16 +114,22 @@ def _require_delivery(repo: str, sha: str, run_id: int, attempt: int) -> None:
 
     def check_run():
         run, = api_items(path, None)
-        if (run["id"] != run_id or run["head_sha"] != sha or run["run_attempt"] != attempt
-                or run["path"] != ".github/workflows/ci.yml" or run["status"] != "in_progress"
-                or run["conclusion"] is not None or run["event"] not in ("push", "pull_request")):
-            raise RuntimeError("Wrong CI run, source or attempt for delivery")
+        expected = {"id": run_id, "head_sha": sha, "run_attempt": attempt,
+                    "path": ".github/workflows/ci.yml", "conclusion": None}
+        for field, value in expected.items():
+            if run[field] != value:
+                raise RuntimeError(f"Wrong CI run for delivery: mismatched {field}")
+        if run["event"] not in ("push", "pull_request"):
+            raise RuntimeError("Wrong CI run for delivery: unexpected event")
+        if run["status"] not in ("queued", "pending", "in_progress"):
+            raise RuntimeError(f"Wrong CI run for delivery: status {run['status']!r}")
         return run
 
     run = check_run()
     while True:
         jobs = api_items(f"{path}/jobs?filter=all&per_page=100", "jobs")
-        latest = _latest_jobs(run, jobs, required)
+        latest = _latest_jobs(run, jobs, REQUIRED_CHECKS)
+        release = latest.pop("static musl release", None)
         # GitHub creates dependent jobs lazily. During a partial rerun an
         # earlier aggregate can still be visible while its inputs are rerun.
         for name, job in latest.items():
@@ -135,6 +141,11 @@ def _require_delivery(repo: str, sha: str, run_id: int, attempt: int) -> None:
                         for job in latest.values())
                 and (latest["just ci"]["run_attempt"] == attempt
                      or _delivery_only_retry(path, run, jobs))):
+            # The overall run may be queued while GitHub schedules a
+            # dependent job. Always verify the builder itself is still live.
+            if (not release or release["run_attempt"] != attempt or release["status"] != "in_progress"
+                    or release["conclusion"] is not None):
+                raise RuntimeError("No active release job for this CI attempt")
             check_run()
             print(f"Verified CI gates for run {run_id} attempt {attempt} on {sha}")
             return
