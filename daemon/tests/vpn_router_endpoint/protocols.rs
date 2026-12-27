@@ -2,18 +2,19 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 
-use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
+use vpnctl_core::{ProtocolId, Registry, ServerId, UserId};
 use vpnctl_inventory::SqliteInventory;
 use vpnctl_kernels::AmneziaWg;
 use vpnctl_protocols::{Hysteria2, Naive, VlessReality, WireGuard};
 use vpnctld::router;
 
 use super::common::{
-    AWG_DEVICE_ID, HY2_DEVICE_ID, NAIVE_DEVICE_ID, PAIR_DEVICE_ID, XHTTP_DEVICE_ID,
-    seed_state_with_awg, seed_state_with_awg2, seed_state_with_awg2_and_awg3, seed_state_with_awg3,
+    AWG_DEVICE_ID, AwgProfile, HY2_DEVICE_ID, NAIVE_DEVICE_ID, PAIR_DEVICE_ID, XHTTP_DEVICE_ID,
+    add_legacy_awg, grant_device, legacy_awg_user, seed_modern_awg, seed_state_with_awg,
     seed_state_with_hy2, seed_state_with_naive, seed_state_with_paired_node, seed_state_with_xhttp,
     subscription_lines, subscription_lines_for_ua,
 };
+use crate::fixtures;
 
 #[tokio::test]
 async fn vpn_router_naive_uri_appended_after_all_vless() {
@@ -267,63 +268,11 @@ async fn vpn_router_awg_octet_counts_pubkeyless_granted_peers() {
     let mut reg = Registry::new();
     reg.register_kernel(Box::new(AmneziaWg::new())).unwrap();
     reg.register_protocol(Box::new(WireGuard::new())).unwrap();
-    let aw = Server {
-        id: ServerId("aw".into()),
-        address: "203.0.113.50".into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels: vec![KernelId("amneziawg".into())],
-        enabled_protocols: vec![ProtocolId("wireguard".into())],
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
-    inv.add_server(&aw).await.unwrap();
-    for (k, v) in [
-        (
-            "wireguard.server_public_key",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        ),
-        ("amneziawg.jc", "7"),
-        ("amneziawg.jmin", "60"),
-        ("amneziawg.jmax", "140"),
-        ("amneziawg.s1", "30"),
-        ("amneziawg.s2", "90"),
-        ("amneziawg.h1", "1111111111"),
-        ("amneziawg.h2", "2022222222"),
-        ("amneziawg.h3", "333333333"),
-        ("amneziawg.h4", "444444444"),
-    ] {
-        inv.set_server_secret(&aw.id, k, v).await.unwrap();
-    }
-    let novg = User {
-        id: UserId("aaa-novg".into()),
-        uuid: "00000000-0000-0000-0000-000000000000".into(),
-        tuic_password: None,
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
+    let aw = add_legacy_awg(&inv).await;
+    let novg = fixtures::user("aaa-novg", "00000000-0000-0000-0000-000000000000", None);
     inv.add_user(&novg).await.unwrap();
-    inv.grant(&novg.id, &aw.id).await.unwrap();
-    let user = User {
-        id: UserId("tester-1".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: None,
-        wireguard_pubkey: Some("qXFvJL5KLmM3Of9hVo5GmJ4n0LB9rWYfV4ZE1XGZJks=".into()),
-        wireguard_private: Some("0000000000000000000000000000000000000000000=".into()),
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
-    inv.add_user(&user).await.unwrap();
-    inv.set_vpn_router_device_id(&user.id, AWG_DEVICE_ID)
-        .await
-        .unwrap();
-    inv.grant(&user.id, &aw.id).await.unwrap();
+    inv.grant(&novg.id, &aw).await.unwrap();
+    grant_device(&inv, &legacy_awg_user(), AWG_DEVICE_ID, &[&aw.0]).await;
     let (state, _writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(reg));
 
     let lines = subscription_lines_for_ua(router(state), AWG_DEVICE_ID, "VPNRouter").await;
@@ -404,7 +353,7 @@ async fn vpn_router_xhttp_ua_gated_out_for_generic_client() {
 #[tokio::test]
 async fn vpn_router_awg2_uri_delivered_to_vpnrouter() {
     let dir = TempDir::new().unwrap();
-    let state = seed_state_with_awg2(&dir).await;
+    let state = seed_modern_awg(&dir, AwgProfile::V2).await;
     let lines = subscription_lines_for_ua(router(state), AWG_DEVICE_ID, "VPNRouter").await;
 
     assert_eq!(lines.len(), 2, "expected 1 vless + 1 awg: {lines:?}");
@@ -429,7 +378,7 @@ async fn vpn_router_awg2_uri_delivered_to_vpnrouter() {
 #[tokio::test]
 async fn vpn_router_awg2_ua_gated_out_for_generic_client() {
     let dir = TempDir::new().unwrap();
-    let state = seed_state_with_awg2(&dir).await;
+    let state = seed_modern_awg(&dir, AwgProfile::V2).await;
     let lines = subscription_lines_for_ua(router(state), AWG_DEVICE_ID, "v2rayN/6.62").await;
     assert!(
         !lines.iter().any(|l| l.starts_with("awg://")),
@@ -444,7 +393,7 @@ async fn vpn_router_awg2_ua_gated_out_for_generic_client() {
 #[tokio::test]
 async fn vpn_router_awg3_uri_delivered_to_vpnrouter() {
     let dir = TempDir::new().unwrap();
-    let state = seed_state_with_awg3(&dir).await;
+    let state = seed_modern_awg(&dir, AwgProfile::V3).await;
     let lines = subscription_lines_for_ua(router(state), AWG_DEVICE_ID, "VPNRouter").await;
 
     assert_eq!(lines.len(), 2, "expected 1 vless + 1 awg3: {lines:?}");
@@ -479,7 +428,7 @@ async fn vpn_router_awg3_uri_delivered_to_vpnrouter() {
 #[tokio::test]
 async fn vpn_router_dual_awg2_and_awg3_delivered_in_order() {
     let dir = TempDir::new().unwrap();
-    let state = seed_state_with_awg2_and_awg3(&dir).await;
+    let state = seed_modern_awg(&dir, AwgProfile::Dual).await;
     let lines = subscription_lines_for_ua(router(state), AWG_DEVICE_ID, "VPNRouter").await;
 
     assert_eq!(
@@ -509,7 +458,7 @@ async fn vpn_router_dual_awg2_and_awg3_delivered_in_order() {
 #[tokio::test]
 async fn vpn_router_awg3_ua_gated_out_for_generic_client() {
     let dir = TempDir::new().unwrap();
-    let state = seed_state_with_awg3(&dir).await;
+    let state = seed_modern_awg(&dir, AwgProfile::V3).await;
     let lines = subscription_lines_for_ua(router(state), AWG_DEVICE_ID, "v2rayN/6.62").await;
     assert!(
         !lines
@@ -617,13 +566,7 @@ async fn persisted_wg_addresses_keep_http_bytes_when_other_grants_change() {
         0.0,
         std::time::Duration::from_secs(60),
     ));
-    let target = state
-        .inv
-        .get_user(&UserId("tester-1".into()))
-        .await
-        .unwrap()
-        .unwrap();
-    let token = target.sub_token.as_deref().unwrap();
+    let token = fixtures::subscription_token(&state.inv, &UserId("tester-1".into())).await;
     let cases = [
         (
             format!("/api/v1/app/config/{AWG_DEVICE_ID}"),
@@ -644,16 +587,7 @@ async fn persisted_wg_addresses_keep_http_bytes_when_other_grants_change() {
     let links = String::from_utf8(STANDARD.decode(&before[0]).unwrap()).unwrap();
     assert!(links.contains("awg://"));
     assert!(links.contains("address=10.66.0.2/32"));
-    let other = User {
-        id: UserId("aaron".into()),
-        uuid: "uuid-aaron".into(),
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        tuic_password: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
+    let other = fixtures::user("aaron", "uuid-aaron", None);
     state.inv.add_user(&other).await.unwrap();
     let server = ServerId("aw".into());
     for change in ["grant", "disable", "enable", "remove"] {

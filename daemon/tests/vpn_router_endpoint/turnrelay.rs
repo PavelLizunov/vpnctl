@@ -10,12 +10,13 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use vpnctl_core::{KernelId, ProtocolId, RenderCtx, Server, ServerId, User, UserId};
+use vpnctl_core::{KernelId, ProtocolId, RenderCtx, ServerId, UserId};
 use vpnctl_inventory::SqliteInventory;
 use vpnctl_protocols::turnrelay_applied_digest;
 use vpnctld::{AppState, router};
 
-use super::common::TEST_DEVICE_ID;
+use super::common::{TEST_DEVICE_ID, grant_device, tester};
+use crate::fixtures;
 
 const RAW_UA: &str = "VPNRouter/2.4.1 v2rayN/6.62";
 const LEGACY_UA: &str = "v2rayN/6.62";
@@ -49,29 +50,13 @@ impl Fixture {
         ] {
             seed_server(&state, sid, address, label, relay).await;
         }
-        let user = User {
-            id: UserId("tester-1".into()),
-            uuid: "11111111-2222-3333-4444-555555555555".into(),
-            tuic_password: None,
-            wireguard_pubkey: None,
-            wireguard_private: None,
-            sub_token: None,
-            vpn_router_device_id: None,
-            disabled: false,
-        };
-        state.inv.add_user(&user).await.unwrap();
-        state
-            .inv
-            .set_vpn_router_device_id(&user.id, TEST_DEVICE_ID)
-            .await
-            .unwrap();
-        for server in ["de", "is", "nl"] {
-            state
-                .inv
-                .grant(&user.id, &ServerId(server.into()))
-                .await
-                .unwrap();
-        }
+        grant_device(
+            &state.inv,
+            &tester(None),
+            TEST_DEVICE_ID,
+            &["de", "is", "nl"],
+        )
+        .await;
         Self { _dir: dir, state }
     }
 
@@ -117,24 +102,13 @@ impl Fixture {
 }
 
 async fn seed_server(state: &AppState, sid: &str, address: &str, label: &str, relay: bool) {
-    let mut protocols = vec![ProtocolId("vless+reality".into())];
-    let mut kernels = vec![KernelId("sing-box".into())];
+    let mut server = fixtures::server(sid, address, &["sing-box"], &["vless+reality"]);
     if relay {
-        protocols.push(ProtocolId("turnrelay".into()));
-        kernels.push(KernelId("turnrelay".into()));
+        server
+            .enabled_protocols
+            .push(ProtocolId("turnrelay".into()));
+        server.kernels.push(KernelId("turnrelay".into()));
     }
-    let server = Server {
-        id: ServerId(sid.into()),
-        address: address.into(),
-        ssh_port: 22,
-        ssh_user: "root".into(),
-        kernels,
-        enabled_protocols: protocols,
-        trusted_host_fingerprint: None,
-        hoster: "generic".into(),
-        jump_via: None,
-        usage_coefficient: 1.0,
-    };
     state.inv.add_server(&server).await.unwrap();
     state
         .inv
@@ -610,14 +584,7 @@ async fn generic_subscription_and_sub_route_never_gain_turnrelay() {
     let generic = decode_lines(&body(&fixture.state, LEGACY_UA, Some(CAPABILITY)).await);
     assert_eq!(generic, baseline_lines());
 
-    let user = fixture
-        .state
-        .inv
-        .get_user(&UserId("tester-1".into()))
-        .await
-        .unwrap()
-        .unwrap();
-    let token = user.sub_token.unwrap();
+    let token = fixtures::subscription_token(&fixture.state.inv, &UserId("tester-1".into())).await;
     let response = router(fixture.state.clone())
         .oneshot(
             Request::builder()
@@ -668,14 +635,7 @@ async fn subscription_bytes(state: &AppState, path: &str, user_agent: &str) -> V
 #[tokio::test]
 async fn sub_mihomo_and_stock_singbox_surfaces_stay_byte_equal() {
     let fixture = Fixture::new().await;
-    let user = fixture
-        .state
-        .inv
-        .get_user(&UserId("tester-1".into()))
-        .await
-        .unwrap()
-        .unwrap();
-    let token = user.sub_token.unwrap();
+    let token = fixtures::subscription_token(&fixture.state.inv, &UserId("tester-1".into())).await;
     let cases = [
         (format!("/sub/{token}"), LEGACY_UA, "v2ray /sub"),
         (

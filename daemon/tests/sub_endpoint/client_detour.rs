@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use axum::response::Response;
 use base64::Engine;
 use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
@@ -10,19 +9,16 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
-use vpnctl_core::{KernelId, ProtocolId, Registry, Server, ServerId, User, UserId};
+use vpnctl_core::{ProtocolId, ServerId, UserId};
 use vpnctl_inventory::ServiceQualitySample;
-use vpnctl_kernels::SingBox;
-use vpnctl_protocols::{Hysteria2, Naive, TuicV5, VlessReality, VlessWs, VlessXhttp};
+use vpnctl_protocols::{Hysteria2, Naive, TuicV5, VlessWs, VlessXhttp};
 use vpnctld::{AppState, router};
+
+use crate::fixtures;
 
 async fn seed(dir: &TempDir, grant_entry: bool) -> (AppState, String, JoinHandle<()>) {
     let inv = crate::inventory::open(dir).await;
-    let mut registry = Registry::new();
-    registry.register_kernel(Box::new(SingBox::new())).unwrap();
-    registry
-        .register_protocol(Box::new(VlessReality::new()))
-        .unwrap();
+    let mut registry = fixtures::reality_registry();
     registry
         .register_protocol(Box::new(VlessXhttp::new()))
         .unwrap();
@@ -36,18 +32,7 @@ async fn seed(dir: &TempDir, grant_entry: bool) -> (AppState, String, JoinHandle
     registry.register_protocol(Box::new(TuicV5::new())).unwrap();
 
     for (id, address) in [("is", "198.51.100.10"), ("s5", "198.51.100.50")] {
-        let server = Server {
-            id: ServerId(id.into()),
-            address: address.into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            kernels: vec![KernelId("sing-box".into())],
-            enabled_protocols: vec![ProtocolId("vless+reality".into())],
-            trusted_host_fingerprint: None,
-            hoster: "generic".into(),
-            jump_via: None,
-            usage_coefficient: 1.0,
-        };
+        let server = fixtures::server(id, address, &["sing-box"], &["vless+reality"]);
         inv.add_server(&server).await.unwrap();
         inv.set_server_secret(&server.id, "vless.public_key", &format!("PUB_{id}"))
             .await
@@ -57,16 +42,11 @@ async fn seed(dir: &TempDir, grant_entry: bool) -> (AppState, String, JoinHandle
             .unwrap();
     }
 
-    let user = User {
-        id: UserId("alice".into()),
-        uuid: "11111111-2222-3333-4444-555555555555".into(),
-        tuic_password: Some("pw-alice".into()),
-        wireguard_pubkey: None,
-        wireguard_private: None,
-        sub_token: None,
-        vpn_router_device_id: None,
-        disabled: false,
-    };
+    let user = fixtures::user(
+        "alice",
+        "11111111-2222-3333-4444-555555555555",
+        Some("pw-alice"),
+    );
     inv.add_user(&user).await.unwrap();
     inv.grant(&user.id, &ServerId("s5".into())).await.unwrap();
     if grant_entry {
@@ -76,30 +56,13 @@ async fn seed(dir: &TempDir, grant_entry: bool) -> (AppState, String, JoinHandle
         .await
         .unwrap();
 
-    let token = inv
-        .get_user(&user.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .sub_token
-        .unwrap();
+    let token = fixtures::subscription_token(&inv, &user.id).await;
     let (state, writer) = vpnctld::make_app_state_for_tests(inv, Arc::new(registry));
     (state, token, writer)
 }
 
-async fn get_sub_response(state: AppState, uri: &str, user_agent: Option<&str>) -> Response {
-    let mut request = Request::builder().uri(uri);
-    if let Some(ua) = user_agent {
-        request = request.header(header::USER_AGENT, ua);
-    }
-    router(state)
-        .oneshot(request.body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-}
-
 async fn get_sub_at(state: AppState, uri: &str, user_agent: Option<&str>) -> (StatusCode, Vec<u8>) {
-    let response = get_sub_response(state, uri, user_agent).await;
+    let response = fixtures::get_response(router(state), uri, user_agent).await;
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     (status, body.to_vec())
@@ -494,7 +457,7 @@ async fn explicit_singbox_format_overrides_hiddify_ua() {
     let dir = TempDir::new().unwrap();
     let (state, token, _writer) = seed(&dir, true).await;
     let uri = format!("/sub/{token}?format=sing-box");
-    let response = get_sub_response(state, &uri, Some("HiddifyNext/1.0.0")).await;
+    let response = fixtures::get_response(router(state), &uri, Some("HiddifyNext/1.0.0")).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),

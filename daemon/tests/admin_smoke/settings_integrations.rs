@@ -2237,20 +2237,7 @@ async fn settings_telegram_and_language_rollback_ignored_or_aborted_writes() {
 #[tokio::test]
 async fn settings_telegram_section_renders_with_disabled_status_by_default() {
     let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(state(&dir).await), "/admin/settings/notifications").await;
 
     assert!(
         html.contains("Notifications — Telegram bot"),
@@ -2300,19 +2287,7 @@ async fn settings_telegram_save_roundtrip_masks_token_on_render() {
         resp.status()
     );
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(app, "/admin/settings/notifications").await;
 
     assert!(html.contains("enabled"), "status must flip to enabled");
     assert!(
@@ -2468,19 +2443,7 @@ async fn settings_telegram_proxy_dropdown_lists_inventory_servers() {
     .await
     .unwrap();
 
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/settings/notifications").await;
 
     assert!(
         html.contains(r#"name="proxy_via_server_id""#),
@@ -2499,19 +2462,7 @@ async fn settings_telegram_proxy_dropdown_lists_inventory_servers() {
 #[tokio::test]
 async fn settings_telegram_proxy_dropdown_shows_hint_when_no_servers() {
     let dir = TempDir::new().unwrap();
-    let app = router(state(&dir).await);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(state(&dir).await), "/admin/settings/notifications").await;
     assert!(html.contains("direct (local network)"));
     assert!(
         html.contains("No servers in inventory yet"),
@@ -2557,18 +2508,7 @@ async fn settings_telegram_save_persists_proxy_via_server_id() {
         .await
         .unwrap();
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body_bytes).unwrap();
+    let html = fetch_html(app, "/admin/settings/notifications").await;
     assert!(
         html.contains(r#"<option value="vps-de1" selected"#)
             || html.contains(r#"<option selected value="vps-de1""#),
@@ -2584,19 +2524,7 @@ async fn settings_telegram_test_send_button_appears_only_when_enabled() {
 
     let app = router(st.clone());
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(app.clone(), "/admin/settings/notifications").await;
     assert!(
         !html.contains("send test message"),
         "button must NOT appear when transport disabled"
@@ -2610,18 +2538,7 @@ async fn settings_telegram_test_send_button_appears_only_when_enabled() {
         .await
         .unwrap();
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(app, "/admin/settings/notifications").await;
     assert!(
         html.contains("send test message"),
         "button must appear when transport enabled"
@@ -2765,19 +2682,7 @@ async fn settings_telegram_partial_config_renders_red_warning() {
         .await
         .unwrap();
 
-    let app = router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(router(st), "/admin/settings/notifications").await;
     assert!(
         html.contains("partial config"),
         "stranded half must surface as 'partial config'"
@@ -2821,18 +2726,7 @@ async fn settings_telegram_clear_both_disables_transport() {
         .unwrap();
     assert!(resp.status() == StatusCode::SEE_OTHER || resp.status() == StatusCode::OK);
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/settings/notifications")
-                .header("host", "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = std::str::from_utf8(&body).unwrap();
+    let html = fetch_html(app, "/admin/settings/notifications").await;
     assert!(
         html.contains("disabled"),
         "clearing both inputs must disable the transport"
