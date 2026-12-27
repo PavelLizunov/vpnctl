@@ -54,7 +54,7 @@ run *ARGS:
 
 # Build release binary (musl static)
 build-release:
-    cargo build --release --target x86_64-unknown-linux-musl
+    cargo build --locked --release --target x86_64-unknown-linux-musl
 
 # Disk hygiene — threshold-guarded `cargo clean`. Deletes target/ ONLY
 # when it exceeds THRESHOLD_GB (default 8), so a warm build cache is

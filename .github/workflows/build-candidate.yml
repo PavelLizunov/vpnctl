@@ -1,20 +1,14 @@
 name: Build candidate artifacts
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - 'daemon/**'
-      - 'cli/**'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'tools/singbox-attr-patch/**'
-      - 'tools/singbox-stats-helper/**'
-      - 'scripts/deploy.sh'
-      - 'scripts/ci-*.py'
-      - '.github/workflows/**'
+  workflow_call:
+    inputs:
+      daemon:
+        type: string
+        required: true
+      node:
+        type: string
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -41,8 +35,8 @@ env:
 
 jobs:
   candidate:
-    # Fork code never runs here. Only the pre-upload check needs the
-    # read-only Actions API to find the corresponding CI run.
+    # The PR caller depends on both the aggregate and the checked delivery.
+    # Manual builds locate a separate CI run with the read-only API.
     permissions:
       contents: read
       actions: read
@@ -54,6 +48,7 @@ jobs:
         shell: bash
     steps:
       - name: Read-only hosted-runner preflight
+        if: github.event_name == 'workflow_dispatch'
         working-directory: ${{ runner.temp }}
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -110,21 +105,25 @@ jobs:
           printf 'Candidate source: %s\n' "$VPNCTL_BUILD_SHA"
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (explicit toolchain)
+        if: github.event_name == 'workflow_dispatch'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-unknown-linux-musl
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: github.event_name == 'workflow_dispatch'
         with:
           go-version: '1.26.x'
           cache: false
 
       - name: Install musl tools on hosted runner
+        if: github.event_name == 'workflow_dispatch'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools qemu-user
 
       - name: Verify build toolchain
+        if: github.event_name == 'workflow_dispatch'
         run: |
           rustc --version | grep -F "rustc $RUST_TOOLCHAIN "
           cargo --version | grep -F "cargo $RUST_TOOLCHAIN "
@@ -135,9 +134,11 @@ jobs:
           curl --version
 
       - name: Build daemon and CLI from the same revision
+        if: github.event_name == 'workflow_dispatch'
         run: cargo build --locked --release --target "$BUILD_TARGET" -p vpnctld -p vpnctl
 
       - name: Acquire pinned managed sing-box and build stats helper
+        if: github.event_name == 'workflow_dispatch'
         run: |
           mkdir -p target/node-artifacts
           OUT="$PWD/target/node-artifacts/sing-box" TARGET_ARCH=x86_64 FORCE_BUILD=0 \
@@ -146,80 +147,48 @@ jobs:
           (cd tools/singbox-stats-helper && go mod verify)
           test -x target/node-artifacts/singbox-stats-helper
 
-      - name: Verify binary provenance on isolated loopback inventory
+      - name: Check both delivery IDs from the successful release job
+        if: github.event_name == 'pull_request'
+        env:
+          DAEMON_ID: ${{ inputs.daemon }}
+          NODE_ID: ${{ inputs.node }}
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import socket
-          import subprocess
-          import tempfile
-          import time
-          import tomllib
-          import urllib.error
-          import urllib.request
+          [[ "$DAEMON_ID" =~ ^[1-9][0-9]*$ && "$NODE_ID" =~ ^[1-9][0-9]*$ && "$DAEMON_ID" != "$NODE_ID" ]]
 
-          root = pathlib.Path.cwd()
-          release = root / "target" / os.environ["BUILD_TARGET"] / "release"
-          version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-          expected = f"{version}+{os.environ['VPNCTL_BUILD_SHA'][:7]}"
-          cli_version = subprocess.check_output([release / "vpnctl", "--version"], text=True).strip()
-          if cli_version != f"vpnctl {expected}":
-              raise SystemExit(f"CLI provenance mismatch: {cli_version}")
-          # Hosted CPUs can hide nonportable C startup instructions. Require
-          # both entry points to run on an AVX-less CPU before publication.
-          for binary, wanted in (("vpnctl", f"vpnctl {expected}"), ("vpnctld", f"vpnctld {version}")):
-              portable = subprocess.check_output(
-                  ["qemu-x86_64", "-cpu", "Nehalem", release / binary, "--version"],
-                  text=True, timeout=20,
-              ).strip()
-              if portable != wanted:
-                  raise SystemExit(f"Portable CPU provenance mismatch: {binary}")
-          print("AVX-less Nehalem daemon and CLI version checks passed")
-          # vpnctld --version is semver-only; health exposes its compiled SHA.
-          # All generated state stays outside the package and is removed here.
-          with tempfile.TemporaryDirectory(prefix="candidate-smoke-", dir=os.environ["RUNNER_TEMP"]) as temporary:
-              with socket.socket() as listener:
-                  listener.bind(("127.0.0.1", 0))
-                  port = listener.getsockname()[1]
-              runtime_env = {
-                  "PATH": os.environ["PATH"],
-                  "HOME": temporary,
-                  "XDG_DATA_HOME": temporary,
-                  "VPNCTLD_DEPLOY_KEY": str(pathlib.Path(temporary) / "deploy-key"),
-                  "VPNCTLD_BACKUP_DIR": str(pathlib.Path(temporary) / "backups"),
-              }
-              with open(pathlib.Path(temporary) / "daemon.log", "w") as log:
-                  process = subprocess.Popen(
-                      [release / "vpnctld", "--db", str(pathlib.Path(temporary) / "inventory.db"), "--addr", f"127.0.0.1:{port}"],
-                      env=runtime_env, stdout=log, stderr=log,
-                  )
-                  try:
-                      opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                      deadline = time.monotonic() + 20
-                      while True:
-                          if process.poll() is not None:
-                              raise SystemExit("Candidate daemon exited before its health check")
-                          try:
-                              with opener.open(f"http://127.0.0.1:{port}/api/v1/health", timeout=1) as response:
-                                  health = json.load(response)
-                              break
-                          except (urllib.error.URLError, TimeoutError):
-                              if time.monotonic() >= deadline:
-                                  raise SystemExit("Candidate daemon health check timed out")
-                              time.sleep(0.2)
-                      if health != {"status": "ok", "version": version, "build": expected}:
-                          raise SystemExit("Daemon health provenance does not match candidate source")
-                  finally:
-                      process.terminate()
-                      try:
-                          process.wait(timeout=5)
-                      except subprocess.TimeoutExpired:
-                          process.kill()
-                          process.wait()
-          print(f"Verified daemon and CLI build: {expected}")
-          PY
+      - name: Download both deliveries from this run
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.daemon }},${{ inputs.node }}
+          path: ${{ runner.temp }}/deliveries
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+
+      - name: Verify delivered files and restore executable modes
+        if: github.event_name == 'pull_request'
+        run: |
+          daemon="$RUNNER_TEMP/deliveries/vpnctl-daemon-$VPNCTL_BUILD_SHA"
+          node="$RUNNER_TEMP/deliveries/vpnctl-node-$VPNCTL_BUILD_SHA"
+          for dir in "$daemon" "$node"; do
+            (
+              cd "$dir"
+              test "$(cat source-sha.txt)" = "$VPNCTL_BUILD_SHA"
+              sha256sum --strict -c SHA256SUMS
+            )
+          done
+          for bin in vpnctld vpnctl; do
+            grep -Eq "^[0-9a-f]{64}  [.]/$bin$" "$daemon/SHA256SUMS"
+            install -Dm755 "$daemon/$bin" "target/$BUILD_TARGET/release/$bin"
+          done
+          for bin in sing-box singbox-stats-helper; do
+            grep -Eq "^[0-9a-f]{64}  $bin$" "$node/SHA256SUMS"
+            install -Dm755 "$node/$bin" "target/node-artifacts/$bin"
+          done
+
+      - name: Verify manual build on isolated loopback inventory
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 -I scripts/ci-verify-binaries.py
 
       - name: Package binaries and source assets only
         id: package
@@ -258,10 +227,11 @@ jobs:
             sha256sum --check "$bundle.tar.gz.sha256"
           )
           printf 'artifact_name=%s\n' "$bundle" >> "$GITHUB_OUTPUT"
-          printf 'Candidate source %s\n\nArchive %s.tar.gz\n\nCI must pass on this SHA before upload.\n' \
+          printf 'Candidate source %s\n\nArchive %s.tar.gz\n\nThe blocking CI checks must pass on this SHA before upload.\n' \
             "$VPNCTL_BUILD_SHA" "$bundle" >> "$GITHUB_STEP_SUMMARY"
 
       - name: require successful CI for this exact source
+        if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 45
         env:
           GH_TOKEN: ${{ github.token }}
@@ -278,3 +248,4 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+          overwrite: true

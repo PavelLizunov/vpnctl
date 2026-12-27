@@ -507,6 +507,105 @@ class CandidateCiTest(unittest.TestCase):
             for name in sorted(candidate.REQUIRED_CHECKS)
         ]
 
+        self.checks = [j for j in self.jobs if j["name"] != "static musl release"]
+        self.builder = dict(self.jobs[0], name="static musl release", id=303,
+                            status="in_progress", conclusion=None)
+
+    def _delivery_api(self, run, *pages, attempt_jobs=()):
+        replies = iter(pages)
+
+        def response(path, key):
+            if key is None:
+                return [run]
+            if "/attempts/" in path:
+                return attempt_jobs
+            page = next(replies, None)
+            self.assertIsNotNone(page, "unexpected wait for more CI results")
+            return page
+
+        return patch.object(candidate, "api_items", side_effect=response)
+
+    def test_parallel_delivery_waits_for_this_aggregate_and_ignores_itself(self):
+        run = dict(self.run_info, status="in_progress", conclusion=None)
+        checks = self.checks + [self.builder]
+        waiting = [j for j in checks if j["name"] != "just ci"]
+        with self._delivery_api(run, waiting, checks) as api, \
+                patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
+            candidate._require_delivery(self.repo, SHA_A, 100, 1)
+        wait.assert_called_once()
+        self.assertEqual(api.call_args_list[0].args[0], "repos/test/vpnctl/actions/runs/100")
+        self.assertIn("/runs/100/jobs?filter=all", api.call_args_list[1].args[0])
+
+    def test_queued_aggregate_must_finish_before_the_active_release_can_upload(self):
+        run = dict(self.run_info, status="queued", conclusion=None)
+        jobs = self.checks + [self.builder]
+        waiting = [dict(j, status="queued", conclusion=None)
+                   if j["name"] == "just ci" else j for j in jobs]
+        with self._delivery_api(run, waiting, jobs), \
+                patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
+            candidate._require_delivery(self.repo, SHA_A, 100, 1)
+        wait.assert_called_once()
+        for change in (None, {"status": "completed"}, {"head_sha": SHA_B}, {"run_id": 101},
+                       {"run_attempt": 2}, {"conclusion": "failure"}):
+            stale = self.checks + ([] if change is None else [dict(self.builder, **change)])
+            with self.subTest(change=change), patch.object(candidate, "api_items", side_effect=[
+                [run], stale, [dict(run, status="in_progress")],
+            ]), self.assertRaises(RuntimeError):
+                candidate._require_delivery(self.repo, SHA_A, 100, 1)
+
+    def test_parallel_delivery_rejects_failed_foreign_or_restarted_evidence(self):
+        run = dict(self.run_info, status="in_progress", conclusion=None)
+        for change in ({"conclusion": "failure"}, {"conclusion": "skipped"},
+                       {"conclusion": "cancelled"}, {"head_sha": SHA_B}, {"run_id": 101}):
+            broken = [dict(j, **change) if j["name"] == "cargo test" else j for j in self.checks]
+            broken.append(self.builder)
+            with self.subTest(change=change), patch.object(candidate, "api_items", side_effect=[
+                [run], broken, [run],
+            ]), self.assertRaises(RuntimeError):
+                candidate._require_delivery(self.repo, SHA_A, 100, 1)
+        for change in ({"id": 101}, {"head_sha": SHA_B}, {"run_attempt": 2}, {"status": "completed"}):
+            with self.subTest(change=change), patch.object(candidate, "api_items", side_effect=[
+                [run], self.checks + [self.builder], [dict(run, **change)],
+            ]), self.assertRaisesRegex(RuntimeError, "Wrong CI run"):
+                candidate._require_delivery(self.repo, SHA_A, 100, 1)
+
+    def test_partial_retry_needs_aggregate_at_least_as_new_as_retried_tests(self):
+        run = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
+        changed = self.jobs + [dict(self.builder, run_attempt=2)]
+        changed += [dict(job, run_attempt=2) for job in self.checks if job["name"] == "cargo test"]
+        complete = changed + [dict(job, run_attempt=2) for job in self.jobs if job["name"] == "just ci"]
+        with self._delivery_api(run, changed, complete), \
+                patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
+            candidate._require_delivery(self.repo, SHA_A, 100, 2)
+        wait.assert_called_once()
+
+    def test_old_green_list_cannot_authorize_a_new_attempt(self):
+        run = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
+        failure = next(dict(j, run_attempt=2, conclusion="failure") for j in self.jobs
+                       if j["name"] == "cargo test")
+        with self._delivery_api(run, self.jobs, self.jobs + [failure]), \
+                patch.object(candidate.time, "sleep") as wait, redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Unsuccessful CI check: cargo test"):
+                candidate._require_delivery(self.repo, SHA_A, 100, 2)
+        wait.assert_called_once()
+
+    def test_retry_of_only_the_delivery_requires_explicit_attempt_evidence(self):
+        run = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
+        this = dict(self.builder, run_attempt=2)
+        jobs = self.jobs + [this]
+        failure = next(dict(j, run_attempt=2, conclusion="failure") for j in self.jobs
+                       if j["name"] == "cargo test")
+        with self._delivery_api(run, jobs, jobs + [failure], attempt_jobs=[this, failure]), \
+                patch.object(candidate.time, "sleep"), redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Unsuccessful CI check: cargo test"):
+                candidate._require_delivery(self.repo, SHA_A, 100, 2)
+        advisory = dict(this, id=304, name="cargo-mutants (protocols, soft-fail)")
+        for others in ([], [advisory]):
+            with self._delivery_api(run, jobs + others, attempt_jobs=[this] + others) as api, \
+                    patch.object(candidate.time, "sleep"), redirect_stdout(StringIO()):
+                candidate._require_delivery(self.repo, SHA_A, 100, 2)
+            self.assertIn("/runs/100/attempts/2/jobs", api.call_args_list[2].args[0])
+
     def test_pr_waits_for_exact_run_and_rechecks_before_upload(self):
         pending = dict(self.run_info, status="in_progress", conclusion=None)
         with patch.object(candidate, "api_items", side_effect=[
@@ -580,13 +679,16 @@ class CiWorkflowContractTest(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "build-candidate.yml").read_text()
         hard = set(gate.REQUIRED_JOBS) | {"just-ci", "static-musl"}
         job_ids = set(re.findall(r"^  ([\w-]+):$", ci.split("\njobs:\n", 1)[1], re.MULTILINE))
-        self.assertEqual(job_ids - {"mutants", "layout-check-smoke"}, hard)
+        self.assertEqual(job_ids - {"mutants", "layout-check-smoke", "candidate"}, hard)
         self.assertEqual({
             re.search(r"^    name: (.+)$", _extract_job_block(ci, job), re.MULTILINE)[1]
             for job in hard
         }, candidate.REQUIRED_CHECKS)
         release = _extract_job_block(ci, "static-musl")
-        self.assertIn("needs: just-ci", release)
+        self.assertNotIn("needs:", release)
+        gate_step = release.index("python3 -I scripts/ci-candidate-gate.py --delivery")
+        self.assertLess(gate_step, release.index("uses: actions/upload-artifact@"))
+        self.assertIn("timeout-minutes: 45", release[:gate_step])
         self.assertNotIn("continue-on-error:", release)
         self.assertNotIn("if: always()", release)
         self.assertIn("python3 scripts/ci-just-ci-gate.py --record-sha", release)
@@ -594,10 +696,24 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertEqual(ci.count("uses: actions/upload-artifact@"), 3)  # plus Corp screenshots
         for part in ("daemon", "node"):
             self.assertIn("name: vpnctl-" + part + "-${{ env.VPNCTL_CI_SOURCE_SHA }}", release)
-            self.assertLess(release.index("stage exact-source " + part), release.index("uses: actions/upload-artifact@"))
+            self.assertLess(release.index("stage exact-source " + part), gate_step)
+        caller = _extract_job_block(ci, "candidate")
+        self.assertIn("needs: [just-ci, static-musl, gitleaks]", caller)
+        self.assertIn("uses: ./.github/workflows/build-candidate.yml", caller)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", caller)
+        for part in ("daemon", "node"):
+            self.assertIn(part + ": ${{ needs.static-musl.outputs." + part + " }}", caller)
+            self.assertIn(part + ": ${{ steps." + part + ".outputs.artifact-id }}", release)
+        self.assertIn("artifact-ids: ${{ inputs.daemon }},${{ inputs.node }}", workflow)
+        self.assertIn("digest-mismatch: error", workflow)
+        self.assertLess(workflow.index("sha256sum --strict -c SHA256SUMS"), workflow.index("Package binaries"))
+        self.assertLess(release.index("python3 -I scripts/ci-verify-binaries.py"), gate_step)
+        self.assertIn("python3 -I scripts/ci-verify-binaries.py", workflow)
         archive = _extract_job_block(workflow, "candidate")
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", archive)
-        self.assertIn("PR_NUMBER: ${{ github.event.pull_request.number }}", archive)
+        self.assertIn("  workflow_dispatch:", workflow)
+        self.assertIn("  workflow_call:", workflow)
+        self.assertIn("if: github.event_name == 'workflow_dispatch'\n        run: cargo build --locked", archive)
         self.assertNotIn("continue-on-error:", archive)
         self.assertLess(archive.index("python3 -I scripts/ci-candidate-gate.py"), archive.index("uses: actions/upload-artifact@"))
         self.assertEqual(archive.count("uses: actions/upload-artifact@"), 1)
@@ -650,12 +766,29 @@ class CiWorkflowContractTest(unittest.TestCase):
                     "checked_sha: ${{ steps.record-sha.outputs.sha }}",
                     block,
                 )
+                self.assertNotIn("continue-on-error: true", block)
+                if job_id == "controller-ha-recovery":
+                    self.assertIn("steps: *ha-steps", block)
+                    block = _extract_job_block(text, "controller-ha")
+                    self.assertIn("steps: &ha-steps", block)
                 self.assertIn("id: record-sha", block)
                 self.assertIn(
                     "python3 scripts/ci-just-ci-gate.py --record-sha",
                     block,
                 )
-                self.assertNotIn("continue-on-error: true", block)
+
+    def test_real_cluster_shards_cover_all_faults_exactly_once(self):
+        shard = _load_module("ci_ha_shard", ROOT / "scripts" / "ci-ha-shard.py")
+        loader = unittest.TestLoader()
+        suite = loader.discover(str(ROOT / "scripts/ha"), "test_isolated_cluster.py")
+        self.assertFalse(loader.errors)
+        ids = [case.id() for case in shard._cases(suite)]
+        parts = [[case.id() for case in shard._shard(suite, i)] for i in (0, 1)]
+        self.assertTrue(all(parts))
+        self.assertCountEqual(ids, parts[0] + parts[1])
+        text = (ROOT / ".github/workflows/ci.yml").read_text()
+        for index, job in enumerate(("controller-ha", "controller-ha-recovery")):
+            self.assertIn(f"HA_SHARD: '{index}'", _extract_job_block(text, job))
 
     def test_ci_yml_mutants_and_justfile_pass_diff_file_without_masking_errors(self):
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
