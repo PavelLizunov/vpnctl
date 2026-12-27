@@ -767,7 +767,7 @@ class CiWorkflowContractTest(unittest.TestCase):
                     block,
                 )
                 self.assertNotIn("continue-on-error: true", block)
-                if job_id in ("controller-ha-recovery", "controller-ha-replication"):
+                if job_id.startswith("controller-ha-"):
                     self.assertIn("steps: *ha-steps", block)
                     block = _extract_job_block(text, "controller-ha")
                     self.assertIn("steps: &ha-steps", block)
@@ -783,7 +783,8 @@ class CiWorkflowContractTest(unittest.TestCase):
         suite = loader.discover(str(ROOT / "scripts/ha"), "test_isolated_cluster.py")
         self.assertFalse(loader.errors)
         ids = [case.id() for case in shard._cases(suite)]
-        jobs = ("controller-ha", "controller-ha-recovery", "controller-ha-replication")
+        jobs = ("controller-ha", "controller-ha-recovery", "controller-ha-replication",
+                "controller-ha-takeover", "controller-ha-quorum")
         text = (ROOT / ".github/workflows/ci.yml").read_text()
         seen = []
         for index, job in enumerate(jobs):
@@ -793,6 +794,19 @@ class CiWorkflowContractTest(unittest.TestCase):
             self.assertTrue(part)
             seen.extend(part)
         self.assertCountEqual(ids, seen)
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertIn("python3 -m unittest discover -s scripts/ha -p 'test_*.py'",
+                      _extract_job_block(text, "check"))
+        self.assertIn("Real worker sleep fence", _extract_job_block(text, "controller-ha"))
+        # Future tests are discovered even without a scheduling hint.
+        extra = unittest.FunctionTestCase(lambda: None)
+        suite.addTest(extra)
+        expanded = [case.id() for i in range(len(jobs)) for case in shard._shard(suite, i)]
+        self.assertCountEqual(ids + [extra.id()], expanded)
+        self.assertEqual([case.id().split(".")[-1] for case in shard._shard(suite, 2)], [shard._STALLED])
+        suite.addTest(extra)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            shard._shard(suite, 0)
 
     def test_ci_yml_mutants_and_justfile_pass_diff_file_without_masking_errors(self):
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

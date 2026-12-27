@@ -177,7 +177,7 @@ async function pagination(width) {
     completed.push(`${width}/pagination-search-filter-keyboard`);
   } finally { await h.close(); }
 }
-try {
+async function verifyPortalAndOperator() {
   for (const width of [320, 390, 800, 1280]) { await scenario(width); await pagination(width); }
   for (const name of ["login", "denied", "unavailable"]) {
     const h = await harness(name, 320), p = h.page;
@@ -191,6 +191,21 @@ try {
       completed.push(`320/${name}`);
     } finally { await h.close(); }
   }
-  completed.push(...await verifyOperator(browser, expect, shot));
-  completed.push(...await verifyDiagnostics(browser, expect, shot));
-} finally { await writeFile(path.join(screenshots, "completed-scenarios.json"), `${JSON.stringify(completed, null, 2)}\n`); await browser.close(); }
+  return verifyOperator(browser, expect, shot);
+}
+try {
+  // Each branch uses its own contexts. Drain both before reporting in the original order.
+  const results = await Promise.allSettled([
+    verifyPortalAndOperator(),
+    verifyDiagnostics(browser, expect, shot),
+  ]);
+  const errors = [];
+  for (const result of results) {
+    if (result.status === "fulfilled") completed.push(...result.value);
+    else errors.push(result.reason);
+  }
+  if (errors.length) throw new AggregateError(errors, "Corp browser verification failed");
+} finally {
+  try { await writeFile(path.join(screenshots, "completed-scenarios.json"), `${JSON.stringify(completed, null, 2)}\n`); }
+  finally { await browser.close(); }
+}
