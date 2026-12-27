@@ -50,6 +50,23 @@ jobs:
           status=$?
           echo "cargo check --workspace --all-targets exit_code=$status"
           exit "$status"
+      # Run non-Rust suites alongside the full workspace tests.
+      - name: backup script regression tests
+        run: |
+          if ! command -v zstd >/dev/null || ! command -v sqlite3 >/dev/null; then
+            ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+            [[ -s "$ubuntu_sources" ]] || ubuntu_sources=/etc/apt/sources.list
+            apt_opts=(-o Dir::Etc::sourcelist="$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${apt_opts[@]}" update
+            sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends zstd sqlite3
+          fi
+          bash -n scripts/vpnctl-backup.sh
+          bash -n scripts/tests/test_vpnctl_backup.sh
+          bash scripts/tests/test_vpnctl_backup.sh
+      - name: Mobile exit policy and failover tests
+        run: scripts/mobile/test
+      - name: script and docs regression tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   fmt:
     name: cargo fmt --check
@@ -120,16 +137,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: backup script regression tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd sqlite3
-          bash -n scripts/vpnctl-backup.sh scripts/tests/test_vpnctl_backup.sh
-          bash scripts/tests/test_vpnctl_backup.sh
-      - name: Mobile exit policy and failover tests
-        run: scripts/mobile/test
-      - name: script and docs regression tests
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - run: |
           set +e
           cargo test --workspace --all-targets
@@ -229,7 +236,7 @@ jobs:
   just-ci:
     name: just ci
     runs-on: ubuntu-latest
-    needs: [check, fmt, clippy, test, deny, controller-ha, controller-ha-recovery, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
+    needs: [check, fmt, clippy, test, deny, controller-ha, controller-ha-recovery, controller-ha-replication, corp-portal-ui, gitleaks, e2e, managed-node-artifacts]
     if: ${{ always() }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -599,4 +606,13 @@ jobs:
       checked_sha: ${{ steps.record-sha.outputs.sha }}
     env:
       HA_SHARD: '1'
+    steps: *ha-steps
+
+  controller-ha-replication:
+    name: Controller HA replication fault tests
+    runs-on: ubuntu-latest
+    outputs:
+      checked_sha: ${{ steps.record-sha.outputs.sha }}
+    env:
+      HA_SHARD: '2'
     steps: *ha-steps
