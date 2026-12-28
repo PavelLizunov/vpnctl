@@ -104,7 +104,8 @@ pub async fn build_with_shutdown(
         .transpose()?;
     crate::real_ip::init_trusted_proxies()?;
     super::routes::validate_admin_assets(&super::routes::admin_assets_dir())?;
-    let geo = tokio::task::spawn_blocking(|| crate::geoip::SHARED_GEO.clone());
+    // Load in parallel with inventory. Only GeoIP consumers need to wait.
+    drop(tokio::spawn(crate::geoip::SHARED_GEO.ready()));
     let inv = SqliteInventory::open(&config.db_path).await?;
     let admin_session_secret = Arc::new(inv.get_or_create_admin_session_secret().await?);
     let registry = Arc::new(build_registry()?);
@@ -124,8 +125,6 @@ pub async fn build_with_shutdown(
             "deploy key ready (auto-generated if absent)"
         );
     }
-
-    let geo = geo.await?;
 
     let snapshot_cache = crate::snapshot_cache::SnapshotCache::new();
     drop(crate::clash_poller::spawn_clash_poller(
@@ -241,7 +240,7 @@ pub async fn build_with_shutdown(
         rate_limiter,
         wizard,
         snapshot_cache,
-        geo,
+        geo: crate::geoip::SHARED_GEO.clone(),
         p100: crate::handlers::p100::P100::from_env(),
         private_checks: Arc::default(),
         cheburcheck: Arc::default(),

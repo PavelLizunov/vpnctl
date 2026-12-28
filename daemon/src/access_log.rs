@@ -60,7 +60,7 @@ async fn run_writer(
     mut rx: mpsc::Receiver<AccessLogRecord>,
     mut http_drained: oneshot::Receiver<()>,
 ) {
-    let geoip = &*crate::geoip::SHARED_GEO;
+    let geoip = crate::geoip::SHARED_GEO.ready().await;
     if geoip.is_loaded() {
         tracing::info!(
             target = "vpnctld::access_log_writer",

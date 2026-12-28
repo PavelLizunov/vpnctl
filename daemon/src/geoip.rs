@@ -1,10 +1,17 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+#[cfg(feature = "geoip")]
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 // The daemon refreshes GeoIP on restart. All of its consumers use the same
 // immutable snapshot, including the access log and the alert formatter.
-pub(crate) static SHARED_GEO: LazyLock<GeoLookup> = LazyLock::new(GeoLookup::from_env);
+pub(crate) static SHARED_GEO: GeoLookup = GeoLookup(Source::Process);
+static SNAPSHOT: OnceLock<GeoLookup> = OnceLock::new();
+
+fn snapshot() -> &'static GeoLookup {
+    SNAPSHOT.get_or_init(GeoLookup::from_env)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct GeoInfo {
@@ -26,15 +33,23 @@ impl GeoInfo {
 }
 
 #[derive(Clone)]
-pub struct GeoLookup {
-    inner: Option<Arc<Inner>>,
+pub struct GeoLookup(Source);
+
+#[derive(Clone)]
+enum Source {
+    Process,
+    Disabled,
+    #[cfg(feature = "geoip")]
+    Loaded(Arc<Inner>),
 }
 
 impl std::fmt::Debug for GeoLookup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GeoLookup")
-            .field("loaded", &self.inner.is_some())
-            .finish()
+        let mut info = f.debug_struct("GeoLookup");
+        if matches!(self.0, Source::Process) && SNAPSHOT.get().is_none() {
+            return info.field("state", &"pending").finish();
+        }
+        info.field("loaded", &self.is_loaded()).finish()
     }
 }
 
@@ -48,19 +63,49 @@ struct Inner {
 }
 
 impl GeoLookup {
-    #[cfg(all(test, feature = "geoip"))]
-    pub(crate) fn test_network(ip: IpAddr, asn: u32) -> Self {
-        Self {
-            inner: Some(Arc::new(Inner {
-                city: None,
-                asn: None,
-                fixture: Some((ip, asn)),
-            })),
+    // Only one blocking reader, even if the task waiting on it gets cancelled.
+    // A burst of early requests waits on the async cell, not on worker threads.
+    pub(crate) async fn ready(&self) -> &Self {
+        if !matches!(self.0, Source::Process) {
+            return self;
+        }
+        static READY: tokio::sync::OnceCell<&'static GeoLookup> =
+            tokio::sync::OnceCell::const_new();
+        READY
+            .get_or_init(|| async {
+                match tokio::task::spawn_blocking(snapshot).await {
+                    Ok(geo) => geo,
+                    Err(error) => {
+                        tracing::error!(target = "vpnctld::geoip", %error, "GeoIP reader failed");
+                        SNAPSHOT.get_or_init(Self::disabled)
+                    }
+                }
+            })
+            .await
+    }
+
+    // Public synchronous lookups still see a complete snapshot. Async callers
+    // resolve ready() once before passing the fixed lookup to synchronous code.
+    fn inner(&self) -> Option<&Inner> {
+        match &self.0 {
+            Source::Disabled => None,
+            #[cfg(feature = "geoip")]
+            Source::Loaded(inner) => Some(inner),
+            Source::Process => snapshot().inner(),
         }
     }
 
+    #[cfg(all(test, feature = "geoip"))]
+    pub(crate) fn test_network(ip: IpAddr, asn: u32) -> Self {
+        Self(Source::Loaded(Arc::new(Inner {
+            city: None,
+            asn: None,
+            fixture: Some((ip, asn)),
+        })))
+    }
+
     pub fn disabled() -> Self {
-        Self { inner: None }
+        Self(Source::Disabled)
     }
 
     pub fn from_env() -> Self {
@@ -119,14 +164,12 @@ impl GeoLookup {
         if city.is_none() && asn.is_none() {
             return Ok(Self::disabled());
         }
-        Ok(Self {
-            inner: Some(Arc::new(Inner {
-                city,
-                asn,
-                #[cfg(test)]
-                fixture: None,
-            })),
-        })
+        Ok(Self(Source::Loaded(Arc::new(Inner {
+            city,
+            asn,
+            #[cfg(test)]
+            fixture: None,
+        }))))
     }
 
     #[cfg(not(feature = "geoip"))]
@@ -135,13 +178,13 @@ impl GeoLookup {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.inner.is_some()
+        self.inner().is_some()
     }
 
     #[cfg(feature = "geoip")]
     pub fn lookup(&self, ip: IpAddr) -> Option<GeoInfo> {
         use maxminddb::geoip2;
-        let inner = self.inner.as_ref()?;
+        let inner = self.inner()?;
         #[cfg(test)]
         if let Some((addr, asn)) = inner.fixture {
             return (addr == ip).then_some(GeoInfo {
@@ -188,7 +231,7 @@ impl GeoLookup {
     #[cfg(feature = "geoip")]
     pub(crate) fn lookup_region(&self, ip: IpAddr) -> Option<String> {
         use maxminddb::geoip2;
-        let inner = self.inner.as_ref()?;
+        let inner = self.inner()?;
         let reader = inner.city.as_ref()?;
         let lookup = reader.lookup(ip).ok()?;
         let city_rec = lookup.decode::<geoip2::City>().ok().flatten()?;

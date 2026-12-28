@@ -175,8 +175,9 @@ async fn project_nodes(
         } else {
             state.inv.resolved_ips_for_server(&server.id).await?
         };
+        let geo = state.geo.ready().await;
         let country = projection::country_for_node(&server.address, &cached_ips, |ip| {
-            state.geo.lookup(ip).and_then(|info| info.country_iso)
+            geo.lookup(ip).and_then(|info| info.country_iso)
         });
         let dnstt_domain = if detour.is_none() && protocols.iter().any(|pid| pid.0 == "dnstt") {
             deployed_dnstt_domain(state, server).await

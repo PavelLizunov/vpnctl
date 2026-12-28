@@ -405,7 +405,7 @@ pub(crate) async fn user_detail_render(
         });
         for ip_str in &ips {
             if let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
-                && let Some(info) = state.geo.lookup(ip)
+                && let Some(info) = state.geo.ready().await.lookup(ip)
             {
                 let country = info.country_iso.clone();
                 let asn = info.asn_label();

@@ -321,6 +321,9 @@ pub(crate) async fn subscription_peer(
     headers: &HeaderMap,
     peer: Option<IpAddr>,
 ) -> (bool, Option<u32>) {
+    // Both download routes also enqueue access records. Wait before admission
+    // so the first burst cannot fill the bounded queue behind a cold reader.
+    let geo = state.geo.ready().await;
     let Some(ip) = peer.filter(|ip| !ip.is_unspecified()) else {
         return (false, None);
     };
@@ -332,7 +335,7 @@ pub(crate) async fn subscription_peer(
         return (egress, None);
     }
     let asn = eligible_network_peer(ip, Some(&fleet_ips))
-        .and_then(|peer| state.geo.lookup(peer))
+        .and_then(|peer| geo.lookup(peer))
         .and_then(|info| info.asn)
         .filter(|asn| *asn != 0);
     (egress, asn)
