@@ -146,7 +146,7 @@ fn transport_for_route(
     };
     Ok(
         crate::ssh_subprocess::SubprocessSshTransport::new(&target.address, &target.ssh_user, key)
-            .with_monitoring_cache()
+            .with_cancellable_monitoring()
             .port(target.ssh_port)
             .trusted_fingerprint(target.trusted_host_fingerprint.clone())
             .with_jump(hop)

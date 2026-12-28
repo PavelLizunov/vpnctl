@@ -17,7 +17,7 @@
 //! pin an arbitrarily old observation.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use vpnctl_core::{CoreError, Result};
@@ -94,11 +94,17 @@ struct CachedKey {
     observed: Instant,
 }
 
-type PendingProbe = OnceLock<std::result::Result<String, String>>;
+#[derive(Debug, Default)]
+enum ProbeState {
+    #[default]
+    New,
+    Abandoned,
+    Done(std::result::Result<String, String>),
+}
 
 #[derive(Debug, Default)]
 struct CacheState {
-    pending: HashMap<HostKeyCacheKey, Arc<PendingProbe>>,
+    pending: HashMap<HostKeyCacheKey, Arc<Mutex<ProbeState>>>,
     entries: HashMap<HostKeyCacheKey, CachedKey>,
 }
 
@@ -149,29 +155,52 @@ impl HostKeyCache {
     pub(crate) fn get_or_probe(
         &self,
         key: &HostKeyCacheKey,
+        cancelled: impl Fn() -> bool,
         probe: impl FnOnce() -> Result<String>,
     ) -> Result<String> {
-        let pending = {
-            let mut state = self.lock();
-            if let Some(raw) = self.fresh_key(&mut state, key) {
-                return Ok(raw);
+        loop {
+            if cancelled() {
+                return Err(CoreError::Transport("SSH monitor lookup cancelled".into()));
             }
-            Arc::clone(state.pending.entry(key.clone()).or_default())
-        };
-        pending
-            .get_or_init(|| {
-                let result = probe().map_err(|error| match error {
-                    CoreError::Transport(message) => message,
-                    other => other.to_string(),
-                });
-                if let Ok(raw) = &result {
-                    self.insert(key.clone(), raw.clone());
+            let pending = {
+                let mut state = self.lock();
+                if let Some(raw) = self.fresh_key(&mut state, key) {
+                    return Ok(raw);
                 }
-                self.lock().pending.remove(key);
-                result
-            })
-            .clone()
-            .map_err(CoreError::Transport)
+                Arc::clone(state.pending.entry(key.clone()).or_default())
+            };
+            // Only the per-identity lock spans I/O. A dropped waiter must
+            // not block runtime shutdown on another caller's live scan.
+            let mut slot = loop {
+                match pending.try_lock() {
+                    Ok(slot) => break slot,
+                    Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                    Err(TryLockError::WouldBlock) if cancelled() => {
+                        return Err(CoreError::Transport("SSH monitor lookup cancelled".into()));
+                    }
+                    Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            };
+            match &*slot {
+                ProbeState::Abandoned => continue,
+                ProbeState::Done(result) => return result.clone().map_err(CoreError::Transport),
+                ProbeState::New => {}
+            }
+            let result = probe().map_err(|error| match error {
+                CoreError::Transport(message) => message,
+                other => other.to_string(),
+            });
+            if let Ok(raw) = &result {
+                self.insert(key.clone(), raw.clone());
+            }
+            self.lock().pending.remove(key);
+            *slot = if result.is_err() && cancelled() {
+                ProbeState::Abandoned
+            } else {
+                ProbeState::Done(result.clone())
+            };
+            return result.map_err(CoreError::Transport);
+        }
     }
 
     #[cfg(test)]
@@ -236,6 +265,74 @@ mod tests {
 
     const FP_A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const FP_B: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    // The map, the active lookup and its waiter each own one reference.
+    fn wait_for_shared_probe(cache: &HostKeyCache, key: &HostKeyCacheKey) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&cache.lock().pending[key]) < 3 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn cancelled_lookup_leaves_live_waiter_free_to_verify_its_own_key() {
+        let cache = HostKeyCache::default();
+        let key = HostKeyCacheKey::direct("fixture.invalid", 22, FP_A);
+        let (started, wait) = std::sync::mpsc::channel();
+        let abandoned = std::cell::Cell::new(false);
+        std::thread::scope(|threads| {
+            let (shared, identity) = (&cache, &key);
+            let waiter = threads.spawn(move || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                shared.get_or_probe(identity, || false, || Ok("verified".into()))
+            });
+            let owner = cache.get_or_probe(
+                &key,
+                || abandoned.get(),
+                || {
+                    started.send(()).unwrap();
+                    wait_for_shared_probe(&cache, &key);
+                    abandoned.set(true);
+                    Err(CoreError::Transport("abandoned".into()))
+                },
+            );
+            assert!(owner.is_err());
+            assert_eq!(waiter.join().unwrap().unwrap(), "verified");
+        });
+        assert_eq!(cache.get(&key).as_deref(), Some("verified"));
+    }
+
+    #[test]
+    fn dropped_waiter_can_leave_before_the_shared_probe_finishes() {
+        let cache = HostKeyCache::default();
+        let key = HostKeyCacheKey::direct("fixture.invalid", 22, FP_A);
+        let (finished, receive) = std::sync::mpsc::channel();
+        let drop_waiter = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            let (shared, identity, cancelled) = (&cache, &key, &drop_waiter);
+            let owner = cache.get_or_probe(
+                &key,
+                || false,
+                || {
+                    threads.spawn(move || {
+                        let result = shared.get_or_probe(
+                            identity,
+                            || cancelled.load(std::sync::atomic::Ordering::Acquire),
+                            || Ok("wrong".into()),
+                        );
+                        finished.send(result.is_err()).unwrap();
+                    });
+                    wait_for_shared_probe(&cache, &key);
+                    drop_waiter.store(true, std::sync::atomic::Ordering::Release);
+                    assert!(receive.recv_timeout(Duration::from_secs(5)).unwrap());
+                    Ok("verified".into())
+                },
+            );
+            assert_eq!(owner.unwrap(), "verified");
+        });
+        assert_eq!(cache.get(&key).as_deref(), Some("verified"));
+    }
 
     #[test]
     fn same_identity_is_reused_and_reports_the_verified_key() {

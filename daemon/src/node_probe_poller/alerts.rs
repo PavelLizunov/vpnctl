@@ -135,7 +135,7 @@ async fn verify_secondary_vantage(
                 target.ssh_user,
                 key_path,
             )
-            .with_monitoring_cache()
+            .with_cancellable_monitoring()
             .port(target.ssh_port)
             .trusted_fingerprint(target.trusted_host_fingerprint)
             .with_jump(Some(route))

@@ -21,33 +21,21 @@ pub async fn check_fingerprint_drift(
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
-            let addr = server.address.clone();
-            let port = server.ssh_port;
-            let scanned = match tokio::task::spawn_blocking(move || {
-                vpnctl_host_fingerprint::fetch_all_fingerprints(&addr, port)
-            })
-            .await
-            {
-                Ok(Ok(observed)) => Some(observed),
-                Ok(Err(e)) => {
-                    tracing::debug!(
-                        target = "vpnctld::health_monitor",
-                        server = %server.id.0,
-                        error = %e,
-                        "ssh-keyscan failed during fingerprint drift check; will retry"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target = "vpnctld::health_monitor",
-                        server = %server.id.0,
-                        error = %e,
-                        "spawn_blocking for ssh-keyscan failed"
-                    );
-                    None
-                }
-            };
+            let scanned =
+                match crate::ssh_subprocess::monitor_fingerprints(&server.address, server.ssh_port)
+                    .await
+                {
+                    Ok(observed) => Some(observed),
+                    Err(e) => {
+                        tracing::debug!(
+                            target = "vpnctld::health_monitor",
+                            server = %server.id.0,
+                            error = %e,
+                            "ssh-keyscan failed during fingerprint drift check; will retry"
+                        );
+                        None
+                    }
+                };
             let satisfied = scanned
                 .as_ref()
                 .is_some_and(|keys| pin_is_present(pinned, keys));
