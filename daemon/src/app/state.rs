@@ -310,6 +310,7 @@ mod tests {
 
     #[test]
     fn writer_lifecycle() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
         use std::time::Duration;
         use tokio::sync::oneshot;
@@ -321,7 +322,11 @@ mod tests {
             let tmp = tempfile::tempdir()?;
             let root = tmp.path();
             let child = Command::new(std::env::current_exe()?)
-                .args(["--exact", "app::state::tests::writer_lifecycle"])
+                .args([
+                    "--exact",
+                    "app::state::tests::writer_lifecycle",
+                    "--nocapture",
+                ])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("VPNCTLD_LIFECYCLE_CHILD", "1")
@@ -347,11 +352,20 @@ mod tests {
             .enable_all()
             .build()?
             .block_on(async {
+                let invalid = tempfile::tempdir_in(&root)?;
+                std::fs::set_permissions(invalid.path(), std::fs::Permissions::from_mode(0o750))?;
                 let (_tx, rx) = oneshot::channel();
                 assert!(
-                    timeout(limit, build_with_shutdown(config(root.clone()), rx))
-                        .await?
-                        .is_err()
+                    timeout(
+                        limit,
+                        build_with_shutdown(config(invalid.path().to_owned()), rx)
+                    )
+                    .await?
+                    .is_err()
+                );
+                assert_eq!(
+                    std::fs::metadata(invalid.path())?.permissions().mode() & 0o777,
+                    0o750
                 );
 
                 let (tx, rx) = oneshot::channel();
