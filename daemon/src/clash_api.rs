@@ -61,7 +61,7 @@ pub const POLL_CONNECTIONS_CMD: &str = concat!(
 /// Empty or whitespace-only stdout, non-JSON output, a JSON document that is
 /// not an object, or an object without a `connections` array are all collection
 /// errors. `{"connections": []}` is a valid measurement of zero flows.
-fn parse_snapshot(raw: &str) -> Result<Snapshot, ClashApiError> {
+pub(crate) fn parse_snapshot(raw: &str) -> Result<Snapshot, ClashApiError> {
     if !raw.trim_start().starts_with('{') {
         return Err(ClashApiError::Parse("expected a Clash JSON object".into()));
     }

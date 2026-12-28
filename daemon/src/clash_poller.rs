@@ -11,6 +11,9 @@
 
 mod attr;
 mod mobile;
+mod sweep;
+
+use sweep::Reading;
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -284,11 +287,24 @@ impl Supervisor {
     }
 }
 
+fn observed_at(wait_ms: u32) -> DateTime<Utc> {
+    Utc::now() - chrono::Duration::milliseconds(i64::from(wait_ms))
+}
+
 async fn read_clash(
     clash: &impl ClashClient,
+    reading: Reading,
 ) -> Result<(Snapshot, DateTime<Utc>), TelemetryFailure> {
-    match clash.snapshot().await {
-        Ok(snapshot) => Ok((snapshot, Utc::now())),
+    let (result, wait_ms) = match reading {
+        Reading::Separate => (clash.snapshot().await, 0),
+        Reading::Ok { raw, wait_ms } => (crate::clash_api::parse_snapshot(&raw), wait_ms),
+        Reading::Failed => {
+            tracing::warn!(target = "vpnctld::poller", "Clash snapshot failed");
+            return Err(TelemetryFailure::Ssh);
+        }
+    };
+    match result {
+        Ok(snapshot) => Ok((snapshot, observed_at(wait_ms))),
         Err(error) => {
             tracing::warn!(target = "vpnctld::poller", %error, "Clash snapshot failed");
             Err(clash_failure(&error))
@@ -296,11 +312,24 @@ async fn read_clash(
     }
 }
 
-async fn read_stats(stats: &impl StatsClient) -> Result<CumulativeSnapshot, TelemetryFailure> {
-    stats.cumulative_snapshot().await.map_err(|error| {
-        tracing::warn!(target = "vpnctld::poller", %error, "sing-box Stats read failed");
-        stats_failure(&error)
-    })
+async fn read_stats(
+    stats: &impl StatsClient,
+    reading: Reading,
+) -> Result<(CumulativeSnapshot, DateTime<Utc>), TelemetryFailure> {
+    let (result, wait_ms) = match reading {
+        Reading::Separate => (stats.cumulative_snapshot().await, 0),
+        Reading::Ok { raw, wait_ms } => (crate::singbox_stats::parse_output(&raw), wait_ms),
+        Reading::Failed => {
+            tracing::warn!(target = "vpnctld::poller", "sing-box Stats read failed");
+            return Err(TelemetryFailure::Ssh);
+        }
+    };
+    result
+        .map(|stats| (stats, observed_at(wait_ms)))
+        .map_err(|error| {
+            tracing::warn!(target = "vpnctld::poller", %error, "sing-box Stats read failed");
+            stats_failure(&error)
+        })
 }
 
 fn clash_failure(error: &ClashApiError) -> TelemetryFailure {
@@ -439,11 +468,12 @@ async fn sweep_server(
     let clash = crate::clash_api::SshClashClient::new(&ssh);
     let stats = crate::singbox_stats::SshStatsClient::new(&ssh);
 
+    let readings = sweep::collect(&ssh, mobile, read_deadline).await;
     // The SSH transport owns process deadlines. Dropping its future on a
     // separate timeout would release the node claim while SSH still runs.
     tokio::join!(
         async {
-            let reading = read_clash(&clash).await;
+            let reading = read_clash(&clash, readings.clash).await;
             persist_clash(
                 inv,
                 snapshot_cache,
@@ -456,12 +486,12 @@ async fn sweep_server(
             .await;
         },
         async {
-            let reading = read_stats(&stats).await;
+            let reading = read_stats(&stats, readings.stats).await;
             persist_stats(inv, snapshot_cache, target, reading).await;
         },
         async {
-            if mobile {
-                let reading = read_mobile_status(&ssh).await;
+            if let Some(source) = readings.mobile {
+                let reading = read_mobile_status(&ssh, source).await;
                 persist_mobile(inv, snapshot_cache, target, reading).await;
             }
         },
@@ -470,8 +500,17 @@ async fn sweep_server(
 
 async fn read_mobile_status(
     ssh: &impl SshTransport,
+    reading: Reading,
 ) -> Result<MobileExits, mobile::MobileStatusError> {
-    match ssh.exec(mobile::STATUS_COMMAND).await {
+    let result = match reading {
+        Reading::Separate => ssh.exec(mobile::STATUS_COMMAND).await,
+        Reading::Ok { raw, .. } => Ok(raw),
+        Reading::Failed => {
+            tracing::warn!(target = "vpnctld::poller", "Mobile status read failed");
+            return Err(mobile::MobileStatusError::Transport);
+        }
+    };
+    match result {
         Ok(raw) => {
             let parsed = mobile::parse_status(&raw);
             if let Err(error) = &parsed {
@@ -530,13 +569,14 @@ async fn persist_clash(
             .filter(|user| known_users.contains(user) == Some(true))
             .map(str::to_owned);
     }
-    cache.store_observation(
+    let observation = cache.store_observation(
         server.id.clone(),
-        snapshot.clone(),
+        snapshot,
         observed_at,
         matches!(known_users, KnownUsers::Verified(_)),
         Some(round),
     );
+    let snapshot = &observation.snapshot;
     let attribution = attr::attribute(&snapshot.connections, known_users);
     if let Err(error) = inv
         .record_vpn_stats(&server.id, &live_connection_rows(&attribution))
@@ -550,7 +590,7 @@ async fn persist_clash(
     record_attribution(
         inv,
         server,
-        &snapshot,
+        snapshot,
         &attribution,
         known_users,
         known_server_addrs,
@@ -562,14 +602,14 @@ async fn persist_stats(
     inv: &SqliteInventory,
     snapshot_cache: &SnapshotCache,
     target: PollTarget<'_>,
-    reading: Result<CumulativeSnapshot, TelemetryFailure>,
+    reading: Result<(CumulativeSnapshot, DateTime<Utc>), TelemetryFailure>,
 ) {
     let Some(_guard) = target.persistence_guard(inv).await else {
         return;
     };
     let server = target.server;
     match reading {
-        Ok(cumulative) => {
+        Ok((cumulative, observed_at)) => {
             let tick = vpnctl_inventory::VpnCumulativeTick {
                 server_upload_total: cumulative.server_upload_total,
                 server_download_total: cumulative.server_download_total,
@@ -581,7 +621,7 @@ async fn persist_stats(
             };
             match inv.record_vpn_cumulative_stats(&server.id, &tick).await {
                 Ok(rows) => {
-                    snapshot_cache.record_stats_result(&server.id, Ok(()));
+                    snapshot_cache.record_stats_at(&server.id, Ok(()), observed_at);
                     if rows == 0 {
                         tracing::debug!(
                             target = "vpnctld::poller",
@@ -1036,7 +1076,12 @@ mod tests {
         let target = PollTarget { server, jump: None };
         tokio::join!(
             persist_clash(inv, cache, target, reads.clash, addrs, known, 0),
-            persist_stats(inv, cache, target, reads.stats),
+            persist_stats(
+                inv,
+                cache,
+                target,
+                reads.stats.map(|snapshot| (snapshot, Utc::now()))
+            ),
         );
     }
 
