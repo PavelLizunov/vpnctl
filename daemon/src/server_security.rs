@@ -142,7 +142,13 @@ pub(crate) async fn observation(
     })
 }
 
-async fn remote(server: &Server, route: Route, selected: Option<&[Package]>) -> Report {
+enum Operation<'a> {
+    Observe,
+    RefreshBeforeApply,
+    Apply(&'a [Package]),
+}
+
+async fn remote(server: &Server, route: Route, operation: Operation<'_>) -> Report {
     if (server.jump_via.is_some() && route.jump.is_none())
         || server
             .trusted_host_fingerprint
@@ -157,10 +163,22 @@ async fn remote(server: &Server, route: Route, selected: Option<&[Package]>) -> 
         return Report::failed(CheckState::Unavailable);
     }
 
-    let (mode, timeout) = if selected.is_some() {
-        ("apply", APPLY_TIMEOUT)
-    } else {
-        ("check", CHECK_TIMEOUT)
+    let ssh = SubprocessSshTransport::new(&server.address, &server.ssh_user, key)
+        .port(server.ssh_port)
+        .trusted_fingerprint(server.trusted_host_fingerprint.clone())
+        .with_jump(route.jump);
+    // Only a standalone report can be abandoned. The same metadata
+    // refresh is also used during an approved installation with its own
+    // SSH identity check, node lock and audit trail.
+    let (ssh, mode, timeout, selected) = match operation {
+        Operation::Observe => (
+            ssh.with_cancellable_monitoring(),
+            "check",
+            CHECK_TIMEOUT,
+            None,
+        ),
+        Operation::RefreshBeforeApply => (ssh, "check", CHECK_TIMEOUT, None),
+        Operation::Apply(packages) => (ssh, "apply", APPLY_TIMEOUT, Some(packages)),
     };
     let request = serde_json::json!({ "kernels": server.kernels, "packages": selected });
     let args = single_quote(&request.to_string());
@@ -168,12 +186,7 @@ async fn remote(server: &Server, route: Route, selected: Option<&[Package]>) -> 
         "if [ ! -x /usr/bin/python3 ]; then printf '%s\\n' '{{\"state\":\"missing_apt\"}}'; exit 0; fi\n\
          LC_ALL=C /usr/bin/python3 -I - {mode} {args} <<'VPNCTL_SECURITY_PY'\n{REMOTE_SCRIPT}VPNCTL_SECURITY_PY"
     );
-    let ssh = SubprocessSshTransport::new(&server.address, &server.ssh_user, key)
-        .port(server.ssh_port)
-        .trusted_fingerprint(server.trusted_host_fingerprint.clone())
-        .with_jump(route.jump)
-        .timeout(timeout);
-    match ssh.exec(&command).await {
+    match ssh.timeout(timeout).exec(&command).await {
         Ok(output) => serde_json::from_str(&output)
             .unwrap_or_else(|_| Report::failed(CheckState::Unavailable)),
         Err(_) => Report::failed(CheckState::Unavailable),
@@ -201,7 +214,7 @@ async fn save(inv: &SqliteInventory, server: &Server, route_fingerprint: String,
 async fn check(inv: &SqliteInventory, server: &Server) {
     let route = resolve(inv, server).await;
     let fingerprint = route.fingerprint.clone();
-    let report = remote(server, route, None).await;
+    let report = remote(server, route, Operation::Observe).await;
     save(inv, server, fingerprint, &report).await;
 }
 
@@ -319,7 +332,7 @@ async fn apply_to_route(
         return ApplyOutcome::Changed;
     }
 
-    let refreshed = remote(&server, route, None).await;
+    let refreshed = remote(&server, route, Operation::RefreshBeforeApply).await;
     if refreshed.state != CheckState::Checked {
         save(inv, &server, approved_route.to_owned(), &refreshed).await;
         return ApplyOutcome::Blocked;
@@ -334,7 +347,7 @@ async fn apply_to_route(
     if route.fingerprint != approved_route {
         return ApplyOutcome::Changed;
     }
-    let report = remote(&current, route, Some(selected)).await;
+    let report = remote(&current, route, Operation::Apply(selected)).await;
     let outcome = report.outcome.unwrap_or(ApplyOutcome::InstallUnverified);
     save(inv, &current, approved_route.to_owned(), &report).await;
     outcome

@@ -38,12 +38,17 @@ Never infer VPN downtime or request a reboot from an SSH probe alone.
   child and join the pipe readers. A remote command may still finish. Keep
   ordinary SSH, password calls, uploads, deployments, firewall changes, the
   HA executor and HTTP log draining on their existing lifecycles.
+- Standalone package reports also opt in. They refresh APT metadata and
+  never install packages. Cancelling the local read does not imply the
+  remote refresh stopped. The existing remote lock still applies. Leave
+  both the pre-installation refresh and installation on ordinary SSH.
 - A cancelled lookup must not poison a shared miss. Other callers may retry
   the discovery with their own lifetime. Keep independent authentication and
   all pin checks. `monitor_fingerprints(host, port)` runs fresh uncached
   discovery for drift checks. An empty response or failed helper remains
   inconclusive. Do not change the attempt schedule or its alert decision.
 - Verify cancellation during discovery, fingerprint parsing and an active
-  read, with unrelated work still running. Stop an isolated daemon during
+  read, with unrelated work still running. Include a delayed standalone
+  package report on a pinned host. Stop an isolated daemon during
   a burst of delayed probes and confirm that its log drains, no local child
   survives and it exits before the artificial delay elapses.
