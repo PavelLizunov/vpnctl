@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -12,6 +12,8 @@ use vpnctl_core::{CoreError, PinnedJumpRoute, Result, SshTransport};
 
 use crate::host_keys::{HostKeyCache, HostKeyCacheKey, SharedHostKeyCache};
 
+#[cfg(all(test, target_os = "linux"))]
+mod cancellable_monitoring_tests;
 mod ha_bridge;
 
 pub use ha_bridge::handle_ha_execute_request;
@@ -80,6 +82,7 @@ pub struct SubprocessSshTransport {
     known_hosts: PathBuf,
     timeout: Duration,
     host_keys: SharedHostKeyCache,
+    cancel_on_drop: bool,
 }
 
 impl SubprocessSshTransport {
@@ -101,6 +104,7 @@ impl SubprocessSshTransport {
             known_hosts,
             timeout: default_ssh_timeout(),
             host_keys: Arc::new(HostKeyCache::default()),
+            cancel_on_drop: false,
         }
     }
 
@@ -110,6 +114,14 @@ impl SubprocessSshTransport {
         static KEYS: LazyLock<SharedHostKeyCache> = LazyLock::new(Default::default);
         self.host_keys = Arc::clone(&KEYS);
         self
+    }
+
+    /// For read-only monitors. Stop their local subprocess group if the
+    /// caller goes away, including while the Tokio runtime is shutting down.
+    /// Do not use for mutations. Remote commands may outlive local SSH.
+    pub fn with_cancellable_monitoring(mut self) -> Self {
+        self.cancel_on_drop = true;
+        self.with_monitoring_cache()
     }
 
     pub fn port(mut self, p: u16) -> Self {
@@ -266,26 +278,33 @@ impl SubprocessSshTransport {
     ) -> ExecutionResult {
         let transport = self.clone();
         let label = format!("{}@{}:{}", self.user, self.host, self.port);
+        // A blocking worker outlives a dropped JoinHandle. Only the async
+        // caller owns this read. Never cancel stdin (including uploads).
+        let owner = (self.cancel_on_drop && stdin_bytes.is_none()).then(|| Arc::new(()));
+        let waiter = owner.as_ref().map(Arc::downgrade);
         let handle = tokio::task::spawn_blocking(move || {
-            if transport.jump.is_some() {
-                let prepared =
-                    prepare_pinned_jump(&transport).map_err(ExecutionFailure::rejected)?;
-                let mut cmd = Command::new("ssh");
-                cmd.args(prepared.final_args(&remote_cmd));
-                run_child_with_timeout_outcome(cmd, stdin_bytes, transport.timeout, &label)
+            let scope = ReadScope(waiter.as_ref());
+            let prepared = if transport.jump.is_some() {
+                Some(prepare_pinned_jump_with(&transport, &scope))
             } else if transport.target_fingerprint.is_some() {
-                let prepared =
-                    prepare_pinned_direct(&transport).map_err(ExecutionFailure::rejected)?;
-                let mut cmd = Command::new("ssh");
-                cmd.args(prepared.final_args(&remote_cmd));
-                run_child_with_timeout_outcome(cmd, stdin_bytes, transport.timeout, &label)
+                Some(prepare_pinned_direct_with(&transport, &scope))
             } else {
-                let mut cmd = Command::new("ssh");
-                cmd.args(transport.build_direct_ssh_args(&remote_cmd));
-                run_child_with_timeout_outcome(cmd, stdin_bytes, transport.timeout, &label)
+                None
             }
+            .transpose()
+            .map_err(ExecutionFailure::rejected)?;
+            // Keep the private SSH configuration alive through child.wait().
+            let mut cmd = Command::new("ssh");
+            if let Some(config) = &prepared {
+                cmd.args(config.final_args(&remote_cmd));
+            } else {
+                cmd.args(transport.build_direct_ssh_args(&remote_cmd));
+            }
+            run_scoped_child(cmd, stdin_bytes, transport.timeout, &label, scope)
         });
-        handle.await.map_err(|e| {
+        let result = handle.await;
+        drop(owner);
+        result.map_err(|e| {
             ExecutionFailure::uncertain(CoreError::Transport(format!(
                 "spawn_blocking JoinError: {e}"
             )))
@@ -319,6 +338,10 @@ impl PreparedJump {
 /// an explicit, countable step instead of an implicit side effect of every
 /// command.
 trait HostKeyProbe {
+    fn scope(&self) -> ReadScope<'_> {
+        ReadScope::default()
+    }
+
     /// Probe `host:port` from the controller.
     fn scan(&self, host: &str, port: u16) -> Result<Vec<u8>>;
 
@@ -334,11 +357,22 @@ trait HostKeyProbe {
     ) -> Result<Vec<u8>>;
 }
 
-struct SystemHostKeyProbe;
+#[derive(Clone, Copy, Default)]
+struct ReadScope<'a>(Option<&'a Weak<()>>);
 
-impl HostKeyProbe for SystemHostKeyProbe {
+impl ReadScope<'_> {
+    fn cancelled(self) -> bool {
+        self.0.is_some_and(|owner| owner.strong_count() == 0)
+    }
+}
+
+impl HostKeyProbe for ReadScope<'_> {
+    fn scope(&self) -> ReadScope<'_> {
+        *self
+    }
+
     fn scan(&self, host: &str, port: u16) -> Result<Vec<u8>> {
-        run_keyscan(host, port)
+        run_keyscan(host, port, *self)
     }
 
     fn scan_through_jump(
@@ -363,7 +397,7 @@ impl HostKeyProbe for SystemHostKeyProbe {
         ];
         let mut stage = Command::new("ssh");
         stage.args(args);
-        run_child_with_timeout(stage, None, timeout, label)
+        run_child_with_timeout(stage, None, timeout, label, *self)
     }
 }
 
@@ -378,19 +412,24 @@ fn pinned_raw_key(
     cache: &HostKeyCache,
     key: &HostKeyCacheKey,
     expected: &str,
+    scope: ReadScope<'_>,
     mismatch: impl FnOnce() -> CoreError,
     probe: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<String> {
-    cache.get_or_probe(key, || {
-        let scan = probe()?;
-        let fingerprints = run_keyscan_fingerprints(&scan)?;
-        select_matching_raw_key(&String::from_utf8_lossy(&scan), &fingerprints, expected)?
-            .ok_or_else(mismatch)
-    })
+    cache.get_or_probe(
+        key,
+        || scope.cancelled(),
+        || {
+            let scan = probe()?;
+            let fingerprints = run_keyscan_fingerprints(&scan, scope)?;
+            select_matching_raw_key(&String::from_utf8_lossy(&scan), &fingerprints, expected)?
+                .ok_or_else(mismatch)
+        },
+    )
 }
 
 fn prepare_pinned_direct(transport: &SubprocessSshTransport) -> Result<PreparedJump> {
-    prepare_pinned_direct_with(transport, &SystemHostKeyProbe)
+    prepare_pinned_direct_with(transport, &ReadScope::default())
 }
 
 fn prepare_pinned_direct_with(
@@ -415,6 +454,7 @@ fn prepare_pinned_direct_with(
         &transport.host_keys,
         &HostKeyCacheKey::direct(&transport.host, transport.port, &expected),
         &expected,
+        probe.scope(),
         || {
             CoreError::Transport(format!(
                 "target host {}:{} did not present its inventory-pinned host key",
@@ -493,10 +533,6 @@ fn identity_path_for_config(path: &Path) -> Result<PathBuf> {
     Ok(absolute)
 }
 
-fn prepare_pinned_jump(transport: &SubprocessSshTransport) -> Result<PreparedJump> {
-    prepare_pinned_jump_with(transport, &SystemHostKeyProbe)
-}
-
 fn prepare_pinned_jump_with(
     transport: &SubprocessSshTransport,
     probe: &impl HostKeyProbe,
@@ -513,6 +549,7 @@ fn prepare_pinned_jump_with(
         &transport.host_keys,
         &HostKeyCacheKey::direct(&route.host, route.port, &route.jump_fingerprint),
         &route.jump_fingerprint,
+        probe.scope(),
         || {
             CoreError::Transport(format!(
                 "jump host {}:{} did not present its pinned host key",
@@ -542,6 +579,7 @@ fn prepare_pinned_jump_with(
             &route.jump_fingerprint,
         ),
         &route.target_fingerprint,
+        probe.scope(),
         || {
             CoreError::Transport(format!(
                 "target host {}:{} did not present its pinned host key",
@@ -628,11 +666,37 @@ fn validate_pinned_jump(transport: &SubprocessSshTransport, route: &PinnedJumpRo
     Ok(())
 }
 
-fn run_keyscan(host: &str, port: u16) -> Result<Vec<u8>> {
+/// Fresh, uncached drift observation. This grants no trust and never logs in.
+/// Cancellation stops only the local helpers owned by this observation.
+pub async fn monitor_fingerprints(host: &str, port: u16) -> Result<Vec<String>> {
+    let host = host.to_owned();
+    let owner = Arc::new(());
+    let waiter = Arc::downgrade(&owner);
+    let result = tokio::task::spawn_blocking(move || {
+        let scope = ReadScope(Some(&waiter));
+        let scan = run_keyscan(&host, port, scope)?;
+        let fingerprints = run_keyscan_fingerprints(&scan, scope)?;
+        if fingerprints.is_empty() {
+            return Err(CoreError::Transport("no SSH fingerprints returned".into()));
+        }
+        Ok(fingerprints)
+    })
+    .await;
+    drop(owner);
+    result.map_err(|e| CoreError::Transport(format!("SSH monitor worker: {e}")))?
+}
+
+fn run_keyscan(host: &str, port: u16, scope: ReadScope<'_>) -> Result<Vec<u8>> {
     let port = port.to_string();
     let mut cmd = Command::new("ssh-keyscan");
     cmd.args(vpnctl_host_fingerprint::build_keyscan_args(&port, host));
-    let output = run_child_with_timeout(cmd, None, Duration::from_secs(12), "pinned host keyscan")?;
+    let output = run_child_with_timeout(
+        cmd,
+        None,
+        Duration::from_secs(12),
+        "pinned host keyscan",
+        scope,
+    )?;
     if output.is_empty() {
         return Err(CoreError::Transport(
             "ssh-keyscan for pinned host returned no keys".into(),
@@ -641,7 +705,7 @@ fn run_keyscan(host: &str, port: u16) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn run_keyscan_fingerprints(scan: &[u8]) -> Result<Vec<String>> {
+fn run_keyscan_fingerprints(scan: &[u8], scope: ReadScope<'_>) -> Result<Vec<String>> {
     let mut cmd = Command::new("ssh-keygen");
     cmd.args(["-lf", "-"]);
     let output = run_child_with_timeout(
@@ -649,6 +713,7 @@ fn run_keyscan_fingerprints(scan: &[u8]) -> Result<Vec<String>> {
         Some(scan.to_vec()),
         Duration::from_secs(12),
         "pinned host fingerprint",
+        scope,
     )?;
     Ok(vpnctl_host_fingerprint::extract_all_sha256_tokens(
         &String::from_utf8_lossy(&output),
@@ -717,16 +782,26 @@ fn run_child_with_timeout(
     stdin_bytes: Option<Vec<u8>>,
     timeout: Duration,
     label: &str,
+    scope: ReadScope<'_>,
 ) -> Result<Vec<u8>> {
-    run_child_with_timeout_outcome(cmd, stdin_bytes, timeout, label)
-        .map_err(|failure| failure.error)
+    run_scoped_child(cmd, stdin_bytes, timeout, label, scope).map_err(|failure| failure.error)
 }
 
 fn run_child_with_timeout_outcome(
+    cmd: Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    label: &str,
+) -> ExecutionResult {
+    run_scoped_child(cmd, stdin_bytes, timeout, label, ReadScope::default())
+}
+
+fn run_scoped_child(
     mut cmd: Command,
     stdin_bytes: Option<Vec<u8>>,
     timeout: Duration,
     label: &str,
+    scope: ReadScope<'_>,
 ) -> ExecutionResult {
     use std::io::Write;
     #[cfg(unix)]
@@ -750,6 +825,11 @@ fn run_child_with_timeout_outcome(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    if scope.cancelled() {
+        return Err(ExecutionFailure::rejected(CoreError::Transport(
+            "SSH monitor read cancelled before spawn".into(),
+        )));
+    }
     let mut child = cmd.spawn().map_err(|e| {
         ExecutionFailure::rejected(CoreError::Transport(format!("spawning ssh {label}: {e}")))
     })?;
@@ -785,37 +865,40 @@ fn run_child_with_timeout_outcome(
     };
 
     let status = loop {
-        if output_exceeded.load(Ordering::Relaxed) {
-            kill_and_reap(&mut child);
-            let _ = out_reader.join();
-            let _ = err_reader.join();
-            if let Some(w) = in_writer {
-                let _ = w.join();
-            }
-            return Err(ExecutionFailure::uncertain(output_limit_error(
-                label, stopped,
-            )));
-        }
-        if Instant::now() >= deadline {
-            kill_and_reap(&mut child);
-            let _ = out_reader.join();
-            let _ = err_reader.join();
-            if let Some(w) = in_writer {
-                let _ = w.join();
-            }
-            return Err(ExecutionFailure::uncertain(CoreError::Transport(format!(
+        let abort = if output_exceeded.load(Ordering::Relaxed) {
+            Some(output_limit_error(label, stopped))
+        } else if scope.cancelled() {
+            Some(CoreError::Transport(format!(
+                "SSH monitor read cancelled. {stopped}"
+            )))
+        } else if Instant::now() >= deadline {
+            Some(CoreError::Transport(format!(
                 "ssh {label} timed out after {timeout:?}. {stopped}"
-            ))));
+            )))
+        } else {
+            None
+        };
+        if let Some(error) = abort {
+            kill_and_reap(&mut child);
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            if let Some(w) = in_writer {
+                let _ = w.join();
+            }
+            return Err(ExecutionFailure::uncertain(error));
         }
 
+        let drained = out_reader.is_finished()
+            && err_reader.is_finished()
+            && in_writer.as_ref().is_none_or(|writer| writer.is_finished());
+        // A jump helper may hold a pipe after its parent exits. Keep the
+        // group leader unreaped while cancellation can still signal its PID.
+        if scope.0.is_some() && !drained {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         match child.try_wait() {
-            Ok(Some(status))
-                if out_reader.is_finished()
-                    && err_reader.is_finished()
-                    && in_writer.as_ref().is_none_or(|writer| writer.is_finished()) =>
-            {
-                break status;
-            }
+            Ok(Some(status)) if drained => break status,
             Ok(observed_status) => {
                 if let Some(ref w) = in_writer
                     && w.is_finished()
@@ -865,7 +948,10 @@ fn run_child_with_timeout_outcome(
     let stderr = err_reader.join().unwrap_or_default();
 
     if output_exceeded.load(Ordering::Relaxed) {
-        kill_and_reap(&mut child);
+        // The child was already reaped and all pipes were drained.
+        if scope.0.is_none() {
+            kill_and_reap(&mut child);
+        }
         if let Some(w) = in_writer {
             let _ = w.join();
         }
@@ -1264,7 +1350,14 @@ mod tests {
     fn subprocess_preserves_binary_output_below_limit() {
         let mut cmd = Command::new("bash");
         cmd.args(["-c", "printf '\\000\\377hello'; printf diagnostic >&2"]);
-        let bytes = run_child_with_timeout(cmd, None, Duration::from_secs(5), "test").unwrap();
+        let bytes = run_child_with_timeout(
+            cmd,
+            None,
+            Duration::from_secs(5),
+            "test",
+            ReadScope::default(),
+        )
+        .unwrap();
         assert_eq!(bytes, b"\0\xffhello");
     }
 
