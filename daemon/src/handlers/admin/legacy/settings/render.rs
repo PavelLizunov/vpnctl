@@ -129,6 +129,7 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
         .is_some_and(crate::alert_sink::valid_telegram_chat_id);
     let telegram_configured = valid_token && valid_chat && unavailable.is_none();
 
+    let geo_loaded = tab == SettingsTab::System && state.geo.ready().await.is_loaded();
     let body = html! {
             div.ed-art-eyebrow { (crate::i18n::t(lang, crate::i18n::K::PageSettings)) }
             h1.ed-art-h1 {
@@ -641,7 +642,7 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
             (settings_public_address_section(public_base_url.as_ref().map(|v| v.as_deref()).map_err(String::as_str), lang))
 
             div.ed-rule {}
-            (settings_geoip_section(lang, state.geo.is_loaded()))
+            (settings_geoip_section(lang, geo_loaded))
 
             div.ed-rule {}
             h2 #deploy-ssh-key.ed-art-eyebrow {

@@ -37,7 +37,12 @@
 ## Startup cost and shutdown ownership
 
 - Load the immutable GeoIP snapshot once per process, concurrently with
-  inventory initialization. Share it across HTTP, logging and alerts. Keep
+  inventory initialization. Start serving the dashboard and unrelated routes
+  without waiting for this optional snapshot. Wait asynchronously for the
+  complete snapshot before resolving locations, showing GeoIP status or
+  admitting subscription and device downloads to the bounded log queue.
+  Cancellation of a waiter must never restart a file read. Share the same
+  result across HTTP, logging and alerts. Keep
   the original disabled behavior for missing databases. Preserve the separate
   public, report and admin header defaults, authentication order and any
   headers already supplied by handlers when installing each policy in one pass.
@@ -48,4 +53,6 @@
   genuinely stalled writer and the original `build` API for other callers.
 - Check a failed inventory open, a cancelled signal, multi-batch persistence,
   and graceful termination of the actual static daemon after a health request.
-  Verify headers on successful, rejected, asset and report requests.
+  Verify headers on successful, rejected, asset and report requests. While the
+  GeoIP reader is blocked, verify that the dashboard still responds and system
+  settings wait for the real outcome, including fallback on corrupt data.

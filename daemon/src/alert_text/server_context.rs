@@ -69,7 +69,7 @@ impl ServerContext {
         );
         let mut context = Self::fallback(id);
         context.set_inventory(
-            geo,
+            geo.ready().await,
             name.ok().flatten(),
             server.ok().flatten().map(|s| (s.address, s.hoster)),
             billing.ok().flatten(),
@@ -95,6 +95,7 @@ impl ServerContext {
                         (id, ctx)
                     })
                     .collect();
+                let geo = geo.ready().await;
                 for item in items {
                     if let Some(ctx) = contexts.get_mut(&item.server_id) {
                         ctx.set_inventory(

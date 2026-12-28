@@ -376,14 +376,15 @@ pub(crate) async fn receive(State(state): State<AppState>, request: Request) -> 
     let Some(server_id) = resolve_known_node(&state, &probe.node).await else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    let fleet_ips = if state.geo.is_loaded() && peer_ip.is_some() {
+    let geo = state.geo.ready().await;
+    let fleet_ips = if geo.is_loaded() && peer_ip.is_some() {
         state.inv.known_server_ips().await.ok()
     } else {
         None
     };
     let observed = peer_ip
         .and_then(|ip| eligible_network_peer(ip, fleet_ips.as_ref()))
-        .and_then(|ip| state.geo.lookup(ip));
+        .and_then(|ip| geo.lookup(ip));
     if let Some(asn) = observed.as_ref().and_then(|info| info.asn) {
         state.auto_hints.observe(
             admitted_secs,
