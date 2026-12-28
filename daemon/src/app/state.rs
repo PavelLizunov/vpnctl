@@ -85,6 +85,16 @@ fn boosty_dashboard_url(value: &str) -> anyhow::Result<reqwest::Url> {
 }
 
 pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task::JoinHandle<()>)> {
+    let (_, http_drained) = tokio::sync::oneshot::channel();
+    build_with_shutdown(config, http_drained).await
+}
+
+/// Send `()` only after all HTTP requests have finished. Dropping the sender
+/// keeps the access log open until its last producer goes away.
+pub async fn build_with_shutdown(
+    config: DaemonConfig,
+    http_drained: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<(Router, tokio::task::JoinHandle<()>)> {
     let dnstt_check_runner = crate::protocol_assurance_poller::configured_dnstt_check_runner();
     let boosty_dashboard_url = std::env::var("VPNCTLD_BOOSTY_DASHBOARD_URL")
         .ok()
@@ -94,6 +104,7 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         .transpose()?;
     crate::real_ip::init_trusted_proxies()?;
     super::routes::validate_admin_assets(&super::routes::admin_assets_dir())?;
+    let geo = tokio::task::spawn_blocking(|| crate::geoip::SHARED_GEO.clone());
     let inv = SqliteInventory::open(&config.db_path).await?;
     let admin_session_secret = Arc::new(inv.get_or_create_admin_session_secret().await?);
     let registry = Arc::new(build_registry()?);
@@ -114,7 +125,7 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         );
     }
 
-    drop(spawn_retention_purger(inv.clone()));
+    let geo = geo.await?;
 
     let snapshot_cache = crate::snapshot_cache::SnapshotCache::new();
     drop(crate::clash_poller::spawn_clash_poller(
@@ -168,7 +179,8 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         inv.clone(),
     ));
 
-    let (access_log_tx, writer_handle) = access_log::spawn_writer(inv.clone());
+    let (access_log_tx, writer_handle) =
+        access_log::spawn_writer_with_shutdown(inv.clone(), http_drained);
 
     let rate_limiter = Arc::new(RateLimiter::default());
 
@@ -203,7 +215,6 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
         }
     }
 
-    let geo = crate::geoip::GeoLookup::from_env();
     let corp_egress = match crate::corp_probe_runtime::SingBoxRunner::production() {
         Ok(runner) => crate::corp_egress::EgressController::new(
             Arc::new(runner),
@@ -245,7 +256,10 @@ pub async fn build(config: DaemonConfig) -> anyhow::Result<(Router, tokio::task:
     drop(crate::corp_egress::spawn_refresh(state.clone()));
     crate::serverscamp::spawn(state.clone());
     crate::provider_first_vps::spawn(state.clone());
-    Ok((router(state), writer_handle))
+    let inventory = state.inv.clone();
+    let app = router(state);
+    drop(spawn_retention_purger(inventory));
+    Ok((app, writer_handle))
 }
 
 pub fn make_app_state_for_tests(
@@ -293,6 +307,81 @@ pub fn make_app_state_with_rate_limiter(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn writer_lifecycle() -> anyhow::Result<()> {
+        use std::process::Command;
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        // build_with_shutdown resolves deployment paths from the environment.
+        // Run the real app with isolated paths, never the operator's settings.
+        if std::env::var_os("VPNCTLD_LIFECYCLE_CHILD").is_none() {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let child = Command::new(std::env::current_exe()?)
+                .args(["--exact", "app::state::tests::writer_lifecycle"])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("VPNCTLD_LIFECYCLE_CHILD", "1")
+                .env("HOME", root)
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("VPNCTLD_DEPLOY_KEY", root.join("deploy_key"))
+                .env("VPNCTLD_BACKUP_DIR", root.join("backups"))
+                .output()?;
+            assert!(
+                child.status.success(),
+                "isolated lifecycle check failed: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(root.join("explicit.db").is_file());
+            return Ok(());
+        }
+
+        let root = PathBuf::from(std::env::var("HOME")?);
+        let addr = "127.0.0.1:0".parse()?;
+        let config = |db_path| DaemonConfig { db_path, addr };
+        let limit = Duration::from_secs(10);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let (_tx, rx) = oneshot::channel();
+                assert!(
+                    timeout(limit, build_with_shutdown(config(root.clone()), rx))
+                        .await?
+                        .is_err()
+                );
+
+                let (tx, rx) = oneshot::channel();
+                let (app, writer) = timeout(
+                    limit,
+                    build_with_shutdown(config(root.join("explicit.db")), rx),
+                )
+                .await??;
+                drop(app);
+                assert!(tx.send(()).is_ok());
+                timeout(limit, writer).await??;
+
+                let (tx, rx) = oneshot::channel();
+                let (app, mut writer) = timeout(
+                    limit,
+                    build_with_shutdown(config(root.join("cancelled.db")), rx),
+                )
+                .await??;
+                drop(tx);
+                assert!(
+                    timeout(Duration::from_millis(100), &mut writer)
+                        .await
+                        .is_err()
+                );
+                drop(app);
+                writer.abort();
+                let _ = writer.await;
+                Ok(())
+            })
+    }
 
     #[test]
     fn author_dashboard_url_requires_a_bare_https_dns_origin() {

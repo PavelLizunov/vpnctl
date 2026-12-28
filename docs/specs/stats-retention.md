@@ -4,9 +4,13 @@
 
 - At daemon start the retention task rolls up every UTC day still represented
   in raw VPN ticks (`catch_up_vpn_daily_rollups`), completing partial and
-  missing daily rollups after multi-day downtime. The hourly purge then rolls
-  up only the days it is about to delete, so it never re-aggregates the whole
-  retained history under the write lock.
+  missing daily rollups after multi-day downtime. Seek backwards through the
+  timestamp index, starting at the latest raw timestamp. Commit each UTC day
+  separately and yield outside the transaction for up to 100 ms so writers
+  retrying a busy database have time to acquire it. A failure leaves
+  completed days and their audits intact. Retry checks all days, including gaps.
+  The hourly purge then rolls up only the days it is about to delete, so it
+  never re-aggregates the whole retained history under the write lock.
 - Rollup and raw deletion share one `BEGIN IMMEDIATE` transaction. A failed
   rollup leaves raw history intact. Raw retention removes only complete UTC
   days before midnight of the cutoff date; it never truncates a retained day.

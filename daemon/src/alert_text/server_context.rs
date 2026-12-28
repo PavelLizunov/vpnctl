@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
 
 use maud::Markup;
 use vpnctl_core::ServerId;
@@ -14,7 +13,7 @@ use crate::i18n::{Locale, tr};
 
 use super::formatting::esc;
 
-pub(crate) static TELEGRAM_GEO: LazyLock<GeoLookup> = LazyLock::new(GeoLookup::from_env);
+pub(crate) use crate::geoip::SHARED_GEO as TELEGRAM_GEO;
 
 pub(crate) struct ServerContext {
     id: ServerId,

@@ -79,13 +79,16 @@ async fn main() -> anyhow::Result<()> {
         "starting"
     );
 
-    let (app, writer_handle) = vpnctld::build(config.clone()).await?;
+    let (http_drained, on_drained) = tokio::sync::oneshot::channel();
+    let (app, writer_handle) =
+        vpnctld::app::state::build_with_shutdown(config.clone(), on_drained).await?;
     let listener = tokio::net::TcpListener::bind(config.addr)
         .await
         .with_context(|| format!("bind {}", config.addr))?;
     info!(target = "vpnctld", "listening on http://{}", config.addr);
 
     server::serve(listener, app, shutdown_signal()).await;
+    let _ = http_drained.send(());
     vpnctld::access_log::drain_writer(writer_handle).await;
     Ok(())
 }

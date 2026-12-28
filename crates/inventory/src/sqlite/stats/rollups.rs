@@ -35,7 +35,7 @@ async fn rollup_daily(tx: &mut Transaction<'_, Sqlite>, lower: &str, upper: &str
                 MAX(MAX(active_connections), 0),
                 MAX(upload_bytes = 0 AND download_bytes = 0 AND active_connections = 0), 0,
                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-         FROM vpn_connection_stats
+         FROM vpn_connection_stats INDEXED BY idx_vcs_ts
          WHERE user_id IN (SELECT id FROM users) AND ts >= ?1 AND ts <= ?2
          GROUP BY user_id, server_id, substr(ts, 1, 10)
          ON CONFLICT(user_id, server_id, date) DO UPDATE SET
@@ -110,10 +110,42 @@ impl SqliteInventory {
     /// missed while the daemon is down, so the daemon runs this once at start
     /// instead of on every hourly purge.
     pub async fn catch_up_vpn_daily_rollups(&self) -> Result<u64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let upserted = rollup_daily(&mut tx, "", "9999-12-31T23:59:59.999Z").await?;
-        tx.commit().await?;
-        Ok(upserted)
+        // Walk the timestamp index from newest to oldest. The upper bound
+        // never advances with incoming ticks. Gaps cost one seek, not a scan
+        // of every calendar day since the oldest measurement.
+        let mut before: Option<String> = None;
+        let mut changed = 0;
+        loop {
+            // Read the bound and its measurements under the same lock. In
+            // particular, include any tick committed while waiting to write.
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let started = std::time::Instant::now();
+            let latest: Option<String> = match &before {
+                Some(day) => sqlx::query_scalar(
+                    "SELECT MAX(ts) FROM vpn_connection_stats WHERE ts < ?1",
+                ).bind(day),
+                None => sqlx::query_scalar(
+                    "SELECT MAX(ts) FROM vpn_connection_stats WHERE ts <= '9999-12-31T23:59:59.999Z'",
+                ),
+            }
+            .fetch_one(&mut *tx)
+            .await?;
+            let Some(upper) = latest else {
+                tx.commit().await?;
+                break;
+            };
+            let day: String = upper.chars().take(10).collect();
+            changed += rollup_daily(&mut tx, &day, &upper).await?;
+            tx.commit().await?;
+
+            // SQLite's busy handler sleeps between attempts (up to 100 ms).
+            // Immediate reacquisition can starve those writers for the whole
+            // sweep. Leave a proportional gap outside the transaction.
+            let pause = started.elapsed().min(std::time::Duration::from_millis(100));
+            tokio::time::sleep(pause).await;
+            before = Some(day);
+        }
+        Ok(changed)
     }
 
     pub async fn rollup_vpn_user_daily(&self, date_utc: &str) -> Result<u64> {

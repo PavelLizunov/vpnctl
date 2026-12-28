@@ -33,3 +33,19 @@
 - [ ] Busy node locks skip immediately; a completed deploy that disabled sing-box or recorded recovery prevents a stale restart. Eligible remediation holds both deploy and process locks and uses the current server connection settings.
 - [ ] A busy-lock skip is retried on later scans without duplicate alerts or fire audit rows; scans inside the minimum retry interval skip the attempt.
 - [ ] A backwards clock step preserves insertion order and latest health, kernel versions, probe/outage selection, and NIC deltas. Fleet latest results equal individual latest lookups and omit servers without samples.
+
+## Startup cost and shutdown ownership
+
+- Load the immutable GeoIP snapshot once per process, concurrently with
+  inventory initialization. Share it across HTTP, logging and alerts. Keep
+  the original disabled behavior for missing databases. Preserve the separate
+  public, report and admin header defaults, authentication order and any
+  headers already supplied by handlers when installing each policy in one pass.
+- The binary uses `build_with_shutdown(config, http_drained)`. Only explicit
+  completion of graceful HTTP shutdown closes access-log admission. Drain
+  accepted batches even with long-lived background producers. Dropping the
+  signal alone must not cut off logging. Keep the ten-second limit for a
+  genuinely stalled writer and the original `build` API for other callers.
+- Check a failed inventory open, a cancelled signal, multi-batch persistence,
+  and graceful termination of the actual static daemon after a health request.
+  Verify headers on successful, rejected, asset and report requests.
