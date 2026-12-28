@@ -1,6 +1,10 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+// The daemon refreshes GeoIP on restart. All of its consumers use the same
+// immutable snapshot, including the access log and the alert formatter.
+pub(crate) static SHARED_GEO: LazyLock<GeoLookup> = LazyLock::new(GeoLookup::from_env);
 
 #[derive(Debug, Clone, Default)]
 pub struct GeoInfo {

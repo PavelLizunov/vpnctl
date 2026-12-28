@@ -81,8 +81,11 @@ with tempfile.TemporaryDirectory(prefix="candidate-smoke-", dir=os.environ["RUNN
         finally:
             process.terminate()
             try:
-                process.wait(timeout=5)
+                result = process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+                raise SystemExit("Daemon did not drain after the loopback health check")
+            if result != 0:
+                raise SystemExit("Daemon failed graceful shutdown")
 print(f"Verified daemon and CLI build: {expected}")

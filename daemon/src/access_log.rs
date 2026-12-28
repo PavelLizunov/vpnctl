@@ -1,4 +1,4 @@
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use vpnctl_core::UserId;
@@ -23,8 +23,16 @@ pub struct AccessLogRecord {
 }
 
 pub fn spawn_writer(inv: SqliteInventory) -> (mpsc::Sender<AccessLogRecord>, JoinHandle<()>) {
+    let (_, http_drained) = oneshot::channel();
+    spawn_writer_with_shutdown(inv, http_drained)
+}
+
+pub(crate) fn spawn_writer_with_shutdown(
+    inv: SqliteInventory,
+    http_drained: oneshot::Receiver<()>,
+) -> (mpsc::Sender<AccessLogRecord>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<AccessLogRecord>(ACCESS_LOG_CHANNEL_CAP);
-    let handle = tokio::spawn(run_writer(inv, rx));
+    let handle = tokio::spawn(run_writer(inv, rx, http_drained));
     (tx, handle)
 }
 
@@ -47,8 +55,12 @@ pub async fn drain_writer(mut handle: JoinHandle<()>) {
     }
 }
 
-async fn run_writer(inv: SqliteInventory, mut rx: mpsc::Receiver<AccessLogRecord>) {
-    let geoip = crate::geoip::GeoLookup::from_env();
+async fn run_writer(
+    inv: SqliteInventory,
+    mut rx: mpsc::Receiver<AccessLogRecord>,
+    mut http_drained: oneshot::Receiver<()>,
+) {
+    let geoip = &*crate::geoip::SHARED_GEO;
     if geoip.is_loaded() {
         tracing::info!(
             target = "vpnctld::access_log_writer",
@@ -62,7 +74,23 @@ async fn run_writer(inv: SqliteInventory, mut rx: mpsc::Receiver<AccessLogRecord
     }
 
     let mut batch = Vec::with_capacity(50);
-    while let Some(rec) = rx.recv().await {
+    let mut listening = true;
+    loop {
+        let rec = tokio::select! {
+            result = &mut http_drained, if listening => {
+                listening = false;
+                // Only an explicit signal after graceful HTTP shutdown can
+                // close admission. Background AppState clones may outlive HTTP.
+                if result.is_ok() {
+                    rx.close();
+                }
+                continue;
+            }
+            record = rx.recv() => match record {
+                Some(record) => record,
+                None => break,
+            },
+        };
         batch.push(rec);
         while batch.len() < 50 {
             match rx.try_recv() {
@@ -314,7 +342,12 @@ mod tests {
         .await
         .unwrap();
         let registry = std::sync::Arc::new(crate::app::build_registry().unwrap());
-        let (state, writer) = crate::app::make_app_state_for_tests(inv.clone(), registry);
+        let (mut state, idle_writer) = crate::app::make_app_state_for_tests(inv.clone(), registry);
+        let (drained, on_drained) = oneshot::channel();
+        let (tx, writer) = spawn_writer_with_shutdown(inv.clone(), on_drained);
+        state.access_log_tx = tx;
+        idle_writer.await.unwrap();
+        let background = state.clone();
         let app = crate::app::router(state.clone());
         for bytes in 0..125 {
             assert!(try_enqueue(
@@ -337,7 +370,11 @@ mod tests {
         }
         drop(state);
         drop(app);
-        drain_writer(writer).await;
+        drained.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain_writer(writer))
+            .await
+            .unwrap();
+        assert!(background.access_log_tx.is_closed());
 
         let rows = inv.recent_sub_access(&user_id, 200).await.unwrap();
         assert_eq!(rows.len(), 125, "all accepted records must be persisted");

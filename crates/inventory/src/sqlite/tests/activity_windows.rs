@@ -5,6 +5,73 @@ use crate::sqlite::{
 use vpnctl_core::UserId;
 
 #[tokio::test]
+async fn startup_rollup_sees_tick_committed_while_waiting_for_writer() -> Result<()> {
+    let inv = fresh().await;
+    inv.add_server(&sample_server("node")).await?;
+    inv.add_user(&sample_user("alice")).await?;
+    let tick = "INSERT INTO vpn_connection_stats (ts, server_id, user_id, upload_bytes)
+                VALUES (?1, 'node', 'alice', 7)";
+    sqlx::query(tick)
+        .bind("2024-03-01T00:00:00.000Z")
+        .execute(inv.pool())
+        .await?;
+    let mut writer = inv.pool().begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(tick)
+        .bind("2024-03-01T00:00:01.000Z")
+        .execute(&mut *writer)
+        .await?;
+    let catch_up = inv.catch_up_vpn_daily_rollups();
+    tokio::pin!(catch_up);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut catch_up)
+            .await
+            .is_err()
+    );
+    writer.commit().await?;
+    assert_eq!(catch_up.await?, 1);
+    let total: i64 = sqlx::query_scalar("SELECT upload_bytes FROM vpn_user_daily")
+        .fetch_one(inv.pool())
+        .await?;
+    assert_eq!(total, 14);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rollups_commit_one_day_at_a_time_and_repair_gaps_on_retry() -> Result<()> {
+    let inv = fresh().await;
+    inv.add_server(&sample_server("node")).await?;
+    inv.add_user(&sample_user("alice")).await?;
+    sqlx::raw_sql(
+        "INSERT INTO vpn_connection_stats (ts, server_id, user_id, upload_bytes) VALUES
+         ('2001-01-01T00:00:00.000Z', 'node', 'alice', 3),
+         ('2024-02-29T23:59:59.999Z', 'node', 'alice', 5),
+         ('2024-03-01T00:00:00.000Z', 'node', 'alice', 7),
+         ('2024-03-01T00:00:00.000Z', 'node', 'alice', 11);
+         CREATE TRIGGER refuse_day BEFORE INSERT ON vpn_user_daily
+         WHEN NEW.date = '2024-02-29' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
+    )
+    .execute(inv.pool())
+    .await?;
+    assert!(inv.catch_up_vpn_daily_rollups().await.is_err());
+    let saved: Vec<(String, i64)> = sqlx::query_as("SELECT date, upload_bytes FROM vpn_user_daily")
+        .fetch_all(inv.pool())
+        .await?;
+    assert_eq!(saved, [("2024-03-01".into(), 18)]);
+    sqlx::query("DROP TRIGGER refuse_day")
+        .execute(inv.pool())
+        .await?;
+    assert_eq!(inv.catch_up_vpn_daily_rollups().await?, 2);
+    let total: i64 = sqlx::query_scalar("SELECT SUM(upload_bytes) FROM vpn_user_daily")
+        .fetch_one(inv.pool())
+        .await?;
+    assert_eq!(total, 26);
+    let audits = inv.recent_audit(100).await?.len();
+    assert_eq!(inv.catch_up_vpn_daily_rollups().await?, 0);
+    assert_eq!(inv.recent_audit(100).await?.len(), audits);
+    Ok(())
+}
+
+#[tokio::test]
 async fn daily_rollups_cannot_restore_future_bytes_peaks_or_zero_samples() -> Result<()> {
     let inv = fresh().await;
     let mut server = sample_server("weighted");

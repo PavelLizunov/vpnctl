@@ -147,6 +147,14 @@ fn prepare_database_file(path: &Path) -> std::io::Result<()> {
         let mut name = path.as_os_str().to_os_string();
         name.push(suffix);
         match std::fs::metadata(Path::new(&name)) {
+            Ok(metadata) if !metadata.is_file() => {
+                // A directory needs its execute bit for traversal. Never apply
+                // SQLite file permissions to a directory or a special file.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "inventory database and sidecars must be regular files",
+                ));
+            }
             Ok(metadata) if metadata.permissions().mode() & 0o077 != 0 => {
                 // Installs created before the 0600 default: close them on open,
                 // keeping the owner.

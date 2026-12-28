@@ -30,6 +30,60 @@ const ADMIN_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
 // A percent-encoded four-byte Unicode character can take twelve form bytes.
 const ADMIN_NOTE_FORM_BYTES: usize = 32 * 1024;
 
+// Install defaults in a single route pass. Keep handler-specific headers
+// (especially asset caching) and keep authentication outside this layer.
+#[derive(Clone, Copy)]
+enum HeaderPolicy {
+    Public,
+    Reports,
+    Admin,
+}
+
+impl HeaderPolicy {
+    fn apply(
+        self,
+        mut response: axum::response::Response,
+    ) -> std::future::Ready<axum::response::Response> {
+        use axum::http::{HeaderName, HeaderValue, header};
+
+        let mut default = |name: HeaderName, value: &'static str| {
+            response
+                .headers_mut()
+                .entry(name)
+                .or_insert(HeaderValue::from_static(value));
+        };
+        if matches!(self, Self::Admin) {
+            default(
+                header::CONTENT_SECURITY_POLICY,
+                ADMIN_CONTENT_SECURITY_POLICY,
+            );
+        } else {
+            default(header::CACHE_CONTROL, "no-store");
+        }
+        default(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        default(header::X_FRAME_OPTIONS, "DENY");
+        default(
+            header::REFERRER_POLICY,
+            if matches!(self, Self::Admin) {
+                "same-origin"
+            } else {
+                "no-referrer"
+            },
+        );
+        if !matches!(self, Self::Reports) {
+            default(
+                HeaderName::from_static("permissions-policy"),
+                "accelerometer=(), camera=(), geolocation=(), gyroscope=(), \
+                 magnetometer=(), microphone=(), payment=(), usb=()",
+            );
+        }
+        if matches!(self, Self::Admin) {
+            default(HeaderName::from_static("x-robots-tag"), "noindex, nofollow");
+        }
+        std::future::ready(response)
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     let auth = BasicAuth::from_env(&state.admin_session_secret);
     let config = crate::corp_operator::OperatorConfig::from_auth(
@@ -110,39 +164,9 @@ fn router_with_admin_auth(
             "/api/v1/app/config/",
             get(handlers::vpn_router::get_config_root_catchall),
         )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                axum::http::HeaderValue::from_static("nosniff"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::X_FRAME_OPTIONS,
-                axum::http::HeaderValue::from_static("DENY"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::REFERRER_POLICY,
-                axum::http::HeaderValue::from_static("no-referrer"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::HeaderName::from_static("permissions-policy"),
-                axum::http::HeaderValue::from_static(
-                    "accelerometer=(), camera=(), geolocation=(), gyroscope=(), \
-                 magnetometer=(), microphone=(), payment=(), usb=()",
-                ),
-            ),
-        );
+        .route_layer(axum::middleware::map_response(|response| {
+            HeaderPolicy::Public.apply(response)
+        }));
 
     let reports_router = Router::new()
         .route(
@@ -153,30 +177,9 @@ fn router_with_admin_auth(
             "/api/v1/vpnrouter/probes",
             post(handlers::vpnrouter_probes::receive),
         )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                axum::http::HeaderValue::from_static("nosniff"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::X_FRAME_OPTIONS,
-                axum::http::HeaderValue::from_static("DENY"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::REFERRER_POLICY,
-                axum::http::HeaderValue::from_static("no-referrer"),
-            ),
-        )
+        .route_layer(axum::middleware::map_response(|response| {
+            HeaderPolicy::Reports.apply(response)
+        }))
         .with_state(state.clone());
 
     let legacy = public_router
@@ -733,47 +736,9 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
         crate::handlers::csrf::require_same_origin,
     ));
 
-    let with_security_headers = with_csrf
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::CONTENT_SECURITY_POLICY,
-                axum::http::HeaderValue::from_static(ADMIN_CONTENT_SECURITY_POLICY),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                axum::http::HeaderValue::from_static("nosniff"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::X_FRAME_OPTIONS,
-                axum::http::HeaderValue::from_static("DENY"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::header::REFERRER_POLICY,
-                axum::http::HeaderValue::from_static("same-origin"),
-            ),
-        )
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::HeaderName::from_static("permissions-policy"),
-                axum::http::HeaderValue::from_static(
-                    "accelerometer=(), camera=(), geolocation=(), gyroscope=(), \
-                 magnetometer=(), microphone=(), payment=(), usb=()",
-                ),
-            ),
-        )
-        // Disallow web crawlers and search engine indexing on the admin panel.
-        .route_layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                axum::http::HeaderName::from_static("x-robots-tag"),
-                axum::http::HeaderValue::from_static("noindex, nofollow"),
-            ),
-        );
+    let with_security_headers = with_csrf.route_layer(axum::middleware::map_response(|response| {
+        HeaderPolicy::Admin.apply(response)
+    }));
 
     match auth {
         Ok(Some(auth)) => with_security_headers.route_layer(axum::middleware::from_fn_with_state(
