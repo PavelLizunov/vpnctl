@@ -5,7 +5,7 @@ use serde::Deserialize;
 use vpnctl_core::{SshTransport, UserId};
 use vpnctl_inventory::VpnCumulativeCounter;
 
-const QUERY_STATS_CMD: &str = r#"
+pub(crate) const QUERY_STATS_CMD: &str = r#"
 generation() {
     boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) &&
     start=$(systemctl show -p ExecMainStartTimestampMonotonic --value sing-box 2>/dev/null) &&
@@ -56,7 +56,7 @@ pub(crate) struct CumulativeSnapshot {
     pub users: Vec<VpnCumulativeCounter>,
 }
 
-fn parse_output(raw: &str) -> Result<CumulativeSnapshot, StatsError> {
+pub(crate) fn parse_output(raw: &str) -> Result<CumulativeSnapshot, StatsError> {
     let (generation, raw) = if let Some(framed) = raw.strip_prefix("vpnctl-generation:") {
         let (token, json) = framed
             .split_once('\n')

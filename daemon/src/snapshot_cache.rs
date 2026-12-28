@@ -113,13 +113,17 @@ impl SnapshotCache {
         observed_at: DateTime<Utc>,
         attribution_verified: bool,
         round: Option<u64>,
-    ) {
+    ) -> Arc<ServerSnapshot> {
         let unattributed = attribution_verified
             && snap.connections.len() >= ATTRIBUTION_MIN_FLOWS
             && snap
                 .connections
                 .iter()
                 .all(|conn| connection_user(conn).is_none());
+        let observation = Arc::new(ServerSnapshot {
+            snapshot: snap,
+            observed_at,
+        });
         self.update(server, |obs| {
             if obs
                 .snapshot
@@ -147,14 +151,12 @@ impl SnapshotCache {
             } else {
                 None
             };
-            obs.snapshot = Some(Arc::new(ServerSnapshot {
-                snapshot: snap,
-                observed_at,
-            }));
+            obs.snapshot = Some(Arc::clone(&observation));
             obs.clash_failure = None;
             obs.attribution_verified = attribution_verified;
             obs.last_round = round;
         });
+        observation
     }
 
     fn update(&self, server: ServerId, f: impl FnOnce(&mut ServerObservations)) {
@@ -177,7 +179,18 @@ impl SnapshotCache {
         server: &ServerId,
         result: Result<(), TelemetryFailure>,
     ) {
-        self.update(server.clone(), |obs| obs.stats = Some((result, Utc::now())));
+        self.record_stats_at(server, result, Utc::now());
+    }
+
+    pub(crate) fn record_stats_at(
+        &self,
+        server: &ServerId,
+        result: Result<(), TelemetryFailure>,
+        observed_at: DateTime<Utc>,
+    ) {
+        self.update(server.clone(), |obs| {
+            obs.stats = Some((result, observed_at))
+        });
     }
 
     pub(crate) fn store_mobile_exits(&self, server: &Server, exits: MobileExits) {
