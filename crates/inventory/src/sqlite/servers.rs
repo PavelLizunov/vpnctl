@@ -4,6 +4,7 @@ mod callsigns;
 mod crud;
 mod currency;
 mod deploy;
+pub(super) mod maintenance;
 mod protocols;
 mod role;
 mod subscription_audience;

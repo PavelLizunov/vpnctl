@@ -21,8 +21,10 @@ use crate::handlers::admin::legacy::dashboard::{
 };
 use crate::handlers::admin::legacy::user_sections::pick_vpn_sparkline_window;
 use crate::handlers::admin::live_telemetry::{NodeTelemetry, Presence, source_status};
+use crate::handlers::admin::server_actions::maintenance;
 use crate::handlers::admin::servers::fp_short;
 use crate::http_util::path_segment_encode;
+use crate::i18n::tr;
 
 pub(super) async fn server_detail_render(
     headers: HeaderMap,
@@ -41,6 +43,50 @@ pub(super) async fn server_detail_render(
         }
         Err(e) => return Err(internal_error(anyhow::Error::new(e))),
     };
+
+    // Render saved data only, even on a direct link to live drift or a tab
+    // that normally offers deployment, grant or protocol changes.
+    if state
+        .inv
+        .maintenance_paused(&sid)
+        .await
+        .map_err(|e| internal_error(e.into()))?
+    {
+        let id = path_segment_encode(&sid.0);
+        if query.deploy_status_fragment() {
+            return Ok(html! {
+                section id="deployment-status" data-deploy-state="paused" data-deploy-can-start="false" role="status" {
+                    a href=(format!("/admin/servers/{id}/setup#maintenance")) { (maintenance::paused_label(lang)) }
+                }
+            });
+        }
+        let (display_name, users, audit) = tokio::try_join!(
+            state.inv.server_display_name(&sid),
+            state.inv.users_for_server(&sid),
+            state.inv.audit_for_server(&sid.0, 20),
+        )
+        .map_err(|e| internal_error(e.into()))?;
+        let section = maintenance::section(&state, &server, true, lang).await?;
+        let body = html! {
+            nav.ed-crumb {
+                a href="/admin/servers" { (icon("arrow-left")) (tr(lang, "all servers", "все серверы")) }
+            }
+            h1.ed-sumbar__h {
+                (operator_server_identity(&sid, display_name.as_deref(), &server.address, &server.hoster, lang))
+            }
+            (section)
+            p.ed-detail-meta {
+                (tr(lang, "Saved grants", "Сохранённые доступы")) " · " (users.len())
+                @if !server.enabled_protocols.is_empty() {
+                    " · " (tr(lang, "Hidden protocols", "Скрытые протоколы")) " · "
+                    (server.enabled_protocols.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "))
+                }
+            }
+            (server_detail_audit_section(&audit, lang))
+            a href=(format!("/admin/audit?target={id}")) { (tr(lang, "Full audit history", "Весь журнал сервера")) }
+        };
+        return Ok(render_page(&state, "servers", &theme, &accent, lang, body).await);
+    }
 
     // Read-only status fragment used by every open tab. It deliberately skips
     // the heavy page data so concurrent viewers can poll without re-rendering
@@ -324,7 +370,7 @@ pub(super) async fn server_detail_render(
         crate::handlers::admin::grant_targets::evaluate(&server, server_role, ssh_access.as_ref());
     let routing_candidates = state
         .inv
-        .list_servers()
+        .list_scheduled_servers()
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let names =
@@ -334,7 +380,7 @@ pub(super) async fn server_detail_render(
     let client_detour_candidates = if tab == ServerTab::Setup {
         state
             .inv
-            .list_fleet_servers()
+            .list_scheduled_fleet_servers()
             .await
             .map_err(|e| internal_error(anyhow::Error::new(e)))?
     } else {
@@ -349,6 +395,66 @@ pub(super) async fn server_detail_render(
             .map_err(|e| internal_error(anyhow::Error::new(e)))?
     } else {
         None
+    };
+
+    let pause_hint = |href: &str, text: &str| {
+        html! {
+            p.ed-form-hint id="maintenance" { a href=(href) { (text) } }
+        }
+    };
+    let maintenance = if tab != ServerTab::Setup
+        || server_role != vpnctl_inventory::ServerRole::VpnExit
+    {
+        html! {}
+    } else if hidden_map.values().any(|&hidden| !hidden) {
+        pause_hint(
+            &format!(
+                "/admin/servers/{}/protocols#enabled-protocols",
+                path_segment_encode(&sid.0)
+            ),
+            tr(
+                lang,
+                "Hide all protocols before pausing checks and updates.",
+                "Чтобы приостановить проверки и обновления, сначала скройте все протоколы.",
+            ),
+        )
+    } else if server
+        .trusted_host_fingerprint
+        .as_deref()
+        .and_then(vpnctl_host_fingerprint::canonicalize_sha256)
+        .is_none()
+    {
+        pause_hint(
+            "#host-fingerprint",
+            tr(
+                lang,
+                "Save a verified server fingerprint before pausing checks and updates.",
+                "Чтобы приостановить проверки и обновления, сохраните проверенный отпечаток ключа сервера.",
+            ),
+        )
+    } else if routing_error.is_some() {
+        pause_hint(
+            "#routing-policy",
+            tr(
+                lang,
+                "Fix the SSH route before pausing checks and updates.",
+                "Чтобы приостановить проверки и обновления, проверьте маршрут SSH и ключ шлюза.",
+            ),
+        )
+    } else if state
+        .inv
+        .maintenance_in_use(&sid)
+        .await
+        .map_err(|e| internal_error(e.into()))?
+    {
+        html! {
+            p.ed-form-hint id="maintenance" {
+                (tr(lang, "Pause is unavailable. Check server routes, Mobile and TURN relays, notifications, and replacement settings.",
+                    "Пауза недоступна. Проверьте маршруты, входы Mobile, ретрансляторы TURN, уведомления и настройки замены сервера."))
+            }
+        }
+    } else {
+        maintenance::section(&state, &server, false, lang).await?
     };
 
     let reserved_ports = if tab == ServerTab::Protocols {
@@ -1156,6 +1262,7 @@ pub(super) async fn server_detail_render(
 
 
         @if tab == ServerTab::Setup {
+            (maintenance)
             div.ed-art-eyebrow {
                 (crate::i18n::tr(lang, "Node setup · verified at last probe", "Настройка ноды · сверено последней пробой")) " "
                 span.ed-tip title=(crate::i18n::tr(
@@ -1312,7 +1419,6 @@ pub(super) async fn server_detail_render(
 }
 
 fn service_probe_label(active: Option<bool>, lang: crate::i18n::Locale) -> &'static str {
-    use crate::i18n::tr;
     match active {
         Some(true) => tr(lang, "Active", "Активен"),
         Some(false) => tr(lang, "Inactive", "Неактивен"),

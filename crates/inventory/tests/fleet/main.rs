@@ -3,6 +3,7 @@ mod common;
 mod fixtures;
 mod spec_bootstrap_amnezia;
 mod spec_is_known_server_address;
+mod spec_maintenance_pause;
 mod spec_new_server_defaults;
 mod spec_operator_protocols;
 mod spec_protocol_assurance;

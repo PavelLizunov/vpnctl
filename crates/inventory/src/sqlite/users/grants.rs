@@ -74,6 +74,7 @@ impl SqliteInventory {
     ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
+        crate::sqlite::servers::maintenance::require_active(&mut tx, server).await?;
         let server_role: Option<(String,)> =
             sqlx::query_as("SELECT role FROM servers WHERE id = ?1")
                 .bind(&server.0)

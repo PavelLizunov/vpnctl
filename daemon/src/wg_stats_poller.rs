@@ -32,7 +32,7 @@ pub fn spawn_wg_stats_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<()
 }
 
 async fn poll_all(inv: &SqliteInventory, byte_state: &mut ByteState) {
-    let servers = match inv.list_fleet_servers().await {
+    let servers = match inv.list_scheduled_fleet_servers().await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(target = "vpnctld::wg_poller", error = %e, "list_servers failed");

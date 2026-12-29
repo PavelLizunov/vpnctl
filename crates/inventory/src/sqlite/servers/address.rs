@@ -69,7 +69,9 @@ impl SqliteInventory {
     }
 
     pub async fn refresh_server_resolved_addresses(&self) -> Result<HashSet<IpAddr>> {
-        let servers = sqlx::query_as::<_, (String, String)>("SELECT id, address FROM servers")
+        let servers = sqlx::query_as::<_, (String, String)>("SELECT id, address FROM servers
+             WHERE NOT EXISTS (SELECT 1 FROM server_secrets m WHERE m.server_id = servers.id AND m.key = ?1)")
+            .bind(super::maintenance::PAUSED)
             .fetch_all(&self.pool)
             .await?;
         let resolved = tokio::task::spawn_blocking(move || {
@@ -315,6 +317,8 @@ impl SqliteInventory {
                 "address must not be empty".into(),
             ));
         }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, id).await?;
         sqlx::query(
             "UPDATE servers SET address = ?1, ssh_port = ?2, ssh_user = ?3,
                                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -324,8 +328,9 @@ impl SqliteInventory {
         .bind(i64::from(ssh_port))
         .bind(ssh_user)
         .bind(&id.0)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.refresh_server_resolved_addresses().await?;
         Ok(())
     }
@@ -341,6 +346,7 @@ impl SqliteInventory {
             return Ok(false);
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, id).await?;
         let changed = sqlx::query(
             "UPDATE servers SET ssh_user = ?1,
                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -380,6 +386,8 @@ impl SqliteInventory {
                 "fingerprint must look like 'SHA256:<base64-43>', got {fp:?}"
             )));
         }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, id).await?;
         sqlx::query(
             "UPDATE servers SET trusted_host_fingerprint = ?1,
                                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -387,8 +395,9 @@ impl SqliteInventory {
         )
         .bind(fp)
         .bind(&id.0)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -407,6 +416,7 @@ impl SqliteInventory {
             )));
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, id).await?;
         let previous: Option<Option<String>> =
             sqlx::query_scalar("SELECT trusted_host_fingerprint FROM servers WHERE id = ?1")
                 .bind(&id.0)

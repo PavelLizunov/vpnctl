@@ -19,6 +19,7 @@ use crate::i18n::{Locale, tr};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GrantReadiness {
     Eligible,
+    Paused,
     WorkloadOnly,
     Unverified {
         route: SshAccessRoute,
@@ -37,6 +38,7 @@ impl GrantReadiness {
     pub(crate) fn reason(self, lang: Locale) -> String {
         match self {
             Self::Eligible => tr(lang, "ready", "готова").to_string(),
+            Self::Paused => super::server_actions::maintenance::paused_label(lang).to_owned(),
             Self::WorkloadOnly => {
                 tr(lang, "workload-only server", "сервер workload-only").to_string()
             }
@@ -121,6 +123,15 @@ pub(crate) fn evaluate(
 /// A failed read is treated as unverified: a grant must never slip through
 /// because the readiness lookup itself failed.
 pub(crate) async fn read(state: &AppState, server: &Server) -> GrantReadiness {
+    match state.inv.maintenance_paused(&server.id).await {
+        Ok(true) => return GrantReadiness::Paused,
+        Ok(false) => {}
+        Err(_) => {
+            return GrantReadiness::Unknown {
+                route: route_for(server),
+            };
+        }
+    }
     let role = match state.inv.get_server_role(&server.id).await {
         Ok(role) => role,
         Err(error) => {
@@ -162,6 +173,9 @@ pub(crate) async fn read_many(
 }
 
 pub(crate) fn blocked_message(server: &Server, readiness: GrantReadiness) -> String {
+    if readiness == GrantReadiness::Paused {
+        return "Server maintenance is paused".to_owned();
+    }
     if matches!(readiness, GrantReadiness::WorkloadOnly) {
         return format!(
             "grant rejected: server '{}' is workload-only and cannot receive user grants.",

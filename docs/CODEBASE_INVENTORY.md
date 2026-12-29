@@ -5,28 +5,28 @@
 ## Overview
 
 - **Workspace Crates:** 11
-- **Tracked Rust Files:** 707 (413 prod / 294 test)
-- **Total Rust LOC:** 301,044 (145,305 prod / 155,739 test)
+- **Tracked Rust Files:** 712 (416 prod / 296 test)
+- **Total Rust LOC:** 302,678 (146,298 prod / 156,380 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
-- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
+- **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 180
 
 ## Workspace Crates & Targets
 
 | Crate | Path | Version | Targets | Prod LOC (Files) | Test LOC (Files) | Total LOC |
 |---|---|---|---|---|---|---|
-| `vpnctl` | `cli` | 0.10.0 | bin, 2 tests | 6,897 (20) | 1,631 (3) | **8,528** |
+| `vpnctl` | `cli` | 0.10.0 | bin, 2 tests | 6,909 (20) | 1,631 (3) | **8,540** |
 | `vpnctl-boosty-bridge` | `crates/boosty-bridge` | 0.10.0 | lib, 2 tests | 1,483 (6) | 1,476 (2) | **2,959** |
 | `vpnctl-core` | `crates/core` | 0.10.0 | lib, 2 tests | 1,359 (13) | 68 (2) | **1,427** |
 | `vpnctl-crypto` | `crates/crypto` | 0.10.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.10.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
 | `vpnctl-http` | `crates/http` | 0.10.0 | lib, 1 test | 18 (1) | 135 (1) | **153** |
-| `vpnctl-inventory` | `crates/inventory` | 0.10.0 | lib, 7 tests | 21,351 (76) | 41,627 (97) | **62,978** |
+| `vpnctl-inventory` | `crates/inventory` | 0.10.0 | lib, 7 tests | 21,742 (77) | 42,042 (98) | **63,784** |
 | `vpnctl-kernels` | `crates/kernels` | 0.10.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.10.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.10.0 | lib, 4 tests | 3,825 (6) | 1,446 (7) | **5,271** |
-| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,705 (245) | 92,557 (143) | **193,262** |
-| **Total** | | | | **145,305 (413)** | **155,739 (294)** | **301,044** |
+| `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 101,295 (247) | 92,783 (144) | **194,078** |
+| **Total** | | | | **146,298 (416)** | **156,380 (296)** | **302,678** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -47,8 +47,8 @@
 | `daemon/src/serverscamp/web.rs` | 1,881 | `daemon` | Prod |
 | `daemon/src/health_monitor/tests.rs` | 1,851 | `daemon` | Test |
 | `daemon/tests/admin_smoke/users.rs` | 1,805 | `daemon` | Test |
+| `daemon/src/node_probe_poller/alerts.rs` | 1,780 | `daemon` | Prod |
 | `vendor/sqlx-sqlite/src/connection/explain.rs` | 1,779 | `other` | Prod |
-| `daemon/src/node_probe_poller/alerts.rs` | 1,777 | `daemon` | Prod |
 | `crates/kernels/src/caddy/tests.rs` | 1,760 | `crates/kernels` | Test |
 | `daemon/src/handlers/admin/boosty.rs` | 1,688 | `daemon` | Prod |
 | `daemon/src/handlers/p100_telegram.rs` | 1,670 | `daemon` | Prod |
@@ -153,7 +153,7 @@
 | `0089` | user access plan | `crates/inventory/migrations/0089_user_access_plan.sql` | 21 |
 | `0090` | history retention | `crates/inventory/migrations/0090_history_retention.sql` | 55 |
 
-## `daemon/src/app/routes.rs` `.route(...)` Registrations (179)
+## `daemon/src/app/routes.rs` `.route(...)` Registrations (180)
 
 | Method | Path | Handler |
 |---|---|---|
@@ -236,6 +236,7 @@
 | `POST` | `/admin/servers/{id}/hysteria2-obfs-rotate` | `admin::server_rotate_hysteria2_obfs` |
 | `POST` | `/admin/servers/{id}/kernels/{kernel}/disable` | `admin::server_disable_kernel` |
 | `POST` | `/admin/servers/{id}/kernels/{kernel}/enable` | `admin::server_enable_kernel` |
+| `POST` | `/admin/servers/{id}/maintenance` | `admin::server_maintenance` |
 | `POST` | `/admin/servers/{id}/mieru-config` | `admin::server_set_mieru_config` |
 | `POST` | `/admin/servers/{id}/naive-config` | `admin::server_set_naive_config` |
 | `GET` | `/admin/servers/{id}/protocols` | `admin::server_detail_protocols_tab` |

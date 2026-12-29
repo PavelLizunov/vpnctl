@@ -117,6 +117,7 @@ pub(super) async fn purge_rows(
                 AND (action NOT IN (
                     'server.deploy', 'server.deploy.failed', 'server.deploy.skipped', 'server.deploy.stale',
                     'server.kernel.disable', 'server.kernel.enable',
+                    'server.maintenance.pause', 'server.maintenance.resume',
                     'server.protocol.enable', 'server.protocol.disable',
                     'server.reserved_ports.set', 'server.udp_pair.set', 'server.reality.set',
                     'server.naive.set', 'server.vlessws.set', 'server.vlessgrpc.set',

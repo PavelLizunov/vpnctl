@@ -178,7 +178,7 @@ pub(crate) async fn private_checks_run(State(state): State<AppState>) -> Respons
 }
 
 async fn sweep(state: &AppState) -> Result<Vec<ResultRow>, ()> {
-    let mut servers = state.inv.list_servers().await.map_err(|_| ())?;
+    let mut servers = state.inv.list_scheduled_servers().await.map_err(|_| ())?;
     servers.sort_by(|a, b| a.id.0.cmp(&b.id.0));
     let mut all_targets = probe::targets(state, &servers).await.map_err(|_| ())?;
     all_targets.sort();
@@ -238,7 +238,7 @@ pub(crate) async fn private_checks_page(
     let (theme, accent, lang) = theme_accent_lang(&headers);
     let servers = state
         .inv
-        .list_servers()
+        .list_scheduled_servers()
         .await
         .map_err(|e| internal_error(e.into()))?;
     let mut targets = probe::targets(&state, &servers)

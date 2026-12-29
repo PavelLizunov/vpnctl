@@ -55,6 +55,9 @@ fn controller_key_fingerprint() -> Result<String, StepError> {
 }
 
 pub(super) async fn pinned_gateway(state: &AppState, id: &ServerId) -> Result<Server, StepError> {
+    if !matches!(state.inv.maintenance_paused(id).await, Ok(false)) {
+        return Err(StepError::SshUnavailable);
+    }
     state
         .inv
         .get_server(id)

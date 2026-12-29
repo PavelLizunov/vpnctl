@@ -371,7 +371,7 @@ pub(crate) async fn cheburcheck_overview(
 ) -> Result<Markup, Response> {
     let mut servers = state
         .inv
-        .list_servers()
+        .list_scheduled_servers()
         .await
         .map_err(|error| internal_error(error.into()))?;
     servers.sort_by(|a, b| a.id.0.cmp(&b.id.0));

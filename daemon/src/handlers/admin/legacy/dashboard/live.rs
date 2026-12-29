@@ -118,7 +118,7 @@ async fn snapshot(state: &AppState, lang: Locale) -> Result<Markup, Response> {
     let now = Utc::now();
     let read = || async {
         tokio::try_join!(
-            state.inv.list_fleet_servers(),
+            state.inv.list_scheduled_fleet_servers(),
             state.inv.fleet_vpn_activity(now),
             state.inv.latest_node_health_fleet()
         )

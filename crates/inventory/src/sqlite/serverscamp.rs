@@ -154,6 +154,9 @@ async fn audit(
 }
 
 async fn upsert_job(tx: &mut Transaction<'_, Sqlite>, job: &ServersCampJob) -> Result<()> {
+    if job.active || job.held {
+        super::servers::maintenance::require_active(tx, &job.server_id).await?;
+    }
     sqlx::query(
         "INSERT INTO serverscamp_replacements (server_id, data, active, held)
          VALUES (?1, ?2, ?3, ?4)
@@ -209,6 +212,7 @@ impl SqliteInventory {
     ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = if let Some(data) = data {
+            super::servers::maintenance::require_active(&mut tx, id).await?;
             let sql = format!(
                 "SELECT EXISTS (SELECT 1 FROM servers WHERE id = ?1 AND {AUTO_ROUTE_ELIGIBLE})"
             );

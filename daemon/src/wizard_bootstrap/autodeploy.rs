@@ -50,6 +50,7 @@ fn coordination_key(inv: &SqliteInventory, server_id: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     Contention,
+    Paused,
     Stale,
     MissingKey,
     Deploy,
@@ -65,6 +66,9 @@ impl Failure {
             }
             Self::Stale | Self::Exhausted => {
                 "Deployment inputs kept changing; changes remain pending. Retry this server."
+            }
+            Self::Paused => {
+                "Maintenance is paused. Resume maintenance and apply the saved configuration."
             }
             Self::MissingKey => DEPLOY_KEY_ABSENT_MSG,
             Self::Deploy => {
@@ -288,6 +292,13 @@ async fn attempt(
     key: PathBuf,
     transport: Option<Arc<dyn SshTransport>>,
 ) -> Outcome {
+    // Existing grants still refer to retired nodes. A user-wide change must
+    // continue to update every active destination without contacting those nodes.
+    match inv.maintenance_paused(&server.id).await {
+        Ok(true) => return Err(Failure::Paused),
+        Ok(false) => {}
+        Err(_) => return Err(Failure::Deploy),
+    }
     if !key.exists() {
         return Err(Failure::MissingKey);
     }

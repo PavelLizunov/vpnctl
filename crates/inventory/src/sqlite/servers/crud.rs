@@ -98,6 +98,9 @@ impl SqliteInventory {
             super::callsigns::check_available(&mut tx, &s.id.0, None).await?;
         }
         // Registration takes the schema default for automatic subscription suppression.
+        if let Some(jump) = &s.jump_via {
+            super::maintenance::require_active(&mut tx, jump).await?;
+        }
         let res = sqlx::query(
             "INSERT INTO servers (id, address, ssh_port, ssh_user, hoster, jump_via, trusted_host_fingerprint, usage_coefficient, display_name)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -158,6 +161,7 @@ impl SqliteInventory {
         }
 
         for (key, value) in values {
+            super::maintenance::check_secret_name(key)?;
             sqlx::query("INSERT INTO server_secrets (server_id, key, value) VALUES (?1, ?2, ?3)")
                 .bind(&s.id.0)
                 .bind(*key)
@@ -193,6 +197,12 @@ impl SqliteInventory {
         &self,
         target: &Server,
     ) -> Result<Option<vpnctl_core::PinnedJumpRoute>> {
+        let mut conn = self.pool.acquire().await?;
+        super::maintenance::require_active(&mut conn, &target.id).await?;
+        if let Some(jump_id) = &target.jump_via {
+            super::maintenance::require_active(&mut conn, jump_id).await?;
+        }
+        drop(conn);
         let jump_record = if let Some(ref jump_id) = target.jump_via {
             self.get_server(jump_id).await?
         } else {

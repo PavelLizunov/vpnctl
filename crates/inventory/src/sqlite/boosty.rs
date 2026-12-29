@@ -409,7 +409,10 @@ impl SqliteInventory {
         map_unique(inserted, format!("user {}", user.id.0))?;
 
         let servers: Vec<(String,)> =
-            sqlx::query_as("SELECT id FROM servers WHERE role = 'vpn-exit' ORDER BY id")
+            sqlx::query_as("SELECT id FROM servers WHERE role = 'vpn-exit'
+                 AND NOT EXISTS (SELECT 1 FROM server_secrets m WHERE m.server_id = servers.id AND m.key = ?1)
+                 ORDER BY id")
+                .bind(super::servers::maintenance::PAUSED)
                 .fetch_all(&mut *tx)
                 .await?;
         let mut grants = 0;

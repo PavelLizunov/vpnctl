@@ -240,6 +240,11 @@ async fn redeploy_pipeline(
     } else {
         "deploy"
     };
+    match inv.maintenance_paused(&server.id).await {
+        Ok(false) => {}
+        Ok(true) => fail!(@report conflict_phase, "Server maintenance is paused".to_string()),
+        Err(e) => fail!(storage_phase, "cannot check server maintenance: {e}"),
+    }
     let current_server = match inv.get_server(&server.id).await {
         Ok(Some(server)) => server,
         Ok(None) => fail!(@report conflict_phase, "server was removed before deploy".to_string()),
@@ -281,7 +286,7 @@ async fn redeploy_pipeline(
     if let Err(e) = inv.wg_octets_for_server(&server.id).await {
         fail!("deploy", "WireGuard address assignment failed: {e}");
     }
-    let deploy_revision = match inv.deploy_input_revision(&server.id).await {
+    let deploy_revision = match inv.begin_deploy_revision("admin", &server.id).await {
         Ok(revision) => revision,
         Err(e) => fail!("deploy", "cannot snapshot deploy inputs: {e}"),
     };

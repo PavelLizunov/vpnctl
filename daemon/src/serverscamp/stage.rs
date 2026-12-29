@@ -42,6 +42,10 @@ pub(super) async fn validate_source(
     source: &Server,
 ) -> anyhow::Result<Option<String>> {
     ensure!(
+        !state.inv.maintenance_paused(&source.id).await?,
+        "Server maintenance is paused."
+    );
+    ensure!(
         !source.enabled_protocols.is_empty()
             && source
                 .enabled_protocols
@@ -357,7 +361,7 @@ pub(super) async fn verify_gateway_candidate(
         // to another pinned node before publishing this candidate as a gateway.
         for target in state
             .inv
-            .list_servers()
+            .list_scheduled_servers()
             .await?
             .iter()
             .filter(|target| target.jump_via.is_none() && target.id != source.id)

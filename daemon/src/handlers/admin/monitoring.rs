@@ -18,7 +18,7 @@ pub(crate) async fn monitoring(
 
     let servers = state
         .inv
-        .list_servers()
+        .list_scheduled_servers()
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
 
@@ -537,7 +537,7 @@ pub(crate) async fn monitoring_probe_all(
 ) -> Result<Response, Response> {
     let servers = state
         .inv
-        .list_servers()
+        .list_scheduled_servers()
         .await
         .map_err(|e| internal_error(anyhow::Error::new(e)))?;
     let mut probed = 0u32;

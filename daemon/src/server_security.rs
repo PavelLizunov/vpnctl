@@ -212,6 +212,9 @@ async fn save(inv: &SqliteInventory, server: &Server, route_fingerprint: String,
 }
 
 async fn check(inv: &SqliteInventory, server: &Server) {
+    if !matches!(inv.maintenance_paused(&server.id).await, Ok(false)) {
+        return;
+    }
     let route = resolve(inv, server).await;
     let fingerprint = route.fingerprint.clone();
     let report = remote(server, route, Operation::Observe).await;
@@ -236,7 +239,7 @@ pub(crate) fn spawn_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<()> 
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let Ok(servers) = inv.list_servers().await else {
+            let Ok(servers) = inv.list_scheduled_servers().await else {
                 tracing::warn!(target: "vpnctld::server_security", "could not list servers");
                 continue;
             };

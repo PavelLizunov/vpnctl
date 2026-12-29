@@ -22,6 +22,8 @@ mod history_retention;
 mod hysteria2_device;
 #[path = "admin_smoke/icon_fixtures.rs"]
 mod icon_fixtures;
+#[path = "admin_smoke/maintenance_pause.rs"]
+mod maintenance_pause;
 #[path = "admin_smoke/monitoring.rs"]
 mod monitoring;
 #[path = "admin_smoke/private_checks.rs"]

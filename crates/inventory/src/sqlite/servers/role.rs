@@ -44,6 +44,7 @@ impl SqliteInventory {
             return Ok(());
         }
 
+        super::maintenance::require_active(&mut tx, sid).await?;
         if role == ServerRole::WorkloadOnly {
             let (grant_count,): (i64,) =
                 sqlx::query_as("SELECT COUNT(*) FROM grants WHERE server_id = ?1")
@@ -154,6 +155,10 @@ impl SqliteInventory {
                 .map_err(|error| SqliteInventoryError::Invalid(error.to_string()))?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, sid).await?;
+        if let Some(hop) = jump_via {
+            super::maintenance::require_active(&mut tx, hop).await?;
+        }
         sqlx::query("UPDATE servers SET role = ?1, jump_via = ?2 WHERE id = ?3")
             .bind(role.as_str())
             .bind(jump_via.map(|id| id.0.as_str()))
@@ -229,6 +234,8 @@ impl SqliteInventory {
         }
 
         if let Some(upstream_id) = upstream {
+            super::maintenance::require_active(&mut tx, server).await?;
+            super::maintenance::require_active(&mut tx, upstream_id).await?;
             let target_role: ServerRole = target_role_str.parse()?;
             if target_role != ServerRole::VpnExit {
                 return Err(SqliteInventoryError::Invalid(format!(

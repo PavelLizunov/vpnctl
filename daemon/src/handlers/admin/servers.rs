@@ -8,6 +8,7 @@ use super::helpers::{
     internal_error, kernel_versions_inline, operator_server_identity, render_page, server_names,
     ssh_endpoint, theme_accent_lang,
 };
+use super::server_actions::maintenance;
 use crate::AppState;
 use crate::http_util::path_segment_encode;
 
@@ -40,12 +41,13 @@ fn server_row(
         Option<&vpnctl_inventory::NodeHealthRow>,
         Option<&super::path_availability::Availability>,
         Option<&vpnctl_inventory::SshAccessStatus>,
+        bool,
     ),
     identity: (Option<&str>, Markup),
     lang: crate::i18n::Locale,
 ) -> Markup {
     use crate::i18n::tr;
-    let (health, path, ssh_access) = observations;
+    let (health, path, ssh_access, paused) = observations;
     let (name, badges) = identity;
     let mut visible_protos: Vec<&str> = Vec::with_capacity(s.enabled_protocols.len());
     let mut hidden_protos: Vec<&str> = Vec::new();
@@ -70,7 +72,7 @@ fn server_row(
         .as_deref()
         .unwrap_or_else(|| tr(lang, "(unverified)", "(не подтверждён)"));
     let mut health_warnings = Vec::new();
-    if let Some(h) = health {
+    if let Some(h) = health.filter(|_| !paused) {
         if h.sing_box_active == Some(false) {
             health_warnings.push(tr(lang, "sing-box down", "sing-box не работает").to_string());
         }
@@ -112,8 +114,12 @@ fn server_row(
                 span.ed-grid__mut { (s.ssh_user) "@" }
                 (ssh_endpoint(s))
             }
-            td { (super::path_availability::status_badge(path, lang)) }
-            td.ed-grid__sm { (super::ssh_access::inline_status(s, ssh_access, lang)) }
+            @if paused {
+                td.ed-grid__mut colspan="2" { (maintenance::paused_label(lang)) }
+            } @else {
+                td { (super::path_availability::status_badge(path, lang)) }
+                td.ed-grid__sm { (super::ssh_access::inline_status(s, ssh_access, lang)) }
+            }
             td.num { b { (user_count) } " " (tr(lang, "users", "польз.")) }
             td.ed-grid__sm {
                 (visible_str)
@@ -121,6 +127,7 @@ fn server_row(
                     " "
                     span.ed-grid__flag
                         title=(match lang {
+                            _ if paused => hidden_protos.join(", "),
                             crate::i18n::Locale::En => format!(
                                 "{} hidden from subscription (still listening on the node): {}",
                                 hidden_protos.len(),
@@ -149,11 +156,13 @@ pub(crate) async fn servers(
 ) -> Result<Markup, Response> {
     let (theme, accent, lang) = theme_accent_lang(&headers);
 
-    let (server_list, user_counts, hidden_matrix, latest_health) = tokio::try_join!(
+    let (server_list, user_counts, hidden_matrix, latest_health, paused, fleet) = tokio::try_join!(
         state.inv.list_servers(),
         state.inv.users_count_per_server(),
         state.inv.list_all_server_protocols_with_hidden(),
         state.inv.latest_node_health_fleet(),
+        state.inv.paused_server_ids(),
+        state.inv.list_scheduled_fleet_servers(),
     )
     .map_err(|e| internal_error(anyhow::Error::new(e)))?;
 
@@ -164,6 +173,9 @@ pub(crate) async fn servers(
     let mut ssh_access = std::collections::HashMap::new();
     let now = chrono::Utc::now();
     for server in &server_list {
+        if paused.contains(&server.id) {
+            continue;
+        }
         if let Ok(status) = state
             .inv
             .ssh_access_for_server(&server.id, now, crate::ssh_access::max_age_secs())
@@ -201,7 +213,7 @@ pub(crate) async fn servers(
                     "Use the wizard to connect a server, install the VPN service and check that it runs.",
                     "Мастер подключит сервер, установит VPN и проверит работу сервиса.",
                 )) { (icon("info")) }
-            @if !server_list.is_empty() {
+            @if !fleet.is_empty() {
                 div.ed-headrow__actions {
                     button type="button"
                            data-sse-url="/admin/servers/update-kernels-all/sse"
@@ -210,14 +222,14 @@ pub(crate) async fn servers(
                            data-retry-label=(crate::i18n::tr(lang, "Retry kernel updates", "Повторить обновление ядер"))
                            title=(crate::i18n::tr(
                                lang,
-                               "Updates installed VPN software and restarts its services on every server. Existing configurations are kept. The log lists any servers that could not be updated.",
-                               "Обновляет VPN-программы и перезапускает сервисы на всех серверах. Текущие настройки сохраняются. В журнале будут указаны серверы, которые не удалось обновить.",
+                               "Updates VPN software and restarts services on VPN servers, skipping paused servers. Existing configurations are kept. The log lists any servers that could not be updated.",
+                               "Обновляет VPN-программы и перезапускает сервисы на VPN-серверах, пропуская серверы на паузе. Текущие настройки сохраняются. В журнале будут указаны серверы, которые не удалось обновить.",
                            ))
                            class="ed-abtn ed-abtn--secondary ed-abtn--sm" {
                         (icon("rotate-cw"))
                         span data-icon-label {
                             (crate::i18n::tr(lang, "update all kernels", "обновить все ядра"))
-                            " (" (server_list.len()) ")"
+                            " (" (fleet.len()) ")"
                         }
                     }
                     button id="deploy-button" type="button"
@@ -226,14 +238,14 @@ pub(crate) async fn servers(
                            data-retry-label=(crate::i18n::tr(lang, "Retry applying settings", "Повторить применение настроек"))
                            title=(crate::i18n::tr(
                                lang,
-                               "Applies saved configuration and user access on every server. The log lists any servers that could not be updated.",
-                               "Применяет сохранённые настройки и изменения доступа на всех серверах. В журнале будут указаны серверы, которые не удалось обновить.",
+                               "Applies saved settings and user access on VPN servers, skipping paused servers. The log lists any servers that could not be updated.",
+                               "Применяет сохранённые настройки и изменения доступа на VPN-серверах, пропуская серверы на паузе. В журнале будут указаны серверы, которые не удалось обновить.",
                            ))
                            class="ed-abtn ed-abtn--recovery ed-abtn--sm" {
                         (icon("upload"))
                         span data-icon-label {
                             (crate::i18n::tr(lang, "deploy all servers", "применить настройки на всех серверах"))
-                            " (" (server_list.len()) ")"
+                            " (" (fleet.len()) ")"
                         }
                     }
                 }
@@ -249,13 +261,17 @@ pub(crate) async fn servers(
                             a href=(format!("/admin/servers/{}", path_segment_encode(&server.id.0))) style="color:var(--ink);" {
                                 (operator_server_identity(&server.id, names.configured(&server.id), &server.address, &server.hoster, lang))
                             }
-                            (kernel_versions_inline(
-                                server,
-                                latest_health
-                                    .get(&server.id)
-                                    .and_then(|row| row.kernel_versions_json.as_deref()),
-                                None,
-                            ))
+                            @if paused.contains(&server.id) {
+                                span.ed-grid__mut { (maintenance::paused_label(lang)) }
+                            } @else {
+                                (kernel_versions_inline(
+                                    server,
+                                    latest_health
+                                        .get(&server.id)
+                                        .and_then(|row| row.kernel_versions_json.as_deref()),
+                                    None,
+                                ))
+                            }
                         }
                     }
                 }
@@ -340,7 +356,7 @@ pub(crate) async fn servers(
             }
         }
 
-        @if !server_list.is_empty() {
+        @if !fleet.is_empty() {
             pre id="deploy-log" hidden
                 style="margin: 0 0 16px; padding: 10px 12px; background: var(--paper-tint); border: 1px solid var(--rule); font-family: var(--mono); font-size: 11px; line-height: 1.5; max-height: 360px; overflow-y: auto; white-space: pre-wrap;" {}
             pre id="update-kernels-log" hidden
@@ -379,7 +395,7 @@ pub(crate) async fn servers(
                                 s,
                                 user_counts.get(&s.id).copied().unwrap_or(0),
                                 &hidden_matrix,
-                                (latest_health.get(&s.id), paths.get(&s.id), ssh_access.get(&s.id)),
+                                (latest_health.get(&s.id), paths.get(&s.id), ssh_access.get(&s.id), paused.contains(&s.id)),
                                 (names.configured(&s.id), topology.badges(&s.id, &names, lang)),
                                 lang,
                             ))

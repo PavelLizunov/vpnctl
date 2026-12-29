@@ -58,6 +58,11 @@ async fn server_deploy_locked(
     sid: vpnctl_core::ServerId,
     server: vpnctl_core::Server,
 ) -> Response {
+    match state.inv.maintenance_paused(&sid).await {
+        Ok(false) => {}
+        Ok(true) => return error_resp(StatusCode::CONFLICT, "Server maintenance is paused"),
+        Err(e) => return internal_error(e.into()),
+    }
     let (_, bootstrapped) = match crate::wizard_bootstrap::bootstrap_server_secrets(
         &state.inv,
         &server,
@@ -71,7 +76,7 @@ async fn server_deploy_locked(
     if let Err(e) = state.inv.wg_octets_for_server(&sid).await {
         return internal_error(anyhow::Error::new(e));
     }
-    let deploy_revision = match state.inv.deploy_input_revision(&sid).await {
+    let deploy_revision = match state.inv.begin_deploy_revision("admin", &sid).await {
         Ok(revision) => revision,
         Err(e) => return internal_error(anyhow::Error::new(e)),
     };

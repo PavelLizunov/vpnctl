@@ -589,7 +589,7 @@ async fn verify_replacement_source_key(
             Err(failure) => failures.record(failure)?,
         }
     }
-    let servers = state.inv.list_servers().await?;
+    let servers = state.inv.list_scheduled_servers().await?;
     let mut routes = servers
         .iter()
         .filter_map(|gateway| replacement_jump_route(source, gateway))
