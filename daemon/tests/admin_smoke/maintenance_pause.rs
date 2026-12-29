@@ -121,12 +121,11 @@ async fn pause_blocks_deploy_and_failed_resume_preserves_the_public_subscription
     let active = test_server("active", "192.0.2.1");
     for node in [&active, &retired] {
         inv.add_server(node).await.unwrap();
-        for (key, value) in [
-            ("vless.public_key", "fixture-public-key"),
-            ("vless.short_id", "12345678"),
-        ] {
-            inv.set_server_secret(&node.id, key, value).await.unwrap();
-        }
+        // The active peer is also redeployed in the mixed SSE case. Seed
+        // its complete key set up front so bootstrap cannot replace a partial pair.
+        vpnctl_inventory::bootstrap_server_secrets(&inv, node, &st.registry)
+            .await
+            .unwrap();
         mark_ssh_available(&inv, &node.id).await;
         inv.grant(&user, &node.id).await.unwrap();
         inv.audit("test", "server.deploy", Some(&node.id.0), None)
