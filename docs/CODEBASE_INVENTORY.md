@@ -5,8 +5,8 @@
 ## Overview
 
 - **Workspace Crates:** 11
-- **Tracked Rust Files:** 706 (412 prod / 294 test)
-- **Total Rust LOC:** 300,739 (145,177 prod / 155,562 test)
+- **Tracked Rust Files:** 707 (413 prod / 294 test)
+- **Total Rust LOC:** 300,790 (145,207 prod / 155,583 test)
 - Counts classify whole files. Inline tests in production files stay in the production total.
 - **Database Migrations:** 90
 - **`daemon/src/app/routes.rs` `.route(...)` Registrations:** 179
@@ -21,12 +21,12 @@
 | `vpnctl-crypto` | `crates/crypto` | 0.10.0 | lib, 1 test | 318 (1) | 125 (1) | **443** |
 | `vpnctl-host-fingerprint` | `crates/host-fingerprint` | 0.10.0 | lib, 2 tests | 193 (1) | 281 (2) | **474** |
 | `vpnctl-http` | `crates/http` | 0.10.0 | lib, 1 test | 18 (1) | 135 (1) | **153** |
-| `vpnctl-inventory` | `crates/inventory` | 0.10.0 | lib, 7 tests | 21,321 (75) | 41,606 (97) | **62,927** |
+| `vpnctl-inventory` | `crates/inventory` | 0.10.0 | lib, 7 tests | 21,351 (76) | 41,627 (97) | **62,978** |
 | `vpnctl-kernels` | `crates/kernels` | 0.10.0 | lib, 1 test, 1 examples | 4,458 (17) | 7,038 (13) | **11,496** |
 | `vpnctl-protocols` | `crates/protocols` | 0.10.0 | lib, 1 test | 4,698 (27) | 9,355 (23) | **14,053** |
 | `vpnctl-ssh` | `crates/ssh` | 0.10.0 | lib, 4 tests | 3,825 (6) | 1,446 (7) | **5,271** |
 | `vpnctld` | `daemon` | 0.10.0 | lib, bin, 34 tests | 100,607 (245) | 92,401 (143) | **193,008** |
-| **Total** | | | | **145,177 (412)** | **155,562 (294)** | **300,739** |
+| **Total** | | | | **145,207 (413)** | **155,583 (294)** | **300,790** |
 
 ## Largest Rust Modules (Top 25)
 
@@ -41,7 +41,7 @@
 | `daemon/tests/spec_corp_policy_http.rs` | 2,363 | `daemon` | Test |
 | `crates/kernels/src/sing_box/tests.rs` | 2,249 | `crates/kernels` | Test |
 | `daemon/src/serverscamp.rs` | 2,240 | `daemon` | Prod |
-| `crates/inventory/src/sqlite/tests.rs` | 2,213 | `crates/inventory` | Test |
+| `crates/inventory/src/sqlite/tests.rs` | 2,234 | `crates/inventory` | Test |
 | `daemon/tests/spec_corp_operator.rs` | 2,072 | `daemon` | Test |
 | `crates/ssh/src/subprocess.rs` | 2,060 | `crates/ssh` | Prod |
 | `daemon/src/serverscamp/web.rs` | 1,881 | `daemon` | Prod |

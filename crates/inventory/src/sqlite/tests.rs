@@ -191,6 +191,27 @@ async fn migrations_apply_and_tables_exist() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn embedded_migrations_match_the_checked_out_files() {
+    // Resolve from disk at test time. A second migrate! call could have
+    // the same stale expansion as the one compiled into the inventory.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let disk = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
+    let embedded = migrator();
+    assert_eq!(embedded.iter().count(), disk.iter().count());
+    for (built, source) in embedded.iter().zip(disk.iter()) {
+        assert_eq!(built.version, source.version);
+        assert_eq!(built.description, source.description);
+        assert_eq!(built.migration_type, source.migration_type);
+        assert_eq!(built.no_tx, source.no_tx);
+        assert_eq!(
+            built.checksum, source.checksum,
+            "migration {}",
+            source.version
+        );
+    }
+}
+
 async fn pre_0013_pool(path: &std::path::Path) -> Result<sqlx::SqlitePool> {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
