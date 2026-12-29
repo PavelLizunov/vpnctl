@@ -18,6 +18,11 @@
 
 ### Daemon SQLite snapshots
 
+The following defaults apply when `VPNCTLD_BACKUP_MODE` is absent or set to
+`inventory`. The [configuration-only mode](configuration-only-backups.md)
+turns off the scheduler and the Web snapshot actions. It requires a separately
+provisioned configuration archiver and does not provide inventory recovery.
+
 - Producer: the daemon backup scheduler uses `VACUUM INTO` to create only an
   `inv.db.<timestamp>.bak` SQLite file in `VPNCTLD_BACKUP_DIR` (default
   `/var/lib/vpnctl/backups`). It starts after 60 seconds and runs hourly.

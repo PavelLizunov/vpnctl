@@ -45,6 +45,9 @@ pub(super) async fn submit(state: &AppState, headers: &HeaderMap, body: &[u8]) -
             "Откройте форму очистки истории в разделе «Настройки → Бэкапы». Для включения подтвердите проверку восстановления.",
         ));
     };
+    if enable && !state.inventory_backups {
+        return super::snapshots_disabled(headers);
+    }
     let result = if enable {
         state
             .inv
@@ -74,28 +77,45 @@ pub(super) async fn submit(state: &AppState, headers: &HeaderMap, body: &[u8]) -
     }
 }
 
-pub(crate) fn history_retention_section(lang: Locale, policy: Option<HistoryRetention>) -> Markup {
+pub(crate) fn history_retention_section(
+    lang: Locale,
+    policy: Option<HistoryRetention>,
+    inventory_backups: bool,
+) -> Markup {
     html! {
         h2 #history-retention.ed-art-eyebrow style="margin-top: 20px;" {
             (tr(lang, "History older than 90 days", "История старше 90 дней"))
         }
-        p.ed-form-hint {
-            (tr(lang,
-                "After a successful hourly snapshot check, the panel removes old audit events, completed Suflyor P100 requests and local Telegram delivery records in small batches. Suflyor keeps the current decision. Access, delivery and replay protection records survive. Messages in Telegram and existing backups stay unchanged.",
-                "После успешной проверки часового снимка панель небольшими порциями удаляет старые записи журнала, закрытые заявки Suflyor P100 и местные записи о доставке сообщений Telegram. Сохраняются последнее решение по заявке и сведения, необходимые для доступа, доставки и защиты от повторов. Сообщения в самом Telegram и старые резервные копии останутся без изменений.",
-            ))
+        @if !inventory_backups {
+            p.ed-form-hint {
+                (tr(lang, "Cleanup is paused because there are no new verified database snapshots.",
+                    "Очистка приостановлена. Для неё нужны новые проверенные снимки базы."))
+            }
+        } @else {
+            p.ed-form-hint {
+                (tr(lang,
+                    "After a successful hourly snapshot check, the panel removes old audit events, completed Suflyor P100 requests and local Telegram delivery records in small batches. Suflyor keeps the current decision. Access, delivery and replay protection records survive. Messages in Telegram and existing backups stay unchanged.",
+                    "После успешной проверки часового снимка панель небольшими порциями удаляет старые записи журнала, закрытые заявки Suflyor P100 и местные записи о доставке сообщений Telegram. Сохраняются последнее решение по заявке и сведения, необходимые для доступа, доставки и защиты от повторов. Сообщения в самом Telegram и старые резервные копии останутся без изменений.",
+                ))
+            }
         }
         @match policy {
             None => p role="alert" {
                 (tr(lang, "Could not read the setting. Reload this page.", "Не удалось прочитать настройку. Обновите страницу."))
             },
             Some(policy) if policy.enabled => {
-                p { strong { (tr(lang, "Automatic cleanup is on.", "Автоматическая очистка включена.")) } }
+                @if inventory_backups {
+                    p { strong { (tr(lang, "Automatic cleanup is on.", "Автоматическая очистка включена.")) } }
+                } @else {
+                    p { (tr(lang, "The saved setting will resume cleanup if inventory backups are restored.",
+                        "При возврате к снимкам базы очистка возобновится по сохранённой настройке.")) }
+                }
                 form method="post" action="/admin/backup/self-test" {
                     input type="hidden" name="history_disable" value=(policy.revision);
                     button.ed-btn-quiet type="submit" { (tr(lang, "Turn off cleanup", "Отключить очистку")) }
                 }
             },
+            Some(_) if !inventory_backups => {},
             Some(policy) => {
                 p { strong { (tr(lang, "Automatic cleanup is off.", "Автоматическая очистка выключена.")) } }
                 @if let Some(check) = policy.confirmation {
