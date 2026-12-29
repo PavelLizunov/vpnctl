@@ -52,3 +52,25 @@ Never infer VPN downtime or request a reboot from an SSH probe alone.
   package report on a pinned host. Stop an isolated daemon during
   a burst of delayed probes and confirm that its log drains, no local child
   survives and it exits before the artificial delay elapses.
+
+## Optional OpenSSH client for pinned monitoring
+
+Reduce CPU spent opening fresh connections. Preserve poll frequency, deadlines,
+pin checks on both hops, direct and jump route selection, and process-group
+cancellation. Keep system SSH for provisioning, uploads, password authentication,
+key discovery, ordinary commands, unpinned reads and the HA executor.
+
+The trusted service environment may set `VPNCTLD_MONITOR_SSH` to the absolute
+executable path of a separately maintained OpenSSH client. Only the final
+command of a local cancellable monitor with a prepared pinned configuration
+and no stdin qualifies. A jump inherits the same client through its absolute
+program name. With the variable unset, use the existing system client.
+Reject malformed configured paths. An attempted connection is never replayed
+with another binary. Do not change PATH, library search paths for other tools,
+system packages, user traffic, or inventory.
+
+Check program selection, strict arguments, cancellation, failures without
+retry and rollback. Compare fresh direct and jump connections, successful
+polls per server and total service CPU in equal intervals. See the
+[deployment procedure](../../scripts/monitor-ssh/README.md) for package
+verification, updates and rollback.

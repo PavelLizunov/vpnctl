@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Run as root. Input is the archive from package. Supply its trusted SHA-256
+# separately. Staging never changes the current client or restarts a service.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+[[ $EUID == 0 && $# == 1 && $1 =~ ^[0-9a-f]{64}$ && $(uname -m) == x86_64 ]]
+parent=/usr/local/libexec/vpnctl/monitor-ssh
+for path in /usr /usr/local /usr/local/libexec /usr/local/libexec/vpnctl "$parent"; do
+    if [[ ! -e $path ]]; then mkdir -m 755 "$path"; fi
+    [[ -d $path && ! -L $path && $(stat -c %u "$path") == 0 ]]
+    (( (8#$(stat -c %a "$path") & 0022) == 0 ))
+done
+dest="$parent/$1"
+[[ ! -e $dest && ! -L $dest ]]
+work=$(mktemp -d "$parent/.stage-XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cat > "$work/input"
+cd "$work"
+printf '%s  input\n' "$1" | sha256sum --quiet --strict -c -
+mkdir image
+tar --no-same-owner -xzf input -C image
+cd image
+[[ -z $(find . ! -type f ! -type d -print -quit) ]]
+chmod 755 . bin lib ssh bin/ssh
+chmod 644 packages.tsv SHA256SUMS
+chmod 644 lib/*
+chmod 755 lib/ld-linux-x86-64.so.2
+sha256sum --quiet --strict -c SHA256SUMS
+"$PWD/lib/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$PWD/lib" --list bin/ssh |
+    awk -v prefix="$PWD/lib/" '$2 == "=>" && index($3, prefix) != 1 { exit 1 }'
+cd ..
+mv -Tn image "$dest"
+[[ ! -e image ]]
+printf '%s\n' "$dest/ssh"

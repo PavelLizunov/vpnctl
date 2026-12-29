@@ -294,7 +294,9 @@ impl SubprocessSshTransport {
             .transpose()
             .map_err(ExecutionFailure::rejected)?;
             // Keep the private SSH configuration alive through child.wait().
-            let mut cmd = Command::new("ssh");
+            let mut cmd = scope
+                .ssh_command(prepared.is_some())
+                .map_err(ExecutionFailure::rejected)?;
             if let Some(config) = &prepared {
                 cmd.args(config.final_args(&remote_cmd));
             } else {
@@ -363,6 +365,33 @@ struct ReadScope<'a>(Option<&'a Weak<()>>);
 impl ReadScope<'_> {
     fn cancelled(self) -> bool {
         self.0.is_some_and(|owner| owner.strong_count() == 0)
+    }
+
+    fn ssh_command(self, pinned: bool) -> Result<Command> {
+        // Only a cancellable read without stdin has an owner. The prepared
+        // configuration pins the target and any jump before we get here.
+        if self.0.is_some()
+            && pinned
+            && let Some(client) = std::env::var_os("VPNCTLD_MONITOR_SSH")
+        {
+            // OpenSSH can include argv[0] in a shell command for ProxyJump.
+            let path = Path::new(&client);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                || !client
+                    .as_encoded_bytes()
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+            {
+                return Err(CoreError::Transport(
+                    "invalid VPNCTLD_MONITOR_SSH executable path".into(),
+                ));
+            }
+            return Ok(Command::new(path));
+        }
+        Ok(Command::new("ssh"))
     }
 }
 

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Exercise installation and failure paths away from the controller.
+set -euo pipefail
+cd_root=$(cd -- "$(dirname -- "$0")" && pwd)
+archive=$(realpath -e "$1")
+sha=$(sha256sum < "$archive" | cut -c1-64)
+image=debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+docker run --rm -i --platform linux/amd64 --network none --read-only --security-opt=no-new-privileges \
+    --tmpfs /usr/local/libexec:exec,mode=755,size=64m --tmpfs /tmp:mode=1777,size=8m \
+    --mount "type=bind,source=$cd_root,target=/build,readonly" \
+    --mount "type=bind,source=$archive,target=/bundle,readonly" \
+    "$image" bash -se -- "$sha" <<'TEST'
+set -euo pipefail
+root=/usr/local/libexec/vpnctl/monitor-ssh
+bad=$(printf "%064d" 0)
+if /build/stage "$bad" </bundle >/dev/null 2>&1; then exit 1; fi
+[[ ! -e $root/$bad ]]
+chmod 777 "$root"
+if /build/stage "$1" </bundle; then exit 1; fi
+chmod 755 "$root"
+client=$(/build/stage "$1" </bundle)
+[[ $client == "$root/$1/ssh" ]]
+[[ $(sed "s/@SHA256@/$1/g" /build/monitor.conf.in | tail -1) == "Environment=VPNCTLD_MONITOR_SSH=$client" ]]
+runuser -u nobody -- "$client" -V
+# A closed loopback port suffices to start the jump child. Neither process
+# has a server to authenticate to, and the container has no external network.
+if runuser -u nobody -- "$client" -v -F /dev/null -J 127.0.0.1:1 127.0.0.1 true \
+    </dev/null >/dev/null 2>/tmp/jump; then exit 1; fi
+grep -F "Executing proxy command: exec $client " /tmp/jump >/dev/null
+[[ $(grep -c '^debug1: OpenSSH_' /tmp/jump) == 2 ]]
+if /build/stage "$1" </bundle; then exit 1; fi
+[[ -z $(find "$root" -name '.stage-*' -print -quit) ]]
+cd "$root/$1"
+sha256sum --quiet --strict -c SHA256SUMS
+[[ -z $(find . \( ! -user root -o -perm /022 \) -print -quit) ]]
+TEST
