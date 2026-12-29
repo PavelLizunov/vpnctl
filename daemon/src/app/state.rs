@@ -24,6 +24,7 @@ pub struct AppState {
     pub corp_egress: Arc<crate::corp_egress::EgressController>,
     pub inv: SqliteInventory,
     pub current_subscription_callsigns: bool,
+    pub(crate) inventory_backups: bool,
     pub(crate) admin_session_secret: Arc<String>,
     pub registry: Arc<Registry>,
     pub access_log_tx: mpsc::Sender<AccessLogRecord>,
@@ -64,6 +65,14 @@ pub fn deploy_key_path() -> std::path::PathBuf {
 
 pub const DEFAULT_BACKUP_DIR: &str = vpnctl_inventory::DEFAULT_BACKUP_DIR;
 
+fn inventory_backups_enabled() -> anyhow::Result<bool> {
+    match std::env::var("VPNCTLD_BACKUP_MODE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("inventory") => Ok(true),
+        Ok("configuration-only") => Ok(false),
+        _ => anyhow::bail!("VPNCTLD_BACKUP_MODE must be inventory or configuration-only"),
+    }
+}
+
 fn boosty_dashboard_url(value: &str) -> anyhow::Result<reqwest::Url> {
     match reqwest::Url::parse(value) {
         Ok(url)
@@ -95,6 +104,7 @@ pub async fn build_with_shutdown(
     config: DaemonConfig,
     http_drained: tokio::sync::oneshot::Receiver<()>,
 ) -> anyhow::Result<(Router, tokio::task::JoinHandle<()>)> {
+    let inventory_backups = inventory_backups_enabled()?;
     let dnstt_check_runner = crate::protocol_assurance_poller::configured_dnstt_check_runner();
     let boosty_dashboard_url = std::env::var("VPNCTLD_BOOSTY_DASHBOARD_URL")
         .ok()
@@ -191,10 +201,17 @@ pub async fn build_with_shutdown(
         Arc::clone(&wizard),
     ));
 
-    drop(spawn_backup_scheduler(
-        inv.clone(),
-        vpnctl_inventory::backup_dir_from_env(),
-    ));
+    if inventory_backups {
+        drop(spawn_backup_scheduler(
+            inv.clone(),
+            vpnctl_inventory::backup_dir_from_env(),
+        ));
+    } else {
+        tracing::info!(
+            target = "vpnctld::backup",
+            "configuration-only mode: inventory snapshot scheduler disabled"
+        );
+    }
 
     match inv.get_display_timezone().await {
         Ok(name) => {
@@ -231,6 +248,7 @@ pub async fn build_with_shutdown(
         corp_diagnostics: crate::corp_portal::diagnostics::Client::from_env().map(Arc::new),
         corp_egress: Arc::new(corp_egress),
         inv,
+        inventory_backups,
         current_subscription_callsigns: std::env::var("VPNCTLD_CURRENT_SUBSCRIPTION_CALLSIGNS")
             .as_deref()
             == Ok("1"),
@@ -280,6 +298,7 @@ pub fn make_app_state_with_rate_limiter(
             corp_egress: Arc::new(crate::corp_egress::EgressController::disabled()),
             inv,
             current_subscription_callsigns: false,
+            inventory_backups: inventory_backups_enabled().unwrap_or(false),
             admin_session_secret: Arc::new("test-only-session-secret".into()),
             registry,
             access_log_tx,
@@ -318,28 +337,31 @@ mod tests {
         // build_with_shutdown resolves deployment paths from the environment.
         // Run the real app with isolated paths, never the operator's settings.
         if std::env::var_os("VPNCTLD_LIFECYCLE_CHILD").is_none() {
-            let tmp = tempfile::tempdir()?;
-            let root = tmp.path();
-            let child = Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "app::state::tests::writer_lifecycle",
-                    "--nocapture",
-                ])
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("VPNCTLD_LIFECYCLE_CHILD", "1")
-                .env("HOME", root)
-                .env("XDG_DATA_HOME", root.join("data"))
-                .env("VPNCTLD_DEPLOY_KEY", root.join("deploy_key"))
-                .env("VPNCTLD_BACKUP_DIR", root.join("backups"))
-                .output()?;
-            assert!(
-                child.status.success(),
-                "isolated lifecycle check failed: {}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-            assert!(root.join("explicit.db").is_file());
+            for mode in [None, Some("inventory"), Some("configuration-only")] {
+                let tmp = tempfile::tempdir()?;
+                let root = tmp.path();
+                let child = Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "app::state::tests::writer_lifecycle",
+                        "--nocapture",
+                    ])
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                    .env("VPNCTLD_LIFECYCLE_CHILD", "1")
+                    .envs(mode.map(|value| ("VPNCTLD_BACKUP_MODE", value)))
+                    .env("HOME", root)
+                    .env("XDG_DATA_HOME", root.join("data"))
+                    .env("VPNCTLD_DEPLOY_KEY", root.join("deploy_key"))
+                    .env("VPNCTLD_BACKUP_DIR", root.join("backups"))
+                    .output()?;
+                assert!(
+                    child.status.success(),
+                    "isolated lifecycle check failed: {}",
+                    String::from_utf8_lossy(&child.stderr)
+                );
+                assert!(root.join("explicit.db").is_file());
+            }
             return Ok(());
         }
 
@@ -373,6 +395,27 @@ mod tests {
                     build_with_shutdown(config(root.join("explicit.db")), rx),
                 )
                 .await??;
+                // Exercise the actual startup wiring. Only fast-forward the initial delay,
+                // allowing SQLite and its blocking tasks to run on the normal clock.
+                let backups = root.join("backups");
+                tokio::task::yield_now().await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(62)).await;
+                tokio::time::resume();
+                if std::env::var("VPNCTLD_BACKUP_MODE").as_deref() != Ok("configuration-only") {
+                    timeout(limit, async {
+                        while !backups.join("last-verified.db").is_file() {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await?;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    assert!(
+                        !backups.exists(),
+                        "disabled scheduler touched the snapshot directory"
+                    );
+                }
                 drop(app);
                 assert!(tx.send(()).is_ok());
                 timeout(limit, writer).await??;

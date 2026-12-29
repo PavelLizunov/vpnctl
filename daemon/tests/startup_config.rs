@@ -21,6 +21,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_backup_mode_never_falls_back_to_plaintext_snapshots() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        for value in [
+            OsStr::new(""),
+            OsStr::new("config-only"),
+            OsStr::from_bytes(&[0xff]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let result = startup_command(dir.path(), listener.local_addr().unwrap())
+                .env("VPNCTLD_BACKUP_MODE", value)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("VPNCTLD_BACKUP_MODE"));
+            assert!(!dir.path().join("inv.db").exists());
+            assert!(!dir.path().join("backups").exists());
+        }
+    }
+
+    #[test]
     fn startup_rejects_invalid_trusted_proxy_before_opening_inventory() {
         let dir = tempfile::tempdir().unwrap();
         // An occupied address guarantees exit even if startup validation regresses.

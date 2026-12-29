@@ -17,10 +17,24 @@ use crate::i18n::{Locale, tr};
 mod history;
 pub(crate) use history::history_retention_section;
 
+fn snapshots_disabled(headers: &HeaderMap) -> Response {
+    error_resp(
+        StatusCode::CONFLICT,
+        tr(
+            Locale::from_request(headers),
+            "Database snapshots and history cleanup are disabled in configuration-only mode.",
+            "В режиме резервирования настроек снимки базы и очистка истории отключены.",
+        ),
+    )
+}
+
 pub(crate) async fn backup_snapshot_now(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
+    if !state.inventory_backups {
+        return snapshots_disabled(&headers);
+    }
     let backup_dir = vpnctl_inventory::backup_dir_from_env();
     let snapshot_result = vpnctl_inventory::snapshot_now(&state.inv, &backup_dir).await;
     let snapshot_path: Option<String> = snapshot_result
@@ -262,6 +276,9 @@ pub(crate) async fn backup_self_test(
     if !body.is_empty() {
         return history::submit(&state, &headers, &body).await;
     }
+    if !state.inventory_backups {
+        return snapshots_disabled(&headers);
+    }
     let (theme, accent, lang) = theme_accent_lang(&headers);
     let latest = match latest_snapshot(&vpnctl_inventory::backup_dir_from_env(), lang) {
         Ok(snapshot) => snapshot,
@@ -347,7 +364,7 @@ pub(crate) async fn backup_self_test(
     let body = html! {
         (render_self_test_report(&report, lang))
         @if report.overall == CheckStatus::Ok {
-            (history_retention_section(lang, policy))
+            (history_retention_section(lang, policy, state.inventory_backups))
         }
     };
     render_page(&state, "settings", &theme, &accent, lang, body)

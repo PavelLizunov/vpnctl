@@ -222,12 +222,23 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
             h2 #backups-section.ed-art-eyebrow style="margin-top: 14px;" {
                 (crate::i18n::tr(lang, "Backups — inventory snapshots", "Резервные копии базы данных"))
             }
-            p.ed-form-hint {
-                (crate::i18n::tr(lang, "Every hour vpnctld saves a SQLite snapshot of the database (default path ", "Каждый час vpnctld сохраняет снимок базы SQLite (по умолчанию "))
-                span.ed-mono { "/var/lib/vpnctl/inv.db" }
-                (crate::i18n::tr(lang, ") in ", ") в каталоге "))
-                span.ed-mono { (backup_dir.display()) }
-                "."
+            @if state.inventory_backups {
+                p.ed-form-hint {
+                    (crate::i18n::tr(lang, "Every hour vpnctld saves a SQLite snapshot of the database (default path ", "Каждый час vpnctld сохраняет снимок базы SQLite (по умолчанию "))
+                    span.ed-mono { "/var/lib/vpnctl/inv.db" }
+                    (crate::i18n::tr(lang, ") in ", ") в каталоге "))
+                    span.ed-mono { (backup_dir.display()) }
+                    "."
+                }
+            } @else {
+                section #configuration-only {
+                    strong { (crate::i18n::tr(lang, "Configuration only", "Только настройки")) }
+                    p.ed-form-hint {
+                        (crate::i18n::tr(lang,
+                            "Hourly and manual database snapshots are off. The separate encrypted configuration archive cannot restore users, subscription links or history. This panel does not check the archive.",
+                            "Часовые и ручные снимки базы отключены. Из отдельной зашифрованной копии настроек нельзя восстановить пользователей, ссылки подписок и историю. Панель не проверяет эту копию."))
+                    }
+                }
             }
             div.ed-alert.ed-alert--warn id="snapshot-download-warning" {
                 strong { (crate::i18n::tr(lang, "Downloaded snapshots are not encrypted.", "Скачанный снимок не зашифрован.")) }
@@ -237,36 +248,41 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                     " В нём есть ключи доступа и токены подписок. Ограничьте доступ к файлу и зашифруйте его перед передачей.",
                 ))
             }
-            p.ed-form-hint {
-                (crate::i18n::tr(
-                    lang,
-                    "Off-site is operator-driven only for snapshots you download here. A separate service creates encrypted archives and sends them to the configured destinations. ",
-                    "Скачанные снимки вы переносите в другое хранилище самостоятельно. Зашифрованные архивы создаёт и отправляет отдельная служба. ",
-                ))
-                a href="#disaster-recovery" { (crate::i18n::tr(lang, "How to restore from an archive", "Как восстановить систему из архива")) }
-            }
-            div.ed-form-actions style="margin: 14px 0 6px;" {
-                form method="post" action="/admin/backup/snapshot" style="min-inline-size: 0; max-inline-size: 100%;" {
-                    button type="submit"
-                           title=(crate::i18n::tr(
-                               lang,
-                               "Create an extra local SQLite snapshot without changing the hourly schedule.",
-                               "Создать дополнительный локальный снимок SQLite. Расписание останется прежним.",
-                           ))
-                           class="ed-abtn ed-abtn--secondary ed-abtn--lg" {
-                        (icon("archive")) (crate::i18n::tr(lang, "snapshot now", "Создать снимок"))
-                    }
+            @if state.inventory_backups {
+                p.ed-form-hint {
+                    (crate::i18n::tr(
+                        lang,
+                        "Off-site is operator-driven only for snapshots you download here. A separate service creates encrypted archives and sends them to the configured destinations. ",
+                        "Скачанные снимки вы переносите в другое хранилище самостоятельно. Зашифрованные архивы создаёт и отправляет отдельная служба. ",
+                    ))
+                    a href="#disaster-recovery" { (crate::i18n::tr(lang, "How to restore from an archive", "Как восстановить систему из архива")) }
                 }
-                (super::backups::snapshot_check_form(lang))
-            }
-            p #snapshot-check-scope.ed-form-hint style="margin-bottom: 14px;" {
-                (crate::i18n::tr(
-                    lang,
-                    "The check uses a temporary copy of the latest local snapshot. It does not replace the live database, test encrypted archives or confirm that the whole system can be restored.",
-                    "Проверка идёт на временной копии последнего локального снимка. Она не заменяет рабочую базу, не проверяет зашифрованные архивы и не подтверждает, что всю систему удастся восстановить.",
-                ))
+                div.ed-form-actions style="margin: 14px 0 6px;" {
+                    form method="post" action="/admin/backup/snapshot" style="min-inline-size: 0; max-inline-size: 100%;" {
+                        button type="submit"
+                               title=(crate::i18n::tr(
+                                   lang,
+                                   "Create an extra local SQLite snapshot without changing the hourly schedule.",
+                                   "Создать дополнительный локальный снимок SQLite. Расписание останется прежним.",
+                               ))
+                               class="ed-abtn ed-abtn--secondary ed-abtn--lg" {
+                            (icon("archive")) (crate::i18n::tr(lang, "snapshot now", "Создать снимок"))
+                        }
+                    }
+                    (super::backups::snapshot_check_form(lang))
+                }
+                p #snapshot-check-scope.ed-form-hint style="margin-bottom: 14px;" {
+                    (crate::i18n::tr(
+                        lang,
+                        "The check uses a temporary copy of the latest local snapshot. It does not replace the live database, test encrypted archives or confirm that the whole system can be restored.",
+                        "Проверка идёт на временной копии последнего локального снимка. Она не заменяет рабочую базу, не проверяет зашифрованные архивы и не подтверждает, что всю систему удастся восстановить.",
+                    ))
+                }
             }
             @match snapshots {
+                Ok(list) if list.is_empty() && !state.inventory_backups => {
+                    p.ed-form-hint { (crate::i18n::tr(lang, "No previous database snapshots.", "Прежних снимков базы нет.")) }
+                }
                 Ok(list) if list.is_empty() => {
                     p.ed-form-hint {
                         (crate::i18n::tr(
@@ -358,8 +374,10 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
                 }
             }
 
-            (crate::handlers::admin::backup::history_retention_section(lang, history_policy))
-            (settings_disaster_recovery_section(lang, last_self_test.as_ref()))
+            (crate::handlers::admin::backup::history_retention_section(lang, history_policy, state.inventory_backups))
+            @if state.inventory_backups {
+                (settings_disaster_recovery_section(lang, last_self_test.as_ref()))
+            }
 
     }
     @if tab == SettingsTab::Notifications {
