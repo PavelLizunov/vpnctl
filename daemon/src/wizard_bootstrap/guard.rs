@@ -46,10 +46,13 @@ impl DeployGuard {
     }
 
     pub(crate) fn is_active(server_id: &str) -> bool {
-        if lock_inflight().contains(server_id) {
-            return true;
-        }
-        !matches!(NodeOperationLock::try_acquire(server_id), Ok(Some(_)))
+        // A status probe briefly takes the file lock. Keep other local probes
+        // and real operations from mistaking that probe for an active deploy.
+        let set = lock_inflight();
+        let busy = set.contains(server_id)
+            || !matches!(NodeOperationLock::try_acquire(server_id), Ok(Some(_)));
+        drop(set);
+        busy
     }
 }
 

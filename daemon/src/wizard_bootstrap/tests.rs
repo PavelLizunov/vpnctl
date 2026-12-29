@@ -406,6 +406,30 @@ fn deploy_guard_blocks_second_acquire_of_same_server() {
 }
 
 #[test]
+fn concurrent_status_reads_do_not_simulate_a_deployment() {
+    let id = format!("gate-readers-{}", std::process::id());
+    let ready = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                ready.wait();
+                for _ in 0..128 {
+                    assert!(!DeployGuard::is_active(&id));
+                }
+            });
+        }
+    });
+
+    let external = vpnctl_inventory::NodeOperationLock::try_acquire(&id)
+        .unwrap()
+        .expect("readers must release the process lock");
+    assert!(DeployGuard::is_active(&id));
+    assert!(DeployGuard::try_acquire(&id).is_none());
+    drop(external);
+    assert!(!DeployGuard::is_active(&id));
+}
+
+#[test]
 fn deploy_guard_allows_distinct_servers_concurrently() {
     let a = DeployGuard::try_acquire("gate-distinct-a");
     let b = DeployGuard::try_acquire("gate-distinct-b");
