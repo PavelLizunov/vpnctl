@@ -5,23 +5,29 @@ use vpnctl_core::{KernelId, ProtocolId, ServerId, User, UserId};
 
 impl SqliteInventory {
     pub async fn add_server_kernel(&self, server: &ServerId, kernel: &KernelId) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, server).await?;
         let res = sqlx::query(
             "INSERT INTO server_kernels (server_id, kernel_id) VALUES (?1, ?2)
              ON CONFLICT(server_id, kernel_id) DO NOTHING",
         )
         .bind(&server.0)
         .bind(&kernel.0)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(res.rows_affected())
     }
 
     pub async fn remove_server_kernel(&self, server: &ServerId, kernel: &KernelId) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, server).await?;
         let res = sqlx::query("DELETE FROM server_kernels WHERE server_id = ?1 AND kernel_id = ?2")
             .bind(&server.0)
             .bind(&kernel.0)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected())
     }
 
@@ -48,14 +54,31 @@ impl SqliteInventory {
         server: &ServerId,
         protocol: &ProtocolId,
     ) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // A previously empty server needs a first protocol to deploy. New
+        // protocols on a resumed server start hidden until explicitly published.
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM server_protocols WHERE server_id = ?)",
+        )
+        .bind(&server.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if empty {
+            super::maintenance::require_active(&mut tx, server).await?;
+        } else {
+            super::maintenance::require_publishable(&mut tx, server).await?;
+        }
         let res = sqlx::query(
-            "INSERT INTO server_protocols (server_id, protocol_id) VALUES (?1, ?2)
+            "INSERT INTO server_protocols (server_id, protocol_id, hidden)
+             VALUES (?1, ?2, EXISTS(SELECT 1 FROM server_secrets WHERE server_id = ?1 AND key = ?3))
              ON CONFLICT(server_id, protocol_id) DO NOTHING",
         )
         .bind(&server.0)
         .bind(&protocol.0)
-        .execute(&self.pool)
+        .bind(super::maintenance::RESUMED)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(res.rows_affected())
     }
 
@@ -64,12 +87,15 @@ impl SqliteInventory {
         server: &ServerId,
         protocol: &ProtocolId,
     ) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, server).await?;
         let res =
             sqlx::query("DELETE FROM server_protocols WHERE server_id = ?1 AND protocol_id = ?2")
                 .bind(&server.0)
                 .bind(&protocol.0)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+        tx.commit().await?;
         Ok(res.rows_affected())
     }
 
@@ -136,6 +162,9 @@ impl SqliteInventory {
             return Ok(());
         }
 
+        if !hidden {
+            super::maintenance::require_publishable(&mut tx, sid).await?;
+        }
         let new_hidden = i64::from(hidden);
         sqlx::query(
             "UPDATE server_protocols SET hidden = ?1 WHERE server_id = ?2 AND protocol_id = ?3",
@@ -146,6 +175,14 @@ impl SqliteInventory {
         .execute(&mut *tx)
         .await?;
 
+        if !hidden {
+            // The operator has explicitly republished a verified configuration.
+            sqlx::query("DELETE FROM server_secrets WHERE server_id = ? AND key = ?")
+                .bind(&sid.0)
+                .bind(super::maintenance::RESUMED)
+                .execute(&mut *tx)
+                .await?;
+        }
         let payload = serde_json::json!({
             "server_id": sid.0,
             "protocol_id": pid.0,

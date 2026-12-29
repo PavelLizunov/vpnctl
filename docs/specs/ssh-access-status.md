@@ -3,7 +3,7 @@
 ## Intent & Invariants
 - Show whether vpnctld can authenticate over SSH directly and through the target's configured `jump_via`, independently of VPN availability and node health.
 - A success requires an authenticated, pinned SSH session executing `true`. Direct checks never use a jump, SSH config proxy, or an existing multiplexed connection. Jump checks never fall back to direct. No automatic routing, key, grant, subscription, or node-service changes.
-- Run for every registered server, even without kernels. Bound connections and runtime, coalesce concurrent requests for the same inventory/server, and show unknown for missing credentials/configuration, missing measurements, future/stale observations or changed endpoint/pin/jump configuration.
+- Run for every registered server with active maintenance, even without kernels. An explicitly paused server is contacted only when the operator tries to resume it. Bound connections and runtime, coalesce concurrent requests for the same inventory/server, and show unknown for missing credentials/configuration, missing measurements, future/stale observations or changed endpoint/pin/jump configuration.
 - Persist latest observations across daemon restarts. Audit observation state/reason/route-identity transitions; repeated equivalent heartbeats do not spam audit. Store only typed failure reasons, never command output or credentials.
 
 ## Interface / Data Contract

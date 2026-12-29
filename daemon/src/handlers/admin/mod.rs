@@ -11,6 +11,7 @@ pub(crate) mod helpers;
 pub(crate) mod icons;
 pub(crate) mod legacy;
 mod live_telemetry;
+pub(crate) mod maintenance_guard;
 pub(crate) mod monitoring;
 mod path_availability;
 pub(crate) mod private_checks;

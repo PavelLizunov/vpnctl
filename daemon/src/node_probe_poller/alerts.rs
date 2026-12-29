@@ -72,7 +72,10 @@ where
     F: FnMut(&Server, PinnedJumpRoute) -> Fut,
     Fut: Future<Output = bool>,
 {
-    let all_servers = inv.list_servers().await.ok()?;
+    if inv.maintenance_paused(&server.id).await.ok()? {
+        return None;
+    }
+    let all_servers = inv.list_scheduled_servers().await.ok()?;
     let mut unreachable_ids = HashSet::new();
     for cand in &all_servers {
         if cand.id != server.id

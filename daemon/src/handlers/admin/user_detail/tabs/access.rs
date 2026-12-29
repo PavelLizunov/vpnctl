@@ -34,7 +34,11 @@ pub(crate) fn render_access_tab(
             !granted_ids.contains(&server.id)
                 && !matches!(
                     grant_readiness.get(&server.id),
-                    Some(GrantReadiness::Eligible | GrantReadiness::WorkloadOnly)
+                    Some(
+                        GrantReadiness::Eligible
+                            | GrantReadiness::Paused
+                            | GrantReadiness::WorkloadOnly
+                    )
                 )
         })
         .count();
@@ -144,7 +148,7 @@ pub(crate) fn render_access_tab(
                                         (icon("plus")) (crate::i18n::tr(lang, "grant", "выдать"))
                                     }
                                 }
-                            } @else if readiness == Some(GrantReadiness::WorkloadOnly) {
+                            } @else if matches!(readiness, Some(GrantReadiness::Paused | GrantReadiness::WorkloadOnly)) {
                                 span { (reason) }
                             } @else {
                                 span.ed-grid__flag title=(reason) {
@@ -274,7 +278,7 @@ pub(crate) fn render_access_tab(
                                             (icon("plus")) (crate::i18n::tr(lang, "grant", "выдать"))
                                         }
                                     }
-                                } @else if readiness == Some(GrantReadiness::WorkloadOnly) {
+                                } @else if matches!(readiness, Some(GrantReadiness::Paused | GrantReadiness::WorkloadOnly)) {
                                     span { (reason) }
                                 } @else {
                                     span title=(reason)

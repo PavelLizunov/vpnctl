@@ -28,6 +28,7 @@ class GeoipFetchTest(unittest.TestCase):
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA wal_autocheckpoint=0")
         self.db.execute("CREATE TABLE servers (id TEXT, ssh_user TEXT, address TEXT, ssh_port INTEGER, jump_via TEXT)")
+        self.db.execute("CREATE TABLE server_secrets (server_id TEXT, key TEXT, value TEXT)")
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.db.execute("INSERT INTO servers VALUES ('node', 'root', '203.0.113.10', 22, NULL)")
@@ -55,9 +56,15 @@ class GeoipFetchTest(unittest.TestCase):
                         VPNCTLD_GEOIP_DIR=str(self.root / "geoip"))
 
     def test_live_wal_server_is_visible_to_node_selection(self):
+        # In sort order the paused node would otherwise be tried first.
+        self.db.execute("INSERT INTO servers VALUES ('archived', 'root', '203.0.113.9', 22, NULL)")
+        self.db.execute("INSERT INTO server_secrets VALUES ('archived', 'ops.maintenance_paused', '1')")
+        self.db.commit()
         result = subprocess.run(["bash", str(self.script)], env=self.env, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertIn("root@203.0.113.10", (self.root / "ssh.log").read_text())
+        calls = (self.root / "ssh.log").read_text()
+        self.assertNotIn("root@203.0.113.9", calls)
+        self.assertIn("root@203.0.113.10", calls)
         self.assertEqual((self.root / "geoip/GeoLite2-City.mmdb").read_bytes(), self.mmdb)
 
     def test_concurrent_updaters_use_distinct_partial_files(self):

@@ -98,7 +98,7 @@ pub fn spawn_quality_poller(
         let mut alert_state = QualityAlertState::default();
         loop {
             tick.tick().await;
-            let servers = match inv.list_fleet_servers().await {
+            let servers = match inv.list_scheduled_fleet_servers().await {
                 Ok(servers) => servers,
                 Err(e) => {
                     tracing::warn!(target = "vpnctld::quality", error = %e, "list_servers failed");
@@ -108,6 +108,9 @@ pub fn spawn_quality_poller(
             let live = servers.iter().map(|s| s.id.clone()).collect();
             alert_state.prune(&live);
             for server in &servers {
+                if !matches!(inv.maintenance_paused(&server.id).await, Ok(false)) {
+                    continue;
+                }
                 if crate::wizard_bootstrap::DeployGuard::is_active(&server.id.0) {
                     tracing::debug!(target = "vpnctld::quality", server = %server.id.0, "quality tick skipped during deploy/update");
                     continue;

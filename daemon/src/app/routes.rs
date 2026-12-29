@@ -352,6 +352,10 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
         )
         .route("/admin/servers/{id}/setup", get(admin::server_detail_setup))
         .route(
+            "/admin/servers/{id}/maintenance",
+            post(admin::server_maintenance),
+        )
+        .route(
             "/admin/servers/{id}/serverscamp-replacement",
             get(crate::serverscamp::web::view).post(crate::serverscamp::web::submit),
         )
@@ -711,6 +715,10 @@ fn admin_router(state: AppState, auth: Result<Option<BasicAuth>, AuthConfigError
             "/admin/boosty/inbox/action",
             post(admin::boosty_inbox_action).layer(RequestBodyLimitLayer::new(64 * 1024)),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin::maintenance_guard::check,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin::html_error_pages,

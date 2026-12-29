@@ -245,12 +245,18 @@ impl SqliteInventory {
         chat_id: Option<&str>,
         proxy_via_server_id: Option<&str>,
     ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(id) = proxy_via_server_id {
+            servers::maintenance::require_active(&mut tx, &vpnctl_core::ServerId(id.into()))
+                .await?;
+        }
         sqlx::query(UPDATE_TELEGRAM)
             .bind(token)
             .bind(chat_id)
             .bind(proxy_via_server_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -264,6 +270,11 @@ impl SqliteInventory {
         proxy_via_server_id: Option<&str>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(id) = proxy_via_server_id
+            && servers::maintenance::is_paused(&mut tx, id).await?
+        {
+            return Ok(false);
+        }
         // IS compares nullable fields exactly. Check the route even for a no-op.
         let accepted: bool = sqlx::query_scalar(
             "SELECT telegram_bot_token IS ?1 AND telegram_chat_id IS ?2

@@ -40,6 +40,15 @@ pub(crate) async fn server_enable_protocol(
         ));
     }
 
+    if !server.enabled_protocols.is_empty() {
+        match state.inv.resume_needs_deploy(&sid).await {
+            Ok(true) => {
+                return bad_request("Apply the saved configuration before adding a protocol.");
+            }
+            Err(e) => return internal_error(e.into()),
+            Ok(false) => {}
+        }
+    }
     let mut minted = Vec::new();
     if !server.enabled_protocols.contains(&pid) {
         if state
@@ -162,6 +171,7 @@ pub(crate) async fn server_enable_protocol(
 
     let inserted = match state.inv.add_server_protocol(&sid, &pid).await {
         Ok(n) => n,
+        Err(vpnctl_inventory::SqliteInventoryError::Invalid(msg)) => return bad_request(&msg),
         Err(e) => return internal_error(anyhow::Error::new(e)),
     };
 

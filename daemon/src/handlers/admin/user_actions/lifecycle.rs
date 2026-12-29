@@ -264,7 +264,7 @@ pub(crate) async fn user_create(
 
     let grant_all = form_field(&body, "grant_all").as_deref() == Some("1");
     if grant_all && plan != AccessPlan::Ai {
-        match state.inv.list_fleet_servers().await {
+        match state.inv.list_scheduled_fleet_servers().await {
             Ok(servers) => {
                 let mut granted: u32 = 0;
                 let mut skipped_unverified: u32 = 0;

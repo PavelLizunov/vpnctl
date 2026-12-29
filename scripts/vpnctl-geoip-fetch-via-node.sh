@@ -25,6 +25,8 @@ nodes() {
     "SELECT ssh_user || ' ' || address || ' ' || ssh_port
        FROM servers
       WHERE (jump_via IS NULL OR jump_via = '')
+        AND NOT EXISTS (SELECT 1 FROM server_secrets m
+                         WHERE m.server_id = servers.id AND m.key = 'ops.maintenance_paused')
       ORDER BY id"
 }
 

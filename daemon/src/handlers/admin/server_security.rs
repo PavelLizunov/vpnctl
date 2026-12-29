@@ -98,7 +98,7 @@ pub(crate) async fn fleet(
 ) -> Result<Markup, Response> {
     let (theme, accent, lang) = theme_accent_lang(&headers);
     let (servers, mut stored) = tokio::try_join!(
-        state.inv.list_servers(),
+        state.inv.list_scheduled_servers(),
         state.inv.server_security_reports()
     )
     .map_err(|err| internal_error(anyhow::Error::new(err)))?;

@@ -69,7 +69,7 @@ pub(super) async fn scan_once_inner(
     remediation_attempts: &mut HashMap<i64, Instant>,
     cache: Option<&SnapshotCache>,
 ) -> Result<(), vpnctl_inventory::SqliteInventoryError> {
-    let servers = inv.list_fleet_servers().await?;
+    let servers = inv.list_scheduled_fleet_servers().await?;
     let open_alerts = if auto_remediate {
         inv.recent_alerts(-1, false).await?
     } else {

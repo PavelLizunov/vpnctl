@@ -36,7 +36,7 @@ pub fn spawn_node_probe_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<
 
         loop {
             tick.tick().await;
-            let servers = match inv.list_servers().await {
+            let servers = match inv.list_scheduled_servers().await {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(
@@ -52,6 +52,9 @@ pub fn spawn_node_probe_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<
             fail_state.prune(&live_ids);
 
             for server in &servers {
+                if !matches!(inv.maintenance_paused(&server.id).await, Ok(false)) {
+                    continue;
+                }
                 let outcome = probe_one_server_with_registry(&inv, &registry, server).await;
                 dispatch_alerts(&inv, server, &outcome, &mut fail_state).await;
             }

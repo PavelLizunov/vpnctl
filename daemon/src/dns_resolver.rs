@@ -42,7 +42,7 @@ pub async fn resolve_one_tick(
     inv: &SqliteInventory,
     snapshot_cache: &SnapshotCache,
 ) -> anyhow::Result<()> {
-    let servers = inv.list_servers().await?;
+    let servers = inv.list_scheduled_servers().await?;
     let mut all_ips: std::collections::HashSet<String> = std::collections::HashSet::new();
     for s in &servers {
         if let Some(snap) = snapshot_cache.get(&ServerId(s.id.0.clone())) {

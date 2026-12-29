@@ -98,10 +98,14 @@ pub(crate) async fn run(
                 .get_server(&sid)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("no such server: {id}"))?;
+            anyhow::ensure!(
+                !inv.maintenance_paused(&sid).await?,
+                "Server maintenance is paused"
+            );
             vec![server]
         }
         UpdateTarget::All => {
-            let all = inv.list_fleet_servers().await?;
+            let all = inv.list_scheduled_fleet_servers().await?;
             if all.is_empty() {
                 anyhow::bail!("inventory has no servers");
             }

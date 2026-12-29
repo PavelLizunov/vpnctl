@@ -113,7 +113,7 @@ impl SqliteInventory {
         }
         let rows = sqlx::query(
             "SELECT ss.server_id, ss.key, ss.value FROM server_secrets ss
-             JOIN grants g ON g.server_id = ss.server_id WHERE g.user_id = ?1",
+             JOIN grants g ON g.server_id = ss.server_id WHERE g.user_id = ?1 AND ss.key NOT IN ('ops.maintenance_paused', 'ops.maintenance_resumed')",
         )
         .bind(&user.0)
         .fetch_all(&self.pool)

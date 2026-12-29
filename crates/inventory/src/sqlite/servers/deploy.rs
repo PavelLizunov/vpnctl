@@ -21,6 +21,7 @@ pub(crate) const DEPLOY_INPUT_REVISION_SQL: &str = "SELECT json_object(
         'secrets', (SELECT json_group_array(json_array(key, value)) FROM
                    (SELECT key, value FROM server_secrets
                     WHERE server_id = ?1 AND key != 'tls.cert_sha256'
+                      AND key NOT IN ('ops.maintenance_paused', 'ops.maintenance_resumed')
                       AND key NOT GLOB 'observed.*' ORDER BY key)),
         'protocol_denials', (SELECT json_group_array(json_array(user_id, protocol_id)) FROM
                          (SELECT o.user_id, o.protocol_id FROM grant_protocol_overrides o
@@ -45,6 +46,37 @@ impl SqliteInventory {
             .bind(&id.0)
             .fetch_one(&self.pool)
             .await?)
+    }
+
+    /// Called under the node operation lock, before applying anything to an
+    /// existing server. Invalidate a previous confirmation even if a later
+    /// operation fails halfway through or the inputs change back to the old value.
+    pub async fn begin_deploy_revision(&self, actor: &str, id: &ServerId) -> Result<String> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::maintenance::require_active(&mut tx, id).await?;
+        let cleared = sqlx::query(
+            "UPDATE server_secrets SET value = '' WHERE server_id = ? AND key = ? AND value <> ''",
+        )
+        .bind(&id.0)
+        .bind(super::maintenance::RESUMED)
+        .execute(&mut *tx)
+        .await?;
+        if cleared.rows_affected() != 0 {
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, target)
+                 VALUES (?, 'server.maintenance.reapply', ?)",
+            )
+            .bind(actor)
+            .bind(&id.0)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let revision = sqlx::query_scalar(DEPLOY_INPUT_REVISION_SQL)
+            .bind(&id.0)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(revision)
     }
 
     pub async fn audit_deploy_if_revision(
@@ -80,6 +112,17 @@ impl SqliteInventory {
         .bind(payload.to_string())
         .execute(&mut *tx)
         .await?;
+        let confirmation = if matches {
+            super::maintenance::revision_tag(&current)
+        } else {
+            String::new()
+        };
+        sqlx::query("UPDATE server_secrets SET value = ? WHERE server_id = ? AND key = ?")
+            .bind(confirmation)
+            .bind(&id.0)
+            .bind(super::maintenance::RESUMED)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(matches)
     }
@@ -154,6 +197,7 @@ impl SqliteInventory {
     }
 
     pub async fn set_server_secret(&self, id: &ServerId, key: &str, value: &str) -> Result<()> {
+        super::maintenance::check_secret_name(key)?;
         sqlx::query(
             "INSERT INTO server_secrets (server_id, key, value) VALUES (?1, ?2, ?3)
              ON CONFLICT(server_id, key) DO UPDATE SET value = excluded.value",
@@ -186,6 +230,9 @@ impl SqliteInventory {
         values: &[(&str, &str)],
         remove: &[&str],
     ) -> Result<bool> {
+        for key in values.iter().map(|(k, _)| *k).chain(remove.iter().copied()) {
+            super::maintenance::check_secret_name(key)?;
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers WHERE id = ?1)")
             .bind(&id.0)
@@ -247,6 +294,7 @@ impl SqliteInventory {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut stored = HashMap::with_capacity(candidates.len());
         for (key, _) in candidates {
+            super::maintenance::check_secret_name(key)?;
             let value: Option<String> = sqlx::query_scalar(
                 "SELECT value FROM server_secrets WHERE server_id = ?1 AND key = ?2",
             )
@@ -292,6 +340,7 @@ impl SqliteInventory {
     }
 
     pub async fn get_server_secret(&self, id: &ServerId, key: &str) -> Result<Option<String>> {
+        super::maintenance::check_secret_name(key)?;
         let row = sqlx::query("SELECT value FROM server_secrets WHERE server_id = ?1 AND key = ?2")
             .bind(&id.0)
             .bind(key)
@@ -303,7 +352,7 @@ impl SqliteInventory {
     }
 
     pub async fn list_server_secrets(&self, id: &ServerId) -> Result<HashMap<String, String>> {
-        let rows = sqlx::query("SELECT key, value FROM server_secrets WHERE server_id = ?1")
+        let rows = sqlx::query("SELECT key, value FROM server_secrets WHERE server_id = ?1 AND key NOT IN ('ops.maintenance_paused', 'ops.maintenance_resumed')")
             .bind(&id.0)
             .fetch_all(&self.pool)
             .await?;
@@ -396,6 +445,9 @@ impl SqliteInventory {
     }
 
     pub async fn server_pending_deploy(&self, server_id: &ServerId) -> Result<bool> {
+        if self.resume_needs_deploy(server_id).await? {
+            return Ok(true);
+        }
         let row = sqlx::query(
             "SELECT MAX(id) AS id FROM audit_log
              WHERE (action IN ('user.grant', 'user.revoke')
@@ -405,7 +457,7 @@ impl SqliteInventory {
                                'server.reserved_ports.set', 'server.udp_pair.set',
                                'server.reality.set', 'server.naive.set',
                                'server.vlessws.set', 'server.vlessgrpc.set', 'server.secret.set',
-                               'server.user_bandwidth.set')
+                               'server.user_bandwidth.set', 'server.maintenance.resume')
                     AND target = ?1)
                 OR (action IN ('user.add', 'user.set_vpn_router_device_id',
                                'user.disable', 'user.enable', 'user.uuid.rotate', 'user.wireguard.regen',

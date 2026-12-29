@@ -402,7 +402,7 @@ pub(crate) async fn index(
             Ok(offers) if offers.is_empty() => {
                 alert(issue_label(StepError::ProfileUnavailable, lang))
             }
-            Ok(offers) => match state.inv.list_servers().await {
+            Ok(offers) => match state.inv.list_scheduled_servers().await {
                 Ok(servers) => offer_form(kind, &offers, &servers, lang),
                 Err(_) => alert(tr(
                     lang,

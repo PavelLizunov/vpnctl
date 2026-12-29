@@ -390,6 +390,10 @@ pub(crate) async fn run(
                 .get_server(&sid)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("no such server: {id}"))?;
+            anyhow::ensure!(
+                !inv.maintenance_paused(&sid).await?,
+                "Server maintenance is paused"
+            );
             let fp = match (fingerprint, from_keyscan) {
                 (Some(f), false) => f,
                 (None, true) => {

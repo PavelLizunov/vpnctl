@@ -25,6 +25,8 @@ impl SqliteInventory {
             "WITH fleet_servers AS (
                 SELECT id, client_detour_via, strftime('%Y-%m-%dT%H:%M:%fZ', updated_at) AS changed
                 FROM servers WHERE role = 'vpn-exit'
+                  AND NOT EXISTS (SELECT 1 FROM server_secrets m
+                                  WHERE m.server_id = servers.id AND m.key = 'ops.maintenance_paused')
              ),
              window_rows AS (
                 SELECT s.server_id AS server_id,

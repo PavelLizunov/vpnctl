@@ -81,6 +81,9 @@ pub(crate) fn start_check(inv: SqliteInventory, server: Server) {
             if route == SshAccessRoute::Jump && server.jump_via.is_none() {
                 continue;
             }
+            if !matches!(inv.maintenance_paused(&server.id).await, Ok(false)) {
+                return;
+            }
             let via = if route == SshAccessRoute::Jump {
                 jump.as_ref()
             } else {
@@ -107,7 +110,7 @@ pub(crate) fn spawn_poller(inv: SqliteInventory) -> tokio::task::JoinHandle<()> 
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            match inv.list_servers().await {
+            match inv.list_scheduled_servers().await {
                 Ok(servers) => {
                     for server in servers {
                         start_check(inv.clone(), server);
@@ -165,6 +168,27 @@ pub(crate) async fn confirm_direct_pin(server: &Server) -> bool {
     )
     .await;
     check.state == SshAccessState::Available
+}
+
+/// Explicit resume must authenticate over the operator's configured route.
+/// Never fall back to a direct connection when a gateway is unavailable.
+pub(crate) async fn verify_resume(
+    inv: &SqliteInventory,
+    key: &Path,
+    server: &Server,
+    gateway: Option<&Server>,
+) -> bool {
+    let route = match (&server.jump_via, gateway) {
+        (None, None) => SshAccessRoute::Direct,
+        (Some(id), Some(peer)) if id == &peer.id => {
+            if !matches!(inv.maintenance_paused(id).await, Ok(false)) {
+                return false;
+            }
+            SshAccessRoute::Jump
+        }
+        _ => return false,
+    };
+    observe(server, route, gateway, key).await.state == SshAccessState::Available
 }
 
 async fn observe(

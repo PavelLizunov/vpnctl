@@ -463,7 +463,7 @@ pub(crate) async fn users(
                                 li {
                                     b { (named_server(&server.id, &grant_names)) }
                                     " — " (readiness.reason(lang))
-                                    @if *readiness != grant_targets::GrantReadiness::WorkloadOnly {
+                                    @if !matches!(readiness, grant_targets::GrantReadiness::Paused | grant_targets::GrantReadiness::WorkloadOnly) {
                                         " · "
                                         a href=(grant_targets::GrantReadiness::check_href(&server.id)) style="color: var(--acc);" {
                                             (crate::i18n::tr(lang, "check SSH access", "проверить SSH-доступ"))

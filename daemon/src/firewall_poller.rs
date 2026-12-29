@@ -34,7 +34,7 @@ pub(crate) fn spawn_poller(
             if !deploy_key.is_file() {
                 continue;
             }
-            let servers = match inv.list_servers().await {
+            let servers = match inv.list_scheduled_servers().await {
                 Ok(servers) => servers,
                 Err(error) => {
                     tracing::warn!(target: "vpnctld::firewall", %error, "could not list nodes for firewall sweep");

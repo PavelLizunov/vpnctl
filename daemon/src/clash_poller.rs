@@ -104,7 +104,7 @@ async fn run_round(
     supervisor: &mut Supervisor,
 ) {
     supervisor.round = supervisor.round.wrapping_add(1);
-    let servers = match inv.list_fleet_servers().await {
+    let servers = match inv.list_scheduled_fleet_servers().await {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(

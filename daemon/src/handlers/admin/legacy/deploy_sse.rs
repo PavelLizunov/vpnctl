@@ -162,7 +162,7 @@ pub(crate) async fn servers_deploy_all_sse(
         return resp;
     }
 
-    let servers = match state.inv.list_fleet_servers().await {
+    let servers = match state.inv.list_scheduled_fleet_servers().await {
         Ok(s) => s,
         Err(e) => return internal_error(anyhow::Error::new(e)),
     };
@@ -196,6 +196,9 @@ pub(crate) async fn user_deploy_pending_sse(
         Ok(v) => v,
         Err(e) => return internal_error(anyhow::Error::new(e)),
     };
+    // A per-user request accounts for every pending destination. The locked
+    // deploy pipeline reports a paused node without contacting it, while
+    // other destinations proceed and the terminal event names any failures.
     let servers: Vec<vpnctl_core::Server> = granted
         .into_iter()
         .filter(|s| pending.contains(&s.id))

@@ -81,7 +81,7 @@ pub fn spawn_protocol_assurance_poller(
         tick.tick().await;
         loop {
             tick.tick().await;
-            let servers = match inv.list_fleet_servers().await {
+            let servers = match inv.list_scheduled_fleet_servers().await {
                 Ok(servers) => servers,
                 Err(error) => {
                     tracing::warn!(target = "vpnctld::assurance", %error, "list_servers failed");
@@ -111,6 +111,9 @@ pub fn spawn_protocol_assurance_poller(
                         return;
                     };
                     for protocol_id in &server.enabled_protocols {
+                        if !matches!(inv.maintenance_paused(&server.id).await, Ok(false)) {
+                            return;
+                        }
                         if !scheduled_protocol(&protocol_id.0, dnstt_on_demand) {
                             continue;
                         }
@@ -902,6 +905,7 @@ async fn resolve_unprobed_alerts(
         };
         if !alert.kind.starts_with(ASSURANCE_ALERT_PREFIX)
             || probed.contains(&(server_id.0.clone(), alert.kind.clone()))
+            || inv.maintenance_paused(server_id).await?
         {
             continue;
         }

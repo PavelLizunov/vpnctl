@@ -110,7 +110,7 @@ async fn settings_render(headers: HeaderMap, state: AppState, tab: SettingsTab) 
 
     let (telegram_cfg, servers_for_proxy_dropdown) = match (
         state.inv.get_telegram_config().await,
-        state.inv.list_servers().await,
+        state.inv.list_scheduled_servers().await,
     ) {
         (Ok(cfg), Ok(servers)) => (cfg, servers),
         _ => (None, Vec::new()),

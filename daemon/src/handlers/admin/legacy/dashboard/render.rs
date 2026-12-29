@@ -35,7 +35,7 @@ async fn collect_dashboard_data(
         state.inv.count_users(),
         state.inv.count_disabled_users(),
         state.inv.users_count_per_server(),
-        state.inv.list_servers(),
+        state.inv.list_scheduled_servers(),
     )?;
     let distinct_protocols: HashSet<_> = server_list
         .iter()
@@ -322,7 +322,7 @@ async fn dashboard_render(
 
     let vpn_exits: std::collections::HashSet<_> = state
         .inv
-        .list_fleet_servers()
+        .list_scheduled_fleet_servers()
         .await
         .map_err(|error| internal_error(error.into()))?
         .into_iter()

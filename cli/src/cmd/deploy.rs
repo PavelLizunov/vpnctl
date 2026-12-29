@@ -21,6 +21,10 @@ pub(crate) async fn run(
     let _operation_lock = NodeOperationLock::try_acquire(&server.id.0)?
         .ok_or_else(|| anyhow::anyhow!("server '{}' is busy with deploy/update", server.id))?;
 
+    anyhow::ensure!(
+        !inv.maintenance_paused(&sid).await?,
+        "Server maintenance is paused"
+    );
     let registry = crate::registry::build()?;
     let secrets = inv.list_server_secrets(&sid).await?;
     registry.validate_server(&server, &secrets)?;
@@ -37,7 +41,7 @@ pub(crate) async fn run(
     }
 
     inv.wg_octets_for_server(&sid).await?;
-    let deploy_revision = inv.deploy_input_revision(&sid).await?;
+    let deploy_revision = inv.begin_deploy_revision("cli", &sid).await?;
     let server = inv
         .get_server(&sid)
         .await?

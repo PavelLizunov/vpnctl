@@ -17,7 +17,7 @@ pub(crate) use self::kernel_update_sse::*;
 pub(crate) use self::server_detail::*;
 pub(crate) use self::settings::*;
 pub(crate) use self::settings_geoip_sse::*;
-pub(crate) use self::sse_ticket::sse_ticket;
+pub(crate) use self::sse_ticket::{refuse_without_ticket, sse_ticket};
 pub(crate) use self::user_sections::*;
 pub(crate) use self::wizard_ui::*;
 
