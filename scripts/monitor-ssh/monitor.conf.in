@@ -1,0 +1,2 @@
+[Service]
+Environment=VPNCTLD_MONITOR_SSH=/usr/local/libexec/vpnctl/monitor-ssh/@SHA256@/ssh

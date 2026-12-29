@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Build an independent OpenSSH client archive on stdout. Never run package
+# maintainer scripts or add the new distribution to the controller's APT.
+set -euo pipefail
+[[ ! -t 1 ]] || { echo 'Redirect stdout to a new .tar.gz' >&2; exit 2; }
+image=debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+docker run --rm -i --platform linux/amd64 --cpus 1 --memory 640m --pids-limit 96 \
+    "$image" /bin/bash -se <<'DEBIAN'
+set -euo pipefail
+exec 3>&1 >&2
+export LC_ALL=C
+umask 022
+cd /tmp
+cat > sources.list <<'APT'
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian trixie main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian trixie-updates main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian-security trixie-security main
+APT
+args=(-o Dir::Etc::sourcelist=/tmp/sources.list -o Dir::Etc::sourceparts=-
+      -o Dir::State::status=/dev/null -o Acquire::Check-Valid-Until=true
+      -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o APT::Update::Error-Mode=any)
+apt-get "${args[@]}" update -qq
+packages=(openssh-client libc6 libssl3t64 zlib1g libzstd1 libselinux1 libpcre2-8-0
+          libgssapi-krb5-2 libkrb5-3 libk5crypto3 libcom-err2 libkrb5support0 libkeyutils1)
+apt-get "${args[@]}" download "${packages[@]}"
+mkdir -p tree out/bin out/lib
+for deb in ./*.deb; do
+    package=$(dpkg-deb -f "$deb" Package)
+    version=$(dpkg-deb -f "$deb" Version)
+    digest=$(sha256sum "$deb" | cut -d' ' -f1)
+    apt-cache "${args[@]}" show "$package=$version" | grep -Fx "SHA256: $digest" >/dev/null
+    printf '%s\t%s\t%s\n' "$package" "$version" "$digest" >> out/packages.tsv
+    dpkg-deb -x "$deb" tree
+done
+diff -u <(printf '%s\n' "${packages[@]}" | sort) <(cut -f1 out/packages.tsv | sort)
+lib=/tmp/tree/usr/lib/x86_64-linux-gnu
+loader=ld-linux-x86-64.so.2
+cp tree/usr/bin/ssh out/bin/
+dependencies() {
+    "$1/$loader" --inhibit-cache --library-path "$1" --list /tmp/out/bin/ssh |
+        awk -v prefix="$1/" '$2 == "=>" { if (index($3, prefix) != 1) exit 1; print $3 }'
+}
+dependencies "$lib" > linked
+while read -r file; do cp -L "$file" out/lib/; done < linked
+dependencies /tmp/out/lib >/dev/null
+cd out
+cat > ssh <<'WRAPPER'
+#!/bin/sh
+set -eu
+dir=${0%/*}
+# Give ProxyJump the same absolute executable for the second process.
+exec "$dir/lib/ld-linux-x86-64.so.2" --inhibit-cache --argv0 "$dir/ssh" \
+    --library-path "$dir/lib" "$dir/bin/ssh" "$@"
+WRAPPER
+chmod 755 ssh bin/ssh lib/ld-linux-x86-64.so.2
+/tmp/out/ssh -V
+sha256sum packages.tsv ssh bin/ssh lib/* > SHA256SUMS
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf - \
+    SHA256SUMS packages.tsv ssh bin/ssh lib/* >&3
+DEBIAN

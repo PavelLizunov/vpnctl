@@ -47,6 +47,20 @@ fn install_fixture(root: &Path) {
     symlink("/bin/kill", root.join("kill")).unwrap();
     fake_command(
         root,
+        "monitor-ssh",
+        r#"
+test "$1" = -F && test "$3" = -- && test "$4" = vpnctl-pinned-target || exit 1
+/bin/grep -q 'StrictHostKeyChecking yes' "$2" || exit 1
+printf x >> "$dir/monitor-runs"
+case "$5" in
+    probe_success) printf 'pinned monitor\n' ;;
+    probe_cancel) printf '%s\n' "$$" > "$dir/monitor.pid"; exec /bin/sleep 20 ;;
+    *) exit 255 ;;
+esac
+"#,
+    );
+    fake_command(
+        root,
         "ssh",
         r#"
 : > "$dir/ssh-ran"
@@ -152,31 +166,50 @@ async fn check_fingerprints(root: &Path) {
 async fn only_cancellable_monitoring_kills_and_reaps_a_dropped_read() {
     const FIXTURE: &str = "VPNCTL_TEST_CANCELLABLE_MONITORING_DIR";
     let Some(root) = std::env::var_os(FIXTURE) else {
-        let dir = tempfile::tempdir().unwrap();
-        install_fixture(dir.path());
-        let child = Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg(std::thread::current().name().unwrap())
-            .arg("--nocapture")
-            .env_clear()
-            .env(FIXTURE, dir.path())
-            .env("HOME", dir.path())
-            .env("PATH", dir.path())
-            .env_remove("VPNCTLD_HA_EXECUTOR_SOCKET")
-            .output()
-            .unwrap();
-        assert!(
-            child.status.success(),
-            "{}",
-            String::from_utf8_lossy(&child.stderr)
-        );
-        assert!(dir.path().join("verified").is_file());
+        for case in [
+            "default",
+            "monitor-ssh",
+            "/fake/../test-ssh",
+            "/bad path/ssh",
+            "configured",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            install_fixture(dir.path());
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .arg("--nocapture")
+                .env_clear()
+                .env(FIXTURE, dir.path())
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("VPNCTL_TEST_CLIENT_CASE", case);
+            match case {
+                "default" => {}
+                "configured" => {
+                    cmd.env("VPNCTLD_MONITOR_SSH", dir.path().join("monitor-ssh"));
+                }
+                path => {
+                    cmd.env("VPNCTLD_MONITOR_SSH", path);
+                }
+            }
+            let child = cmd.output().unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(dir.path().join("verified").is_file());
+        }
         return;
     };
 
     let root = PathBuf::from(root);
     assert_eq!(std::env::var_os("PATH").as_deref(), Some(root.as_os_str()));
-    check_fingerprints(&root).await;
+    let case = std::env::var("VPNCTL_TEST_CLIENT_CASE").unwrap();
+    if case == "configured" {
+        check_fingerprints(&root).await;
+    }
     let key = root.join("synthetic-key");
     fs::write(&key, b"synthetic test fixture").unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
@@ -184,6 +217,58 @@ async fn only_cancellable_monitoring_kills_and_reaps_a_dropped_read() {
     let plain = transport();
     let cached = transport().with_monitoring_cache();
     let monitor = transport().with_cancellable_monitoring();
+
+    fs::write(root.join("mode"), b"success\n").unwrap();
+    let pinned = transport().port(2222).trusted_fingerprint(Some(
+        "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA".into(),
+    ));
+    let read = pinned.clone().with_cancellable_monitoring();
+    if case != "configured" {
+        let result = read.exec_unprivileged("probe_success").await;
+        if case == "default" {
+            assert_eq!(result.unwrap(), "synthetic output\n");
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid VPNCTLD_MONITOR_SSH"),
+                "{case}"
+            );
+            assert!(!root.join("ssh-ran").exists());
+        }
+        assert!(!root.join("monitor-runs").exists());
+        fs::write(root.join("verified"), b"").unwrap();
+        return;
+    }
+    assert_eq!(
+        read.exec_unprivileged("probe_success").await.unwrap(),
+        "pinned monitor\n"
+    );
+    assert!(read.exec_unprivileged("probe_fail").await.is_err());
+    let pid = drop_after_start(
+        read.exec_unprivileged("probe_cancel"),
+        root.join("monitor.pid"),
+    )
+    .await;
+    assert_reaped(pid).await;
+    assert!(
+        !root.join("ssh-ran").exists(),
+        "never replay a failed monitor"
+    );
+    assert_eq!(
+        pinned.exec_unprivileged("probe_success").await.unwrap(),
+        "synthetic output\n"
+    );
+    assert_eq!(
+        read.exec_with_stdin("probe_success", Vec::new())
+            .await
+            .unwrap(),
+        b"synthetic output\n"
+    );
+    assert_eq!(fs::read(root.join("monitor-runs")).unwrap(), b"xxx");
+    assert_eq!(fs::read(root.join("connections")).unwrap(), b"xx");
+    fs::remove_file(root.join("connections")).unwrap();
 
     for _ in 0..2 {
         assert_eq!(

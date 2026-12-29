@@ -351,8 +351,10 @@ configs containing private or preshared keys.
 - **glibc hazard.** Prod is Debian bookworm (glibc 2.36). Any dependency that
   pulls glibc ≥ 2.38 sysroots, or `tokio::process` (`pidfd_spawnp` = 2.39),
   crash-loops the daemon. Deliberate architectural compromise: SSH runs through
-  the system `/usr/bin/ssh` via subprocess (`daemon/src/ssh_subprocess.rs`,
-  `std::process::Command` + `spawn_blocking`) — no russh, no `tokio::process`.
+  a subprocess (`crates/ssh/src/subprocess.rs`, `std::process::Command` +
+  `spawn_blocking`). The system OpenSSH client remains the default.
+  [Pinned monitoring](ssh-monitoring-bursts.md#optional-openssh-client-for-pinned-monitoring)
+  alone can opt into a separately serviced client with its own loader.
   Do not reintroduce an in-process SSH library without resolving the target
   glibc first.
 - **Trusted proxies.** Behind any reverse proxy set `VPNCTLD_TRUSTED_PROXIES`
