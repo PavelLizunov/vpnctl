@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# One explicit checkpoint in a reserved worker checkout. No polling or
+# publishing. Preparation is optional and never substitutes for verification.
+set -euo pipefail
+unset CDPATH
+export GIT_NO_REPLACE_OBJECTS=1
+cd -- "$(dirname -- "$0")/.."
+if [[ $# != 2 || ! $2 =~ ^[a-f0-9]{40}$ ]]; then
+    echo "usage: scripts/build-ahead {prepare-tests|check|check-ssh|check-catalog|check-corp|prepare-musl|build-musl} FULL_COMMIT" >&2
+    exit 2
+fi
+mode=$1
+tip=$2
+for var in GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; do
+    if [[ -v $var ]]; then echo "Unset $var before using a worker checkout" >&2; exit 2; fi
+done
+if [[ ! "$PWD" -ef $(git rev-parse --show-toplevel) ]]; then
+    echo "Expected a worker checkout at the project root" >&2
+    exit 2
+fi
+git_dir=$(git rev-parse --absolute-git-dir)
+exec 9>>"$git_dir/build-ahead.lock"
+flock -n 9 || { echo "Another build owns this checkout" >&2; exit 75; }
+
+# GNU timeout forwards TERM to the entire command group. In particular,
+# cancel a blocked rustc as well as Cargo. Do not pass the checkout lock to
+# shared daemons such as sccache.
+interrupted=0
+trap 'interrupted=1' INT TERM HUP
+cancel_if_requested() {
+    if (( !interrupted )); then return; fi
+    trap '' INT TERM HUP
+    # Only the still-running timeout started by this shell may be stopped.
+    if [[ -n ${1:-} && $1 -gt 1 && $(jobs -pr) == "$1" ]]; then
+        kill -TERM "$1" 2>/dev/null || true
+        wait "$1" || true
+    fi
+    exit 130
+}
+run() {
+    local child limit=0 result=0
+    cancel_if_requested
+    if [[ $mode == prepare-* ]]; then limit=30m; fi
+    # Linux delivers TERM to timeout even if this shell is killed without
+    # running its traps. Check the parent after arming the notification
+    # in case it disappeared before setpriv ran. Retain the checkout lock
+    # in the supervisors, never in the compiler or a shared cache server.
+    # If Cargo exits on TERM, keep timeout's direct child alive through
+    # its grace period so it still stops descendants that ignore TERM.
+    setpriv --pdeathsig TERM bash -c '
+        [[ $PPID == "$1" ]] || exit 130
+        shift
+        exec "$@"
+    ' build-ahead "$$" timeout --kill-after=2s "$limit" \
+        bash -c '
+            on_cancel() {
+                trap "" TERM INT HUP
+                sleep 4
+                exit 130
+            }
+            trap on_cancel TERM INT HUP
+            if [[ $1 == --require-tests ]]; then
+                shift
+                # A Cargo runner or an empty filter can return zero without
+                # running a single test. Stream the harness output and keep
+                # the original failure code even if the summary is missing.
+                "$@" 9>&- 2>&1 | python3 -I -c "import re, sys
+ran = False
+for line in sys.stdin.buffer:
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+    if re.match(b\"^test result: ok[.] [1-9][0-9]* passed; 0 failed;\", line):
+        ran = True
+sys.exit(not ran)" 9>&-
+                status=("${PIPESTATUS[@]}")
+                if (( status[0] )); then exit "${status[0]}"; fi
+                if (( status[1] )); then
+                    echo "No verified nonempty test run for $*" >&2
+                    exit 1
+                fi
+                exit 0
+            fi
+            "$@" 9>&-
+            exit "$?"
+        ' build-ahead "$@" &
+    child=$!
+    # A signal may have arrived between the fork and capturing $!.
+    cancel_if_requested "$child"
+    wait "$child" || result=$?
+    cancel_if_requested "$child"
+    return "$result"
+}
+
+# HEAD alone misses switching away and back while Cargo runs. Use the
+# per-worktree reflog as well when Git keeps one.
+head_log=$(git rev-parse --git-path logs/HEAD)
+head_state() {
+    git rev-parse --abbrev-ref HEAD
+    if [[ -f $head_log ]]; then
+        git hash-object -- "$head_log"
+    else
+        # A detached checkout may be configured without a reflog.
+        stat --format='%i %z' -- "$(git rev-parse --git-path HEAD)"
+    fi
+}
+initial_state=$(head_state)
+checkpoint() {
+    local current changes state
+    cancel_if_requested
+    current=$(git rev-parse --verify HEAD)
+    # Both index hints hide local edits from git status. A worker checkout
+    # must expose all its tracked inputs, including after each command.
+    if ! git ls-files -v -z | python3 -I -c 'import sys
+entries = sys.stdin.buffer.read().split(b"\0")
+sys.exit(any(e[:1].islower() or e.startswith(b"S ") for e in entries))'; then
+        echo "Cannot verify tracked files. Check assume-unchanged and skip-worktree." >&2
+        exit 1
+    fi
+    changes=$(git status --porcelain --untracked-files=normal)
+    state=$(head_state)
+    if [[ "$current" != "$tip" || "$state" != "$initial_state" || -n "$changes" ]]; then
+        echo "Need a clean checkout of $tip" >&2
+        exit 1
+    fi
+    cancel_if_requested
+}
+checkpoint
+# Do not accidentally share output between worktrees or run a CI shard
+# instead of the complete local workspace.
+for var in CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_BUILD_TARGET \
+           RUSTC CARGO_BUILD_RUSTC RUSTDOC CARGO_BUILD_RUSTDOC \
+           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER VPNCTL_RUST_LOG CARGO_ENCODED_RUSTFLAGS; do
+    # Even an empty CARGO_ENCODED_RUSTFLAGS overrides the musl RUSTFLAGS.
+    if [[ -v $var ]]; then echo "Unset $var for this worker command" >&2; exit 2; fi
+done
+if [[ -L target ]]; then
+    echo "Use a private target directory in this checkout" >&2
+    exit 2
+fi
+# Override a user-wide Cargo config that redirects multiple tasks to one
+# build tree. This also keeps the normal just gc threshold meaningful.
+export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_BUILD_DIR="$PWD/target"
+toolchain=$(python3 -I -c 'import tomllib
+with open("rust-toolchain.toml", "rb") as source:
+    print(tomllib.load(source)["toolchain"]["channel"])')
+compiler=$(rustc --version)
+[[ $compiler == "rustc $toolchain "* ]] || { echo "Expected Rust $toolchain, found $compiler" >&2; exit 2; }
+cargo_version=$(cargo --version)
+[[ $cargo_version == "cargo $toolchain "* ]] || { echo "Expected Cargo $toolchain, found $cargo_version" >&2; exit 2; }
+
+# Cargo fingerprints the workspace wrapper's path, but misses changes to
+# its contents. Give every compiler/linker combination a stable path under
+# this checkout's Git directory, outside the tree owned by just gc.
+test_wrapper() {
+    local -a inputs=("$PWD/scripts/ci-test-rustc.sh")
+    local program path compiler_id key
+    for program in sccache mold ld.mold cc; do
+        if path=$(type -P "$program"); then inputs+=("$path"); fi
+    done
+    compiler_id=$(rustc -vV)
+    key=$({ printf '%s\n' "$compiler_id" "$cargo_version"; sha256sum -- "${inputs[@]}"; } | sha256sum)
+    wrapper="$git_dir/build-ahead-${key%% *}"
+    # A previous controller may have died without running its exit trap.
+    # Reuse only our own link. Never clobber a foreign file.
+    if [[ ! -L $wrapper ]]; then ln -sT -- "${inputs[0]}" "$wrapper"; fi
+    [[ $(readlink -- "$wrapper") == "${inputs[0]}" ]] || exit 2
+    trap 'if [[ $(readlink -- "$wrapper") == "$PWD/scripts/ci-test-rustc.sh" ]]; then rm -- "$wrapper"; fi' EXIT
+    export RUSTC_WORKSPACE_WRAPPER="$wrapper"
+}
+
+# Cargo nests both wrappers. Reset inherited wrappers (including user-wide
+# config) so sccache never treats the workspace wrapper as the compiler.
+export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
+export CARGO_INCREMENTAL=0
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
+export RUST_TEST_THREADS=${RUST_TEST_THREADS:-3}
+export VPNCTL_BUILD_SHA="$tip"
+case "$mode" in
+    prepare-tests|check|check-ssh|check-catalog|check-corp)
+        # The same profile for both invocations. Retain assertions and
+        # overflow checks. The release profile is independent.
+        export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+        # A user-level Cargo config can otherwise send worker tests to a
+        # different program even with no runner in the calling environment.
+        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/usr/bin/env
+        export CARGO_TERM_COLOR=never
+        if type -P sccache >/dev/null && type -P mold >/dev/null; then
+            test_wrapper
+        fi
+        # Keep the same workspace wrapper for the separately provisioned
+        # tests. A different path forces Cargo to build their graph again.
+        case "$mode" in
+            prepare-tests)
+                run cargo check --locked --workspace --all-targets
+                checkpoint
+                run cargo test --locked --workspace --all-targets --no-run
+                ;;
+            check)
+                run just check
+                checkpoint
+                run --require-tests just ci
+                ;;
+            check-ssh)
+                for suite in e2e_sshd subprocess_ssh_e2e spec_password_auth; do
+                    checkpoint
+                    run --require-tests cargo test --workspace --test "$suite" -- --ignored --nocapture
+                done
+                ;;
+            check-catalog)
+                run --require-tests cargo test --workspace --test spec_vpnrouter_source_diagnosis -- --ignored
+                ;;
+            check-corp)
+                run --require-tests cargo test --workspace --test spec_corp_probe_runtime managed_ -- --ignored
+                ;;
+        esac
+        ;;
+    prepare-musl|build-musl)
+        export RUSTFLAGS='-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-bmi1,-bmi2'
+        export CFLAGS='-march=x86-64 -mtune=generic'
+        export CFLAGS_x86_64_unknown_linux_musl="$CFLAGS"
+        export AWS_LC_SYS_CFLAGS_x86_64_unknown_linux_musl="$CFLAGS"
+        if command -v sccache >/dev/null; then export RUSTC_WORKSPACE_WRAPPER=sccache; fi
+        if [[ $mode == prepare-musl ]]; then
+            # Keep the daemon in feature resolution. On a cold target avoid
+            # optimizing its frequently edited code twice. Once a release
+            # exists, let Cargo reuse the normal optimized library instead.
+            # Neither path links a program or changes the final profile.
+            profile=()
+            if [[ ! -x target/x86_64-unknown-linux-musl/release/vpnctld ]]; then
+                profile=(--config profile.release.package.vpnctld.opt-level=0)
+            fi
+            run cargo build --locked --release --target x86_64-unknown-linux-musl \
+                --workspace --lib "${profile[@]}"
+        else
+            run just build-release
+            checkpoint
+            export BUILD_TARGET=x86_64-unknown-linux-musl
+            export RUNNER_TEMP=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
+            for binary in vpnctld vpnctl; do
+                file="target/$BUILD_TARGET/release/$binary"
+                test -x "$file"
+                headers=$(readelf --program-headers "$file")
+                if [[ $headers == *INTERP* ]]; then
+                    echo "$binary requires a dynamic interpreter" >&2
+                    exit 1
+                fi
+            done
+            run python3 -I scripts/ci-verify-binaries.py
+        fi
+        ;;
+    *) echo "Unknown operation: $mode" >&2; exit 2 ;;
+esac
+checkpoint
+case "$mode" in
+    prepare-*) echo "Prepared $tip. No tests ran." ;;
+    check) echo "Local just check and just ci passed on $tip." ;;
+    check-ssh|check-catalog|check-corp) echo "Local $mode commands passed on $tip. Other gates still apply." ;;
+    build-musl) echo "Local musl binary checks passed on $tip. Release gates still apply." ;;
+esac
