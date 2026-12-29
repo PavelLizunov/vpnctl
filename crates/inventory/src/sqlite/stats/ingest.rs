@@ -1,12 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
 use vpnctl_core::{ServerId, UserId};
 
 use crate::sqlite::base::SqliteInventory;
 use crate::sqlite::models::{
-    Result, SqliteInventoryError, VpnCumulativeTick, VpnStatsDelta, VpnStatsRow,
+    Result, SqliteInventoryError, VpnCumulativeCounter, VpnCumulativeTick, VpnStatsDelta,
+    VpnStatsRow,
 };
 
 // A full-day rollup can contain ticks ahead of the current clock. In that case
@@ -87,27 +88,134 @@ fn reconciled_remainder(
     (old, new, unpaid_ahead.saturating_add(users_ahead))
 }
 
+// The widest insert uses five parameters per row. Stay below SQLite's
+// legacy 999-variable limit and avoid caching a statement for every tail size.
+const COUNTER_BATCH: usize = 128;
+
+struct UserSample<'a> {
+    counter: &'a VpnCumulativeCounter,
+    upload: i64,
+    download: i64,
+    prior: Option<(u64, u64)>,
+}
+
+async fn load_user_samples<'a>(
+    tx: &mut Transaction<'_, Sqlite>,
+    server_id: &ServerId,
+    counters: &'a [VpnCumulativeCounter],
+) -> Result<Vec<UserSample<'a>>> {
+    let mut seen = HashSet::with_capacity(counters.len());
+    let mut samples = Vec::with_capacity(counters.len());
+    for batch in counters.chunks(COUNTER_BATCH) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT u.id, b.user_id IS NOT NULL AS has_prior, b.upload_total, b.download_total
+             FROM users u LEFT JOIN vpn_user_counter_baselines b
+                ON b.user_id = u.id AND b.server_id = ",
+        );
+        query.push_bind(&server_id.0).push(" WHERE u.id IN (");
+        let mut ids = query.separated(", ");
+        for counter in batch {
+            ids.push_bind(&counter.user_id.0);
+        }
+        query.push(")");
+        let rows = query
+            .build()
+            .persistent(batch.len() == COUNTER_BATCH)
+            .fetch_all(&mut **tx)
+            .await?;
+        let mut known = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let prior = if row.try_get::<bool, _>("has_prior")? {
+                Some((
+                    stored_counter(&row, "upload_total")?,
+                    stored_counter(&row, "download_total")?,
+                ))
+            } else {
+                None
+            };
+            known.insert(row.try_get::<String, _>("id")?, prior);
+        }
+        // An IN query has no input order and collapses duplicates. Walk the
+        // original slice so even duplicate unknown IDs reject the entire tick.
+        for counter in batch {
+            let id = counter.user_id.0.as_str();
+            if !seen.insert(id) {
+                return Err(SqliteInventoryError::Invalid(
+                    "duplicate cumulative user counter".into(),
+                ));
+            }
+            if let Some(prior) = known.remove(id) {
+                samples.push(UserSample {
+                    counter,
+                    upload: sqlite_counter(counter.upload_total, "user upload_total")?,
+                    download: sqlite_counter(counter.download_total, "user download_total")?,
+                    prior,
+                });
+            }
+        }
+    }
+    Ok(samples)
+}
+
+async fn write_user_samples(
+    tx: &mut Transaction<'_, Sqlite>,
+    server_id: &ServerId,
+    samples: &[UserSample<'_>],
+    seed: bool,
+) -> Result<()> {
+    for batch in samples.chunks(COUNTER_BATCH) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO vpn_user_counter_baselines
+             (server_id, user_id, upload_total, download_total) ",
+        );
+        query.push_values(batch, |mut row, sample| {
+            row.push_bind(&server_id.0)
+                .push_bind(&sample.counter.user_id.0)
+                .push_bind(sample.upload)
+                .push_bind(sample.download);
+        });
+        if !seed {
+            query.push(
+                " ON CONFLICT(server_id, user_id) DO UPDATE SET
+                    upload_total = excluded.upload_total,
+                    download_total = excluded.download_total",
+            );
+        }
+        query
+            .build()
+            .persistent(batch.len() == COUNTER_BATCH)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn persist_stats_rows(
     tx: &mut Transaction<'_, Sqlite>,
     server_id: &ServerId,
     deltas: &[VpnStatsDelta],
 ) -> Result<()> {
-    for delta in deltas {
-        sqlx::query(
-            "INSERT INTO vpn_connection_stats
-             (ts, server_id, user_id, upload_bytes, download_bytes, active_connections)
-             VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(&server_id.0)
-        .bind(delta.user_id.as_ref().map(|user| user.0.as_str()))
-        .bind(i64::try_from(delta.upload_bytes).unwrap_or(i64::MAX))
-        .bind(i64::try_from(delta.download_bytes).unwrap_or(i64::MAX))
-        .bind(i64::from(delta.active_connections))
-        .execute(&mut **tx)
-        .await?;
-    }
     if deltas.is_empty() {
         return Ok(());
+    }
+    for batch in deltas.chunks(COUNTER_BATCH) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO vpn_connection_stats
+             (ts, server_id, user_id, upload_bytes, download_bytes, active_connections) ",
+        );
+        query.push_values(batch, |mut row, delta| {
+            row.push("strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+                .push_bind(&server_id.0)
+                .push_bind(delta.user_id.as_ref().map(|user| user.0.as_str()))
+                .push_bind(i64::try_from(delta.upload_bytes).unwrap_or(i64::MAX))
+                .push_bind(i64::try_from(delta.download_bytes).unwrap_or(i64::MAX))
+                .push_bind(i64::from(delta.active_connections));
+        });
+        query
+            .build()
+            .persistent(batch.len() == COUNTER_BATCH)
+            .execute(&mut **tx)
+            .await?;
     }
 
     let rollup_up = deltas
@@ -171,29 +279,8 @@ impl SqliteInventory {
         let server_upload = sqlite_counter(tick.server_upload_total, "server_upload_total")?;
         let server_download = sqlite_counter(tick.server_download_total, "server_download_total")?;
         let uptime_seconds = sqlite_counter(tick.uptime_seconds, "uptime_seconds")?;
-        let mut seen = HashSet::with_capacity(tick.users.len());
-        let mut users = Vec::with_capacity(tick.users.len());
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for counter in &tick.users {
-            if !seen.insert(counter.user_id.0.as_str()) {
-                return Err(SqliteInventoryError::Invalid(
-                    "duplicate cumulative user counter".into(),
-                ));
-            }
-            let known: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)")
-                    .bind(&counter.user_id.0)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if !known {
-                continue;
-            }
-            users.push((
-                counter,
-                sqlite_counter(counter.upload_total, "user upload_total")?,
-                sqlite_counter(counter.download_total, "user download_total")?,
-            ));
-        }
+        let mut users = load_user_samples(&mut tx, server_id, &tick.users).await?;
 
         let observed_at: i64 = sqlx::query_scalar("SELECT unixepoch()")
             .fetch_one(&mut *tx)
@@ -221,19 +308,7 @@ impl SqliteInventory {
             .bind(&tick.generation)
             .execute(&mut *tx)
             .await?;
-            for (counter, upload, download) in &users {
-                sqlx::query(
-                    "INSERT INTO vpn_user_counter_baselines
-                     (server_id, user_id, upload_total, download_total)
-                     VALUES (?1, ?2, ?3, ?4)",
-                )
-                .bind(&server_id.0)
-                .bind(&counter.user_id.0)
-                .bind(upload)
-                .bind(download)
-                .execute(&mut *tx)
-                .await?;
-            }
+            write_user_samples(&mut tx, server_id, &users, true).await?;
             tx.commit().await?;
             return Ok(0);
         };
@@ -275,19 +350,9 @@ impl SqliteInventory {
         let mut deltas = Vec::with_capacity(users.len().saturating_add(1));
         let mut attributed_upload = 0u64;
         let mut attributed_download = 0u64;
-        for (counter, upload, download) in &users {
-            let prior_user = sqlx::query(
-                "SELECT upload_total, download_total
-                 FROM vpn_user_counter_baselines
-                 WHERE server_id = ?1 AND user_id = ?2",
-            )
-            .bind(&server_id.0)
-            .bind(&counter.user_id.0)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(prior_user) = prior_user {
-                let prior_upload = stored_counter(&prior_user, "upload_total")?;
-                let prior_download = stored_counter(&prior_user, "download_total")?;
+        for sample in &users {
+            let counter = sample.counter;
+            if let Some((prior_upload, prior_download)) = sample.prior {
                 let upload_delta = if restarted {
                     counter.upload_total
                 } else {
@@ -309,21 +374,13 @@ impl SqliteInventory {
                     });
                 }
             }
-            sqlx::query(
-                "INSERT INTO vpn_user_counter_baselines
-                 (server_id, user_id, upload_total, download_total)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(server_id, user_id) DO UPDATE SET
-                    upload_total = excluded.upload_total,
-                    download_total = excluded.download_total",
-            )
-            .bind(&server_id.0)
-            .bind(&counter.user_id.0)
-            .bind(upload)
-            .bind(download)
-            .execute(&mut *tx)
-            .await?;
         }
+        // Equal totals can still generate traffic after a restart. Skip only
+        // the redundant writes, after accounting for all user deltas.
+        users.retain(|sample| {
+            sample.prior != Some((sample.counter.upload_total, sample.counter.download_total))
+        });
+        write_user_samples(&mut tx, server_id, &users, false).await?;
 
         let (mut remainder_upload, upload_pending, upload_ahead) = reconciled_remainder(
             server_upload_delta,

@@ -855,3 +855,114 @@ async fn deleting_a_user_cascades_only_that_users_cumulative_baseline() {
     let raw = rows(&dir, &server_id).await;
     assert_eq!(sums_for(&raw, None), (50, 50));
 }
+
+#[tokio::test]
+async fn late_counter_failure_rolls_back_all_groups_and_retry_counts_once() {
+    let dir = TempDir::new().unwrap();
+    let (inv, server_id) = fixture(&dir, &[]).await;
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path(&dir).display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<259)
+         INSERT INTO users(id, uuid) SELECT 'u'||n, 'id-'||n FROM ids",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    const SUM: u64 = 260 * 261 / 2;
+    let reading = |n: u64| {
+        let users = (0..260)
+            .rev()
+            .map(|i| counter(&format!("u{i}"), (i + 1) * n, 2 * (i + 1) * n))
+            .collect();
+        let mut sample = tick(SUM * n, 2 * SUM * n, 1000 + n, 2, users);
+        sample.generation = Some("first".into());
+        sample.users.push(counter("unknown", u64::MAX, u64::MAX));
+        sample
+    };
+    assert_eq!(
+        inv.record_vpn_cumulative_stats(&server_id, &reading(1))
+            .await
+            .unwrap(),
+        0
+    );
+    let mut sample = reading(2);
+    sample.users.insert(0, counter("unknown", 1, 1));
+    assert!(
+        inv.record_vpn_cumulative_stats(&server_id, &sample)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+    sample.users.remove(0);
+
+    // Reject the last raw row after previous groups and user baselines were written.
+    sqlx::query(
+        "CREATE TRIGGER reject_last BEFORE INSERT ON vpn_connection_stats
+         WHEN NEW.user_id='u0' BEGIN SELECT RAISE(ABORT, 'late tick fault'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        inv.record_vpn_cumulative_stats(&server_id, &sample)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("late tick fault")
+    );
+    assert!(rows(&dir, &server_id).await.is_empty());
+    let saved: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM vpn_user_counter_baselines
+                 WHERE upload_total=CAST(substr(user_id,2) AS INTEGER)+1
+                 AND download_total=2*upload_total),
+                (SELECT upload_total FROM vpn_server_counter_baselines),
+                (SELECT COUNT(*) FROM vpn_server_hourly)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, (260, i64::try_from(SUM).unwrap(), 0));
+
+    sqlx::query("DROP TRIGGER reject_last")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        inv.record_vpn_cumulative_stats(&server_id, &sample)
+            .await
+            .unwrap(),
+        260
+    );
+    assert_eq!(
+        inv.record_vpn_cumulative_stats(&server_id, &sample)
+            .await
+            .unwrap(),
+        0
+    );
+    let raw = rows(&dir, &server_id).await;
+    assert_eq!(raw.len(), 260);
+    for (row, expected) in raw.iter().zip(&sample.users) {
+        assert_eq!(row.user_id.as_ref(), Some(&expected.user_id.0));
+        assert_eq!(row.upload_bytes, expected.upload_total / 2);
+        assert_eq!(row.download_bytes, expected.download_total / 2);
+    }
+    // A restart makes even unchanged counters fresh traffic.
+    sample.generation = Some("second".into());
+    assert_eq!(
+        inv.record_vpn_cumulative_stats(&server_id, &sample)
+            .await
+            .unwrap(),
+        260
+    );
+    let totals: (i64, i64) =
+        sqlx::query_as("SELECT SUM(upload_bytes), SUM(download_bytes) FROM vpn_server_hourly")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let total = i64::try_from(SUM).unwrap();
+    assert_eq!(totals, (3 * total, 6 * total));
+    pool.close().await;
+}
