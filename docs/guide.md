@@ -31,10 +31,12 @@ Operating in production across multiple nodes, with a bilingual EN/RU
 admin UI, cumulative per-user sing-box V2Ray Stats accounting, and per-node
 clash-api health probing.
 
-The workspace version is **0.10.0**. A release identifies a tagged source
-revision and its downloads. The build stamp identifies the running binary.
-Use the [health check](#production-health-check) to compare installations.
-The [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0)
+The workspace version is **0.11.0-rc.1** (pre-release; latest stable release is
+[v0.10.0](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.10.0)). A
+release identifies a tagged source revision and its downloads. The build stamp
+identifies the running binary. Use the [health check](#production-health-check)
+to compare installations. The
+[first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0)
 was v0.9.0, built from `3b22340`.
 
 Upgrading from v0.9.0 advances the inventory schema from 87 to 90.
@@ -307,13 +309,13 @@ provenance: the same SemVer plus the short Git SHA the binary was built from
 (`+unknown` when `VPNCTL_BUILD_SHA` is unset, even inside a Git checkout):
 
 ```json
-{"status":"ok","version":"0.10.0","build":"0.10.0+a1b2c3d"}
+{"status":"ok","version":"0.11.0-rc.1","build":"0.11.0-rc.1+a1b2c3d"}
 ```
 
 **Release rule.** SemVer (`version`) changes only intentionally, when a
 release is cut — it is the operator-facing contract. The build SHA (`build`)
 is included only when `VPNCTL_BUILD_SHA` is set at compile time, so two daemons
-that both report `version: 0.10.0` can be distinguished by their supplied build SHA.
+that both report `version: 0.11.0-rc.1` can be distinguished by their supplied build SHA.
 The same `<semver>+<sha>` stamp is shown in the admin UI footer/masthead and by
 `vpnctl --version`, giving one provenance string across the deployed daemon
 and CLI. GitHub Actions sets `VPNCTL_BUILD_SHA` for the release build.
