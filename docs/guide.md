@@ -55,7 +55,7 @@ deployments until disabled.
 
 | Aspect | Value |
 |---|---|
-| Protocols × Kernels | **15 active protocols** across **7 kernels** (see [Architecture](#architecture)) |
+| Protocols × Kernels | **15 protocols** available for new deployments across **7 kernels** (see [Architecture](#architecture)) |
 | Inventory | SQLite via `sqlx`, audit-on-mutation |
 | Toolchain | Rust **1.89+**, edition **2024** · builds and CI pin Rust **1.101.0** · static musl Linux x86_64 binaries (`x86_64-unknown-linux-musl`) |
 
