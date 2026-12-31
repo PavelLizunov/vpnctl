@@ -2250,6 +2250,31 @@ async fn only_the_owner_can_decide_and_the_decision_is_idempotent() {
         status_body(&fixture, &other).await["request_state"],
         "pending"
     );
+
+    let other_code = telegram_code(other_request["telegram_url"].as_str().unwrap());
+    assert_eq!(
+        start_chat(&fixture, 35, 556, &other_code).await,
+        StatusCode::OK
+    );
+    let other_card = owner_cards(&fixture.telegram_api).pop().unwrap();
+    let other_approve = callback_by(&other_card, "approve");
+    let other_id = other_approve.rsplit(':').next().unwrap();
+    for (update_id, from, state) in [(36, 999, "pending"), (37, TELEGRAM_OWNER_ID, "approved")] {
+        let mut command = start_update(update_id, from, "");
+        command["message"]["text"] = json!(format!("/approve {other_id}"));
+        assert_eq!(
+            fixture
+                .webhook(webhook_request(Some(TELEGRAM_SECRET), &command))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_body(&fixture, &other).await["request_state"],
+            state,
+            "/approve from {from}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3704,7 +3729,7 @@ async fn router_on_demand_swap_prevents_preemption_tug_of_war_and_honors_cooldow
             &router_base,
             RouterTestOptions {
                 alias: Some(ALIAS),
-                allowed_models: &[QWEN4, NEMOCHONK],
+                allowed_models: &[QWEN4, NEMOCHONK, GLIMMER],
                 excluded_models: &[GLIMMER],
                 swap_policy: SwapPolicy::OnDemand,
                 swap_cooldown: Duration::from_secs(60),
@@ -3773,6 +3798,29 @@ async fn router_on_demand_swap_prevents_preemption_tug_of_war_and_honors_cooldow
         .await;
     assert_eq!(preempt_glimmer.status(), StatusCode::CONFLICT);
     assert!(router.chat_calls().is_empty());
+
+    let excluded = fixture
+        .gateway(token_request(
+            Method::POST,
+            CHAT_PATH,
+            &token,
+            Some(json!({
+                "model": GLIMMER,
+                "messages": [{"role": "user", "content": "use the excluded model"}],
+            })),
+        ))
+        .await;
+    assert_eq!(excluded.status(), StatusCode::BAD_REQUEST);
+    assert!(router.chat_calls().is_empty());
+
+    status_body(&fixture, &user).await;
+    let calls = router.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.contains(&format!("/upstream/{NEMOCHONK}/"))),
+        "{calls:?}"
+    );
 
     // 3. Make Qwen4 idle -> on-demand swap to NemoChonk is permitted.
     // While it is in flight, a competing request for Qwen4 is rejected (no tug-of-war)

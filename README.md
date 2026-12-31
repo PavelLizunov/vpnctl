@@ -3,8 +3,9 @@
 A Linux control plane for self-hosted VPN servers: manage nodes, users and
 subscriptions from one web admin UI, using SSH without a node-side agent.
 
-**[Download the latest release](https://github.com/PavelLizunov/vpnctl/releases/latest)**
+**[Download the latest stable release](https://github.com/PavelLizunov/vpnctl/releases/latest)**
 
+[All releases and pre-releases](https://github.com/PavelLizunov/vpnctl/releases) ·
 [Deployment guide](docs/specs/deployment.md) ·
 [Full guide](docs/guide.md)
 
@@ -31,11 +32,13 @@ Linux x86_64 · Rust · SQLite · English and Russian admin UI.
 - Manage several VPN protocols and node kernels through one inventory.
   See the [supported combinations](docs/guide.md#architecture).
 - Monitor current TCP availability, incident history, node health, traffic
-  and historical service quality. TCP reachability is scoped to the named
+  and historical service quality. [UDP-only servers](docs/specs/udp-admin-availability.md)
+  use fresh protocol transfer results. TCP reachability is scoped to the named
   measurement network; it does not verify a VPN login or UDP.
 - Review alerts and audit history, manage billing and optionally connect Boosty.
 - Keep subscription identities in SQLite, with snapshot and encrypted
-  disaster-recovery backup workflows.
+  disaster-recovery backup workflows. Check the [backup mode](docs/guide.md#backups-and-recovery)
+  before relying on inventory recovery.
 
 The web UI is the operator surface. The CLI provides automation, scripting
 and recovery commands. Existing client configurations have a
@@ -48,11 +51,12 @@ build, installation and runtime settings. The
 [developer quickstart](docs/guide.md#quickstart) lists workspace checks and
 CLI examples.
 
-With the controller running, open the admin UI, use **Servers → Add server**,
-then create a user and grant access from their page.
+Open **Servers → Add server** and complete setup. Check that the selected
+SSH route works, then create a user and grant access. After deployment,
+open **Delivery** on the user page and share the recommended import artifact.
 
-The [operator flows](docs/guide.md#operator-flows-all-web-driven) pair each
-web action with its automation command. End-user import instructions are in
+The [operator flows](docs/guide.md#operator-flows) list web actions,
+available CLI commands and recovery steps. End-user import instructions are in
 the [client setup guides](docs/CLIENT_GUIDES.md).
 
 ## Production health check
@@ -73,7 +77,10 @@ stateless; the inventory owns mutable state and server secrets.
 ## Documentation
 
 - [Full guide: features, build, operator flows and known gaps](docs/guide.md)
+- [Workspace inventory, migrations and HTTP routes](docs/CODEBASE_INVENTORY.md)
 - [Specification index](docs/specs/README.md)
+- [Mobile exit selection and monitoring](docs/guide.md#mobile-exits)
+- [Pausing maintenance on a retired server](docs/specs/server-maintenance-pause.md)
 - [Ordering a first VPS](docs/specs/provider-first-vps.md)
 - [Server subscription audience](docs/specs/server-subscription-audience.md)
 - [Commercial operations runbook (RU)](docs/specs/commercial-operations.md)

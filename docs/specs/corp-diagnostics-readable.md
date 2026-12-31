@@ -37,18 +37,11 @@ independent diff-only review before publication. Exact-source GitHub CI owns
 compilation, browser interactions and candidate packaging. Verify the live
 read-only scenario and both real report outputs before claiming activation.
 
-## Outcome
+## Implementation and evidence
 
-Pending implementation and acceptance. Source-confirmed gap recorded before
-correction: existing detail view prints all evidence, fingerprints and run IDs
-inline ahead of the suggested next step, producing a long technical report even
-for an owner who only needs the conclusion and action.
-
-UI review before correction: a retained result can accompany a failed or
-unavailable retry, not only a running one. Its banner must distinguish waiting
-from a completed unsuccessful attempt. Device names remain untrusted labels;
-retain that clarification in the disclosed technical report.
-
-Pre-publication review: the new disclosure summaries need 44px touch targets;
-the inherited generic summary rule alone does not guarantee this. Give the two
-new summaries an explicit minimum and padding before browser acceptance.
+[The portal](../../daemon/assets/corp-portal/corp-diagnostics.js) places the
+answer and next action before collapsed reasons and technical details.
+It distinguishes retained results from a current successful analysis and
+identifies the device name as unverified. The
+[browser fixture](../../scripts/corp-diagnostics-ui.mjs) checks the display
+order, keyboard controls and access to evidence. Validate deployment separately.

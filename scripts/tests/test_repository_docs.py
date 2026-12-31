@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import re
 import unittest
 from pathlib import Path
 
@@ -11,6 +12,13 @@ def read(path):
 
 
 class RepositoryDocsTest(unittest.TestCase):
+    def test_spec_index_links_every_contract_once(self):
+        directory = ROOT / "docs/specs"
+        expected = sorted(path.name for path in directory.glob("*.md") if path.name != "README.md")
+        index = read("docs/specs/README.md")
+        links = re.findall(r"\]\(([a-zA-Z0-9_-]+\.md)\)", index)
+        self.assertEqual(sorted(links), expected)
+
     def test_add_server_row_documents_wizard_and_bootstrap_arguments(self):
         row = next(line for line in read("docs/guide.md").splitlines()
                    if line.startswith("| Add a new server |"))
@@ -34,7 +42,7 @@ class RepositoryDocsTest(unittest.TestCase):
 
     def test_backlog_closes_deploy_wait_item(self):
         backlog = read("BACKLOG.md")
-        deploy = backlog.split("## Deploy All lock retry", 1)[1].split("\n## ", 1)[0]
+        deploy = backlog.split("### Deploy All lock retry", 1)[1].split("\n### ", 1)[0]
         self.assertIn("**Status:** closed in code", deploy)
         self.assertIn("waiting up to 300 s", deploy)
         self.assertIn("polling every 500 ms", deploy)
@@ -42,7 +50,7 @@ class RepositoryDocsTest(unittest.TestCase):
 
     def test_traffic_docs_describe_cumulative_user_attribution(self):
         backlog = read("BACKLOG.md")
-        traffic = backlog.split("## Cumulative per-user traffic attribution", 1)[1]
+        traffic = backlog.split("### Cumulative per-user traffic attribution", 1)[1]
         self.assertIn("**Status:** closed in code", traffic)
         self.assertIn("SshStatsClient::cumulative_snapshot", traffic)
         self.assertIn("record_vpn_cumulative_stats", traffic)

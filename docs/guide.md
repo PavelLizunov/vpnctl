@@ -5,18 +5,12 @@
 [![Rust](https://img.shields.io/badge/rust-1.89%2B%20(2024%20ed)-orange.svg)](../rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)](#project-size)
 
-Lightweight, fail-safe, Linux-only **control plane** for self-hosted VPN
-infrastructure. CLI + daemon + admin UI from a single workspace; SSH-first,
-no node-side agent, plug-in architecture for adding new wire protocols or
-node daemons.
-
-Built as a successor to a bash-based deployment toolkit, with type-safe
-state, transactional inventory, audit-on-mutation, and an editorial-style
-admin UI that's the operator's **only** required surface — every CLI
-action also has a web button.
+vpnctl manages self-hosted VPN infrastructure on Linux. The daemon uses
+SSH to configure nodes. Operators use the web admin UI for everyday work
+and the CLI for automation and disaster recovery.
 
 > **Canonical home:** [github.com/PavelLizunov/vpnctl](https://github.com/PavelLizunov/vpnctl).
-> Issues and PRs go on GitHub. For the latest published version and downloads,
+> Issues and PRs go on GitHub. For stable downloads,
 > use [Releases](https://github.com/PavelLizunov/vpnctl/releases/latest); the
 > guide describes the contracts at the current source revision.
 
@@ -31,7 +25,8 @@ Operating in production across multiple nodes, with a bilingual EN/RU
 admin UI, cumulative per-user sing-box V2Ray Stats accounting, and per-node
 clash-api health probing.
 
-The workspace version is **0.11.0-rc.1** (pre-release; latest stable release is
+The workspace version is [**0.11.0-rc.1**](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.11.0-rc.1)
+(pre-release, latest stable release is
 [v0.10.0](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.10.0)). A
 release identifies a tagged source revision and its downloads. The build stamp
 identifies the running binary. Use the [health check](#production-health-check)
@@ -39,7 +34,8 @@ to compare installations. The
 [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0)
 was v0.9.0, built from `3b22340`.
 
-Upgrading from v0.9.0 advances the inventory schema from 87 to 90.
+Both v0.10.0 and v0.11.0-rc.1 use inventory schema 90.
+Upgrading from v0.9.0 advances the schema from 87 to 90.
 Keep a verified pre-upgrade snapshot and test the
 [restore procedure](specs/backup-restore.md) before upgrading. To roll back,
 restore that snapshot with the previous release. Existing accounts keep VPN
@@ -52,12 +48,14 @@ explicit opt-in.
 
 ### Project size
 
-A quick sense of scale (the authoritative protocol/kernel lists live in
-[Architecture](#architecture) and the registry — `vpnctl registry`):
+The [generated project map](CODEBASE_INVENTORY.md) lists crates, migrations
+and HTTP routes. Run `vpnctl registry` for current provisioning choices.
+[Retired protocols](specs/protocol-retirement.md) remain available for existing
+deployments until disabled.
 
 | Aspect | Value |
 |---|---|
-| Protocols × Kernels | **15 protocols** × **7 kernels**, fully orthogonal (see [Architecture](#architecture)) |
+| Protocols × Kernels | **15 active protocols** across **7 kernels** (see [Architecture](#architecture)) |
 | Inventory | SQLite via `sqlx`, audit-on-mutation |
 | Toolchain | Rust **1.89+**, edition **2024** · builds and CI pin Rust **1.101.0** · static musl Linux x86_64 binaries (`x86_64-unknown-linux-musl`) |
 
@@ -76,7 +74,7 @@ A quick sense of scale (the authoritative protocol/kernel lists live in
 | Provider actions — order a first VPS from a configured Clouding or Serverspace vStack account; operator-enabled automatic replacement on eligible [Clouding](specs/clouding-replacement.md), [Serverspace vStack](specs/serverspace-vps-replacement.md) and [ServersCamp](specs/serverscamp-autoreplacement.md) servers | ✅ |
 | Subscription audience — restrict a server to one granted account; token, app-config and CLI delivery follow it | ✅ |
 | Add-server **wizard** (Phase E) — paste IP+root password, SSE-streamed bootstrap | ✅ |
-| Backups — [hourly SQLite snapshots and daily encrypted DR bundles](specs/backup-restore.md), restore CLI/web self-test + CI-protected byte-equality (`restore_e2e`) + in-product Disaster Recovery section | ✅ |
+| Backups — [default hourly SQLite snapshots and separate encrypted DR bundles](specs/backup-restore.md), restore CLI/web self-test + CI-protected byte-equality (`restore_e2e`) + in-product Disaster Recovery section | ✅ |
 | Subscription endpoint — byte-equivalent migration from legacy Python server | ✅ |
 | Chain-capable subscriptions — stock sing-box JSON plus capability-gated VPNRouter app-config metadata, both with fail-closed entry filtering | ✅ |
 | Boosty subscription bridge — optionally auto-creates complete users for new eligible paid subscribers, grants current VPN-exit servers at creation, preserves existing users’ grants, and supports a configurable disable grace period | ✅ |
@@ -87,8 +85,7 @@ A quick sense of scale (the authoritative protocol/kernel lists live in
 | Audit timeline — paginated + filtered + CSV export | ✅ |
 | Infra alerts — `admin_alerts` state-machine on Phase H node probe, Telegram bot transport, bulk-ack button | ✅ |
 | **Uptime SLO** — per-server 24h/7d/30d chips on detail page + fleet-wide tile on dashboard | ✅ |
-| Bilingual EN/RU shell + nav + body copy (wave 2 shipped; wave 3 in flight) | ✅ |
-| Workspace test suite, GitHub Actions CI green | ✅ |
+| English and Russian admin UI | ✅ |
 
 For nodes with retired Shadowsocks 2022 enabled, the default is the legacy shared key. The server's **Protocols** tab can
 switch AES methods to per-user keys for revocation on deploy, or back to shared
@@ -100,6 +97,7 @@ profile. See the [compatibility contract](specs/migration-compatibility.md#shado
 | Screen | Main actions and data |
 | --- | --- |
 | **Dashboard** | Overview shows fleet health, quality and alerts. Activity shows uptime and traffic for the selected window. Sharing risk shows 30-day signals and links to user evidence. |
+| **[Live fleet](specs/live-fleet.md)** | Review connections, traffic and [Mobile exits](#mobile-exits) at `/admin/live`. Check the observation time before relying on a result. |
 | **Servers** | Add an SSH-managed node or order the first VPS from a configured provider. Open Billing for renewal dates, metered charges and provider balances. The dashboard marks nodes enrolled in [automatic replacement](specs/serverscamp-autoreplacement.md). |
 | **Server details** | Status shows the latest probe, readiness and assurance. Activity shows traffic and server audit events. Protocols controls enabled and published protocols and [Boosty speed tiers](specs/boosty-bandwidth-tiers.md). Grants manages assigned users. Setup contains routing, subscription naming, billing and recovery settings. |
 | **Users** | Filter and sort by fleet server and activity. Open an account to manage access, give the user [one import artifact](specs/operator-provisioning-delivery.md), and investigate activity or traffic. |
@@ -108,6 +106,22 @@ profile. See the [compatibility contract](specs/migration-compatibility.md#shado
 | **Boosty** | Connect the author account, review the last sync and manage subscriber links. The configured [author integration](specs/boosty-author-dashboard.md) adds subscriber, finance and inbox views. |
 | **Corp** | The [corporate operator console](specs/corp-policy-operator.md) manages companies, routing policy, egress and delivery. The separate [company portal](specs/corp-portal-usability.md) exposes enrollment and diagnostics on its configured origin. |
 
+### Mobile exits
+
+A server name ending in ` Mobile` identifies an entrance. The separately
+installed [coordinator and monitors](../scripts/mobile/README.md) keep each
+account's primary and reserve exits distinct across entrances. A profile
+without a distinct verified exit blocks traffic. A daemon update alone
+does not install these components.
+
+A successful check confirms HTTPS and the expected external IP from the
+entrance. It does not measure throughput or prove that a particular site
+works from the client's network. With European preference enabled, the UK
+is in the same group as other European countries. The planner preserves
+working active sessions and balances assignments by profile count. See
+[selection and exclusions](specs/mobile-selection.md) and
+[dashboard counts](specs/mobile-egress-distribution.md).
+
 ### Deployment state and service quality
 
 Automatic deploy requests coalesce per server and reconcile the latest saved
@@ -115,6 +129,16 @@ configuration with bounded follow-up attempts. The server page distinguishes
 queued, applying, failed/pending, unknown, and audit-confirmed application.
 After a daemon restart, pending changes remain visible; unfinished jobs are not
 automatically replayed. Use the web Deploy button to retry.
+
+[Pause maintenance](specs/server-maintenance-pause.md) on an eligible
+retired server to stop scheduled checks and deployments while keeping grants
+and history. Hiding protocols alone leaves checks running. Resume verifies
+the saved SSH route. Deploy the current configuration successfully before
+publishing protocols again.
+
+For [UDP-only servers](specs/udp-admin-availability.md), the availability
+badge uses recent protocol checks. A successful transfer confirms only the
+tested protocol. Missing evidence remains unknown.
 
 Quality starts only after the first successful deployment and compares one
 measured target set and vantage at a time. Ordinary redeploys do not reset
@@ -144,7 +168,13 @@ See the [backup/restore contract](specs/backup-restore.md) for the daemon's
 hourly SQLite snapshots, the separate daily encrypted DR bundles, their
 retention and off-site delivery, and the full recovery procedure.
 
-Automatic cleanup of audit and Suflyor P100 history is **off by default**.
+Check the configured mode first. With `VPNCTLD_BACKUP_MODE=configuration-only`,
+the daemon skips hourly snapshots, manual snapshot creation, restore self-tests
+and automatic history cleanup. Existing downloads remain available. A separate
+[configuration archive](specs/configuration-only-backups.md) cannot restore
+accounts, subscriptions or history.
+
+In inventory mode, automatic cleanup of audit and Suflyor P100 history is **off by default**.
 Before enabling it, keep a verified recovery copy. In **Settings → Backups**,
 create a local snapshot and run the restore self-test. Review the counts and
 confirm the successful check within 15 minutes. Select **Enable automatic
@@ -206,14 +236,14 @@ profiles. VPNRouter clients opt in with `trusttunnel-v1` or `mieru-v1`.
 
 ### Known gaps
 
-- **Wave-3 EN/RU translation** — server-detail Kernels / Enabled-
-  protocols / drift / deploy-key body (~600 lines) and user-detail
-  sub-token / WG / traffic-limit / per-protocol grid body (~800 lines)
-  remain English-only.
-- **Stale-fingerprint detection** — TOFU host-key rotation today
-  surfaces as a cryptic `server.unreachable` alert. A proactive
-  `server.fingerprint.changed` alert with one-click «accept new» would
-  close the gap.
+- **SSH host key changes.** The monitor can raise `server.fingerprint.drift`
+  for a directly reachable server with a pinned key. It skips jump targets.
+  Verify any replacement fingerprint through the provider console before
+  updating the pin. [SSH access checks](specs/ssh-access-status.md) report
+  direct and jump access separately.
+- **Client recovery.** An SSH jump restores management access only. See
+  [blocked-node recovery](operations/blocked-node-recovery.md) for client
+  routing options and limitations.
 
 See [`AGENTS.md`](../AGENTS.md) for the agent contract and
 [`docs/specs/`](specs/) for the standing contracts (architecture,
@@ -245,17 +275,23 @@ never live on the protocol struct.
 
 ### Subscription formats
 
-The canonical public route (`https://ninitux.com/api/v1/sub/<token>`) defaults to the Mihomo / Omarchy YAML format without requiring a query parameter. The legacy `GET /sub/<token>` route is unchanged: without a selector it keeps its existing sing-box/UA behavior, while `?format=mihomo` and `?format=sing-box` remain explicit options.
+The public `GET /api/v1/sub/<token>` defaults to Mihomo YAML. The legacy
+`GET /sub/<token>` keeps its sing-box and user-agent defaults. Explicit
+`?format=mihomo` and `?format=sing-box` selectors are available.
 
-- **Mihomo / Omarchy format** (default for public `https://ninitux.com/api/v1/sub/<token>`, legacy query `?format=mihomo`): Renders a ready YAML configuration for
-  Mihomo, Omarchy, and Clash Meta. Exports `vless+reality` and `hysteria2`, plus Trojan,
-  AnyTLS and TUIC when a node certificate pin has been collected by deployment.
-  Self-signed TLS proxies include the pin when available; unsupported protocols are omitted.
-  Chained routes use Mihomo `dialer-proxy`, failing closed
-  (omitting target nodes) when their direct entry node is unavailable or unusable.
+- **[Mihomo / Omarchy](specs/mihomo-subscription.md)** supplies proxies,
+  groups and rules. A bare core also needs local proxy or TUN settings.
+  Supported routes include VLESS REALITY, TLS gRPC and WebSocket. See
+  [certificate pinning](specs/self-signed-tls-pinning.md) for Trojan, AnyTLS,
+  Hysteria2 and TUIC client requirements. Chains use `dialer-proxy` and omit
+  targets without a usable entry.
 - **Stock sing-box format** (`?format=sing-box`): Delivers stock sing-box JSON where chained targets
   carry native `detour` fields and disappear fail-closed when their entry has no usable outbound.
   Fork-only protocols such as `vless+xhttp` remain available to VPNRouter/sing-box-lx but are omitted from stock format exports.
+
+A [desktop VPNRouter restriction](specs/desktop-subscription.md) limits
+future delivery by platform and minimum managed core version. It does not
+revoke credentials already delivered.
 
 ## Workspace layout
 
@@ -284,7 +320,7 @@ access and the GitHub Actions validation path.
 
 ```bash
 just check       # cargo check --workspace --all-targets
-just test        # cargo test --workspace
+just test        # cargo test --workspace --all-targets
 just clippy      # cargo clippy --workspace --all-targets -- -D warnings
 just fmt         # rustfmt all crates
 just deny        # cargo deny check (no openssl-sys, no native-tls)
@@ -333,11 +369,12 @@ UI; its URL and JSON format are unchanged. The HTTP server allows up to 256
 active connections and gives clients 15 seconds to finish request headers.
 See the [deployment contract](specs/deployment.md) for runtime limits.
 
-## Operator flows (all web-driven)
+## Operator flows
 
-Every action below has both a CLI subcommand and a web button. The web
-form is the canonical operator surface; CLI is for automation /
-scripting / disaster recovery.
+Use the web UI for routine operations. The table lists CLI equivalents where
+available and identifies recovery steps that require a stopped daemon or a
+separate host. A [new web grant](specs/operator-provisioning-delivery.md)
+requires fresh proof of SSH access over the configured deployment route.
 
 User creation generates a WireGuard keypair by default in both web and CLI.
 `vpnctl user add <name> --wireguard-pubkey <key>` keeps an external public key;
@@ -368,7 +405,8 @@ CLI `user disable` and `user enable` save inventory state and list the pending
 `vpnctl deploy <id>` commands needed to apply node access changes. Add `--deploy`
 to immediately deploy that pending set; any failed deploy returns a nonzero exit
 code while preserving the saved inventory state. CLI `sub`
-exits nonzero if a selected share link cannot be generated. See the
+exits nonzero on rendering errors. A file-only AmneziaWG profile
+does not prevent exporting other supported URI links. See the
 [CLI correctness contract](specs/cli-correctness.md).
 
 ### Client setup guides
@@ -423,11 +461,22 @@ An unchanged cache binary is a no-op (idempotent).
 
 ## SSH integration tests
 
-Run this test from the worker.
+Run the CI suites on a Linux worker with Docker, Bash and OpenSSH. The
+fixture uses a pinned image and binds only to loopback.
 
 ```bash
-VPNCTL_TEST_HOST=<your-test-host> \
-VPNCTL_TEST_USER=<ssh-user> \
+bash crates/ssh/tests/support/sshd.sh --pull
+cargo test --workspace --test e2e_sshd -- --ignored --nocapture
+cargo test --workspace --test subprocess_ssh_e2e -- --ignored --nocapture
+cargo test --workspace --test spec_password_auth -- --ignored --nocapture
+```
+
+The separate live-host suite requires an authorized test host and key.
+Set all three variables explicitly.
+
+```bash
+VPNCTL_TEST_HOST='your-test-host' \
+VPNCTL_TEST_USER='ssh-user' \
 VPNCTL_TEST_KEY=$HOME/.ssh/id_ed25519 \
   cargo test -p vpnctl-ssh --test integration -- --ignored
 ```
@@ -444,6 +493,7 @@ VPNCTL_TEST_KEY=$HOME/.ssh/id_ed25519 \
 - **v0.8** restore close-out · uptime SLO chips · bulk-ack alerts · subscription-server migration · DPI-risk tiers · bilingual EN/RU ✅
 - **v0.9** Xray/XHTTP · Boosty automation · fleet kernel versions and quality ranking · [first tagged release](https://github.com/PavelLizunov/vpnctl/releases/tag/v0.9.0) ✅
 - **v0.10** Mobile exit selection · VPNRouter diagnostics · Suflyor model switching · audited backup downloads · optional 90-day history cleanup ✅
+- **v0.11.0-rc.1** (pre-release) · maintenance pause · configuration-only backup mode · [dashboard startup](specs/dashboard-first-read.md) · [telemetry collection](specs/telemetry-sweep.md)
 - **v1.0** _"everything in roadmap shipped + months of operating experience without rolling back"_
 
 ## License
