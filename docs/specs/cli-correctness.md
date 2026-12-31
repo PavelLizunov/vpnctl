@@ -35,9 +35,9 @@
   remain opaque. Invalid ports do not mutate inventory or create an audit row.
 - `update-kernels --output json` reserves stdout for the JSON result; connection,
   TOFU and upgrade progress goes to stderr.
-- `sub` returns an error and a nonzero exit code when a selected protocol is
-  unknown or fails to generate a share link; no partial subscription is emitted.
-  Successful text and JSON output retain their bytes.
+- `sub` skips file-only profiles that return `ShareLinkUnavailable`, including
+  AmneziaWG 2 and 3. Other URI links retain their bytes. An unknown protocol
+  or any other rendering error fails the command without partial output.
 - TOFU saves in `deploy` and `update-kernels` record `server.fingerprint.set`
   with actor `cli`, server target, and `fingerprint`, `previous`, `source` fields;
   keyscan source is `ssh-keyscan`. Reusing a pinned fingerprint creates no pin audit.
